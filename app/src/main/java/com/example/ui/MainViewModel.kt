@@ -1,0 +1,3314 @@
+package com.example.ui
+
+import android.app.Application
+import android.content.Intent
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.MatgariApp
+import com.example.data.model.*
+import com.example.data.repository.StoreRepository
+import com.example.util.BackupHelper
+import com.example.util.pos.HeldCustomProductSnapshot
+import com.example.util.pos.HeldSaleLine
+import com.example.util.pos.HeldSaleRecord
+import com.example.util.pos.HeldSaleSummary
+import com.example.util.pos.HeldSalesStore
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+
+enum class ResumeMode {
+    REPLACE,
+    HOLD_CURRENT_FIRST
+}
+
+data class HeldPriceChange(
+    val productName: String,
+    val heldPrice: Double,
+    val currentPrice: Double
+)
+
+data class ResumeResult(
+    val restoredCount: Int,
+    val droppedItemNames: List<String>,
+    val priceChanges: List<HeldPriceChange>,
+    val customerMissing: Boolean,
+    val heldLabel: String = ""
+)
+
+data class CartItem(
+    val id: String = UUID.randomUUID().toString(),
+    val product: ProductEntity,
+    val quantity: Double = 1.0,
+    val unitPrice: Double = product.sellPrice,
+    val discount: Double = 0.0,
+    val itemType: String = product.itemType, // PRODUCT, SERVICE, CUSTOM_JOB
+    val customJobTitle: String = "",
+    val customJobDescription: String = "",
+    val customMaterials: List<CustomJobMaterialInput> = emptyList(),
+    val notes: String = ""
+) {
+    val subtotal: Double get() = (unitPrice * quantity) - discount
+    val displayName: String get() = if (itemType == "CUSTOM_JOB" && customJobTitle.isNotBlank()) customJobTitle else product.name
+    val totalCost: Double get() {
+        return when (itemType) {
+            ItemType.PRODUCT.name -> product.buyPrice * quantity
+            "CUSTOM_JOB" -> customMaterials.sumOf { it.totalCost }
+            ItemType.SERVICE.name -> {
+                if (customMaterials.isNotEmpty()) customMaterials.sumOf { it.totalCost }
+                else product.buyPrice * quantity
+            }
+            else -> 0.0
+        }
+    }
+    val hasKnownCost: Boolean get() {
+        return when (itemType) {
+            ItemType.PRODUCT.name -> product.buyPrice > 0.0
+            ItemType.SERVICE.name -> customMaterials.isNotEmpty() && customMaterials.sumOf { it.totalCost } > 0.0
+            "CUSTOM_JOB" -> customMaterials.isNotEmpty() && customMaterials.sumOf { it.totalCost } > 0.0
+            else -> false
+        }
+    }
+    val profit: Double get() = subtotal - totalCost
+}
+
+data class PurchaseCartItem(
+    val product: ProductEntity,
+    val quantity: Double = 1.0,
+    val unitBuyPrice: Double = product.buyPrice
+) {
+    val subtotal: Double get() = unitBuyPrice * quantity
+}
+
+data class CapitalSnapshot(
+    val cash: Double,
+    val inventoryCost: Double,
+    val receivables: Double,
+    val supplierAdvances: Double,
+    val payables: Double,
+    val customerCredits: Double,
+    val capital: Double = com.example.util.round2(cash + inventoryCost + receivables + supplierAdvances - payables - customerCredits),
+    val inventoryRetail: Double = 0.0,
+    val expectedInventoryProfit: Double = com.example.util.round2(inventoryRetail - inventoryCost),
+    val expectedMarginPercent: Double = if (inventoryRetail > 0.0) com.example.util.round2((expectedInventoryProfit / inventoryRetail) * 100.0) else 0.0,
+    val itemsCount: Int = 0,
+    val totalUnits: Double = 0.0,
+    val missingCostCount: Int = 0,
+    val negativeStockCount: Int = 0
+) {
+    companion object {
+        fun fromAggregates(
+            cash: Double,
+            inventoryTotals: com.example.data.local.dao.InventoryTotals,
+            receivables: Double,
+            supplierAdvances: Double,
+            payables: Double,
+            customerCredits: Double
+        ): CapitalSnapshot {
+            val cashRounded = com.example.util.round2(cash)
+            val invCostRounded = com.example.util.round2(inventoryTotals.costTotal)
+            val recRounded = com.example.util.round2(receivables)
+            val suppAdvRounded = com.example.util.round2(supplierAdvances)
+            val payRounded = com.example.util.round2(payables)
+            val custCredRounded = com.example.util.round2(customerCredits)
+            val capitalVal = com.example.util.round2(
+                cashRounded + invCostRounded + recRounded + suppAdvRounded - payRounded - custCredRounded
+            )
+            val invRetailRounded = com.example.util.round2(inventoryTotals.retailTotal)
+            val prodCostRounded = com.example.util.round2(inventoryTotals.productCostTotal)
+            val expProfit = com.example.util.round2(invRetailRounded - prodCostRounded)
+            val expMargin = if (invRetailRounded > 0.0) {
+                com.example.util.round2((expProfit / invRetailRounded) * 100.0)
+            } else {
+                0.0
+            }
+            return CapitalSnapshot(
+                cash = cashRounded,
+                inventoryCost = invCostRounded,
+                receivables = recRounded,
+                supplierAdvances = suppAdvRounded,
+                payables = payRounded,
+                customerCredits = custCredRounded,
+                capital = capitalVal,
+                inventoryRetail = invRetailRounded,
+                expectedInventoryProfit = expProfit,
+                expectedMarginPercent = expMargin,
+                itemsCount = inventoryTotals.itemsCount,
+                totalUnits = com.example.util.round2(inventoryTotals.totalUnits),
+                missingCostCount = inventoryTotals.missingCostCount,
+                negativeStockCount = inventoryTotals.negativeStockCount
+            )
+        }
+    }
+}
+
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val repository: StoreRepository = (application as MatgariApp).repository
+    val db = (application as MatgariApp).database
+
+    val authManager: com.example.core.security.AuthManager = (application as MatgariApp).authManager
+    val biometricSettings: com.example.core.security.BiometricSettingsManager = (application as MatgariApp).biometricSettings
+    val autoBackupManager: com.example.util.AutoBackupManager = (application as MatgariApp).autoBackupManager
+    val googleDriveManager: com.example.util.GoogleDriveManager = (application as MatgariApp).googleDriveManager
+    val driveState: StateFlow<com.example.util.DriveState> = googleDriveManager.state
+    val cloudSyncManager: com.example.cloud.CloudSyncManager
+        get() = (getApplication<Application>() as MatgariApp).cloudSyncManager
+    var biometricAuthenticator: com.example.core.security.BiometricAuthenticator
+        get() = (getApplication<Application>() as MatgariApp).biometricAuthenticator
+        set(value) {
+            (getApplication<Application>() as MatgariApp).biometricAuthenticator = value
+        }
+
+    // Current User & Auth Session (delegated to AuthManager)
+    val currentUser: StateFlow<UserEntity?> = authManager.currentUser
+    val isLocked: StateFlow<Boolean> = authManager.isLocked
+    val appLockEnabled: StateFlow<Boolean> = authManager.appLockEnabled
+    val passwordResetNotice: StateFlow<String?> = authManager.passwordResetNotice
+    val pendingPinChangeUser: StateFlow<UserEntity?> = authManager.pendingPinChangeUser
+    val mustChangePinUser: StateFlow<UserEntity?> = authManager.mustChangePinUser
+    val selectedLoginUserId: StateFlow<String?> = authManager.selectedLoginUserId
+    val reauthSessionActive: StateFlow<Boolean> = authManager.reauthSessionActive
+    val lastReauthTimestamp: StateFlow<Long> = authManager.lastReauthTimestamp
+    val autoBackupState: StateFlow<com.example.util.AutoBackupState> = autoBackupManager.state
+
+    private val _biometricSuggestionUser = MutableStateFlow<UserEntity?>(null)
+    val biometricSuggestionUser: StateFlow<UserEntity?> = _biometricSuggestionUser.asStateFlow()
+
+    companion object {
+        const val CONFIRMATION_WORD_WIPE = "مسح"
+        const val CONFIRMATION_WORD_RESTORE = "استعادة"
+    }
+
+    // Store Settings
+    val storeSettings = repository.storeSettings.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5000),
+        StoreSettingsEntity()
+    )
+
+    // Data Flows (WhileSubscribed(5000) to avoid loading full history in memory eagerly)
+    val products = repository.allProducts.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val activeProducts = repository.activeProducts.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val lowStockProducts = repository.lowStockProducts.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val categories = repository.allCategories.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val customers = repository.allCustomers.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val activeCustomers = repository.activeCustomers.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val customersWithDebt = repository.customersWithDebt.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val suppliers = repository.allSuppliers.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val activeSuppliers = repository.activeSuppliers.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val accounts = repository.allAccounts.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val sales = repository.allSales.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val allSaleItems = repository.allSaleItems.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val purchases = repository.allPurchases.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val returns = repository.allReturns.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val allReturnItems = repository.allReturnItems.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val expenses = repository.allExpenses.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val incomes = repository.allIncomes.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val stockMovements = repository.allStockMovements.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val auditLogs = repository.allAuditLogs.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val users = repository.allUsers.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val orders = repository.allOrders.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val pendingOrdersCount = repository.pendingOrdersCount.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+    val shipments = repository.allShipments.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val materials = repository.allMaterials.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val activeMaterials = repository.activeMaterials.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val sellableItems = repository.sellableItems.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val consumedMaterials = repository.consumedMaterials.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    // Lightweight Counts & Recent Items
+    val recentDashboardSales = repository.recentSales.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val totalSalesCount = repository.totalSalesCount.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+    val totalPurchasesCount = repository.totalPurchasesCount.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+    val totalExpensesCount = repository.totalExpensesCount.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+    val totalIncomesCount = repository.totalIncomesCount.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+    val totalTransactionsCount = repository.totalTransactionsCount.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+
+    // Aggregates
+    val totalInventoryCost = repository.totalInventoryCost.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0.0)
+    val totalInventoryRetail = repository.totalInventoryRetail.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0.0)
+    val totalCustomerDebt = repository.totalCustomerDebt.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0.0)
+    val totalSupplierDebt = repository.totalSupplierDebt.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0.0)
+    val totalAccountsBalance = repository.totalAccountsBalance.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0.0)
+    val allTransactions = repository.allTransactions.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val capitalSnapshot: StateFlow<CapitalSnapshot?> = combine(
+        combine(
+            repository.totalBalance,
+            repository.inventoryTotals,
+            repository.receivablesTotal
+        ) { cash, inv, rec -> Triple(cash, inv, rec) },
+        combine(
+            repository.supplierAdvancesTotal,
+            repository.payablesTotal,
+            repository.customerCreditsTotal
+        ) { suppAdv, pay, custCred -> Triple(suppAdv, pay, custCred) }
+    ) { (cash, inv, rec), (suppAdv, pay, custCred) ->
+        CapitalSnapshot.fromAggregates(
+            cash = cash,
+            inventoryTotals = inv,
+            receivables = rec,
+            supplierAdvances = suppAdv,
+            payables = pay,
+            customerCredits = custCred
+        )
+    }
+        .flowOn(Dispatchers.Default)
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000),
+            initialValue = null
+        )
+
+    // POS Cart State
+    private val _cart = MutableStateFlow<List<CartItem>>(emptyList())
+    val cart: StateFlow<List<CartItem>> = _cart.asStateFlow()
+
+    private val _selectedCustomer = MutableStateFlow<CustomerEntity?>(null)
+    val selectedCustomer: StateFlow<CustomerEntity?> = _selectedCustomer.asStateFlow()
+
+    private val _posDiscount = MutableStateFlow(0.0)
+    val posDiscount: StateFlow<Double> = _posDiscount.asStateFlow()
+
+    private val _posTaxEnabled = MutableStateFlow(false)
+    val posTaxEnabled: StateFlow<Boolean> = _posTaxEnabled.asStateFlow()
+
+    // Held POS Sales State
+    var heldSalesClock: () -> Long = { System.currentTimeMillis() }
+    private val _heldSales = MutableStateFlow<List<HeldSaleSummary>>(emptyList())
+    val heldSales: StateFlow<List<HeldSaleSummary>> = _heldSales.asStateFlow()
+
+    init {
+        refreshHeldSales()
+    }
+
+    // Purchases Cart State
+    private val _purchaseCart = MutableStateFlow<List<PurchaseCartItem>>(emptyList())
+    val purchaseCart: StateFlow<List<PurchaseCartItem>> = _purchaseCart.asStateFlow()
+
+    private val _selectedSupplier = MutableStateFlow<SupplierEntity?>(null)
+    val selectedSupplier: StateFlow<SupplierEntity?> = _selectedSupplier.asStateFlow()
+
+    // UI Feedback
+    private val _snackbarMessage = MutableStateFlow<String?>(null)
+    val snackbarMessage: StateFlow<String?> = _snackbarMessage.asStateFlow()
+
+    fun showMessage(msg: String) {
+        _snackbarMessage.value = msg
+    }
+
+    fun clearMessage() {
+        _snackbarMessage.value = null
+    }
+
+    // ----------------------------------------------------
+    // Authentication & PIN Management (AuthManager)
+    // ----------------------------------------------------
+    fun login(userId: String, pin: String, onResult: (Boolean, String?) -> Unit) {
+        viewModelScope.launch {
+            val result = authManager.login(userId, pin)
+            if (result.isSuccess) {
+                showMessage("مرحباً ${result.getOrNull()?.fullName}")
+                onResult(true, null)
+            } else {
+                val err = result.exceptionOrNull()?.message ?: "فشل تسجيل الدخول"
+                showMessage(err)
+                onResult(false, err)
+            }
+        }
+    }
+
+    fun unlock(pin: String, onResult: (Boolean, String?) -> Unit) {
+        viewModelScope.launch {
+            val result = authManager.unlock(pin)
+            if (result.isSuccess) {
+                onResult(true, null)
+            } else {
+                val err = result.exceptionOrNull()?.message ?: "رمز PIN غير صحيح"
+                showMessage(err)
+                onResult(false, err)
+            }
+        }
+    }
+
+    fun lockApp() {
+        authManager.lock()
+    }
+
+    fun switchUser(targetUserId: String? = null) {
+        authManager.switchUser(targetUserId)
+    }
+
+    fun logout() {
+        authManager.logout()
+        showMessage("تم تسجيل الخروج وقفل النظام")
+    }
+
+    suspend fun changeUserPinDirect(userId: String, newPin: String): Result<Unit> {
+        val wasMandatoryChange = authManager.pendingPinChangeUser.value?.id == userId ||
+                authManager.currentUser.value?.let { it.id == userId && it.mustChangePin } == true
+        val res = authManager.changePin(userId, newPin)
+        if (res.isSuccess) {
+            showMessage("تم تحديث رمز PIN بنجاح")
+            if (wasMandatoryChange) {
+                val updatedUser = authManager.currentUser.value ?: db.userDao().getUserById(userId)
+                if (updatedUser != null &&
+                    biometricSettings.isGlobalBiometricEnabled() &&
+                    !biometricSettings.isBiometricEnabledForUser(updatedUser.id)
+                ) {
+                    val cap = biometricAuthenticator.checkCapability(getApplication())
+                    val eligible = cap == com.example.core.security.BiometricCapability.STRONG_AVAILABLE ||
+                            (cap == com.example.core.security.BiometricCapability.WEAK_ONLY &&
+                                    biometricSettings.isUserEligibleForWeakBiometric(updatedUser))
+                    if (eligible) {
+                        _biometricSuggestionUser.value = updatedUser
+                    }
+                }
+            }
+        } else {
+            val err = res.exceptionOrNull()?.message ?: "فشل تحديث رمز PIN"
+            showMessage(err)
+        }
+        return res
+    }
+
+    fun changeUserPin(
+        userId: String,
+        newPin: String,
+        onSuccess: () -> Unit = {},
+        onError: (String) -> Unit = {}
+    ): kotlinx.coroutines.Job = viewModelScope.launch {
+        val res = changeUserPinDirect(userId, newPin)
+        if (res.isSuccess) {
+            onSuccess()
+        } else {
+            val err = res.exceptionOrNull()?.message ?: "فشل تحديث رمز PIN"
+            onError(err)
+        }
+    }
+
+    fun dismissBiometricSuggestion() {
+        _biometricSuggestionUser.value = null
+    }
+
+    fun isScreenReauthenticated(): Boolean {
+        return authManager.isScreenReauthenticated()
+    }
+
+    fun invalidateScreenReauth() {
+        authManager.invalidateScreenReauth()
+    }
+
+    fun reauthenticateScreenWithPin(
+        pin: String,
+        screenName: String,
+        onResult: (Boolean, String?) -> Unit
+    ) {
+        viewModelScope.launch {
+            val res = authManager.reauthenticateWithPin(pin, screenName)
+            if (res.isSuccess) {
+                onResult(true, null)
+            } else {
+                val err = res.exceptionOrNull()?.message ?: "رمز PIN غير صحيح"
+                onResult(false, err)
+            }
+        }
+    }
+
+    fun reauthenticateScreenWithBiometric(
+        screenName: String,
+        authResult: com.example.core.security.BiometricAuthResult = com.example.core.security.BiometricAuthResult.Success,
+        capability: com.example.core.security.BiometricCapability = biometricAuthenticator.checkCapability(getApplication()),
+        onResult: (Boolean, String?) -> Unit
+    ) {
+        viewModelScope.launch {
+            val res = authManager.reauthenticateWithBiometric(screenName, authResult, capability)
+            if (res.isSuccess) {
+                onResult(true, null)
+            } else {
+                val err = res.exceptionOrNull()?.message ?: "فشل التحقق بالبصمة"
+                onResult(false, err)
+            }
+        }
+    }
+
+    suspend fun verifyAdminPin(pin: String, operationDescription: String = "تفويض عملية حساسة"): Result<UserEntity> {
+        return authManager.verifyAdminPin(pin, operationDescription)
+    }
+
+    fun loginWithBiometric(userId: String, onResult: (Boolean, String?) -> Unit) {
+        viewModelScope.launch {
+            val capability = biometricAuthenticator.checkCapability(getApplication())
+            val result = authManager.loginWithBiometric(userId, capability)
+            if (result.isSuccess) {
+                showMessage("مرحباً ${result.getOrNull()?.fullName}")
+                onResult(true, null)
+            } else {
+                val err = result.exceptionOrNull()?.message ?: "فشل تسجيل الدخول بالبصمة"
+                showMessage(err)
+                onResult(false, err)
+            }
+        }
+    }
+
+    fun loginWithPattern(userId: String, pattern: List<Int>, onResult: (Boolean, String?) -> Unit) {
+        viewModelScope.launch {
+            val result = authManager.loginWithPattern(userId, pattern)
+            if (result.isSuccess) {
+                showMessage("مرحباً ${result.getOrNull()?.fullName}")
+                onResult(true, null)
+            } else {
+                val err = result.exceptionOrNull()?.message ?: com.example.ui.components.PatternLockUtils.MSG_PATTERN_INVALID
+                showMessage(err)
+                onResult(false, err)
+            }
+        }
+    }
+
+    fun unlockWithPattern(pattern: List<Int>, onResult: (Boolean, String?) -> Unit) {
+        viewModelScope.launch {
+            val result = authManager.unlockWithPattern(pattern)
+            if (result.isSuccess) {
+                onResult(true, null)
+            } else {
+                val err = result.exceptionOrNull()?.message ?: com.example.ui.components.PatternLockUtils.MSG_PATTERN_INVALID
+                showMessage(err)
+                onResult(false, err)
+            }
+        }
+    }
+
+    fun setAllowWeakAuthForPrivileged(
+        enabled: Boolean,
+        adminPin: String = "",
+        onResult: (Boolean, String?) -> Unit = { _, _ -> }
+    ) {
+        viewModelScope.launch {
+            val res = authManager.setAllowWeakAuthForPrivileged(enabled, adminPin)
+            if (res.isSuccess) {
+                showMessage(
+                    if (enabled) "تم السماح بالدخول بالوجه للمدير وأصحاب الصلاحيات الحساسة"
+                    else "تم إيقاف الدخول بالوجه للمدير وأصحاب الصلاحيات الحساسة"
+                )
+                onResult(true, null)
+            } else {
+                val err = res.exceptionOrNull()?.message ?: "تعذر تعديل إعداد الوجه"
+                showMessage(err)
+                onResult(false, err)
+            }
+        }
+    }
+
+    fun setPatternForUser(
+        targetUserId: String,
+        currentPin: String,
+        pattern: List<Int>,
+        confirmPattern: List<Int> = pattern,
+        onResult: (Boolean, String?) -> Unit = { _, _ -> }
+    ) {
+        viewModelScope.launch {
+            val res = authManager.setPatternForUser(targetUserId, currentPin, pattern, confirmPattern)
+            if (res.isSuccess) {
+                showMessage(com.example.ui.components.PatternLockUtils.MSG_PATTERN_ENABLED)
+                onResult(true, null)
+            } else {
+                val err = res.exceptionOrNull()?.message ?: "تعذر حفظ النقش"
+                showMessage(err)
+                onResult(false, err)
+            }
+        }
+    }
+
+    fun removePatternForUser(
+        targetUserId: String,
+        currentPin: String,
+        onResult: (Boolean, String?) -> Unit = { _, _ -> }
+    ) {
+        viewModelScope.launch {
+            val res = authManager.removePatternForUser(targetUserId, currentPin)
+            if (res.isSuccess) {
+                showMessage("تم إلغاء النقش بنجاح")
+                onResult(true, null)
+            } else {
+                val err = res.exceptionOrNull()?.message ?: "تعذر إلغاء النقش"
+                showMessage(err)
+                onResult(false, err)
+            }
+        }
+    }
+
+    fun enableBiometricForUser(targetUser: UserEntity, adminUser: UserEntity, onResult: (Boolean, String?) -> Unit) {
+        viewModelScope.launch {
+            val capability = biometricAuthenticator.checkCapability(getApplication())
+            val res = authManager.enableBiometricForUser(targetUser, adminUser, capability)
+            if (res.isSuccess) {
+                showMessage("تم تفعيل الدخول بالبصمة للمستخدم: ${targetUser.fullName}")
+                onResult(true, null)
+            } else {
+                val err = res.exceptionOrNull()?.message ?: "تعذر تفعيل البصمة"
+                showMessage(err)
+                onResult(false, err)
+            }
+        }
+    }
+
+    fun disableBiometricForUser(targetUser: UserEntity, reason: String = "إلغاء من إدارة المستخدمين") {
+        viewModelScope.launch {
+            authManager.disableBiometricForUserWithAudit(targetUser, currentUser.value, reason)
+            showMessage("تم إيقاف الدخول بالبصمة للمستخدم: ${targetUser.fullName}")
+        }
+    }
+
+    fun enableAppLock(
+        newPin: String,
+        confirmPin: String,
+        question1: String,
+        answer1: String,
+        question2: String,
+        answer2: String,
+        onResult: (Boolean, String?) -> Unit = { _, _ -> }
+    ) {
+        viewModelScope.launch {
+            val res = authManager.enableAppLock(
+                newPin = newPin,
+                confirmPin = confirmPin,
+                question1 = question1,
+                answer1 = answer1,
+                question2 = question2,
+                answer2 = answer2
+            )
+            if (res.isSuccess) {
+                showMessage("تم تفعيل حماية التطبيق بكلمة المرور وأسئلة الاسترداد بنجاح")
+                val updatedUser = authManager.currentUser.value
+                if (updatedUser != null &&
+                    biometricSettings.isGlobalBiometricEnabled() &&
+                    !biometricSettings.isBiometricEnabledForUser(updatedUser.id)
+                ) {
+                    val cap = biometricAuthenticator.checkCapability(getApplication())
+                    val eligible = cap == com.example.core.security.BiometricCapability.STRONG_AVAILABLE ||
+                            (cap == com.example.core.security.BiometricCapability.WEAK_ONLY &&
+                                    biometricSettings.isUserEligibleForWeakBiometric(updatedUser))
+                    if (eligible) {
+                        _biometricSuggestionUser.value = updatedUser
+                    }
+                }
+                onResult(true, null)
+            } else {
+                val err = res.exceptionOrNull()?.message ?: "تعذر تفعيل كلمة المرور"
+                showMessage(err)
+                onResult(false, err)
+            }
+        }
+    }
+
+    fun disableAppLock(
+        currentPin: String,
+        onResult: (Boolean, String?) -> Unit = { _, _ -> }
+    ) {
+        if (cloudSyncManager.isCloudLinkActive()) {
+            val err = com.example.cloud.CloudSyncManager.CANNOT_DISABLE_LOCK_WHILE_LINKED
+            showMessage(err)
+            onResult(false, err)
+            return
+        }
+        viewModelScope.launch {
+            val res = authManager.disableAppLock(currentPin)
+            if (res.isSuccess) {
+                showMessage("تم إيقاف حماية التطبيق بكلمة المرور")
+                onResult(true, null)
+            } else {
+                val err = res.exceptionOrNull()?.message ?: "تعذر إيقاف كلمة المرور"
+                showMessage(err)
+                onResult(false, err)
+            }
+        }
+    }
+
+    suspend fun verifyAdminPinForCloudAction(adminPin: String, actionDescription: String): Result<UserEntity> {
+        return authManager.verifyAdminPin(adminPin.trim(), actionDescription)
+    }
+
+    fun changeOwnPinWithOldPin(
+        oldPin: String,
+        newPin: String,
+        confirmPin: String,
+        onResult: (Boolean, String?) -> Unit = { _, _ -> }
+    ) {
+        viewModelScope.launch {
+            val user = currentUser.value
+            if (user == null) {
+                onResult(false, "لا توجد جلسة مستخدم نشطة")
+                return@launch
+            }
+            if (newPin != confirmPin) {
+                onResult(false, "الرقمان السريان الجديدان غير متطابقين")
+                return@launch
+            }
+            val verifyRes = authManager.reauthenticateWithPin(oldPin, "تغيير كلمة المرور")
+            if (verifyRes.isFailure) {
+                val err = verifyRes.exceptionOrNull()?.message ?: "كلمة المرور الحالية غير صحيحة"
+                onResult(false, err)
+                return@launch
+            }
+            val changeRes = changeUserPinDirect(user.id, newPin)
+            if (changeRes.isSuccess) {
+                onResult(true, null)
+            } else {
+                onResult(false, changeRes.exceptionOrNull()?.message ?: "فشل تغيير كلمة المرور")
+            }
+        }
+    }
+
+    fun updateRecoveryQuestions(
+        currentPin: String,
+        question1: String,
+        answer1: String,
+        question2: String,
+        answer2: String,
+        onResult: (Boolean, String?) -> Unit = { _, _ -> }
+    ) {
+        viewModelScope.launch {
+            val res = authManager.updateRecoveryQuestions(
+                currentPin = currentPin,
+                question1 = question1,
+                answer1 = answer1,
+                question2 = question2,
+                answer2 = answer2
+            )
+            if (res.isSuccess) {
+                showMessage("تم تحديث أسئلة الاسترداد بنجاح")
+                onResult(true, null)
+            } else {
+                val err = res.exceptionOrNull()?.message ?: "تعذر تحديث أسئلة الاسترداد"
+                showMessage(err)
+                onResult(false, err)
+            }
+        }
+    }
+
+    fun resetAdminPinWithRecovery(
+        userId: String,
+        answer1: String,
+        answer2: String,
+        newPin: String,
+        confirmPin: String,
+        onResult: (Boolean, String?) -> Unit = { _, _ -> }
+    ) {
+        viewModelScope.launch {
+            val res = authManager.resetAdminPinWithRecovery(
+                userId = userId,
+                answer1 = answer1,
+                answer2 = answer2,
+                newPin = newPin,
+                confirmPin = confirmPin
+            )
+            if (res.isSuccess) {
+                showMessage("تم استرداد الحساب وتعيين كلمة المرور الجديدة بنجاح")
+                onResult(true, null)
+            } else {
+                val err = res.exceptionOrNull()?.message ?: "الإجابات غير صحيحة"
+                onResult(false, err)
+            }
+        }
+    }
+
+    fun hasRecoveryQuestions(userId: String = currentUser.value?.id ?: "admin_user"): Boolean {
+        return authManager.hasRecoveryQuestions(userId)
+    }
+
+    fun getRecoveryQuestions(userId: String = currentUser.value?.id ?: "admin_user"): Pair<String, String>? {
+        val cfg = authManager.getRecoveryQuestions(userId) ?: return null
+        return Pair(cfg.question1, cfg.question2)
+    }
+
+    fun dismissPasswordResetNotice() {
+        authManager.dismissPasswordResetNotice()
+    }
+
+    fun logUnreliableCustomerProceed(
+        customerName: String,
+        customerId: String?,
+        contextAction: String,
+        reason: String = "",
+        currentDebt: Double = 0.0
+    ) {
+        viewModelScope.launch {
+            val actor = currentUser.value
+            val reasonPart = if (reason.isNotBlank()) " - السبب المسجل: $reason" else ""
+            db.auditLogDao().insertLog(
+                AuditLogEntity(
+                    userId = actor?.id ?: "",
+                    userName = actor?.fullName ?: "النظام",
+                    action = "تجاوز تحذير عميل غير ملتزم",
+                    details = "المتابعة في ($contextAction) للعميل: $customerName (${customerId ?: "غير مسجل"}) - المديونية الحالية: $currentDebt ج.م$reasonPart"
+                )
+            )
+        }
+    }
+
+    // POS Cart Operations
+    fun addToCart(product: ProductEntity, quantity: Double = 1.0) {
+        val qtyToAdd = if (quantity > 0) quantity else 1.0
+        if (product.itemType == ItemType.SERVICE.name) {
+            viewModelScope.launch {
+                val recipe = repository.getRecipeForServiceSync(product.id)
+                val currentList = _cart.value.toMutableList()
+                val index = currentList.indexOfFirst { it.product.id == product.id && it.itemType != "CUSTOM_JOB" }
+                if (index >= 0) {
+                    val existing = currentList[index]
+                    val newQty = existing.quantity + qtyToAdd
+                    val updatedMats = recipe.map { r ->
+                        val mat = repository.getProductById(r.materialId)
+                        CustomJobMaterialInput(
+                            materialId = r.materialId,
+                            materialName = r.materialName,
+                            quantity = r.quantityPerUnit * newQty,
+                            unitCost = mat?.buyPrice ?: 0.0,
+                            unit = r.unit
+                        )
+                    }
+                    currentList[index] = existing.copy(quantity = newQty, customMaterials = updatedMats)
+                } else {
+                    val initialMats = recipe.map { r ->
+                        val mat = repository.getProductById(r.materialId)
+                        CustomJobMaterialInput(
+                            materialId = r.materialId,
+                            materialName = r.materialName,
+                            quantity = r.quantityPerUnit * qtyToAdd,
+                            unitCost = mat?.buyPrice ?: 0.0,
+                            unit = r.unit
+                        )
+                    }
+                    currentList.add(
+                        CartItem(
+                            product = product,
+                            quantity = qtyToAdd,
+                            unitPrice = product.sellPrice,
+                            itemType = product.itemType,
+                            customMaterials = initialMats
+                        )
+                    )
+                }
+                _cart.value = currentList
+            }
+            return
+        }
+        val currentList = _cart.value.toMutableList()
+        val index = currentList.indexOfFirst { it.product.id == product.id && it.itemType != "CUSTOM_JOB" }
+        if (index >= 0) {
+            val existing = currentList[index]
+            currentList[index] = existing.copy(quantity = existing.quantity + qtyToAdd)
+        } else {
+            currentList.add(
+                CartItem(
+                    product = product,
+                    quantity = qtyToAdd,
+                    unitPrice = product.sellPrice,
+                    itemType = product.itemType
+                )
+            )
+        }
+        _cart.value = currentList
+    }
+
+    fun addCustomJobToCart(
+        title: String,
+        description: String,
+        quantity: Double,
+        unitPrice: Double,
+        materials: List<CustomJobMaterialInput>,
+        notes: String
+    ) {
+        val totalMatCost = materials.sumOf { it.totalCost }
+        val unitCost = if (quantity > 0) totalMatCost / quantity else 0.0
+        val dummyProduct = ProductEntity(
+            id = "custom_" + UUID.randomUUID().toString(),
+            name = title,
+            sellPrice = unitPrice,
+            buyPrice = unitCost,
+            itemType = "CUSTOM_JOB",
+            description = description
+        )
+        val cartItem = CartItem(
+            product = dummyProduct,
+            quantity = quantity,
+            unitPrice = unitPrice,
+            itemType = "CUSTOM_JOB",
+            customJobTitle = title,
+            customJobDescription = description,
+            customMaterials = materials,
+            notes = notes
+        )
+        _cart.value = _cart.value + cartItem
+    }
+
+    fun updateCartItemMaterials(cartItemId: String, materials: List<CustomJobMaterialInput>) {
+        _cart.value = _cart.value.map {
+            if (it.id == cartItemId) it.copy(customMaterials = materials) else it
+        }
+    }
+
+    fun updateCartItemQuantity(productId: String, newQty: Double) {
+        if (newQty <= 0) {
+            removeFromCart(productId)
+            return
+        }
+        _cart.value = _cart.value.map { item ->
+            if (item.product.id == productId) {
+                val oldQty = if (item.quantity > 0) item.quantity else 1.0
+                val ratio = newQty / oldQty
+                val scaledMats = if (item.itemType == ItemType.SERVICE.name && item.customMaterials.isNotEmpty()) {
+                    item.customMaterials.map { it.copy(quantity = it.quantity * ratio) }
+                } else item.customMaterials
+                item.copy(quantity = newQty, customMaterials = scaledMats)
+            } else item
+        }
+    }
+
+    fun updateCartItemPrice(productId: String, newPrice: Double) {
+        _cart.value = _cart.value.map {
+            if (it.product.id == productId) it.copy(unitPrice = newPrice) else it
+        }
+    }
+
+    fun updateCartItemDiscount(productId: String, discountAmount: Double) {
+        _cart.value = _cart.value.map {
+            if (it.product.id == productId) it.copy(discount = discountAmount.coerceAtLeast(0.0)) else it
+        }
+    }
+
+    fun updateCartItemNotes(productId: String, notes: String) {
+        _cart.value = _cart.value.map {
+            if (it.product.id == productId) it.copy(notes = notes) else it
+        }
+    }
+
+    fun removeFromCart(productId: String) {
+        _cart.value = _cart.value.filterNot { it.product.id == productId }
+    }
+
+    fun clearCart() {
+        _cart.value = emptyList()
+        _selectedCustomer.value = null
+        _posDiscount.value = 0.0
+    }
+
+    fun selectCustomer(customer: CustomerEntity?) {
+        _selectedCustomer.value = customer
+    }
+
+    fun setPosDiscount(discount: Double) {
+        _posDiscount.value = discount.coerceAtLeast(0.0)
+    }
+
+    fun togglePosTax(enabled: Boolean) {
+        _posTaxEnabled.value = enabled
+    }
+
+    internal fun restoreCart(
+        items: List<CartItem>,
+        customer: CustomerEntity?,
+        discount: Double,
+        taxEnabled: Boolean
+    ) {
+        _cart.value = items
+        _selectedCustomer.value = customer
+        _posDiscount.value = discount.coerceAtLeast(0.0)
+        _posTaxEnabled.value = taxEnabled
+    }
+
+    fun refreshHeldSales() {
+        val store = HeldSalesStore(getApplication(), heldSalesClock)
+        val records = store.getAllRecords()
+        _heldSales.value = records.map { rec ->
+            rec.toSummary(rec.customerName)
+        }
+        if (records.any { !it.customerId.isNullOrBlank() }) {
+            viewModelScope.launch(Dispatchers.IO) {
+                val dbCustomers = db.customerDao().getAllCustomersList().associateBy { it.id }
+                val updated = store.getAllRecords().map { rec ->
+                    val resolvedName = rec.customerId?.let { cid ->
+                        dbCustomers[cid]?.name
+                    } ?: rec.customerName
+                    rec.toSummary(resolvedName)
+                }
+                _heldSales.value = updated
+            }
+        }
+    }
+
+    fun holdCurrentCart(label: String? = null, protectedId: String? = null): Boolean {
+        val currentItems = _cart.value
+        if (currentItems.isEmpty()) {
+            showMessage("السلة فارغة — لا يمكن تعليق فاتورة فارغة")
+            return false
+        }
+        val store = HeldSalesStore(getApplication(), heldSalesClock)
+        val cust = _selectedCustomer.value
+        val isCashCust = cust == null || cust.name.trim().let {
+            it == "عميل نقدي" || it == "عميل نقدي (افتراضي)" || it == "عميل نقدي (عام)" || it == "نقدي"
+        }
+        val effectiveCustomer = if (isCashCust) null else cust
+        val effectiveLabel = label?.trim()?.takeIf { it.isNotEmpty() }
+            ?: effectiveCustomer?.name?.trim()?.takeIf { it.isNotEmpty() }
+            ?: "فاتورة معلّقة #${store.nextCounter()}"
+
+        val lines = currentItems.map { item ->
+            val snapshot = if (item.itemType == "CUSTOM_JOB") {
+                HeldCustomProductSnapshot(
+                    name = item.customJobTitle.ifBlank { item.product.name },
+                    sellPrice = item.unitPrice,
+                    buyPrice = item.product.buyPrice,
+                    description = item.customJobDescription.ifBlank { item.product.description }
+                )
+            } else null
+
+            HeldSaleLine(
+                productId = item.product.id,
+                productName = item.displayName,
+                itemType = item.itemType,
+                quantity = item.quantity,
+                unitPrice = item.unitPrice,
+                discount = item.discount,
+                notes = item.notes,
+                customJobTitle = item.customJobTitle,
+                customJobDescription = item.customJobDescription,
+                customMaterials = item.customMaterials,
+                customProductSnapshot = snapshot
+            )
+        }
+
+        val record = HeldSaleRecord(
+            createdAt = heldSalesClock(),
+            createdByName = currentUser.value?.fullName ?: "الكاشير",
+            label = effectiveLabel,
+            customerId = effectiveCustomer?.id,
+            customerName = effectiveCustomer?.name ?: "",
+            posDiscount = _posDiscount.value,
+            taxEnabled = _posTaxEnabled.value,
+            lines = lines
+        )
+
+        val addRes = store.addHeldSale(record, protectedId = protectedId)
+        val itemCount = lines.size
+        clearCart()
+        refreshHeldSales()
+
+        viewModelScope.launch {
+            try {
+                db.auditLogDao().insertLog(
+                    AuditLogEntity(
+                        userId = currentUser.value?.id ?: "",
+                        userName = currentUser.value?.fullName ?: "النظام",
+                        action = "تعليق فاتورة بيع",
+                        details = "تعليق فاتورة بعدد $itemCount أصناف"
+                    )
+                )
+            } catch (_: Exception) {
+            }
+        }
+
+        if (addRes.droppedOldest) {
+            showMessage("تم تعليق الفاتورة (تم حذف أقدم فاتورة معلّقة لتجاوز الحد الأقصى 20)")
+        } else {
+            showMessage("تم تعليق الفاتورة")
+        }
+        return true
+    }
+
+    suspend fun resumeHeldSale(id: String, mode: ResumeMode): ResumeResult {
+        val store = HeldSalesStore(getApplication(), heldSalesClock)
+        val record = store.getRecordById(id)
+            ?: return ResumeResult(
+                restoredCount = 0,
+                droppedItemNames = emptyList(),
+                priceChanges = emptyList(),
+                customerMissing = false
+            )
+
+        if (mode == ResumeMode.HOLD_CURRENT_FIRST && _cart.value.isNotEmpty()) {
+            holdCurrentCart(null, protectedId = record.id)
+        }
+
+        val productIds = record.lines
+            .filter { it.itemType != "CUSTOM_JOB" }
+            .map { it.productId }
+            .distinct()
+
+        val (productsById, dbCust) = withContext(Dispatchers.IO) {
+            val loadedProducts = if (productIds.isEmpty()) {
+                emptyMap()
+            } else {
+                productIds.chunked(500)
+                    .flatMap { chunk -> db.productDao().getProductsByIds(chunk) }
+                    .associateBy { it.id }
+            }
+            val loadedCustomer = if (!record.customerId.isNullOrBlank()) {
+                db.customerDao().getCustomerById(record.customerId)
+            } else {
+                null
+            }
+            loadedProducts to loadedCustomer
+        }
+
+        val restoredItems = mutableListOf<CartItem>()
+        val droppedItemNames = mutableListOf<String>()
+        val priceChanges = mutableListOf<HeldPriceChange>()
+
+        for (line in record.lines) {
+            if (line.itemType == "CUSTOM_JOB") {
+                val snap = line.customProductSnapshot
+                val title = line.customJobTitle.ifBlank { snap?.name ?: line.productName.ifBlank { "شغل مخصص" } }
+                val desc = line.customJobDescription.ifBlank { snap?.description ?: "" }
+                val totalMatCost = line.customMaterials.sumOf { it.totalCost }
+                val buyPrice = snap?.buyPrice ?: if (line.quantity > 0) totalMatCost / line.quantity else 0.0
+                val tempProduct = ProductEntity(
+                    id = "custom_" + UUID.randomUUID().toString(),
+                    name = title,
+                    sellPrice = line.unitPrice,
+                    buyPrice = buyPrice,
+                    itemType = "CUSTOM_JOB",
+                    description = desc
+                )
+                restoredItems.add(
+                    CartItem(
+                        product = tempProduct,
+                        quantity = line.quantity,
+                        unitPrice = line.unitPrice,
+                        discount = line.discount,
+                        itemType = "CUSTOM_JOB",
+                        customJobTitle = title,
+                        customJobDescription = desc,
+                        customMaterials = line.customMaterials,
+                        notes = line.notes
+                    )
+                )
+            } else {
+                val dbProd = productsById[line.productId]
+                if (dbProd == null || !dbProd.isActive || dbProd.itemType == ItemType.MATERIAL.name) {
+                    droppedItemNames.add(line.productName.ifBlank { dbProd?.name ?: line.productId })
+                } else {
+                    val heldPriceRounded = kotlin.math.round(line.unitPrice * 100.0) / 100.0
+                    val currentPriceRounded = kotlin.math.round(dbProd.sellPrice * 100.0) / 100.0
+                    if (kotlin.math.abs(heldPriceRounded - currentPriceRounded) > 0.001) {
+                        priceChanges.add(
+                            HeldPriceChange(
+                                productName = dbProd.name,
+                                heldPrice = heldPriceRounded,
+                                currentPrice = currentPriceRounded
+                            )
+                        )
+                    }
+                    restoredItems.add(
+                        CartItem(
+                            product = dbProd,
+                            quantity = line.quantity,
+                            unitPrice = line.unitPrice,
+                            discount = line.discount,
+                            itemType = dbProd.itemType,
+                            customMaterials = if (dbProd.itemType == ItemType.SERVICE.name) line.customMaterials else emptyList(),
+                            notes = line.notes
+                        )
+                    )
+                }
+            }
+        }
+
+        var restoredCustomer: CustomerEntity? = null
+        var customerMissing = false
+        if (!record.customerId.isNullOrBlank()) {
+            if (dbCust == null || !dbCust.isActive) {
+                customerMissing = true
+                restoredCustomer = null
+            } else {
+                restoredCustomer = dbCust
+            }
+        }
+
+        if (store.getRecordById(record.id) != null) {
+            store.removeHeldSale(record.id)
+        }
+        restoreCart(
+            items = restoredItems,
+            customer = restoredCustomer,
+            discount = record.posDiscount,
+            taxEnabled = record.taxEnabled
+        )
+        refreshHeldSales()
+
+        val restoredCount = restoredItems.size
+        viewModelScope.launch {
+            try {
+                db.auditLogDao().insertLog(
+                    AuditLogEntity(
+                        userId = currentUser.value?.id ?: "",
+                        userName = currentUser.value?.fullName ?: "النظام",
+                        action = "استرجاع فاتورة معلّقة",
+                        details = "استرجاع فاتورة معلّقة بعدد $restoredCount أصناف"
+                    )
+                )
+            } catch (_: Exception) {
+            }
+        }
+
+        return ResumeResult(
+            restoredCount = restoredCount,
+            droppedItemNames = droppedItemNames,
+            priceChanges = priceChanges,
+            customerMissing = customerMissing,
+            heldLabel = record.label
+        )
+    }
+
+    fun deleteHeldSale(id: String) {
+        val store = HeldSalesStore(getApplication(), heldSalesClock)
+        store.removeHeldSale(id)
+        refreshHeldSales()
+    }
+
+    var customPrinterTransportFactory: ((com.example.util.invoice.PrinterPreferencesData) -> com.example.util.invoice.PrinterTransport)? = null
+
+    // Complete POS Sale
+    fun checkoutSale(
+        paidAmount: Double,
+        paymentMethod: String,
+        accountId: String?,
+        notes: String,
+        onSuccess: (SaleEntity) -> Unit
+    ) {
+        val cartItems = _cart.value
+        if (cartItems.isEmpty()) {
+            showMessage("السلة فارغة!")
+            return
+        }
+
+        viewModelScope.launch {
+            try {
+                val grossAmount = cartItems.sumOf { it.unitPrice * it.quantity }
+                val itemDiscounts = cartItems.sumOf { it.discount }
+                val invoiceDiscount = _posDiscount.value
+                val totalDiscount = itemDiscounts + invoiceDiscount
+                val netAmount = (grossAmount - totalDiscount).coerceAtLeast(0.0)
+
+                val settings = repository.getSettings()
+                val tax = if (_posTaxEnabled.value || settings.showTax) {
+                    (netAmount * (settings.defaultTaxPercent / 100.0))
+                } else 0.0
+                val grandTotal = (netAmount + tax).coerceAtLeast(0.0)
+                val remaining = (grandTotal - paidAmount).coerceAtLeast(0.0)
+
+                val isCustomerCash = _selectedCustomer.value == null || _selectedCustomer.value!!.name.trim().let {
+                    it == "عميل نقدي" || it == "عميل نقدي (افتراضي)" || it == "عميل نقدي (عام)" || it == "نقدي"
+                }
+
+                if (remaining > 0.001 && isCustomerCash) {
+                    showMessage("لا يمكن البيع الآجل أو تسجيل متبقي على «عميل نقدي». يرجى تسجيل أو تحديد عميل مسجل لتسجيل المديونية على حسابه.")
+                    return@launch
+                }
+
+                val saleId = UUID.randomUUID().toString()
+                val materialsPerItem = mutableMapOf<String, List<CustomJobMaterialInput>>()
+                val saleItems = cartItems.map { item ->
+                    val sItemId = UUID.randomUUID().toString()
+                    if (item.customMaterials.isNotEmpty()) {
+                        materialsPerItem[sItemId] = item.customMaterials
+                    }
+                    val effectiveCost = if (item.itemType == "CUSTOM_JOB" && item.customMaterials.isNotEmpty()) {
+                        if (item.quantity > 0) item.customMaterials.sumOf { it.totalCost } / item.quantity else 0.0
+                    } else if (item.product.buyPrice > 0.0) {
+                        item.product.buyPrice
+                    } else {
+                        0.0
+                    }
+                    SaleItemEntity(
+                        id = sItemId,
+                        saleId = saleId,
+                        productId = item.product.id,
+                        productName = item.displayName,
+                        sku = item.product.sku,
+                        unitPrice = item.unitPrice,
+                        buyCost = effectiveCost,
+                        quantity = item.quantity,
+                        discount = item.discount,
+                        subtotal = item.subtotal,
+                        itemType = item.itemType,
+                        notes = if (item.itemType == "CUSTOM_JOB") item.customJobDescription else item.notes
+                    )
+                }
+
+                val effectivePaymentMethod = if (remaining > 0.001) {
+                    if (paidAmount <= 0.001) "آجل (مديونية)" else "$paymentMethod (متبقي آجل)"
+                } else {
+                    paymentMethod
+                }
+
+                val targetCustomerId = if (isCustomerCash) null else _selectedCustomer.value?.id
+                val targetCustomerName = if (isCustomerCash) "عميل نقدي" else (_selectedCustomer.value?.name ?: "عميل نقدي")
+
+                val sale = SaleEntity(
+                    id = saleId,
+                    customerId = targetCustomerId,
+                    customerName = targetCustomerName,
+                    totalAmount = grossAmount,
+                    discountAmount = totalDiscount,
+                    taxAmount = tax,
+                    finalAmount = grandTotal,
+                    paidAmount = paidAmount,
+                    remainingAmount = remaining,
+                    paidAtSale = com.example.util.round2(paidAmount),
+                    creditAtSale = com.example.util.round2(remaining),
+                    paymentMethod = effectivePaymentMethod,
+                    accountId = accountId,
+                    notes = notes
+                )
+
+                val customerPhoneForPrint = if (isCustomerCash) "" else (_selectedCustomer.value?.phone.orEmpty())
+                val savedSale = repository.createSale(sale, saleItems, materialsPerItem, currentUser.value)
+                clearCart()
+                val invLabel = com.example.util.InvoiceNumbering.format(savedSale.invoiceNumber)
+                if (remaining > 0.001) {
+                    showMessage("تم حفظ الفاتورة #$invLabel بنجاح وتسجيل مديونية %.2f ج.م على حساب «$targetCustomerName»".format(remaining))
+                } else {
+                    showMessage("تم حفظ الفاتورة بنجاح رقم #$invLabel")
+                }
+                onSuccess(savedSale)
+
+                // Non-blocking auto-print after sale if enabled in PrinterPrefs (DIRECT_THERMAL only)
+                val appCtx = getApplication<android.app.Application>()
+                val printerPrefs = com.example.util.invoice.PrinterPrefs.load(appCtx)
+                val spec = com.example.util.invoice.PaperSpec.fromCode(settings.invoicePaperSize)
+                val autoRoute = com.example.util.invoice.PrintCoordinator.resolvePrintRoute(
+                    spec = spec,
+                    prefs = printerPrefs,
+                    forAutoPrint = true
+                )
+                if (autoRoute == com.example.util.invoice.PrintRoute.DIRECT_THERMAL) {
+                    viewModelScope.launch {
+                        try {
+                            val itemProductIds = saleItems.map { it.productId }.filter { it.isNotBlank() }.distinct()
+                            val productsById = withContext(Dispatchers.IO) {
+                                if (itemProductIds.isEmpty()) emptyMap()
+                                else db.productDao().getProductsByIds(itemProductIds).associateBy { it.id }
+                            }
+                            val doc = com.example.util.invoice.InvoiceDocument.fromSale(
+                                sale = savedSale,
+                                items = saleItems,
+                                settings = settings,
+                                customerPhone = customerPhoneForPrint,
+                                productsById = productsById,
+                                isReprint = false
+                            )
+                            val coordinator = com.example.util.invoice.PrintCoordinator(
+                                context = appCtx,
+                                transportFactory = customPrinterTransportFactory
+                            )
+                            val printRes = coordinator.autoPrintAfterSaleIfEnabled(
+                                document = doc,
+                                settings = settings,
+                                prefs = printerPrefs
+                            )
+                            if (printRes != null && !printRes.success) {
+                                showMessage(printRes.message)
+                            }
+                        } catch (printErr: Throwable) {
+                            // Never fail the sale on print error
+                            showMessage(com.example.util.invoice.PrintCoordinator.mapExceptionToArabicMessage(printErr))
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                showMessage("حدث خطأ أثناء حفظ الفاتورة: ${e.message}")
+            }
+        }
+    }
+
+    // Purchase Cart Operations
+    fun addToPurchaseCart(product: ProductEntity) {
+        val currentList = _purchaseCart.value.toMutableList()
+        val index = currentList.indexOfFirst { it.product.id == product.id }
+        if (index >= 0) {
+            val existing = currentList[index]
+            currentList[index] = existing.copy(quantity = existing.quantity + 1.0)
+        } else {
+            currentList.add(PurchaseCartItem(product = product, quantity = 1.0, unitBuyPrice = product.buyPrice))
+        }
+        _purchaseCart.value = currentList
+    }
+
+    fun updatePurchaseCartItem(productId: String, qty: Double, buyPrice: Double) {
+        if (qty <= 0) {
+            _purchaseCart.value = _purchaseCart.value.filterNot { it.product.id == productId }
+            return
+        }
+        _purchaseCart.value = _purchaseCart.value.map {
+            if (it.product.id == productId) it.copy(quantity = qty, unitBuyPrice = buyPrice) else it
+        }
+    }
+
+    fun clearPurchaseCart() {
+        _purchaseCart.value = emptyList()
+        _selectedSupplier.value = null
+    }
+
+    fun selectSupplier(supplier: SupplierEntity?) {
+        _selectedSupplier.value = supplier
+    }
+
+    fun checkoutPurchase(
+        paidAmount: Double,
+        paymentMethod: String,
+        accountId: String?,
+        notes: String,
+        onSuccess: () -> Unit
+    ) {
+        val items = _purchaseCart.value
+        if (items.isEmpty()) {
+            showMessage("قائمة المشتريات فارغة!")
+            return
+        }
+
+        viewModelScope.launch {
+            try {
+                val subtotal = items.sumOf { it.subtotal }
+                val purchaseId = UUID.randomUUID().toString()
+                val purchaseItems = items.map { item ->
+                    PurchaseItemEntity(
+                        purchaseId = purchaseId,
+                        productId = item.product.id,
+                        productName = item.product.name,
+                        unitBuyPrice = item.unitBuyPrice,
+                        quantity = item.quantity,
+                        subtotal = item.subtotal
+                    )
+                }
+
+                val remaining = (subtotal - paidAmount).coerceAtLeast(0.0)
+                val purchase = PurchaseEntity(
+                    id = purchaseId,
+                    supplierId = _selectedSupplier.value?.id,
+                    supplierName = _selectedSupplier.value?.name ?: "مورد عام",
+                    totalAmount = subtotal,
+                    finalAmount = subtotal,
+                    paidAmount = paidAmount,
+                    remainingAmount = remaining,
+                    paymentMethod = paymentMethod,
+                    accountId = accountId,
+                    notes = notes
+                )
+
+                val saved = repository.createPurchase(purchase, purchaseItems, currentUser.value)
+                clearPurchaseCart()
+                showMessage("تم حفظ فاتورة الشراء رقم #${com.example.util.InvoiceNumbering.format(saved.invoiceNumber)}")
+                onSuccess()
+            } catch (e: Exception) {
+                showMessage("حدث خطأ أثناء حفظ فاتورة الشراء: ${e.message}")
+            }
+        }
+    }
+
+    // Product / Item Management
+    fun saveProduct(product: ProductEntity, isNew: Boolean, onSuccess: () -> Unit) {
+        saveProductWithRecipe(product, emptyList(), isNew, onSuccess)
+    }
+
+    fun saveProductWithRecipe(
+        product: ProductEntity,
+        recipe: List<ServiceRecipeItemEntity>,
+        isNew: Boolean,
+        onSuccess: () -> Unit
+    ) {
+        viewModelScope.launch {
+            try {
+                val typeAr = ItemType.fromString(product.itemType).getArabicName()
+                if (isNew) {
+                    repository.insertProductWithRecipe(product, recipe, currentUser.value)
+                    showMessage("تم إضافة $typeAr ${product.name} بنجاح")
+                } else {
+                    repository.updateProductWithRecipe(product, recipe, currentUser.value)
+                    showMessage("تم تحديث بيانات $typeAr ${product.name}")
+                }
+                onSuccess()
+            } catch (e: com.example.util.DuplicateEntityException) {
+                showMessage(e.message ?: "الصنف مسجل من قبل")
+            } catch (e: Exception) {
+                showMessage("حدث خطأ في حفظ الصنف: ${e.message}")
+            }
+        }
+    }
+
+    suspend fun getRecipeForServiceSync(serviceId: String): List<ServiceRecipeItemEntity> {
+        return repository.getRecipeForServiceSync(serviceId)
+    }
+
+    suspend fun getMaterialsForSale(saleId: String): List<SaleItemMaterialEntity> {
+        return repository.getMaterialsForSale(saleId)
+    }
+
+    suspend fun productHasHistory(productId: String): Boolean = repository.productHasHistory(productId)
+    suspend fun customerHasHistory(customerId: String): Boolean = repository.customerHasHistory(customerId)
+    suspend fun supplierHasHistory(supplierId: String): Boolean = repository.supplierHasHistory(supplierId)
+
+    fun toggleProductActive(product: ProductEntity) {
+        viewModelScope.launch {
+            try {
+                val updated = product.copy(isActive = !product.isActive)
+                repository.updateProduct(updated, currentUser.value)
+                showMessage(if (updated.isActive) "تم إعادة تفعيل المنتج ${product.name}" else "تم تعطيل المنتج ${product.name}")
+            } catch (e: Exception) {
+                showMessage("حدث خطأ: ${e.message}")
+            }
+        }
+    }
+
+    fun toggleCustomerActive(customer: CustomerEntity) {
+        viewModelScope.launch {
+            try {
+                val updated = customer.copy(isActive = !customer.isActive)
+                repository.updateCustomer(updated, currentUser.value)
+                showMessage(if (updated.isActive) "تم إعادة تفعيل العميل ${customer.name}" else "تم تعطيل العميل ${customer.name}")
+            } catch (e: Exception) {
+                showMessage("حدث خطأ: ${e.message}")
+            }
+        }
+    }
+
+    fun toggleSupplierActive(supplier: SupplierEntity) {
+        viewModelScope.launch {
+            try {
+                val updated = supplier.copy(isActive = !supplier.isActive)
+                repository.updateSupplier(updated, currentUser.value)
+                showMessage(if (updated.isActive) "تم إعادة تفعيل المورد ${supplier.name}" else "تم تعطيل المورد ${supplier.name}")
+            } catch (e: Exception) {
+                showMessage("حدث خطأ: ${e.message}")
+            }
+        }
+    }
+
+    fun voidSale(saleId: String, reason: String = "طلب المستخدم", onSuccess: () -> Unit = {}) {
+        viewModelScope.launch {
+            try {
+                val msg = repository.voidSale(saleId, reason, currentUser.value)
+                showMessage(msg.ifBlank { "تم إلغاء الفاتورة وعكس المخزون والحسابات بنجاح" })
+                onSuccess()
+            } catch (e: Exception) {
+                showMessage("حدث خطأ أثناء إلغاء الفاتورة: ${e.message}")
+            }
+        }
+    }
+
+    fun voidPurchase(purchaseId: String, reason: String = "طلب المستخدم", onSuccess: () -> Unit = {}) {
+        viewModelScope.launch {
+            try {
+                repository.voidPurchase(purchaseId, reason, currentUser.value)
+                showMessage("تم إلغاء فاتورة الشراء وعكس المخزون بنجاح")
+                onSuccess()
+            } catch (e: Exception) {
+                showMessage("حدث خطأ أثناء إلغاء فاتورة الشراء: ${e.message}")
+            }
+        }
+    }
+
+    fun deleteExpenseSafe(expense: ExpenseEntity) {
+        viewModelScope.launch {
+            try {
+                repository.deleteExpenseSafe(expense, currentUser.value)
+                showMessage("تم حذف المصروف وعكس المبلغ للخزينة بنجاح")
+            } catch (e: Exception) {
+                showMessage("حدث خطأ: ${e.message}")
+            }
+        }
+    }
+
+    fun deleteIncomeSafe(income: IncomeEntity) {
+        viewModelScope.launch {
+            try {
+                repository.deleteIncomeSafe(income, currentUser.value)
+                showMessage("تم حذف الإيراد وعكس الرصيد بنجاح")
+            } catch (e: Exception) {
+                showMessage("حدث خطأ: ${e.message}")
+            }
+        }
+    }
+
+    fun deleteProduct(product: ProductEntity) {
+        viewModelScope.launch {
+            try {
+                if (repository.productHasHistory(product.id)) {
+                    val updated = product.copy(isActive = false)
+                    repository.updateProduct(updated, currentUser.value)
+                    showMessage("لا يمكن حذف هذا الصنف لوجود حركات سابقة أو خامات مرتبطة به. تم تعطيله بدلاً من الحذف.")
+                    return@launch
+                }
+                repository.deleteProduct(product, currentUser.value)
+                val typeAr = ItemType.fromString(product.itemType).getArabicName()
+                showMessage("تم حذف $typeAr ${product.name}")
+            } catch (e: Exception) {
+                showMessage("تعذر حذف الصنف: ${e.message}")
+            }
+        }
+    }
+
+    // Category Management
+    fun saveCategory(category: CategoryEntity, onSuccess: () -> Unit) {
+        viewModelScope.launch {
+            try {
+                repository.insertCategory(category, currentUser.value)
+                showMessage("تم حفظ التصنيف ${category.name}")
+                onSuccess()
+            } catch (e: Exception) {
+                showMessage("حدث خطأ في حفظ التصنيف: ${e.message}")
+            }
+        }
+    }
+
+    fun deleteCategory(category: CategoryEntity) {
+        viewModelScope.launch {
+            try {
+                repository.deleteCategory(category, currentUser.value)
+                showMessage("تم حذف التصنيف")
+            } catch (e: Exception) {
+                showMessage("حدث خطأ في حذف التصنيف: ${e.message}")
+            }
+        }
+    }
+
+    // Customer Management
+    fun saveCustomer(customer: CustomerEntity, onSuccess: () -> Unit) {
+        viewModelScope.launch {
+            try {
+                val existing = repository.getCustomerById(customer.id)
+                if (existing != null) {
+                    repository.updateCustomer(customer, currentUser.value)
+                } else {
+                    repository.insertCustomer(customer, currentUser.value)
+                }
+                showMessage("تم حفظ بيانات العميل: ${customer.name}")
+                onSuccess()
+            } catch (e: com.example.util.DuplicateEntityException) {
+                showMessage(e.message ?: "العميل مسجل من قبل")
+            } catch (e: Exception) {
+                showMessage("حدث خطأ في حفظ العميل: ${e.message}")
+            }
+        }
+    }
+
+    fun saveCustomerWithCallback(customer: CustomerEntity, onSaved: (CustomerEntity) -> Unit) {
+        viewModelScope.launch {
+            try {
+                repository.insertCustomer(customer, currentUser.value)
+                showMessage("تم حفظ بيانات العميل: ${customer.name}")
+                onSaved(customer)
+            } catch (e: com.example.util.DuplicateEntityException) {
+                showMessage(e.message ?: "العميل مسجل من قبل")
+            } catch (e: Exception) {
+                showMessage("حدث خطأ في حفظ العميل: ${e.message}")
+            }
+        }
+    }
+
+    fun deleteCustomer(customer: CustomerEntity) {
+        viewModelScope.launch {
+            try {
+                repository.deleteCustomer(customer, currentUser.value)
+                showMessage("تم حذف العميل")
+            } catch (e: Exception) {
+                showMessage("حدث خطأ في حذف العميل: ${e.message}")
+            }
+        }
+    }
+
+    fun recordCustomerPayment(customerId: String, amount: Double, accountId: String, notes: String) {
+        viewModelScope.launch {
+            try {
+                repository.recordCustomerPayment(customerId, amount, accountId, notes, currentUser.value)
+                showMessage("تم تسجيل دفعة العميل بنجاح بمبلغ $amount")
+            } catch (e: Exception) {
+                showMessage("حدث خطأ في تسجيل الدفعة: ${e.message}")
+            }
+        }
+    }
+
+    fun payoutCustomerCredit(customerId: String, amount: Double, accountId: String, notes: String, onSuccess: () -> Unit = {}) {
+        viewModelScope.launch {
+            try {
+                repository.payoutCustomerCredit(customerId, amount, accountId, notes, currentUser.value)
+                showMessage("تم صرف $amount ج.م نقداً للعميل لتسوية رصيده بنجاح")
+                onSuccess()
+            } catch (e: Exception) {
+                showMessage("حدث خطأ أثناء صرف الرصيد: ${e.message}")
+            }
+        }
+    }
+
+    fun adjustCustomerBalance(customerId: String, newBalance: Double, reason: String, onSuccess: () -> Unit = {}) {
+        viewModelScope.launch {
+            try {
+                repository.adjustCustomerBalance(customerId, newBalance, reason, currentUser.value)
+                showMessage("تم تعديل رصيد العميل إلى $newBalance ج.م بنجاح")
+                onSuccess()
+            } catch (e: Exception) {
+                showMessage("حدث خطأ في تعديل الرصيد: ${e.message}")
+            }
+        }
+    }
+
+    // Supplier Management
+    fun saveSupplier(supplier: SupplierEntity, onSuccess: () -> Unit) {
+        viewModelScope.launch {
+            try {
+                repository.insertSupplier(supplier, currentUser.value)
+                showMessage("تم حفظ المورد: ${supplier.name}")
+                onSuccess()
+            } catch (e: Exception) {
+                showMessage("حدث خطأ في حفظ المورد: ${e.message}")
+            }
+        }
+    }
+
+    fun deleteSupplier(supplier: SupplierEntity) {
+        viewModelScope.launch {
+            try {
+                repository.deleteSupplier(supplier, currentUser.value)
+                showMessage("تم حذف المورد")
+            } catch (e: Exception) {
+                showMessage("حدث خطأ في حذف المورد: ${e.message}")
+            }
+        }
+    }
+
+    fun recordSupplierPayment(supplierId: String, amount: Double, accountId: String, notes: String) {
+        viewModelScope.launch {
+            try {
+                repository.recordSupplierPayment(supplierId, amount, accountId, notes, currentUser.value)
+                showMessage("تم تسجيل دفعة المورد بنجاح بمبلغ $amount")
+            } catch (e: Exception) {
+                showMessage("حدث خطأ في سداد المورد: ${e.message}")
+            }
+        }
+    }
+
+    // Stock Adjustments
+    fun adjustStock(productId: String, newStock: Double, reason: String, type: StockMovementType) {
+        viewModelScope.launch {
+            try {
+                repository.adjustProductStock(productId, newStock, reason, type, currentUser.value)
+                showMessage("تم تعديل المخزون بنجاح")
+            } catch (e: Exception) {
+                showMessage("حدث خطأ: ${e.message}")
+            }
+        }
+    }
+
+    fun approveInventoryCount(adjustments: Map<String, Double>, title: String = "جرد فعلي للمخزون", notes: String = "", onSuccess: () -> Unit = {}) {
+        viewModelScope.launch {
+            try {
+                repository.approveInventoryCount(adjustments, title, notes, currentUser.value)
+                showMessage("تم اعتماد الجرد الفعلي وتسوية الفروقات بنجاح")
+                onSuccess()
+            } catch (e: Exception) {
+                showMessage("حدث خطأ أثناء اعتماد الجرد: ${e.message}")
+            }
+        }
+    }
+
+    // Sale Return
+    fun returnSale(
+        saleId: String,
+        itemsToReturn: List<ReturnItemEntity>,
+        reason: String,
+        refundAccountId: String?,
+        refundMode: String = "AUTO",
+        onSuccess: () -> Unit
+    ) {
+        viewModelScope.launch {
+            try {
+                repository.createSaleReturn(saleId, itemsToReturn, reason, refundAccountId, currentUser.value, refundMode)
+                showMessage("تم إنشاء مرتجع المبيعات بنجاح")
+                onSuccess()
+            } catch (e: Exception) {
+                showMessage("فشل إنشاء المرتجع: ${e.message}")
+            }
+        }
+    }
+
+    suspend fun getReturnedItemsForSale(saleId: String): List<ReturnItemEntity> =
+        repository.getReturnedItemsForSale(saleId)
+
+    // Expenses & Income
+    fun addExpense(category: String, amount: Double, accountId: String, notes: String, onSuccess: () -> Unit) {
+        if (accountId.isBlank()) {
+            showMessage("اختر الخزينة")
+            return
+        }
+        viewModelScope.launch {
+            try {
+                val acc = withContext(Dispatchers.IO) { db.accountDao().getAccountById(accountId) }
+                if (acc == null) {
+                    showMessage("اختر الخزينة")
+                    return@launch
+                }
+                val expense = ExpenseEntity(
+                    category = category,
+                    amount = amount,
+                    accountId = accountId,
+                    accountName = acc.name,
+                    notes = notes,
+                    userId = currentUser.value?.id ?: ""
+                )
+                repository.addExpense(expense, currentUser.value)
+                showMessage("تم تسجيل المصروف بقيمة $amount")
+                onSuccess()
+            } catch (e: Exception) {
+                showMessage(e.message ?: "حدث خطأ في حفظ المصروف")
+            }
+        }
+    }
+
+    fun addIncome(source: String, amount: Double, accountId: String, notes: String, onSuccess: () -> Unit) {
+        viewModelScope.launch {
+            try {
+                val acc = withContext(Dispatchers.IO) { db.accountDao().getAccountById(accountId) }
+                val income = IncomeEntity(
+                    source = source,
+                    amount = amount,
+                    accountId = accountId,
+                    accountName = acc?.name ?: "",
+                    notes = notes,
+                    userId = currentUser.value?.id ?: ""
+                )
+                repository.addIncome(income, currentUser.value)
+                showMessage("تم تسجيل الإيراد بقيمة $amount")
+                onSuccess()
+            } catch (e: Exception) {
+                showMessage("حدث خطأ في حفظ الإيراد: ${e.message}")
+            }
+        }
+    }
+
+    // Accounts & Transfers
+    fun addPersonalTransaction(
+        type: TransactionType,
+        amount: Double,
+        accountId: String,
+        notes: String,
+        date: Long = System.currentTimeMillis(),
+        onSuccess: () -> Unit
+    ) {
+        viewModelScope.launch {
+            try {
+                if (type == TransactionType.PERSONAL_WITHDRAWAL) {
+                    repository.recordPersonalWithdrawal(amount, accountId, notes, date, currentUser.value)
+                    showMessage("تم تسجيل سحب شخصي بمبلغ $amount")
+                } else {
+                    repository.recordPersonalDeposit(amount, accountId, notes, date, currentUser.value)
+                    showMessage("تم تسجيل إيداع شخصي بمبلغ $amount")
+                }
+                onSuccess()
+            } catch (e: Exception) {
+                showMessage("حدث خطأ أثناء تسجيل الحركة: ${e.message}")
+            }
+        }
+    }
+
+    fun transferBetweenAccounts(fromId: String, toId: String, amount: Double, notes: String, onSuccess: () -> Unit) {
+        viewModelScope.launch {
+            try {
+                repository.transferBetweenAccounts(fromId, toId, amount, notes, currentUser.value)
+                showMessage("تم التحويل المالي بنجاح بمبلغ $amount")
+                onSuccess()
+            } catch (e: Exception) {
+                showMessage("حدث خطأ في التحويل: ${e.message}")
+            }
+        }
+    }
+
+    fun addAccount(name: String, type: String, initialBalance: Double, onSuccess: () -> Unit) {
+        viewModelScope.launch {
+            try {
+                val account = AccountEntity(
+                    name = name,
+                    type = type,
+                    balance = initialBalance
+                )
+                repository.insertAccount(account, currentUser.value)
+                showMessage("تمت إضافة الحساب: $name")
+                onSuccess()
+            } catch (e: Exception) {
+                showMessage("حدث خطأ في إضافة الحساب: ${e.message}")
+            }
+        }
+    }
+
+    // User Management
+    fun saveUser(user: UserEntity, newPin: String?, isNew: Boolean, onSuccess: () -> Unit) {
+        if (cloudSyncManager.isSecondaryDeviceRestricted()) {
+            showMessage(com.example.cloud.CloudSyncManager.PRIMARY_ONLY_MESSAGE)
+            return
+        }
+        viewModelScope.launch {
+            try {
+                repository.saveUser(user, newPin, isNew, currentUser.value)
+                authManager.syncSessionWithDatabase()
+                showMessage(if (isNew) "تمت إضافة المستخدم: ${user.fullName}" else "تم تحديث بيانات المستخدم: ${user.fullName}")
+                onSuccess()
+            } catch (e: Exception) {
+                showMessage("خطأ: ${e.message}")
+            }
+        }
+    }
+
+    fun deleteUser(user: UserEntity) {
+        if (cloudSyncManager.isSecondaryDeviceRestricted()) {
+            showMessage(com.example.cloud.CloudSyncManager.PRIMARY_ONLY_MESSAGE)
+            return
+        }
+        viewModelScope.launch {
+            try {
+                repository.deleteOrDeactivateUser(user, currentUser.value)
+                authManager.syncSessionWithDatabase()
+                showMessage("تم تنفيذ العملية بنجاح")
+            } catch (e: Exception) {
+                showMessage("خطأ: ${e.message}")
+            }
+        }
+    }
+
+    // Settings & Operational Data Management
+    fun updateStoreSettings(settings: StoreSettingsEntity) {
+        viewModelScope.launch {
+            try {
+                repository.updateSettings(settings, currentUser.value)
+                showMessage("تم حفظ إعدادات المتجر بنجاح")
+            } catch (e: Exception) {
+                showMessage("حدث خطأ في حفظ الإعدادات: ${e.message}")
+            }
+        }
+    }
+
+    /**
+     * Resets all operational data (products, customers, suppliers, sales, purchases,
+     * expenses, incomes, inventory movements, orders) while preserving admin user,
+     * login credentials, and store configurations.
+     * Requires typed Admin PIN verified via authManager.verifyAdminPin (never accepts biometric).
+     */
+    fun resetOperationalData(
+        adminPin: String = "",
+        onResult: (Boolean, String?) -> Unit = { _, _ -> }
+    ) {
+        viewModelScope.launch {
+            val res = executeResetOperationalData(adminPin)
+            if (res.isSuccess) {
+                onResult(true, null)
+            } else {
+                onResult(false, res.exceptionOrNull()?.message)
+            }
+        }
+    }
+
+    suspend fun executeResetOperationalData(adminPin: String): Result<Unit> {
+        if (cloudSyncManager.isSecondaryDeviceRestricted()) {
+            val err = com.example.cloud.CloudSyncManager.PRIMARY_ONLY_MESSAGE
+            showMessage(err)
+            return Result.failure(SecurityException(err))
+        }
+        val opDesc = "تصفير ومسح كافة بيانات المتجر التشغيلية"
+        val approvedAdmin: UserEntity? = if (appLockEnabled.value) {
+            val pinRes = authManager.verifyAdminPin(adminPin.trim(), opDesc)
+            if (pinRes.isFailure) {
+                val err = pinRes.exceptionOrNull()?.message ?: "رمز PIN للمدير غير صحيح"
+                showMessage(err)
+                return Result.failure(pinRes.exceptionOrNull() ?: SecurityException(err))
+            }
+            pinRes.getOrThrow()
+        } else {
+            if (adminPin.trim() != CONFIRMATION_WORD_WIPE) {
+                val err = "يرجى كتابة كلمة «$CONFIRMATION_WORD_WIPE» للتأكيد"
+                showMessage(err)
+                return Result.failure(IllegalArgumentException(err))
+            }
+            currentUser.value
+        }
+
+        return try {
+            if (currentUser.value?.hasPermission(Permissions.DATA_WIPE) != true) {
+                repository.clearOperationalData(currentUser.value)
+            }
+            try {
+                com.example.util.DatabaseBackupUtils.backupDatabaseFile(getApplication(), "pre_clear", db)
+            } catch (e: Exception) {
+                e.printStackTrace()
+            }
+            repository.clearOperationalData(currentUser.value)
+            googleDriveManager.signOut()
+            clearCart()
+            clearPurchaseCart()
+            if (approvedAdmin != null && appLockEnabled.value) {
+                db.auditLogDao().insertLog(
+                    AuditLogEntity(
+                        userId = approvedAdmin.id,
+                        userName = approvedAdmin.fullName,
+                        action = "موافقة تفويض مدير",
+                        details = "تم اعتماد تفويض: $opDesc بواسطة المدير ${approvedAdmin.fullName}"
+                    )
+                )
+            }
+            db.auditLogDao().insertLog(
+                AuditLogEntity(
+                    userId = currentUser.value?.id ?: approvedAdmin?.id ?: "admin_user",
+                    userName = currentUser.value?.fullName ?: approvedAdmin?.fullName ?: "مدير المتجر",
+                    action = "تصفير البيانات التشغيلية",
+                    details = "تم مسح السجلات التشغيلية مع الاحتفاظ بنسخة أمان تلقائية"
+                )
+            )
+            showMessage("تم تصفير جميع البيانات التشغيلية بنجاح. المتجر الآن فارغ وجاهز للاستخدام.")
+            Result.success(Unit)
+        } catch (e: Exception) {
+            val err = "تعذر مسح البيانات: ${e.message}"
+            showMessage(err)
+            Result.failure(e)
+        }
+    }
+
+    fun clearAllStoreData(
+        adminPin: String = "",
+        onResult: (Boolean, String?) -> Unit = { _, _ -> }
+    ) {
+        viewModelScope.launch {
+            val res = executeClearAllStoreData(adminPin)
+            if (res.isSuccess) {
+                onResult(true, null)
+            } else {
+                onResult(false, res.exceptionOrNull()?.message)
+            }
+        }
+    }
+
+    suspend fun executeClearAllStoreData(adminPin: String): Result<Unit> {
+        if (cloudSyncManager.isSecondaryDeviceRestricted()) {
+            val err = com.example.cloud.CloudSyncManager.PRIMARY_ONLY_MESSAGE
+            showMessage(err)
+            return Result.failure(SecurityException(err))
+        }
+        val opDesc = "مسح كافة بيانات المتجر والبدء من جديد"
+        val approvedAdmin: UserEntity? = if (appLockEnabled.value) {
+            val pinRes = authManager.verifyAdminPin(adminPin.trim(), opDesc)
+            if (pinRes.isFailure) {
+                val err = pinRes.exceptionOrNull()?.message ?: "رمز PIN للمدير غير صحيح"
+                showMessage(err)
+                return Result.failure(pinRes.exceptionOrNull() ?: SecurityException(err))
+            }
+            pinRes.getOrThrow()
+        } else {
+            if (adminPin.trim() != CONFIRMATION_WORD_WIPE) {
+                val err = "يرجى كتابة كلمة «$CONFIRMATION_WORD_WIPE» للتأكيد"
+                showMessage(err)
+                return Result.failure(IllegalArgumentException(err))
+            }
+            currentUser.value
+        }
+
+        return try {
+            if (currentUser.value?.hasPermission(Permissions.DATA_WIPE) != true) {
+                repository.clearOperationalData(currentUser.value)
+            }
+            try {
+                com.example.util.DatabaseBackupUtils.backupDatabaseFile(getApplication(), "pre_clear", db)
+            } catch (e: Exception) {
+                e.printStackTrace()
+            }
+            repository.clearOperationalData(currentUser.value)
+            com.example.util.NoteReminderScheduler.cancelAllReminders(getApplication())
+            refreshDueNoteReminderStatus()
+            com.example.util.invoice.PrinterPrefs.clear(getApplication())
+            com.example.util.scan.PosPrefs.clear(getApplication())
+            refreshHeldSales()
+            googleDriveManager.signOut()
+            cloudSyncManager.clearLocalLinkOnStoreWipe()
+            clearCart()
+            clearPurchaseCart()
+            if (approvedAdmin != null && appLockEnabled.value) {
+                db.auditLogDao().insertLog(
+                    AuditLogEntity(
+                        userId = approvedAdmin.id,
+                        userName = approvedAdmin.fullName,
+                        action = "موافقة تفويض مدير",
+                        details = "تم اعتماد تفويض: $opDesc بواسطة المدير ${approvedAdmin.fullName}"
+                    )
+                )
+            }
+            db.auditLogDao().insertLog(
+                AuditLogEntity(
+                    userId = currentUser.value?.id ?: approvedAdmin?.id ?: "admin_user",
+                    userName = currentUser.value?.fullName ?: approvedAdmin?.fullName ?: "مدير المتجر",
+                    action = "مسح كافة بيانات المتجر",
+                    details = "تم مسح كافة بيانات المتجر والبدء من جديد مع حفظ نسخة أمان تلقائية"
+                )
+            )
+            showMessage("تم تصفير جميع البيانات التشغيلية بنجاح.")
+            Result.success(Unit)
+        } catch (e: Exception) {
+            val err = "تعذر مسح البيانات: ${e.message}"
+            showMessage(err)
+            Result.failure(e)
+        }
+    }
+
+    // Backup & Restore
+    fun exportBackup(backupPassword: String? = null, onResult: (String) -> Unit) {
+        viewModelScope.launch {
+            try {
+                val payload = BackupHelper.createBackupPayload(db, backupPassword)
+                onResult(payload)
+            } catch (e: Exception) {
+                showMessage(e.message ?: "تعذر إنشاء النسخة الاحتياطية")
+            }
+        }
+    }
+
+    fun exportBackupFile(backupPassword: String? = null, onResult: (File) -> Unit) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val payload = BackupHelper.createBackupPayload(db, backupPassword)
+                val timeStamp = SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.US).format(Date())
+                val isEncrypted = !backupPassword.isNullOrBlank()
+                val fileName = if (isEncrypted) "matgari_backup_$timeStamp.enc.json" else "matgari_backup_$timeStamp.json"
+                val exportsDir = File(getApplication<Application>().cacheDir, "exports").apply { mkdirs() }
+                val cutoff = System.currentTimeMillis() - 24L * 60 * 60 * 1000
+                exportsDir.listFiles()?.forEach { if (it.isFile && it.lastModified() < cutoff) it.delete() }
+                val exportFile = File(exportsDir, fileName)
+                exportFile.writeText(payload, Charsets.UTF_8)
+                onResult(exportFile)
+            } catch (e: Exception) {
+                showMessage(e.message ?: "تعذر إنشاء ملف النسخة الاحتياطية")
+            }
+        }
+    }
+
+    fun restoreBackup(
+        jsonString: String,
+        adminPin: String = "",
+        backupPassword: String? = null,
+        onResult: (Boolean) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val res = executeRestoreBackup(jsonString, adminPin, backupPassword)
+            onResult(res.isSuccess)
+        }
+    }
+
+    fun restoreBackupBytes(
+        bytes: ByteArray,
+        adminPin: String = "",
+        backupPassword: String? = null,
+        onResult: (Boolean) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val res = executeRestoreBackup("", adminPin, backupPassword, rawBytes = bytes)
+            onResult(res.isSuccess)
+        }
+    }
+
+    suspend fun executeRestoreBackup(
+        jsonString: String,
+        adminPin: String,
+        backupPassword: String? = null,
+        rawBytes: ByteArray? = null,
+        resetDriveOnSuccess: Boolean = true
+    ): Result<com.example.util.RestoreOutcome> {
+        if (cloudSyncManager.isSecondaryDeviceRestricted()) {
+            val err = com.example.cloud.CloudSyncManager.PRIMARY_ONLY_MESSAGE
+            showMessage(err)
+            return Result.failure(SecurityException(err))
+        }
+        val opDesc = "استعادة نسخة احتياطية للبيانات"
+        val approvedAdmin: UserEntity? = if (appLockEnabled.value) {
+            val pinRes = authManager.verifyAdminPin(adminPin.trim(), opDesc)
+            if (pinRes.isFailure) {
+                val err = pinRes.exceptionOrNull()?.message ?: "رمز PIN للمدير غير صحيح"
+                showMessage(err)
+                return Result.failure(pinRes.exceptionOrNull() ?: SecurityException(err))
+            }
+            pinRes.getOrThrow()
+        } else {
+            if (adminPin.trim() != CONFIRMATION_WORD_RESTORE) {
+                val err = "يرجى كتابة كلمة «$CONFIRMATION_WORD_RESTORE» للتأكيد"
+                showMessage(err)
+                return Result.failure(IllegalArgumentException(err))
+            }
+            currentUser.value
+        }
+
+        return try {
+            val outcome = repository.restoreBackup(
+                jsonString = jsonString,
+                currentUser = currentUser.value,
+                context = getApplication(),
+                backupPassword = backupPassword,
+                rawBytes = rawBytes,
+                resetDriveOnSuccess = resetDriveOnSuccess
+            )
+            if (outcome.success) {
+                if (resetDriveOnSuccess) {
+                    googleDriveManager.signOut()
+                }
+                authManager.syncSessionWithDatabase()
+                clearCart()
+                clearPurchaseCart()
+                if (approvedAdmin != null && appLockEnabled.value) {
+                    db.auditLogDao().insertLog(
+                        AuditLogEntity(
+                            userId = approvedAdmin.id,
+                            userName = approvedAdmin.fullName,
+                            action = "موافقة تفويض مدير",
+                            details = "تم اعتماد تفويض: $opDesc بواسطة المدير ${approvedAdmin.fullName}"
+                        )
+                    )
+                }
+                db.auditLogDao().insertLog(
+                    AuditLogEntity(
+                        userId = currentUser.value?.id ?: approvedAdmin?.id ?: "admin_user",
+                        userName = currentUser.value?.fullName ?: approvedAdmin?.fullName ?: "مدير المتجر",
+                        action = "استعادة نسخة احتياطية",
+                        details = "تمت استعادة النسخة الاحتياطية بنجاح"
+                    )
+                )
+                val pathMsg = if (outcome.safetyBackupPath != null) "\n(حُفظت نسخة أمان تلقائية في: ${outcome.safetyBackupPath})" else ""
+                showMessage("تمت استعادة النسخة الاحتياطية بنجاح!$pathMsg")
+                Result.success(outcome)
+            } else {
+                showMessage(outcome.message)
+                Result.failure(
+                    if (outcome.requiresBackupPassword) {
+                        com.example.util.BackupPasswordRequiredException(outcome.message)
+                    } else {
+                        IllegalStateException(outcome.message)
+                    }
+                )
+            }
+        } catch (e: Exception) {
+            val err = "تعذر استعادة النسخة الاحتياطية: ${e.message}"
+            showMessage(err)
+            Result.failure(e)
+        }
+    }
+
+    fun canPerformBackup(actor: UserEntity? = currentUser.value): Boolean {
+        return actor?.hasPermission(Permissions.BACKUP_RESTORE) == true
+    }
+
+    // Auto-Backup & Backup Encryption Actions
+    fun setAutoBackupEnabled(enabled: Boolean) {
+        val actor = currentUser.value
+        if (!canPerformBackup(actor)) {
+            showMessage("ليست لديك صلاحية إدارة النسخ الاحتياطي")
+            return
+        }
+        autoBackupManager.setAutoBackupEnabled(enabled)
+        viewModelScope.launch {
+            db.auditLogDao().insertLog(
+                AuditLogEntity(
+                    userId = actor!!.id,
+                    userName = actor.fullName,
+                    action = if (enabled) "تفعيل النسخ الاحتياطي التلقائي" else "إيقاف النسخ الاحتياطي التلقائي",
+                    details = if (enabled) "تم تفعيل النسخ الاحتياطي التلقائي (${autoBackupState.value.interval.labelAr})" else "تم إيقاف النسخ الاحتياطي التلقائي"
+                )
+            )
+        }
+        showMessage(if (enabled) "تم تفعيل النسخ الاحتياطي التلقائي" else "تم إيقاف النسخ الاحتياطي التلقائي")
+    }
+
+    fun setAutoBackupInterval(interval: com.example.util.AutoBackupInterval) {
+        if (!canPerformBackup()) return
+        autoBackupManager.setInterval(interval)
+        showMessage("تم ضبط فترة النسخ التلقائي: ${interval.labelAr}")
+    }
+
+    fun setAutoBackupRetentionCount(count: Int) {
+        if (!canPerformBackup()) return
+        autoBackupManager.setRetentionCount(count)
+    }
+
+    fun setAutoBackupSafUri(uriString: String?) {
+        if (!canPerformBackup()) return
+        autoBackupManager.setSafTreeUri(uriString)
+        showMessage(if (uriString.isNullOrBlank()) "تم التحويل لمجلد التطبيق للنسخ التلقائي" else "تم اختيار مجلد النسخ الاحتياطي التلقائي")
+    }
+
+    fun enableBackupEncryption(password: String, onResult: (Boolean, String?) -> Unit = { _, _ -> }) {
+        val actor = currentUser.value
+        if (!canPerformBackup(actor)) {
+            onResult(false, "ليست لديك صلاحية إدارة النسخ الاحتياطي")
+            return
+        }
+        val res = autoBackupManager.enableBackupEncryption(password)
+        if (res.isSuccess) {
+            viewModelScope.launch {
+                db.auditLogDao().insertLog(
+                    AuditLogEntity(
+                        userId = actor!!.id,
+                        userName = actor.fullName,
+                        action = "تفعيل تشفير النسخ الاحتياطي",
+                        details = "تم تفعيل تشفير AES-256-GCM للنسخ الاحتياطي"
+                    )
+                )
+            }
+            showMessage("تم تفعيل تشفير النسخ الاحتياطي بنجاح")
+            onResult(true, null)
+        } else {
+            val err = res.exceptionOrNull()?.message ?: "تعذر تفعيل تشفير النسخ الاحتياطي"
+            showMessage(err)
+            onResult(false, err)
+        }
+    }
+
+    fun disableBackupEncryption() {
+        val actor = currentUser.value
+        if (!canPerformBackup(actor)) return
+        autoBackupManager.disableBackupEncryption()
+        viewModelScope.launch {
+            db.auditLogDao().insertLog(
+                AuditLogEntity(
+                    userId = actor!!.id,
+                    userName = actor.fullName,
+                    action = "إيقاف تشفير النسخ الاحتياطي",
+                    details = "تم إيقاف تشفير النسخ الاحتياطي"
+                )
+            )
+        }
+        showMessage("تم إيقاف تشفير النسخ الاحتياطي")
+    }
+
+    fun setAutoBackupSafFolder(uriString: String?) = setAutoBackupSafUri(uriString)
+
+    fun configureAutoBackup(
+        enabled: Boolean,
+        intervalCode: String,
+        retentionCount: Int,
+        onResult: (Boolean, String?) -> Unit = { _, _ -> }
+    ) {
+        val actor = currentUser.value
+        if (!canPerformBackup(actor)) {
+            val msg = "ليست لديك صلاحية إدارة النسخ الاحتياطي"
+            showMessage(msg)
+            onResult(false, msg)
+            return
+        }
+        autoBackupManager.setRetentionCount(retentionCount)
+        autoBackupManager.setInterval(com.example.util.AutoBackupInterval.fromId(intervalCode))
+        setAutoBackupEnabled(enabled)
+        onResult(true, null)
+    }
+
+    fun configureBackupEncryption(
+        enabled: Boolean,
+        password: String?,
+        onResult: (Boolean, String?) -> Unit = { _, _ -> }
+    ) {
+        if (!enabled) {
+            disableBackupEncryption()
+            onResult(true, "تم إيقاف تشفير النسخ الاحتياطي")
+        } else {
+            enableBackupEncryption(password ?: "") { ok, err ->
+                onResult(ok, err ?: "تم تفعيل تشفير النسخ الاحتياطي بنجاح")
+            }
+        }
+    }
+
+    fun runAutoBackupNow(onResult: (Boolean, String) -> Unit = { _, _ -> }) {
+        runAutoBackupNowWithDetails { res ->
+            onResult(res.success, res.message)
+        }
+    }
+
+    fun runAutoBackupNowWithDetails(onResult: (com.example.util.AutoBackupRunResult) -> Unit = {}) {
+        val actor = currentUser.value
+        if (!canPerformBackup(actor)) {
+            val msg = "ليست لديك صلاحية إدارة النسخ الاحتياطي"
+            showMessage(msg)
+            onResult(com.example.util.AutoBackupRunResult(success = false, message = msg))
+            return
+        }
+        viewModelScope.launch {
+            val result = autoBackupManager.runAutoBackupNow()
+            db.auditLogDao().insertLog(
+                AuditLogEntity(
+                    userId = actor!!.id,
+                    userName = actor.fullName,
+                    action = if (result.success) "نسخ احتياطي تلقائي فوري" else "فشل نسخ احتياطي تلقائي",
+                    details = result.message
+                )
+            )
+            showMessage(result.message)
+            onResult(result)
+        }
+    }
+
+    fun verifyLatestBackup(
+        backupPassword: String? = null,
+        onResult: (com.example.util.BackupVerificationResult) -> Unit = {}
+    ) {
+        val actor = currentUser.value
+        if (!canPerformBackup(actor)) {
+            val msg = "ليست لديك صلاحية إدارة النسخ الاحتياطي"
+            showMessage(msg)
+            onResult(
+                com.example.util.BackupVerificationResult(
+                    valid = false,
+                    statusLabelAr = "غير مصرح",
+                    message = msg
+                )
+            )
+            return
+        }
+        viewModelScope.launch {
+            val verifyRes = autoBackupManager.verifyLatestBackupInDestination(backupPassword)
+            showMessage(verifyRes.message)
+            onResult(verifyRes)
+        }
+    }
+
+    // Synchronous queries for sale details
+    suspend fun getSaleDetails(saleId: String): Pair<SaleEntity?, List<SaleItemEntity>> {
+        val sale = repository.getSaleById(saleId)
+        val items = repository.getSaleItems(saleId)
+        return Pair(sale, items)
+    }
+
+    suspend fun getConsumedMaterialsForSale(saleId: String): List<SaleItemMaterialEntity> {
+        return repository.getMaterialsForSale(saleId)
+    }
+
+    suspend fun getPurchaseDetails(purchaseId: String): Pair<PurchaseEntity?, List<PurchaseItemEntity>> {
+        val purchase = repository.getPurchaseById(purchaseId)
+        val items = repository.getPurchaseItems(purchaseId)
+        return Pair(purchase, items)
+    }
+
+    // Paginated & Range Queries for History & Reports
+    fun getSalesBetween(startTime: Long, endTime: Long): Flow<List<SaleEntity>> =
+        repository.getSalesBetween(startTime, endTime)
+
+    suspend fun getSalesBetweenSync(startTime: Long, endTime: Long): List<SaleEntity> =
+        withContext(Dispatchers.IO) { repository.getSalesBetweenSync(startTime, endTime) }
+
+    fun getSaleItemsForSalesBetween(startTime: Long, endTime: Long): Flow<List<SaleItemEntity>> =
+        repository.getSaleItemsForSalesBetween(startTime, endTime)
+
+    suspend fun getSaleItemsForSalesBetweenSync(startTime: Long, endTime: Long): List<SaleItemEntity> =
+        withContext(Dispatchers.IO) { repository.getSaleItemsForSalesBetweenSync(startTime, endTime) }
+
+    fun getReturnsBetween(startTime: Long, endTime: Long): Flow<List<ReturnEntity>> =
+        repository.getReturnsBetween(startTime, endTime)
+
+    suspend fun getReturnsBetweenSync(startTime: Long, endTime: Long): List<ReturnEntity> =
+        withContext(Dispatchers.IO) { repository.getReturnsBetweenSync(startTime, endTime) }
+
+    fun getReturnItemsForReturnsBetween(startTime: Long, endTime: Long): Flow<List<ReturnItemEntity>> =
+        repository.getReturnItemsForReturnsBetween(startTime, endTime)
+
+    suspend fun getReturnItemsForReturnsBetweenSync(startTime: Long, endTime: Long): List<ReturnItemEntity> =
+        withContext(Dispatchers.IO) { repository.getReturnItemsForReturnsBetweenSync(startTime, endTime) }
+
+    fun getExpensesBetween(startTime: Long, endTime: Long): Flow<List<ExpenseEntity>> =
+        repository.getExpensesBetween(startTime, endTime)
+
+    suspend fun getExpensesBetweenSync(startTime: Long, endTime: Long): List<ExpenseEntity> =
+        withContext(Dispatchers.IO) { repository.getExpensesBetweenSync(startTime, endTime) }
+
+    fun getIncomesBetween(startTime: Long, endTime: Long): Flow<List<IncomeEntity>> =
+        repository.getIncomesBetween(startTime, endTime)
+
+    suspend fun getIncomesBetweenSync(startTime: Long, endTime: Long): List<IncomeEntity> =
+        withContext(Dispatchers.IO) { repository.getIncomesBetweenSync(startTime, endTime) }
+
+    fun getPurchasesBetween(startTime: Long, endTime: Long): Flow<List<PurchaseEntity>> =
+        repository.getPurchasesBetween(startTime, endTime)
+
+    suspend fun getPurchasesBetweenSync(startTime: Long, endTime: Long): List<PurchaseEntity> =
+        withContext(Dispatchers.IO) { repository.getPurchasesBetweenSync(startTime, endTime) }
+
+    fun getSalesHistoryPaged(query: String, limit: Int): Flow<List<SaleEntity>> =
+        repository.getSalesHistoryPaged(query, limit)
+
+    fun getSalesHistoryMatchingCount(query: String): Flow<Int> =
+        repository.getSalesHistoryMatchingCount(query)
+
+    fun getCustomerSalesPaged(customerId: String, customerName: String, customerPhone: String, query: String, limit: Int): Flow<List<SaleEntity>> =
+        repository.getCustomerSalesPaged(customerId, customerName, customerPhone, query, limit)
+
+    fun getCustomerSalesMatchingCount(customerId: String, customerName: String, customerPhone: String, query: String): Flow<Int> =
+        repository.getCustomerSalesMatchingCount(customerId, customerName, customerPhone, query)
+
+    fun getPurchasesHistoryPaged(query: String, limit: Int): Flow<List<PurchaseEntity>> =
+        repository.getPurchasesHistoryPaged(query, limit)
+
+    fun getPurchasesHistoryMatchingCount(query: String): Flow<Int> =
+        repository.getPurchasesHistoryMatchingCount(query)
+
+    fun getSupplierPurchasesPaged(supplierId: String, limit: Int): Flow<List<PurchaseEntity>> =
+        repository.getSupplierPurchasesPaged(supplierId, limit)
+
+    fun getSupplierPurchasesMatchingCount(supplierId: String): Flow<Int> =
+        repository.getSupplierPurchasesMatchingCount(supplierId)
+
+    fun getReturnsHistoryPaged(query: String, limit: Int): Flow<List<ReturnEntity>> =
+        repository.getReturnsHistoryPaged(query, limit)
+
+    fun getReturnsHistoryMatchingCount(query: String): Flow<Int> =
+        repository.getReturnsHistoryMatchingCount(query)
+
+    fun getExpensesHistoryPaged(query: String, limit: Int): Flow<List<ExpenseEntity>> =
+        repository.getExpensesHistoryPaged(query, limit)
+
+    fun getExpensesHistoryMatchingCount(query: String): Flow<Int> =
+        repository.getExpensesHistoryMatchingCount(query)
+
+    fun getIncomesHistoryPaged(query: String, limit: Int): Flow<List<IncomeEntity>> =
+        repository.getIncomesHistoryPaged(query, limit)
+
+    fun getIncomesHistoryMatchingCount(query: String): Flow<Int> =
+        repository.getIncomesHistoryMatchingCount(query)
+
+    fun getTransactionsBetween(startTime: Long, endTime: Long): Flow<List<FinancialTransactionEntity>> =
+        repository.getTransactionsBetween(startTime, endTime)
+
+    suspend fun getTransactionsBetweenSync(startTime: Long, endTime: Long): List<FinancialTransactionEntity> =
+        repository.getTransactionsBetweenSync(startTime, endTime)
+
+    fun getActivityTransactionsPaged(typeFilter: String, query: String, limit: Int): Flow<List<FinancialTransactionEntity>> =
+        repository.getActivityTransactionsPaged(typeFilter, query, limit)
+
+    fun getActivityTransactionsMatchingCount(typeFilter: String, query: String): Flow<Int> =
+        repository.getActivityTransactionsMatchingCount(typeFilter, query)
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun cumulativeCashTotalsFor(endTime: Flow<Long>): Flow<Map<String, Double>> {
+        return endTime
+            .distinctUntilChanged()
+            .flatMapLatest { end ->
+                repository.getCumulativeTotalsByTypeUntil(end).map { rows ->
+                    rows.associate { it.type to it.total }
+                }
+            }
+            .flowOn(Dispatchers.Default)
+    }
+
+    fun cumulativeCashTotalsFor(endTime: Long): Flow<Map<String, Double>> =
+        cumulativeCashTotalsFor(flowOf(endTime))
+
+    // Unified Report Reactive Flow with flatMapLatest & Dispatchers.Default
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun unifiedReportFor(rangeFlow: Flow<com.example.domain.model.DateRangeBounds>): Flow<com.example.domain.model.UnifiedFinancialReport> {
+        return rangeFlow
+            .distinctUntilChanged { old, new -> old.startMillis == new.startMillis && old.endMillis == new.endMillis }
+            .flatMapLatest { bounds ->
+                val start = bounds.startMillis
+                val end = bounds.endMillis
+                combine(
+                    combine(
+                        repository.getSalesBetween(start, end),
+                        repository.getSaleItemsForSalesBetween(start, end),
+                        repository.getReturnsBetween(start, end)
+                    ) { s, si, r -> Triple(s, si, r) },
+                    combine(
+                        repository.getReturnItemsForReturnsBetween(start, end),
+                        repository.getExpensesBetween(start, end),
+                        repository.getIncomesBetween(start, end)
+                    ) { ri, e, i -> Triple(ri, e, i) },
+                    repository.allProducts
+                ) { (periodSales, periodSaleItems, periodReturns), (periodReturnItems, periodExpenses, periodIncomes), allProds ->
+                    com.example.util.ProfitCalculator.calculateUnifiedReport(
+                        sales = periodSales,
+                        saleItems = periodSaleItems,
+                        returns = periodReturns,
+                        returnItems = periodReturnItems,
+                        expenses = periodExpenses,
+                        incomes = periodIncomes,
+                        products = allProds,
+                        startTime = start,
+                        endTime = end
+                    )
+                }
+            }
+            .flowOn(Dispatchers.Default)
+    }
+
+    fun unifiedReportFor(bounds: com.example.domain.model.DateRangeBounds): Flow<com.example.domain.model.UnifiedFinancialReport> =
+        unifiedReportFor(flowOf(bounds))
+
+    fun unifiedReportFor(
+        rangeType: com.example.domain.model.DateRangeType,
+        customStart: Long = 0L,
+        customEnd: Long = Long.MAX_VALUE
+    ): Flow<com.example.domain.model.UnifiedFinancialReport> =
+        unifiedReportFor(
+            flowOf(
+                com.example.domain.model.DateRangeHelper.getBounds(
+                    type = rangeType,
+                    customStart = customStart,
+                    customEnd = customEnd
+                )
+            )
+        )
+
+    fun unifiedReportFor(startTime: Long, endTime: Long): Flow<com.example.domain.model.UnifiedFinancialReport> =
+        unifiedReportFor(
+            flowOf(
+                com.example.domain.model.DateRangeBounds(
+                    type = com.example.domain.model.DateRangeType.CUSTOM,
+                    startMillis = startTime,
+                    endMillis = endTime,
+                    label = "فترة مخصصة"
+                )
+            )
+        )
+
+    private fun todayBoundsTickerFlow(): Flow<com.example.domain.model.DateRangeBounds> = flow {
+        while (true) {
+            val bounds = com.example.domain.model.DateRangeHelper.getBounds(com.example.domain.model.DateRangeType.TODAY)
+            emit(bounds)
+            val now = System.currentTimeMillis()
+            val delayMs = (bounds.endMillis - now + 500L).coerceAtLeast(1_000L)
+            kotlinx.coroutines.delay(delayMs)
+        }
+    }
+
+    val todayReport: StateFlow<com.example.domain.model.UnifiedFinancialReport?> =
+        unifiedReportFor(todayBoundsTickerFlow())
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(5_000),
+                initialValue = null
+            )
+
+    // Financial Profit Calculation (Gross & Net Profit) - Unified on Cairo Timezone (DateRangeHelper)
+    suspend fun calculateTodaySalesTotal(salesList: List<SaleEntity>? = null): Double = withContext(Dispatchers.IO) {
+        val bounds = com.example.domain.model.DateRangeHelper.getBounds(com.example.domain.model.DateRangeType.TODAY)
+        val total = if (salesList != null) {
+            salesList
+                .filter { it.createdAt in bounds.startMillis..bounds.endMillis && it.status != SaleStatus.VOIDED.name }
+                .sumOf { it.finalAmount }
+        } else {
+            db.saleDao().getSalesTotalBetweenSync(bounds.startMillis, bounds.endMillis)
+        }
+        com.example.util.round2(total)
+    }
+
+    suspend fun calculateMonthSalesTotal(salesList: List<SaleEntity>? = null): Double = withContext(Dispatchers.IO) {
+        val bounds = com.example.domain.model.DateRangeHelper.getBounds(com.example.domain.model.DateRangeType.THIS_MONTH)
+        val total = if (salesList != null) {
+            salesList
+                .filter { it.createdAt in bounds.startMillis..bounds.endMillis && it.status != SaleStatus.VOIDED.name }
+                .sumOf { it.finalAmount }
+        } else {
+            db.saleDao().getSalesTotalBetweenSync(bounds.startMillis, bounds.endMillis)
+        }
+        com.example.util.round2(total)
+    }
+
+    suspend fun calculateTodayPurchasesTotal(purchasesList: List<PurchaseEntity>? = null): Double = withContext(Dispatchers.IO) {
+        val bounds = com.example.domain.model.DateRangeHelper.getBounds(com.example.domain.model.DateRangeType.TODAY)
+        val total = if (purchasesList != null) {
+            purchasesList
+                .filter { it.createdAt in bounds.startMillis..bounds.endMillis }
+                .sumOf { it.finalAmount }
+        } else {
+            db.purchaseDao().getPurchasesTotalBetweenSync(bounds.startMillis, bounds.endMillis)
+        }
+        com.example.util.round2(total)
+    }
+
+    suspend fun calculateTotalExpenses(): Double = withContext(Dispatchers.IO) {
+        com.example.util.round2(db.expenseDao().getTotalExpensesSync())
+    }
+
+    suspend fun calculateTotalIncomes(): Double = withContext(Dispatchers.IO) {
+        com.example.util.round2(db.incomeDao().getTotalIncomesSync())
+    }
+
+    suspend fun getUnifiedReport(
+        rangeType: com.example.domain.model.DateRangeType = com.example.domain.model.DateRangeType.TODAY,
+        customStart: Long = 0L,
+        customEnd: Long = Long.MAX_VALUE
+    ): com.example.domain.model.UnifiedFinancialReport = withContext(Dispatchers.IO) {
+        val bounds = com.example.domain.model.DateRangeHelper.getBounds(
+            type = rangeType,
+            customStart = customStart,
+            customEnd = customEnd
+        )
+        val start = bounds.startMillis
+        val end = bounds.endMillis
+        val periodSales = db.saleDao().getSalesBetweenSync(start, end)
+        val periodSaleItems = db.saleDao().getSaleItemsForSalesBetweenSync(start, end)
+        val periodReturns = db.returnDao().getReturnsBetweenSync(start, end)
+        val periodReturnItems = db.returnDao().getReturnItemsForReturnsBetweenSync(start, end)
+        val periodExpenses = db.expenseDao().getExpensesBetweenSync(start, end)
+        val periodIncomes = db.incomeDao().getIncomesBetweenSync(start, end)
+        val allProds = db.productDao().getAllProductsList()
+        withContext(Dispatchers.Default) {
+            com.example.util.ProfitCalculator.calculateUnifiedReport(
+                sales = periodSales,
+                saleItems = periodSaleItems,
+                returns = periodReturns,
+                returnItems = periodReturnItems,
+                expenses = periodExpenses,
+                incomes = periodIncomes,
+                products = allProds,
+                startTime = start,
+                endTime = end
+            )
+        }
+    }
+
+    suspend fun calculateTodaySalesCount(): Int = withContext(Dispatchers.IO) {
+        val bounds = com.example.domain.model.DateRangeHelper.getBounds(com.example.domain.model.DateRangeType.TODAY)
+        db.saleDao().getSalesCountBetweenSync(bounds.startMillis, bounds.endMillis)
+    }
+
+    suspend fun calculateTodayExpenses(): Double = withContext(Dispatchers.IO) {
+        val bounds = com.example.domain.model.DateRangeHelper.getBounds(com.example.domain.model.DateRangeType.TODAY)
+        com.example.util.round2(db.expenseDao().getExpensesTotalBetweenSync(bounds.startMillis, bounds.endMillis))
+    }
+
+    suspend fun calculateTodayIncomes(): Double = withContext(Dispatchers.IO) {
+        val bounds = com.example.domain.model.DateRangeHelper.getBounds(com.example.domain.model.DateRangeType.TODAY)
+        com.example.util.round2(db.incomeDao().getIncomesTotalBetweenSync(bounds.startMillis, bounds.endMillis))
+    }
+
+    suspend fun calculateTodayProfit(): Double {
+        return getUnifiedReport(com.example.domain.model.DateRangeType.TODAY).netProfit
+    }
+
+    suspend fun calculateApproxTodayProfit(): Double = calculateTodayProfit()
+
+    // Orders Actions
+    fun createOrder(
+        order: OrderEntity,
+        items: List<OrderItemEntity>,
+        itemMaterials: Map<String, List<CustomJobMaterialInput>> = emptyMap(),
+        onSuccess: () -> Unit
+    ) {
+        viewModelScope.launch {
+            try {
+                val created = repository.createOrder(order, items, currentUser.value, itemMaterials)
+                showMessage("تم حفظ الطلب الجديد #${com.example.util.InvoiceNumbering.format(created.orderNumber)}")
+                onSuccess()
+            } catch (e: Exception) {
+                showMessage("حدث خطأ أثناء حفظ الطلب: ${e.message}")
+            }
+        }
+    }
+
+    fun updateOrderStatus(orderId: String, newStatus: OrderStatus) {
+        viewModelScope.launch {
+            try {
+                repository.updateOrderStatus(orderId, newStatus, currentUser.value)
+                showMessage("تم تحديث حالة الطلب")
+            } catch (e: IllegalStateException) {
+                showMessage(e.message ?: "لا يمكن تحديث حالة الطلب")
+            } catch (e: Exception) {
+                showMessage("حدث خطأ في تحديث الطلب: ${e.message}")
+            }
+        }
+    }
+
+    suspend fun getOrderItems(orderId: String): List<OrderItemEntity> {
+        return repository.getOrderItems(orderId)
+    }
+
+    suspend fun getOrderItemMaterials(orderId: String): List<OrderItemMaterialEntity> {
+        return repository.getOrderItemMaterials(orderId)
+    }
+
+    fun getOrderItemMaterialsFlow(orderId: String): Flow<List<OrderItemMaterialEntity>> {
+        return repository.getOrderItemMaterialsFlow(orderId)
+    }
+
+    suspend fun getShipmentForOrder(orderId: String): ShipmentEntity? {
+        return repository.getShipmentForOrder(orderId)
+    }
+
+    fun getShipmentForOrderFlow(orderId: String): Flow<ShipmentEntity?> {
+        return repository.getShipmentForOrderFlow(orderId)
+    }
+
+    suspend fun saveShipmentSuspend(shipment: ShipmentEntity): Result<ShipmentEntity> {
+        return try {
+            val saved = repository.saveShipment(shipment, currentUser.value)
+            Result.success(saved)
+        } catch (e: Exception) {
+            showMessage("تعذر حفظ بوليصة الشحن: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
+    fun saveShipment(
+        shipment: ShipmentEntity,
+        showToast: Boolean = true,
+        onSaved: (ShipmentEntity) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            try {
+                val saved = repository.saveShipment(shipment, currentUser.value)
+                if (showToast) {
+                    showMessage("تم حفظ بوليصة الشحن")
+                }
+                onSaved(saved)
+            } catch (e: Exception) {
+                showMessage("تعذر حفظ بوليصة الشحن: ${e.message}")
+            }
+        }
+    }
+
+    fun deleteShipment(orderId: String, onDeleted: () -> Unit = {}) {
+        viewModelScope.launch {
+            try {
+                repository.deleteShipment(orderId, currentUser.value)
+                showMessage("تم حذف بوليصة الشحن")
+                onDeleted()
+            } catch (e: Exception) {
+                showMessage("تعذر حذف بوليصة الشحن: ${e.message}")
+            }
+        }
+    }
+
+    fun markShipmentPrinted(orderId: String) {
+        viewModelScope.launch {
+            try {
+                repository.markShipmentPrinted(orderId, currentUser.value)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun getDriveSignInIntent(): Intent = googleDriveManager.getSignInIntent()
+
+    fun handleDriveSignInResult(data: Intent?, onResult: (Boolean, String?) -> Unit = { _, _ -> }) {
+        val result = googleDriveManager.handleSignInResult(data)
+        if (result.isSuccess) {
+            showMessage("تم ربط حساب Google بنجاح: ${result.getOrNull()}")
+            onResult(true, result.getOrNull())
+        } else {
+            val err = result.exceptionOrNull()?.localizedMessage ?: "فشل ربط الحساب"
+            showMessage(err)
+            onResult(false, err)
+        }
+    }
+
+    fun disconnectDrive() {
+        googleDriveManager.signOut()
+        showMessage("تم فصل حساب Google Drive")
+    }
+
+    fun setDriveAutoUploadEnabled(enabled: Boolean) {
+        val actor = currentUser.value
+        if (!canPerformBackup(actor)) {
+            showMessage("ليست لديك صلاحية إدارة النسخ الاحتياطي")
+            return
+        }
+        googleDriveManager.setAutoUploadEnabled(enabled)
+        showMessage(if (enabled) "تم تفعيل الرفع التلقائي إلى Google Drive" else "تم إيقاف الرفع التلقائي")
+    }
+
+    fun setDriveRetentionCount(count: Int) {
+        googleDriveManager.setRetentionCount(count)
+    }
+
+    fun setDriveWifiOnly(wifiOnly: Boolean) {
+        googleDriveManager.setWifiOnly(wifiOnly)
+    }
+
+    fun recordOffDeviceBackup(uri: android.net.Uri?) {
+        if (uri != null && com.example.util.isCloudUri(uri, getApplication<Application>().packageName)) {
+            val now = System.currentTimeMillis()
+            googleDriveManager.recordOffDeviceBackup(now)
+        }
+    }
+
+    fun uploadToDriveNow(backupPassword: String? = null, onComplete: (Boolean, String) -> Unit = { _, _ -> }) {
+        val actor = currentUser.value
+        if (!canPerformBackup(actor)) {
+            val msg = "ليست لديك صلاحية إدارة النسخ الاحتياطي"
+            showMessage(msg)
+            onComplete(false, msg)
+            return
+        }
+        viewModelScope.launch {
+            val result = googleDriveManager.uploadCurrentDatabase(db, backupPassword)
+            if (result.isSuccess) {
+                val item = result.getOrThrow()
+                val msg = "تم رفع النسخة الاحتياطية (${item.name}) إلى Google Drive بنجاح"
+                showMessage(msg)
+                onComplete(true, msg)
+            } else {
+                val msg = result.exceptionOrNull()?.localizedMessage ?: "فشل الرفع إلى Google Drive"
+                showMessage(msg)
+                onComplete(false, msg)
+            }
+        }
+    }
+
+    fun listDriveBackups(onResult: (List<com.example.util.DriveBackupItem>) -> Unit) {
+        viewModelScope.launch {
+            val res = googleDriveManager.listBackups()
+            onResult(res.getOrDefault(emptyList()))
+        }
+    }
+
+    fun restoreFromDrive(
+        fileId: String,
+        adminPin: String,
+        password: String? = null,
+        onResult: (com.example.util.RestoreOutcome) -> Unit
+    ) {
+        if (cloudSyncManager.isSecondaryDeviceRestricted()) {
+            val msg = com.example.cloud.CloudSyncManager.PRIMARY_ONLY_MESSAGE
+            showMessage(msg)
+            onResult(com.example.util.RestoreOutcome(success = false, message = msg))
+            return
+        }
+        val actor = currentUser.value
+        if (!canPerformBackup(actor)) {
+            val msg = "ليست لديك صلاحية استرجاع النسخ الاحتياطية"
+            showMessage(msg)
+            onResult(com.example.util.RestoreOutcome(success = false, message = msg))
+            return
+        }
+        viewModelScope.launch {
+            val downloadRes = googleDriveManager.downloadBackupBytes(fileId)
+            if (downloadRes.isFailure) {
+                val msg = downloadRes.exceptionOrNull()?.localizedMessage ?: "فشل تنزيل ملف النسخة من Google Drive"
+                showMessage(msg)
+                onResult(com.example.util.RestoreOutcome(success = false, message = msg))
+                return@launch
+            }
+            val bytes = downloadRes.getOrThrow()
+            val restoreRes = executeRestoreBackup(
+                jsonString = "",
+                adminPin = adminPin,
+                backupPassword = password,
+                rawBytes = bytes,
+                resetDriveOnSuccess = false
+            )
+            if (restoreRes.isSuccess) {
+                onResult(restoreRes.getOrThrow())
+            } else {
+                val e = restoreRes.exceptionOrNull()
+                onResult(
+                    com.example.util.RestoreOutcome(
+                        success = false,
+                        message = e?.message ?: "تعذر استعادة النسخة الاحتياطية",
+                        requiresBackupPassword = e is com.example.util.BackupPasswordRequiredException
+                    )
+                )
+            }
+        }
+    }
+
+    fun deleteDriveBackup(fileId: String, onResult: (Boolean, String?) -> Unit) {
+        val actor = currentUser.value
+        if (!canPerformBackup(actor)) {
+            val msg = "ليست لديك صلاحية حذف النسخ الاحتياطية"
+            showMessage(msg)
+            onResult(false, msg)
+            return
+        }
+        viewModelScope.launch {
+            val res = googleDriveManager.deleteBackup(fileId)
+            if (res.isSuccess) {
+                showMessage("تم حذف النسخة من Google Drive")
+                onResult(true, null)
+            } else {
+                val err = res.exceptionOrNull()?.localizedMessage ?: "فشل الحذف"
+                showMessage(err)
+                onResult(false, err)
+            }
+        }
+    }
+
+    // =========================================================================
+    // NOTES (Lazy WhileSubscribed(5_000), SQL LIMIT 100, LIKE search 250ms debounce)
+    // =========================================================================
+
+    private val _notesFilter = MutableStateFlow(NoteFilter.ALL)
+    val notesFilter: StateFlow<NoteFilter> = _notesFilter.asStateFlow()
+
+    private val _notesSearchQuery = MutableStateFlow("")
+    val notesSearchQuery: StateFlow<String> = _notesSearchQuery.asStateFlow()
+
+    private val _notesLimit = MutableStateFlow(100)
+    val notesLimit: StateFlow<Int> = _notesLimit.asStateFlow()
+
+    private val _notesReminderTick = MutableStateFlow(0L)
+
+    private data class NotesQueryParams(
+        val userId: String,
+        val filter: NoteFilter,
+        val query: String,
+        val limit: Int
+    )
+
+    @OptIn(kotlinx.coroutines.FlowPreview::class, kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    val notesList: StateFlow<List<NoteEntity>> = combine(
+        currentUser.map { it?.id.orEmpty() }.distinctUntilChanged(),
+        _notesFilter,
+        _notesSearchQuery
+            .debounce { q -> if (q.isEmpty()) 0L else 250L }
+            .distinctUntilChanged(),
+        _notesLimit
+    ) { userId, filter, query, limit ->
+        NotesQueryParams(userId = userId, filter = filter, query = query, limit = limit)
+    }
+        .flatMapLatest { params ->
+            if (params.userId.isBlank()) {
+                flowOf(emptyList())
+            } else {
+                repository.observeNotes(
+                    userId = params.userId,
+                    filter = params.filter,
+                    query = params.query,
+                    limit = params.limit
+                )
+            }
+        }
+        .flowOn(Dispatchers.Default)
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000),
+            initialValue = emptyList()
+        )
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    val hasDueNoteReminder: StateFlow<Boolean> = combine(
+        currentUser.map { it?.id.orEmpty() }.distinctUntilChanged(),
+        _notesReminderTick,
+        flow {
+            while (true) {
+                emit(System.currentTimeMillis())
+                kotlinx.coroutines.delay(60_000L)
+            }
+        }
+    ) { userId, _, tickNow ->
+        userId to maxOf(tickNow, System.currentTimeMillis())
+    }
+        .flatMapLatest { (userId, now) ->
+            if (userId.isBlank()) {
+                flowOf(false)
+            } else {
+                repository.observeDueRemindersCount(userId, now).map { it > 0 }
+            }
+        }
+        .flowOn(Dispatchers.Default)
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000),
+            initialValue = false
+        )
+
+    fun refreshDueNoteReminderStatus() {
+        _notesReminderTick.value = System.currentTimeMillis()
+    }
+
+    fun setNotesFilter(filter: NoteFilter) {
+        _notesFilter.value = filter
+        _notesLimit.value = 100
+    }
+
+    fun setNotesSearchQuery(query: String) {
+        _notesSearchQuery.value = query
+    }
+
+    fun loadMoreNotes() {
+        _notesLimit.value = _notesLimit.value + 100
+    }
+
+    fun purgeExpiredTrashNotes() {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                repository.purgeExpiredTrashNotes()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    suspend fun getNoteByIdForCurrentUser(noteId: String): NoteEntity? {
+        val uid = currentUser.value?.id ?: return null
+        return withContext(Dispatchers.IO) {
+            repository.getNoteByIdForUser(noteId, uid)
+        }
+    }
+
+    fun quickAddNote(rawText: String, onSaved: ((NoteEntity) -> Unit)? = null) {
+        val text = rawText.trim()
+        if (text.isBlank()) return
+        val actor = currentUser.value ?: return
+        val lines = text.lines()
+        val firstLine = lines.firstOrNull()?.trim().orEmpty()
+        val rest = lines.drop(1).joinToString("\n").trim()
+        val note = if (rest.isNotEmpty() || firstLine.length <= 60) {
+            NoteEntity(
+                title = firstLine,
+                content = rest,
+                ownerUserId = actor.id,
+                ownerName = actor.fullName.ifBlank { actor.username }
+            )
+        } else {
+            NoteEntity(
+                title = "",
+                content = text,
+                ownerUserId = actor.id,
+                ownerName = actor.fullName.ifBlank { actor.username }
+            )
+        }
+        saveNote(note) { ok, saved ->
+            if (ok && saved != null) {
+                onSaved?.invoke(saved)
+            }
+        }
+    }
+
+    fun saveNote(
+        note: NoteEntity,
+        onResult: ((Boolean, NoteEntity?) -> Unit)? = null
+    ) {
+        val actor = currentUser.value
+        if (actor == null) {
+            onResult?.invoke(false, null)
+            return
+        }
+        viewModelScope.launch {
+            try {
+                val saved = withContext(Dispatchers.IO) {
+                    repository.saveNote(note, actor)
+                }
+                if (saved.reminderAt != null && saved.deletedAt == null && !saved.isArchived) {
+                    com.example.util.NoteReminderScheduler.scheduleReminder(getApplication(), saved)
+                } else {
+                    com.example.util.NoteReminderScheduler.cancelReminder(getApplication(), saved.id)
+                }
+                refreshDueNoteReminderStatus()
+                onResult?.invoke(true, saved)
+            } catch (e: Exception) {
+                showMessage(e.message ?: "تعذر حفظ الملاحظة")
+                onResult?.invoke(false, null)
+            }
+        }
+    }
+
+    fun toggleNotePin(noteId: String) {
+        val actor = currentUser.value ?: return
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    repository.toggleNotePin(noteId, actor)
+                }
+            } catch (e: Exception) {
+                showMessage(e.message ?: "تعذر تحديث التثبيت")
+            }
+        }
+    }
+
+    fun toggleNoteArchive(noteId: String, onDone: (() -> Unit)? = null) {
+        val actor = currentUser.value ?: return
+        viewModelScope.launch {
+            try {
+                val updated = withContext(Dispatchers.IO) {
+                    repository.toggleNoteArchive(noteId, actor)
+                }
+                if (updated.isArchived) {
+                    com.example.util.NoteReminderScheduler.cancelReminder(getApplication(), updated.id)
+                    showMessage("تمت أرشفة الملاحظة")
+                } else {
+                    showMessage("تمت استعادة الملاحظة من الأرشيف")
+                }
+                refreshDueNoteReminderStatus()
+                onDone?.invoke()
+            } catch (e: Exception) {
+                showMessage(e.message ?: "تعذر تحديث حالة الأرشفة")
+            }
+        }
+    }
+
+    fun softDeleteNote(noteId: String, onDone: (() -> Unit)? = null) {
+        val actor = currentUser.value ?: return
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    repository.softDeleteNote(noteId, actor)
+                }
+                com.example.util.NoteReminderScheduler.cancelReminder(getApplication(), noteId)
+                refreshDueNoteReminderStatus()
+                showMessage("تم نقل الملاحظة إلى سلة المحذوفات")
+                onDone?.invoke()
+            } catch (e: Exception) {
+                showMessage(e.message ?: "تعذر حذف الملاحظة")
+            }
+        }
+    }
+
+    fun restoreNote(noteId: String) {
+        val actor = currentUser.value ?: return
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    repository.restoreNote(noteId, actor)
+                }
+                refreshDueNoteReminderStatus()
+                showMessage("تم استرجاع الملاحظة")
+            } catch (e: Exception) {
+                showMessage(e.message ?: "تعذر استرجاع الملاحظة")
+            }
+        }
+    }
+
+    fun deleteNotePermanently(noteId: String) {
+        val actor = currentUser.value ?: return
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    repository.deleteNotePermanently(noteId, actor)
+                }
+                com.example.util.NoteReminderScheduler.cancelReminder(getApplication(), noteId)
+                refreshDueNoteReminderStatus()
+                showMessage("تم حذف الملاحظة نهائياً")
+            } catch (e: Exception) {
+                showMessage(e.message ?: "تعذر الحذف النهائي")
+            }
+        }
+    }
+
+    // ----------------------------------------------------
+    // Balance Integrity Checker (فحص سلامة الأرصدة - المرحلة ب)
+    // ----------------------------------------------------
+    data class IntegrityCheckUiState(
+        val isChecking: Boolean = false,
+        val isReconciling: Boolean = false,
+        val hasChecked: Boolean = false,
+        val checkedAtMillis: Long = 0L,
+        val discrepancies: List<com.example.util.IntegrityDiscrepancy> = emptyList(),
+        val lastError: String? = null
+    )
+
+    val integrityChecker = com.example.util.IntegrityChecker(db)
+
+    private val _integrityCheckState = MutableStateFlow(IntegrityCheckUiState())
+    val integrityCheckState: StateFlow<IntegrityCheckUiState> = _integrityCheckState.asStateFlow()
+
+    fun runIntegrityCheck() {
+        viewModelScope.launch {
+            _integrityCheckState.value = _integrityCheckState.value.copy(
+                isChecking = true,
+                lastError = null
+            )
+            try {
+                val results = integrityChecker.checkAll()
+                _integrityCheckState.value = IntegrityCheckUiState(
+                    isChecking = false,
+                    isReconciling = false,
+                    hasChecked = true,
+                    checkedAtMillis = System.currentTimeMillis(),
+                    discrepancies = results,
+                    lastError = null
+                )
+            } catch (e: Exception) {
+                val err = e.message ?: "تعذر إتمام فحص سلامة الأرصدة"
+                _integrityCheckState.value = _integrityCheckState.value.copy(
+                    isChecking = false,
+                    lastError = err
+                )
+                showMessage(err)
+            }
+        }
+    }
+
+    fun reconcileIntegrityDiscrepancies(
+        adminPin: String,
+        onResult: (Boolean, String?) -> Unit = { _, _ -> }
+    ) {
+        viewModelScope.launch {
+            val res = executeReconcileIntegrityDiscrepancies(adminPin)
+            if (res.isSuccess) {
+                onResult(true, null)
+            } else {
+                onResult(false, res.exceptionOrNull()?.message)
+            }
+        }
+    }
+
+    suspend fun executeReconcileIntegrityDiscrepancies(adminPin: String): Result<Int> {
+        val actor = currentUser.value
+        if (actor == null || actor.role != UserRole.ADMIN.name) {
+            val err = "هذه العملية متاحة لمدير النظام فقط"
+            showMessage(err)
+            return Result.failure(SecurityException(err))
+        }
+
+        val currentDiscrepancies = _integrityCheckState.value.discrepancies.ifEmpty {
+            integrityChecker.checkAll()
+        }
+        if (currentDiscrepancies.isEmpty()) {
+            showMessage("لا توجد فروق تحتاج إلى تسوية")
+            return Result.success(0)
+        }
+
+        val pinRes = authManager.verifyAdminPin(
+            pin = adminPin.trim(),
+            operationDescription = "تسوية فروق سلامة الأرصدة (${currentDiscrepancies.size} قيد)"
+        )
+        if (pinRes.isFailure) {
+            val err = pinRes.exceptionOrNull()?.message ?: "رمز PIN للمدير غير صحيح"
+            showMessage(err)
+            return Result.failure(pinRes.exceptionOrNull() ?: SecurityException(err))
+        }
+        val approvedAdmin = pinRes.getOrThrow()
+
+        _integrityCheckState.value = _integrityCheckState.value.copy(
+            isReconciling = true,
+            lastError = null
+        )
+
+        return try {
+            // Automatic safety backup BEFORE applying any reconciliation adjustments
+            withContext(Dispatchers.IO) {
+                com.example.util.DatabaseBackupUtils.backupDatabaseFile(
+                    getApplication(),
+                    "safety_pre_integrity_reconcile",
+                    db
+                )
+            }
+
+            val appliedCount = integrityChecker.reconcileDiscrepancies(
+                discrepancies = currentDiscrepancies,
+                actor = approvedAdmin
+            )
+            val remaining = integrityChecker.checkAll()
+            _integrityCheckState.value = IntegrityCheckUiState(
+                isChecking = false,
+                isReconciling = false,
+                hasChecked = true,
+                checkedAtMillis = System.currentTimeMillis(),
+                discrepancies = remaining,
+                lastError = null
+            )
+            showMessage("تمت تسوية $appliedCount فرق بنجاح وحفظ نسخة احتياطية تلقائية قبل التسوية")
+            Result.success(appliedCount)
+        } catch (e: Exception) {
+            val err = e.message ?: "حدث خطأ أثناء تسوية الفروق"
+            _integrityCheckState.value = _integrityCheckState.value.copy(
+                isReconciling = false,
+                lastError = err
+            )
+            showMessage(err)
+            Result.failure(e)
+        }
+    }
+}
+
+

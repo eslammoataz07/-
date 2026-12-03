@@ -1,0 +1,12 @@
+<resources>
+    <string name="app_name">متجري</string>
+    <string name="cloud_backup_title">النسخ الاحتياطي السحابي (Google Drive)</string>
+    <!--
+        معرّف قاعدة بيانات Cloud Firestore الخاصة بتطبيق متجري.
+        الافتراضي "(default)" للقاعدة الافتراضية في مشروع Firebase جديد.
+        تنبيه مهم: عند مشاركة نفس مشروع Firebase مع تطبيق آخر (مثل تطبيق "يومي")،
+        يجب إنشاء قاعدة بيانات Firestore منفصلة باسم مخصص (مثلاً: matgari) وضبط هذه القيمة إلى matgari
+        ونشر ملف firestore.rules على تلك القاعدة فقط حتى لا تُستبدل قواعد أمان التطبيق الآخر.
+    -->
+    <string name="matgari_firestore_database_id">(default)</string>
+</resources>

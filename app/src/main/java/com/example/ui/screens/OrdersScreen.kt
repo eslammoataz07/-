@@ -1,0 +1,2503 @@
+package com.example.ui.screens
+
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.net.Uri
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.model.CustomerEntity
+import com.example.data.model.CustomJobMaterialInput
+import com.example.data.model.ItemType
+import com.example.data.model.OrderEntity
+import com.example.data.model.OrderItemEntity
+import com.example.data.model.OrderItemMaterialEntity
+import com.example.data.model.OrderStatus
+import com.example.data.model.ProductEntity
+import com.example.data.model.SaleItemMaterialEntity
+import com.example.data.model.ShipmentEntity
+import com.example.data.model.StoreSettingsEntity
+import com.example.ui.MainViewModel
+import com.example.ui.components.EmptyState
+import com.example.ui.components.StatusBadge
+import com.example.ui.components.UnifiedQuantityStepper
+import com.example.ui.components.dialogMaxWidth
+import com.example.util.ShareHelper
+import com.example.util.formatCurrencyAmount
+import com.example.util.invoice.EGYPT_GOVERNORATES
+import com.example.util.invoice.PaperSpec
+import com.example.util.invoice.PrintCoordinator
+import com.example.util.invoice.WaybillDocument
+import com.example.util.invoice.WaybillPrintableDocument
+import com.example.util.invoice.WaybillRenderer
+import com.example.util.invoice.defaultCodAmount
+import com.example.util.invoice.formatWhatsAppShippingMessage
+import com.example.util.invoice.parseShippingCompaniesJson
+import com.example.util.invoice.resolveTrackingUrl
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+import kotlin.math.abs
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun OrdersScreen(
+    viewModel: MainViewModel,
+    onBack: () -> Unit
+) {
+    BackHandler { onBack() }
+    val context = LocalContext.current
+
+    val orders by viewModel.orders.collectAsStateWithLifecycle()
+    val shipments by viewModel.shipments.collectAsStateWithLifecycle()
+    val products by viewModel.products.collectAsStateWithLifecycle()
+    val activeMaterials by viewModel.activeMaterials.collectAsStateWithLifecycle()
+    val customers by viewModel.customers.collectAsStateWithLifecycle()
+    val settings by viewModel.storeSettings.collectAsStateWithLifecycle()
+    val currency = settings?.currencySymbol ?: "ج.م"
+
+    val shipmentsByOrderId = remember(shipments) {
+        shipments.associateBy { it.orderId }
+    }
+
+    var selectedStatusFilter by remember { mutableStateOf<String?>("ALL") }
+    var searchQuery by remember { mutableStateOf("") }
+    var showCreateOrderDialog by remember { mutableStateOf(false) }
+    var viewingOrder by remember { mutableStateOf<OrderEntity?>(null) }
+    var shipmentDialogOrder by remember { mutableStateOf<OrderEntity?>(null) }
+    var promptWaybillForOrder by remember { mutableStateOf<OrderEntity?>(null) }
+
+    val filteredOrders = remember(orders, selectedStatusFilter, searchQuery) {
+        val parsedOrderNum = com.example.util.InvoiceNumbering.parse(searchQuery)
+        orders.filter { order ->
+            val matchStatus = selectedStatusFilter == "ALL" || order.status == selectedStatusFilter
+            val formattedNum = com.example.util.InvoiceNumbering.format(order.orderNumber)
+            val matchQuery = searchQuery.isBlank() ||
+                    order.customerName.contains(searchQuery, ignoreCase = true) ||
+                    order.customerPhone.contains(searchQuery) ||
+                    order.orderNumber.toString().contains(searchQuery) ||
+                    formattedNum.contains(searchQuery, ignoreCase = true) ||
+                    (parsedOrderNum != null && order.orderNumber == parsedOrderNum)
+            matchStatus && matchQuery
+        }
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("إدارة الطلبات (أونلاين)", fontWeight = FontWeight.Bold) },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "رجوع")
+                    }
+                }
+            )
+        },
+        floatingActionButton = {
+            FloatingActionButton(
+                onClick = { showCreateOrderDialog = true },
+                containerColor = MaterialTheme.colorScheme.primary,
+                contentColor = MaterialTheme.colorScheme.onPrimary,
+                modifier = Modifier.testTag("add_order_fab")
+            ) {
+                Icon(Icons.Default.Add, contentDescription = "طلب جديد")
+            }
+        }
+    ) { padding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .padding(16.dp)
+                .testTag("orders_screen")
+        ) {
+            // Search Input
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                placeholder = { Text("بحث برقم الطلب، اسم العميل، الهاتف...") },
+                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                modifier = Modifier.fillMaxWidth().testTag("order_search_input"),
+                shape = RoundedCornerShape(12.dp),
+                singleLine = true
+            )
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // Status Filter Tabs
+            val statusFilters = listOf(
+                "ALL" to "الكل (${orders.size})",
+                OrderStatus.NEW.name to "🆕 جديد",
+                OrderStatus.PREPARING.name to "⚙️ قيد التجهيز",
+                OrderStatus.SHIPPED.name to "🚚 تم الشحن",
+                OrderStatus.DELIVERED.name to "✅ تم التسليم",
+                OrderStatus.CANCELLED.name to "❌ ملغي"
+            )
+
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(statusFilters, key = { it.first }) { (statusKey, label) ->
+                    FilterChip(
+                        selected = selectedStatusFilter == statusKey,
+                        onClick = { selectedStatusFilter = statusKey },
+                        label = { Text(label) }
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            if (filteredOrders.isEmpty()) {
+                EmptyState(
+                    icon = Icons.Default.LocalShipping,
+                    title = "لا توجد طلبات",
+                    message = "سجل طلبات عملائك من واتساب وفيسبوك لمتابعة تجهيزها وشحنها وتسليمها",
+                    actionText = "تسجيل طلب جديد",
+                    onActionClick = { showCreateOrderDialog = true }
+                )
+            } else {
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    items(filteredOrders, key = { it.id }, contentType = { "order" }) { order ->
+                        val matchedCustomer = customers.find {
+                            (order.customerId != null && it.id == order.customerId) ||
+                                (order.customerPhone.isNotBlank() && it.phone.trim() == order.customerPhone.trim())
+                        }
+                        val hasShipment = shipmentsByOrderId.containsKey(order.id)
+                        OrderRowCard(
+                            order = order,
+                            currency = currency,
+                            isUnreliable = matchedCustomer?.isUnreliable == true,
+                            hasShipment = hasShipment,
+                            onClick = { viewingOrder = order },
+                            onStatusChange = { newStatus ->
+                                if (order.status == OrderStatus.PREPARING.name &&
+                                    newStatus == OrderStatus.SHIPPED &&
+                                    !hasShipment
+                                ) {
+                                    promptWaybillForOrder = order
+                                } else {
+                                    try {
+                                        viewModel.updateOrderStatus(order.id, newStatus)
+                                    } catch (e: IllegalStateException) {
+                                        viewModel.showMessage(e.message ?: "لا يمكن تحديث حالة الطلب")
+                                    } catch (e: Exception) {
+                                        viewModel.showMessage("حدث خطأ في تحديث الطلب: ${e.message}")
+                                    }
+                                }
+                            },
+                            onWhatsApp = {
+                                if (order.customerPhone.isNotBlank()) {
+                                    val clean = ShareHelper.formatPhoneNumberForWhatsApp(
+                                        order.customerPhone,
+                                        settings?.defaultCountryCode ?: "+20"
+                                    )
+                                    val msg = "مرحباً بك ${order.customerName}! بخصوص طلبك رقم #${com.example.util.InvoiceNumbering.format(order.orderNumber)} من ${settings?.storeName ?: "متجري"}، إجمالي المطلوب: ${order.finalAmount} $currency."
+                                    val url = "https://api.whatsapp.com/send?phone=$clean&text=${URLEncoder.encode(msg, "UTF-8")}"
+                                    try {
+                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                                    } catch (e: Exception) {
+                                        android.widget.Toast.makeText(context, "تطبيق واتساب غير مثبت على الجهاز", android.widget.Toast.LENGTH_SHORT).show()
+                                        viewModel.showMessage("تطبيق واتساب غير مثبت")
+                                    }
+                                }
+                            },
+                            onWaybill = {
+                                shipmentDialogOrder = order
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (showCreateOrderDialog) {
+        CreateOrderDialog(
+            products = products.filter { it.isActive },
+            materials = activeMaterials,
+            customers = customers,
+            currency = currency,
+            onDismiss = { showCreateOrderDialog = false },
+            onAddNewCustomer = { newCust ->
+                viewModel.saveCustomer(newCust) {}
+            },
+            onProceedUnreliable = { cust ->
+                viewModel.logUnreliableCustomerProceed(
+                    customerId = cust.id,
+                    customerName = cust.name,
+                    contextAction = "ORDER_CREATE"
+                )
+            },
+            onConfirm = { newOrder, items ->
+                viewModel.createOrder(newOrder, items) {
+                    showCreateOrderDialog = false
+                }
+            },
+            onConfirmWithMaterials = { newOrder, items, itemMaterials ->
+                viewModel.createOrder(newOrder, items, itemMaterials) {
+                    showCreateOrderDialog = false
+                }
+            }
+        )
+    }
+
+    viewingOrder?.let { order ->
+        OrderDetailsDialog(
+            order = order,
+            currency = currency,
+            viewModel = viewModel,
+            onDismiss = { viewingOrder = null },
+            onUpdateStatus = { newStatus ->
+                try {
+                    viewModel.updateOrderStatus(order.id, newStatus)
+                    viewingOrder = null
+                } catch (e: IllegalStateException) {
+                    viewModel.showMessage(e.message ?: "لا يمكن تحديث حالة الطلب")
+                } catch (e: Exception) {
+                    viewModel.showMessage("حدث خطأ في تحديث الطلب: ${e.message}")
+                }
+            },
+            onOpenWaybill = {
+                viewingOrder = null
+                shipmentDialogOrder = order
+            }
+        )
+    }
+
+    promptWaybillForOrder?.let { targetOrder ->
+        AlertDialog(
+            onDismissRequest = { promptWaybillForOrder = null },
+            icon = { Icon(Icons.Default.LocalShipping, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
+            title = { Text("عمل بوليصة شحن الآن؟", fontWeight = FontWeight.Bold) },
+            text = {
+                Text("سيتم تحويل حالة الطلب #${com.example.util.InvoiceNumbering.format(targetOrder.orderNumber)} إلى «تم الشحن». هل تريد إعداد وطباعة بوليصة الشحن الآن؟")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val ord = targetOrder
+                        promptWaybillForOrder = null
+                        viewModel.updateOrderStatus(ord.id, OrderStatus.SHIPPED)
+                        shipmentDialogOrder = ord.copy(status = OrderStatus.SHIPPED.name)
+                    },
+                    modifier = Modifier.testTag("waybill_prompt_yes_button")
+                ) {
+                    Text("نعم")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(
+                    onClick = {
+                        val ord = targetOrder
+                        promptWaybillForOrder = null
+                        viewModel.updateOrderStatus(ord.id, OrderStatus.SHIPPED)
+                    },
+                    modifier = Modifier.testTag("waybill_prompt_later_button")
+                ) {
+                    Text("لاحقاً")
+                }
+            }
+        )
+    }
+
+    shipmentDialogOrder?.let { targetOrder ->
+        val latestOrder = orders.firstOrNull { it.id == targetOrder.id } ?: targetOrder
+        ShipmentDialog(
+            order = latestOrder,
+            viewModel = viewModel,
+            onDismiss = { shipmentDialogOrder = null }
+        )
+    }
+}
+
+@Composable
+fun OrderRowCard(
+    order: OrderEntity,
+    currency: String,
+    isUnreliable: Boolean = false,
+    hasShipment: Boolean = false,
+    onClick: () -> Unit,
+    onStatusChange: (OrderStatus) -> Unit,
+    onWhatsApp: () -> Unit,
+    onWaybill: () -> Unit = {}
+) {
+    val df = remember { SimpleDateFormat("yyyy/MM/dd hh:mm a", Locale.getDefault()) }
+
+    Card(
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onClick() }
+            .testTag("order_card_${order.id}")
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("طلب #${com.example.util.InvoiceNumbering.format(order.orderNumber)}", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer
+                    ) {
+                        Text(
+                            text = order.source,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+
+                StatusBadge(
+                    text = when (order.status) {
+                        OrderStatus.NEW.name -> "جديد"
+                        OrderStatus.PREPARING.name -> "قيد التجهيز"
+                        OrderStatus.SHIPPED.name -> "تم الشحن"
+                        OrderStatus.DELIVERED.name -> "تم التسليم"
+                        OrderStatus.CANCELLED.name -> "ملغي"
+                        else -> order.status
+                    },
+                    color = when (order.status) {
+                        OrderStatus.NEW.name -> Color(0xFF0288D1)
+                        OrderStatus.PREPARING.name -> Color(0xFFFFA000)
+                        OrderStatus.SHIPPED.name -> Color(0xFF7B1FA2)
+                        OrderStatus.DELIVERED.name -> Color(0xFF2E7D32)
+                        OrderStatus.CANCELLED.name -> Color.Red
+                        else -> MaterialTheme.colorScheme.primary
+                    }
+                )
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "${order.customerName} • ${order.customerPhone}",
+                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold)
+                )
+                if (isUnreliable) {
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = Color(0xFFFFEBEE),
+                        modifier = Modifier.testTag("order_unreliable_badge_${order.id}")
+                    ) {
+                        Text(
+                            text = "⚠️ غير ملتزم",
+                            color = Color(0xFFC62828),
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+            }
+
+            if (order.address.isNotBlank()) {
+                Text(
+                    text = "العنوان: ${order.address}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+            Divider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+            Spacer(modifier = Modifier.height(8.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text(
+                        text = String.format(Locale.US, "%.2f %s", order.finalAmount, currency),
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Text("شامل الشحن: ${order.shippingCost} $currency", style = MaterialTheme.typography.labelSmall)
+                }
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (order.status != OrderStatus.CANCELLED.name) {
+                        Box(contentAlignment = Alignment.TopEnd) {
+                            IconButton(
+                                onClick = onWaybill,
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .testTag("order_row_waybill_${order.id}")
+                            ) {
+                                Icon(
+                                    Icons.Default.LocalShipping,
+                                    contentDescription = "بوليصة شحن",
+                                    tint = if (hasShipment) Color(0xFF2E7D32) else MaterialTheme.colorScheme.primary
+                                )
+                            }
+                            if (hasShipment) {
+                                Box(
+                                    modifier = Modifier
+                                        .padding(top = 4.dp, end = 4.dp)
+                                        .size(8.dp)
+                                        .background(Color(0xFF2E7D32), CircleShape)
+                                        .testTag("order_row_waybill_dot_${order.id}")
+                                )
+                            }
+                        }
+                    }
+
+                    IconButton(onClick = onWhatsApp, modifier = Modifier.size(36.dp)) {
+                        Icon(Icons.Default.Send, contentDescription = "واتساب", tint = Color(0xFF25D366))
+                    }
+
+                    // Quick Next Status Button
+                    when (order.status) {
+                        OrderStatus.NEW.name -> {
+                            Button(
+                                onClick = { onStatusChange(OrderStatus.PREPARING) },
+                                shape = RoundedCornerShape(8.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Text("تجهيز", fontSize = 12.sp)
+                            }
+                        }
+                        OrderStatus.PREPARING.name -> {
+                            Button(
+                                onClick = { onStatusChange(OrderStatus.SHIPPED) },
+                                shape = RoundedCornerShape(8.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Text("شحن", fontSize = 12.sp)
+                            }
+                        }
+                        OrderStatus.SHIPPED.name -> {
+                            Button(
+                                onClick = { onStatusChange(OrderStatus.DELIVERED) },
+                                shape = RoundedCornerShape(8.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32)),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Text("تسليم وبـيع", fontSize = 12.sp)
+                            }
+                        }
+                        else -> {
+                            OutlinedButton(
+                                onClick = onClick,
+                                shape = RoundedCornerShape(8.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Text("تفاصيل", fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun CreateOrderDialog(
+    products: List<ProductEntity>,
+    customers: List<CustomerEntity>,
+    currency: String,
+    onDismiss: () -> Unit,
+    onAddNewCustomer: (CustomerEntity) -> Unit,
+    onProceedUnreliable: (CustomerEntity) -> Unit = {},
+    onConfirm: (OrderEntity, List<OrderItemEntity>) -> Unit,
+    materials: List<ProductEntity> = emptyList(),
+    onConfirmWithMaterials: ((OrderEntity, List<OrderItemEntity>, Map<String, List<CustomJobMaterialInput>>) -> Unit)? = null
+) {
+    var selectedCustomer by remember { mutableStateOf<CustomerEntity?>(null) }
+    var showCustomerPicker by remember { mutableStateOf(false) }
+
+    var customerName by remember { mutableStateOf("") }
+    var customerPhone by remember { mutableStateOf("") }
+    var address by remember { mutableStateOf("") }
+    var selectedSource by remember { mutableStateOf("WhatsApp") }
+    var selectedPaymentMethod by remember { mutableStateOf("عند الاستلام") }
+    var shippingCostInput by remember { mutableStateOf("0") }
+    var notes by remember { mutableStateOf("") }
+
+    val orderItems = remember { mutableStateListOf<OrderItemEntity>() }
+    val customJobMaterialsMap = remember { mutableStateMapOf<String, List<CustomJobMaterialInput>>() }
+    var showProductPicker by remember { mutableStateOf(false) }
+    var showAddCustomJobDialog by remember { mutableStateOf(false) }
+    var warningUnreliableCustomer by remember { mutableStateOf<CustomerEntity?>(null) }
+
+    val sources = listOf("WhatsApp", "Facebook", "Instagram", "Phone", "أخرى")
+    val paymentMethods = listOf("عند الاستلام", "مدفوع مسبقاً", "آجل")
+    val itemsTotal = remember(orderItems.toList()) { orderItems.sumOf { it.subtotal } }
+    val shipping = shippingCostInput.toDoubleOrNull() ?: 0.0
+    val grandTotal = itemsTotal + shipping
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            modifier = Modifier.fillMaxWidth().dialogMaxWidth().fillMaxHeight(0.94f)
+        ) {
+            Column(modifier = Modifier.padding(18.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("تسجيل طلب أونلاين جديد", style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold))
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Default.Close, contentDescription = "إلغاء")
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    // 1. Customer Selection Card
+                    item {
+                        val currentCust = selectedCustomer
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (currentCust != null) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                            else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { showCustomerPicker = true }
+                                .testTag("order_customer_select_card")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                                    Icon(
+                                        Icons.Default.Person,
+                                        contentDescription = null,
+                                        tint = if (currentCust != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Column {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Text(
+                                                text = currentCust?.name ?: "تحديد العميل (مسجل أو نقدي)",
+                                                fontWeight = FontWeight.Bold,
+                                                style = MaterialTheme.typography.bodyMedium
+                                            )
+                                            if (currentCust?.isUnreliable == true) {
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                Surface(
+                                                    shape = RoundedCornerShape(6.dp),
+                                                    color = Color(0xFFFFEBEE),
+                                                    modifier = Modifier.testTag("order_selected_unreliable_badge")
+                                                ) {
+                                                    Text(
+                                                        text = "⚠️ غير ملتزم",
+                                                        color = Color(0xFFC62828),
+                                                        fontSize = 10.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        Text(
+                                            text = currentCust?.let {
+                                                "هاتف: ${it.phone} • الرصيد: %.2f %s".format(it.balance, currency)
+                                            } ?: "اضغط لاختيار عميل مسجل أو كتابة البيانات يدويًا بالأسفل",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                                if (currentCust != null) {
+                                    TextButton(onClick = {
+                                        selectedCustomer = null
+                                    }) {
+                                        Text("إلغاء", fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
+                                    }
+                                } else {
+                                    Button(
+                                        onClick = { showCustomerPicker = true },
+                                        shape = RoundedCornerShape(8.dp),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                        modifier = Modifier.testTag("pick_customer_button")
+                                    ) {
+                                        Text("اختيار عميل", fontSize = 12.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 2. Customer Name & Phone Input (Pre-filled if customer picked, editable if cash)
+                    item {
+                        OutlinedTextField(
+                            value = customerName,
+                            onValueChange = {
+                                customerName = it
+                                selectedCustomer?.let { cust ->
+                                    if (it != cust.name) {
+                                        selectedCustomer = null // detach if name edited manually
+                                    }
+                                }
+                            },
+                            label = { Text("اسم العميل *") },
+                            leadingIcon = { Icon(Icons.Default.PersonOutline, contentDescription = null) },
+                            modifier = Modifier.fillMaxWidth().testTag("order_customer_name"),
+                            singleLine = true
+                        )
+                    }
+
+                    item {
+                        OutlinedTextField(
+                            value = customerPhone,
+                            onValueChange = { customerPhone = it },
+                            label = { Text("رقم الهاتف / واتساب *") },
+                            leadingIcon = { Icon(Icons.Default.Phone, contentDescription = null) },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+                            modifier = Modifier.fillMaxWidth().testTag("order_customer_phone"),
+                            singleLine = true
+                        )
+                    }
+
+                    item {
+                        OutlinedTextField(
+                            value = address,
+                            onValueChange = { address = it },
+                            label = { Text("عنوان التوصيل") },
+                            leadingIcon = { Icon(Icons.Default.LocationOn, contentDescription = null) },
+                            modifier = Modifier.fillMaxWidth().testTag("order_address_input"),
+                            singleLine = true
+                        )
+                    }
+
+                    item {
+                        Text("مصدر الطلب:", style = MaterialTheme.typography.labelSmall)
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(sources, key = { it }) { src ->
+                                FilterChip(
+                                    selected = selectedSource == src,
+                                    onClick = { selectedSource = src },
+                                    label = { Text(src) }
+                                )
+                            }
+                        }
+                    }
+
+                    item {
+                        Text("طريقة الدفع:", style = MaterialTheme.typography.labelSmall)
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(paymentMethods, key = { it }) { method ->
+                                FilterChip(
+                                    selected = selectedPaymentMethod == method,
+                                    onClick = { selectedPaymentMethod = method },
+                                    label = { Text(method) },
+                                    modifier = Modifier.testTag("order_payment_method_$method")
+                                )
+                            }
+                        }
+                    }
+
+                    // 3. Action Buttons: Add Inventory Product & Add Custom Job
+                    item {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = { showProductPicker = true },
+                                modifier = Modifier.weight(1f).testTag("add_product_to_order_btn"),
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Icon(Icons.Default.AddShoppingCart, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("منتجات المخزون (${orderItems.count { it.itemType != ItemType.CUSTOM_JOB.name }})", fontSize = 11.sp)
+                            }
+
+                            FilledTonalButton(
+                                onClick = { showAddCustomJobDialog = true },
+                                colors = ButtonDefaults.filledTonalButtonColors(
+                                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                                ),
+                                modifier = Modifier.weight(1f).testTag("add_custom_job_btn"),
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Icon(Icons.Default.Build, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("+ شغل مخصص (${orderItems.count { it.itemType == ItemType.CUSTOM_JOB.name }})", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+
+                    // 4. Order Items List
+                    if (orderItems.isEmpty()) {
+                        item {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Box(modifier = Modifier.padding(16.dp), contentAlignment = Alignment.Center) {
+                                    Text("لم يتم إضافة أصناف بعد، أضف منتجات أو بنود شغل مخصص", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    }
+
+                    items(orderItems, key = { it.id }, contentType = { "order_item" }) { item ->
+                        val isCustom = item.itemType == ItemType.CUSTOM_JOB.name
+                        Card(
+                            colors = CardDefaults.cardColors(
+                                containerColor = if (isCustom) MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.35f)
+                                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                            ),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Text(item.productName, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodyMedium)
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Surface(
+                                                shape = RoundedCornerShape(4.dp),
+                                                color = if (isCustom) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary
+                                            ) {
+                                                Text(
+                                                    text = if (isCustom) "🛠️ شغل مخصص" else "📦 منتج",
+                                                    fontSize = 9.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = Color.White,
+                                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
+                                                )
+                                            }
+                                        }
+
+                                        Spacer(modifier = Modifier.height(2.dp))
+
+                                        Text(
+                                            text = buildString {
+                                                append("%.2f %s".format(item.unitPrice, currency))
+                                                if (item.discount > 0.0) {
+                                                    append(" • خصم: %.2f %s".format(item.discount, currency))
+                                                }
+                                                append(" • الإجمالي: %.2f %s".format(item.subtotal, currency))
+                                            },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+
+                                        if (isCustom) {
+                                            Text(
+                                                text = if (item.buyCost != null && item.buyCost > 0.0)
+                                                    "تكلفة التنفيذ: %.2f %s".format(item.buyCost, currency)
+                                                else
+                                                    "تكلفة التنفيذ: غير محددة (أرباح غير مكتملة)",
+                                                fontSize = 11.sp,
+                                                color = if (item.buyCost != null && item.buyCost > 0.0) Color(0xFF2E7D32) else Color(0xFFE65100)
+                                            )
+                                            val itemMats = customJobMaterialsMap[item.id].orEmpty()
+                                            if (itemMats.isNotEmpty()) {
+                                                Spacer(modifier = Modifier.height(2.dp))
+                                                Column(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .testTag("order_item_selected_materials_${item.id}")
+                                                ) {
+                                                    Text(
+                                                        text = "الخامات المختارة:",
+                                                        fontSize = 10.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = MaterialTheme.colorScheme.secondary
+                                                    )
+                                                    itemMats.forEach { mat ->
+                                                        val qtyStr = if (mat.quantity % 1.0 == 0.0) mat.quantity.toInt().toString() else String.format(Locale.US, "%.2f", mat.quantity)
+                                                        Text(
+                                                            text = "• ${mat.materialName}: $qtyStr ${mat.unit}",
+                                                            fontSize = 10.sp,
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        if (item.notes.isNotBlank()) {
+                                            Text(
+                                                text = "ملاحظات: ${item.notes}",
+                                                fontSize = 11.sp,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+
+                                    UnifiedQuantityStepper(
+                                        quantity = item.quantity,
+                                        onQuantityChange = { newQ ->
+                                            val index = orderItems.indexOf(item)
+                                            if (index >= 0) {
+                                                val newSub = (newQ * item.unitPrice - item.discount).coerceAtLeast(0.0)
+                                                orderItems[index] = item.copy(quantity = newQ, subtotal = newSub)
+                                            }
+                                        },
+                                        unit = "قطعة",
+                                        title = "كمية: ${item.productName}",
+                                        allowDecimals = isCustom,
+                                        canDeleteWhenMin = true,
+                                        onDelete = {
+                                            orderItems.remove(item)
+                                            customJobMaterialsMap.remove(item.id)
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    item {
+                        OutlinedTextField(
+                            value = shippingCostInput,
+                            onValueChange = { shippingCostInput = it },
+                            label = { Text("تكلفة الشحن والتوصيل ($currency)") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.fillMaxWidth().testTag("order_shipping_cost"),
+                            singleLine = true
+                        )
+                    }
+
+                    item {
+                        OutlinedTextField(
+                            value = notes,
+                            onValueChange = { notes = it },
+                            label = { Text("ملاحظات الطلب") },
+                            modifier = Modifier.fillMaxWidth(),
+                            singleLine = true
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+                Divider()
+                Spacer(modifier = Modifier.height(8.dp))
+
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("الإجمالي الكلي للطلب:", fontWeight = FontWeight.Bold)
+                    Text(String.format(Locale.US, "%.2f %s", grandTotal, currency), fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = onDismiss, modifier = Modifier.weight(1f)) { Text("إلغاء") }
+                    Button(
+                        onClick = {
+                            if (customerName.isNotBlank()) {
+                                val matchedUnreliable = if (selectedCustomer?.isUnreliable == true) {
+                                    selectedCustomer
+                                } else if (customerPhone.trim().isNotBlank()) {
+                                    customers.find { it.isUnreliable && it.phone.trim() == customerPhone.trim() }
+                                } else {
+                                    null
+                                }
+                                val requiresWarning = (selectedPaymentMethod == "آجل" || selectedPaymentMethod == "عند الاستلام") && matchedUnreliable != null
+                                if (requiresWarning) {
+                                    warningUnreliableCustomer = matchedUnreliable
+                                    return@Button
+                                }
+                                val pStatus = if (selectedPaymentMethod == "مدفوع مسبقاً") "PAID" else "UNPAID"
+                                val order = OrderEntity(
+                                    customerId = selectedCustomer?.id,
+                                    customerName = customerName.trim(),
+                                    customerPhone = customerPhone.trim(),
+                                    address = address.trim(),
+                                    source = selectedSource,
+                                    status = OrderStatus.NEW.name,
+                                    itemsTotal = itemsTotal,
+                                    shippingCost = shipping,
+                                    finalAmount = grandTotal,
+                                    paymentMethod = selectedPaymentMethod,
+                                    paymentStatus = pStatus,
+                                    notes = notes.trim()
+                                )
+                                if (onConfirmWithMaterials != null) {
+                                    onConfirmWithMaterials(order, orderItems.toList(), customJobMaterialsMap.toMap())
+                                } else {
+                                    onConfirm(order, orderItems.toList())
+                                }
+                            }
+                        },
+                        enabled = customerName.isNotBlank() && orderItems.isNotEmpty(),
+                        modifier = Modifier.weight(1.5f).testTag("save_order_button")
+                    ) {
+                        Text("حفظ الطلب")
+                    }
+                }
+            }
+        }
+    }
+
+    warningUnreliableCustomer?.let { unreliableCust ->
+        UnreliableCustomerWarningDialog(
+            customer = unreliableCust,
+            currency = currency,
+            actionDescription = "إنشاء طلب أونلاين (${selectedPaymentMethod})",
+            onProceed = {
+                warningUnreliableCustomer = null
+                onProceedUnreliable(unreliableCust)
+                val pStatus = if (selectedPaymentMethod == "مدفوع مسبقاً") "PAID" else "UNPAID"
+                val order = OrderEntity(
+                    customerId = selectedCustomer?.id,
+                    customerName = customerName.trim(),
+                    customerPhone = customerPhone.trim(),
+                    address = address.trim(),
+                    source = selectedSource,
+                    status = OrderStatus.NEW.name,
+                    itemsTotal = itemsTotal,
+                    shippingCost = shipping,
+                    finalAmount = grandTotal,
+                    paymentMethod = selectedPaymentMethod,
+                    paymentStatus = pStatus,
+                    notes = notes.trim()
+                )
+                if (onConfirmWithMaterials != null) {
+                    onConfirmWithMaterials(order, orderItems.toList(), customJobMaterialsMap.toMap())
+                } else {
+                    onConfirm(order, orderItems.toList())
+                }
+            },
+            onCancel = { warningUnreliableCustomer = null }
+        )
+    }
+
+    // Customer Picker Dialog with "+ إضافة عميل جديد" button
+    if (showCustomerPicker) {
+        CustomerPickerDialog(
+            customers = customers,
+            onSelect = { cust ->
+                selectedCustomer = cust
+                if (cust != null) {
+                    customerName = cust.name
+                    customerPhone = cust.phone
+                    if (cust.address.isNotBlank()) {
+                        address = cust.address
+                    }
+                }
+                showCustomerPicker = false
+            },
+            onAddNewCustomer = { newCust ->
+                onAddNewCustomer(newCust)
+                selectedCustomer = newCust
+                customerName = newCust.name
+                customerPhone = newCust.phone
+                if (newCust.address.isNotBlank()) {
+                    address = newCust.address
+                }
+                showCustomerPicker = false
+            },
+            onDismiss = { showCustomerPicker = false }
+        )
+    }
+
+    // Product Picker Dialog
+    if (showProductPicker) {
+        ProductPickerForPurchaseDialog(
+            products = products,
+            onSelect = { prod ->
+                orderItems.add(
+                    OrderItemEntity(
+                        orderId = "",
+                        productId = prod.id,
+                        productName = prod.name,
+                        unitPrice = prod.sellPrice,
+                        buyCost = prod.buyPrice,
+                        quantity = 1.0,
+                        discount = 0.0,
+                        subtotal = prod.sellPrice,
+                        itemType = ItemType.PRODUCT.name
+                    )
+                )
+                showProductPicker = false
+            },
+            onDismiss = { showProductPicker = false }
+        )
+    }
+
+    // Add Custom Job Dialog
+    if (showAddCustomJobDialog) {
+        val activeMaterialsFromProducts = remember(materials, products) {
+            if (materials.isNotEmpty()) materials
+            else products.filter { it.itemType == ItemType.MATERIAL.name && it.isActive }
+        }
+        AddCustomJobDialog(
+            currency = currency,
+            materials = activeMaterialsFromProducts,
+            onDismiss = { showAddCustomJobDialog = false },
+            onConfirm = { customItem ->
+                orderItems.add(customItem)
+                showAddCustomJobDialog = false
+            },
+            onConfirmWithMaterials = { customItem, selectedMats ->
+                orderItems.add(customItem)
+                if (selectedMats.isNotEmpty()) {
+                    customJobMaterialsMap[customItem.id] = selectedMats
+                }
+                showAddCustomJobDialog = false
+            }
+        )
+    }
+}
+
+fun calculateCustomJobCostFromMaterials(materials: List<CustomJobMaterialInput>): Double {
+    return com.example.util.round2(materials.sumOf { it.quantity * it.unitCost })
+}
+
+@Composable
+fun AddCustomJobDialog(
+    currency: String,
+    onDismiss: () -> Unit,
+    onConfirm: (OrderItemEntity) -> Unit,
+    materials: List<ProductEntity> = emptyList(),
+    onConfirmWithMaterials: ((OrderItemEntity, List<CustomJobMaterialInput>) -> Unit)? = null
+) {
+    var jobName by remember { mutableStateOf("") }
+    var quantityInput by remember { mutableStateOf("1") }
+    var unitPriceInput by remember { mutableStateOf("") }
+    var discountInput by remember { mutableStateOf("0") }
+    var costPriceInput by remember { mutableStateOf("") }
+    var isCostManuallyEdited by remember { mutableStateOf(false) }
+    var notesInput by remember { mutableStateOf("") }
+    var usedMaterials by remember { mutableStateOf<List<CustomJobMaterialInput>>(emptyList()) }
+    var showAddMaterialDialog by remember { mutableStateOf(false) }
+
+    val qty = quantityInput.toDoubleOrNull() ?: 1.0
+    val unitPrice = unitPriceInput.toDoubleOrNull() ?: 0.0
+    val discount = discountInput.toDoubleOrNull() ?: 0.0
+    val costPrice = costPriceInput.toDoubleOrNull()
+    val calculatedSubtotal = (qty * unitPrice - discount).coerceAtLeast(0.0)
+    val totalMaterialsCost = remember(usedMaterials) { calculateCustomJobCostFromMaterials(usedMaterials) }
+
+    fun syncAutoCostIfNotManual(mats: List<CustomJobMaterialInput>) {
+        if (!isCostManuallyEdited) {
+            if (mats.isEmpty()) {
+                costPriceInput = ""
+            } else {
+                val sumCost = calculateCustomJobCostFromMaterials(mats)
+                costPriceInput = if (sumCost % 1.0 == 0.0) sumCost.toLong().toString() else String.format(Locale.US, "%.2f", sumCost)
+            }
+        }
+    }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            modifier = Modifier.fillMaxWidth().dialogMaxWidth().fillMaxHeight(0.88f)
+        ) {
+            Column(modifier = Modifier.padding(18.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(Icons.Default.Build, contentDescription = null, tint = MaterialTheme.colorScheme.secondary, modifier = Modifier.size(20.dp))
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("إضافة شغل مخصص", style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold))
+                    }
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Default.Close, contentDescription = "إلغاء")
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                LazyColumn(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    item {
+                        OutlinedTextField(
+                            value = jobName,
+                            onValueChange = { jobName = it },
+                            label = { Text("اسم الشغل أو وصفه *") },
+                            placeholder = { Text("مثال: طباعة تصميم خاص، تغليف هدية، مقاس مخصص...") },
+                            modifier = Modifier.fillMaxWidth().testTag("custom_job_name_input"),
+                            singleLine = true
+                        )
+                    }
+
+                    item {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = quantityInput,
+                                onValueChange = { quantityInput = it },
+                                label = { Text("الكمية *") },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                modifier = Modifier.weight(1f).testTag("custom_job_qty_input"),
+                                singleLine = true
+                            )
+                            OutlinedTextField(
+                                value = unitPriceInput,
+                                onValueChange = { unitPriceInput = it },
+                                label = { Text("سعر بيع الوحدة ($currency) *") },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                modifier = Modifier.weight(1.3f).testTag("custom_job_price_input"),
+                                singleLine = true
+                            )
+                        }
+                    }
+
+                    // Materials Selection Card
+                    item {
+                        Card(
+                            shape = RoundedCornerShape(12.dp),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.35f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column {
+                                        Text("الخامات المستخدمة (اختياري)", style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold))
+                                        Text("تُخصم عند تسليم الطلب وتُحسب كتكلفة", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                    Button(
+                                        onClick = { showAddMaterialDialog = true },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                        modifier = Modifier.testTag("order_custom_job_add_material_btn")
+                                    ) {
+                                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("إضافة خامة", fontSize = 11.sp)
+                                    }
+                                }
+
+                                Spacer(modifier = Modifier.height(6.dp))
+
+                                if (usedMaterials.isEmpty()) {
+                                    Text(
+                                        text = "لم يتم تحديد خامات (يمكنك اختيار خامات أو إدخال تكلفة التنفيذ يدوياً بالأسفل).",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                } else {
+                                    usedMaterials.forEachIndexed { index, mat ->
+                                        val allowDec = mat.unit in listOf("متر", "سم", "كجم", "جرام", "لتر", "مل", "رول")
+                                        Surface(
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = MaterialTheme.colorScheme.surface,
+                                            modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(8.dp).fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text("🧱 ${mat.materialName}", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                                    Text(
+                                                        "تكلفة: %.2f %s / %s".format(mat.unitCost, currency, mat.unit),
+                                                        fontSize = 11.sp,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                }
+                                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                                    UnifiedQuantityStepper(
+                                                        quantity = mat.quantity,
+                                                        onQuantityChange = { newQ ->
+                                                            val updated = usedMaterials.mapIndexed { i, m ->
+                                                                if (i == index) m.copy(quantity = newQ) else m
+                                                            }
+                                                            usedMaterials = updated
+                                                            syncAutoCostIfNotManual(updated)
+                                                        },
+                                                        unit = mat.unit,
+                                                        title = "خامة: ${mat.materialName}",
+                                                        allowDecimals = allowDec,
+                                                        minQuantity = if (allowDec) 0.01 else 1.0,
+                                                        canDeleteWhenMin = true,
+                                                        onDelete = {
+                                                            val updated = usedMaterials.filterIndexed { i, _ -> i != index }
+                                                            usedMaterials = updated
+                                                            syncAutoCostIfNotManual(updated)
+                                                        }
+                                                    )
+                                                    Spacer(modifier = Modifier.width(4.dp))
+                                                    IconButton(
+                                                        onClick = {
+                                                            val updated = usedMaterials.filterIndexed { i, _ -> i != index }
+                                                            usedMaterials = updated
+                                                            syncAutoCostIfNotManual(updated)
+                                                        },
+                                                        modifier = Modifier.size(28.dp)
+                                                    ) {
+                                                        Icon(Icons.Default.Delete, contentDescription = "حذف", tint = Color.Red, modifier = Modifier.size(18.dp))
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                        Text("إجمالي تكلفة الخامات:", style = MaterialTheme.typography.labelMedium)
+                                        Text(String.format(Locale.US, "%.2f %s", totalMaterialsCost, currency), fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    item {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = discountInput,
+                                onValueChange = { discountInput = it },
+                                label = { Text("الخصم على البند ($currency)") },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                modifier = Modifier.weight(1f).testTag("custom_job_discount_input"),
+                                singleLine = true
+                            )
+                            OutlinedTextField(
+                                value = costPriceInput,
+                                onValueChange = {
+                                    isCostManuallyEdited = true
+                                    costPriceInput = it
+                                },
+                                label = { Text("تكلفة التنفيذ الفعلية") },
+                                placeholder = { Text("اختياري (للربح)") },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                modifier = Modifier.weight(1.3f).testTag("custom_job_cost_input"),
+                                singleLine = true
+                            )
+                        }
+                    }
+
+                    item {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp)) {
+                                Text(
+                                    text = if (costPrice != null && costPrice > 0.0)
+                                        "✅ تكلفة التنفيذ محددة: %.2f %s لكل وحدة (سيتم استخدامها لحساب صافي الربح بدقة)".format(costPrice, currency)
+                                    else
+                                        "ℹ️ لم يتم إدخال تكلفة تنفيذ: ستُعامل كـ (تكلفة غير محددة) ولن تفترض أنها صفر عند حساب الأرباح",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (costPrice != null && costPrice > 0.0) Color(0xFF2E7D32) else Color(0xFFE65100)
+                                )
+                            }
+                        }
+                    }
+
+                    item {
+                        OutlinedTextField(
+                            value = notesInput,
+                            onValueChange = { notesInput = it },
+                            label = { Text("ملاحظات / تفاصيل الشغل المخصص") },
+                            modifier = Modifier.fillMaxWidth().testTag("custom_job_notes_input"),
+                            singleLine = true
+                        )
+                    }
+
+                    item {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("إجمالي البند:", fontWeight = FontWeight.Bold)
+                                Text(
+                                    text = String.format(Locale.US, "%.2f %s", calculatedSubtotal, currency),
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = onDismiss, modifier = Modifier.weight(1f)) {
+                        Text("إلغاء")
+                    }
+                    Button(
+                        onClick = {
+                            if (jobName.isBlank() || unitPrice <= 0.0) return@Button
+                            val resolvedUnitBuyCost = when {
+                                isCostManuallyEdited -> if (costPrice != null && costPrice > 0.0) costPrice else null
+                                usedMaterials.isNotEmpty() -> if (qty > 0.0) com.example.util.round2(totalMaterialsCost / qty) else totalMaterialsCost
+                                costPrice != null && costPrice > 0.0 -> costPrice
+                                else -> null
+                            }
+                            val item = OrderItemEntity(
+                                orderId = "",
+                                productId = "CUSTOM_${UUID.randomUUID().toString().take(8)}",
+                                productName = jobName.trim(),
+                                unitPrice = unitPrice,
+                                buyCost = resolvedUnitBuyCost,
+                                quantity = qty,
+                                discount = discount,
+                                subtotal = calculatedSubtotal,
+                                itemType = ItemType.CUSTOM_JOB.name,
+                                notes = notesInput.trim()
+                            )
+                            if (onConfirmWithMaterials != null) {
+                                onConfirmWithMaterials(item, usedMaterials)
+                            } else {
+                                onConfirm(item)
+                            }
+                        },
+                        enabled = jobName.isNotBlank() && unitPrice > 0.0 && qty > 0.0,
+                        modifier = Modifier.weight(1.5f).testTag("confirm_custom_job_btn")
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("إضافة البند للطلب", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+    }
+
+    if (showAddMaterialDialog) {
+        AddMaterialToJobDialog(
+            materials = materials,
+            onDismiss = { showAddMaterialDialog = false },
+            onAdd = { chosenMat, chosenQty ->
+                val updated = usedMaterials + CustomJobMaterialInput(
+                    materialId = chosenMat.id,
+                    materialName = chosenMat.name,
+                    quantity = chosenQty,
+                    unitCost = chosenMat.buyPrice,
+                    unit = chosenMat.unit
+                )
+                usedMaterials = updated
+                syncAutoCostIfNotManual(updated)
+                showAddMaterialDialog = false
+            }
+        )
+    }
+}
+
+@Composable
+fun OrderDetailsDialog(
+    order: OrderEntity,
+    currency: String,
+    viewModel: MainViewModel,
+    onDismiss: () -> Unit,
+    onUpdateStatus: (OrderStatus) -> Unit,
+    onOpenWaybill: (() -> Unit)? = null
+) {
+    var items by remember { mutableStateOf<List<OrderItemEntity>>(emptyList()) }
+    var deductedMaterials by remember { mutableStateOf<List<SaleItemMaterialEntity>>(emptyList()) }
+    var orderItemMaterials by remember { mutableStateOf<List<OrderItemMaterialEntity>>(emptyList()) }
+    var showCancelOrderDialog by remember { mutableStateOf(false) }
+    var showInternalWaybillDialog by remember { mutableStateOf(false) }
+    var showWaybillPromptOnShip by remember { mutableStateOf(false) }
+    val shipments by viewModel.shipments.collectAsStateWithLifecycle()
+    val hasShipment = remember(shipments, order.id) {
+        shipments.any { it.orderId == order.id }
+    }
+
+    LaunchedEffect(order.id, order.status, order.saleId) {
+        items = viewModel.getOrderItems(order.id)
+        orderItemMaterials = viewModel.getOrderItemMaterials(order.id)
+        deductedMaterials = if (order.status == OrderStatus.DELIVERED.name && !order.saleId.isNullOrBlank()) {
+            viewModel.getConsumedMaterialsForSale(order.saleId)
+        } else {
+            emptyList()
+        }
+    }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth().dialogMaxWidth().fillMaxHeight(0.88f)) {
+            Column(modifier = Modifier.padding(18.dp)) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("تفاصيل الطلب #${com.example.util.InvoiceNumbering.format(order.orderNumber)}", style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold))
+                    IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, contentDescription = "إغلاق") }
+                }
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("العميل: ${order.customerName} (${order.customerPhone})", fontWeight = FontWeight.SemiBold)
+                    if (order.customerId != null) {
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Surface(
+                            shape = RoundedCornerShape(4.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer
+                        ) {
+                            Text("عميل مسجل", fontSize = 10.sp, color = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp))
+                        }
+                    }
+                }
+                Text("العنوان: ${order.address.ifBlank { "غير محدد" }}", style = MaterialTheme.typography.bodySmall)
+                Text("المصدر: ${order.source} • الحالة: ${order.status} • الدفع: ${order.paymentMethod} (${if (order.paymentStatus == "PAID") "مدفوع" else "غير مدفوع"})", style = MaterialTheme.typography.bodySmall)
+
+                Spacer(modifier = Modifier.height(10.dp))
+                Divider()
+                Spacer(modifier = Modifier.height(8.dp))
+
+                Text("الأصناف المطلوبة (${items.size}):", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(items, key = { it.id }, contentType = { "order_item" }) { item ->
+                        val isCustom = item.itemType == ItemType.CUSTOM_JOB.name
+                        Card(
+                            colors = CardDefaults.cardColors(
+                                containerColor = if (isCustom) MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.35f)
+                                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                            ),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp).fillMaxWidth()) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                                        Text("${item.productName} × ${item.quantity}", fontWeight = FontWeight.Bold)
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Surface(
+                                            shape = RoundedCornerShape(4.dp),
+                                            color = if (isCustom) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary
+                                        ) {
+                                            Text(
+                                                text = if (isCustom) "🛠️ شغل مخصص" else "📦 منتج",
+                                                fontSize = 9.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = Color.White,
+                                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+                                    Text("%.2f %s".format(item.subtotal, currency), fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                                }
+
+                                if (item.discount > 0.0) {
+                                    Text("خصم: %.2f %s".format(item.discount, currency), fontSize = 11.sp, color = MaterialTheme.colorScheme.error)
+                                }
+
+                                if (isCustom) {
+                                    Text(
+                                        text = if (item.buyCost != null && item.buyCost > 0.0)
+                                            "تكلفة التنفيذ: %.2f %s".format(item.buyCost, currency)
+                                        else
+                                            "تكلفة التنفيذ: غير محددة (أرباح غير مكتملة البيانات)",
+                                        fontSize = 11.sp,
+                                        color = if (item.buyCost != null && item.buyCost > 0.0) Color(0xFF2E7D32) else Color(0xFFE65100)
+                                    )
+                                    val matsForThisItem = orderItemMaterials.filter { it.orderItemId == item.id }
+                                    if (matsForThisItem.isNotEmpty()) {
+                                        matsForThisItem.forEach { m ->
+                                            val qtyStr = if (m.quantity % 1.0 == 0.0) m.quantity.toInt().toString() else String.format(Locale.US, "%.2f", m.quantity)
+                                            Text(
+                                                text = "• ${m.materialName}: $qtyStr ${m.unit}",
+                                                fontSize = 10.sp,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                }
+
+                                if (item.notes.isNotBlank()) {
+                                    Text("ملاحظات: ${item.notes}", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (order.status == OrderStatus.DELIVERED.name && deductedMaterials.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.4f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("order_details_deducted_materials_section")
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = "الخامات المخصومة",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer
+                            )
+                            deductedMaterials.forEach { mat ->
+                                val qtyStr = if (mat.quantityConsumed % 1.0 == 0.0) {
+                                    mat.quantityConsumed.toInt().toString()
+                                } else {
+                                    String.format(Locale.US, "%.2f", mat.quantityConsumed)
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = mat.materialName,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        text = "$qtyStr ${mat.unit}".trim(),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("الإجمالي الكلي (شامل الشحن):", fontWeight = FontWeight.Bold)
+                    Text("%.2f %s".format(order.finalAmount, currency), fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                if (order.status != OrderStatus.CANCELLED.name) {
+                    OutlinedButton(
+                        onClick = {
+                            if (onOpenWaybill != null) {
+                                onOpenWaybill()
+                            } else {
+                                showInternalWaybillDialog = true
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("order_waybill_button")
+                    ) {
+                        Icon(Icons.Default.LocalShipping, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(if (hasShipment) "بوليصة شحن (موجودة)" else "بوليصة شحن")
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                }
+
+                if (order.status != OrderStatus.CANCELLED.name && order.status != OrderStatus.DELIVERED.name && order.saleId == null) {
+                    Text("تغيير حالة الطلب:", style = MaterialTheme.typography.labelSmall)
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedButton(onClick = { onUpdateStatus(OrderStatus.PREPARING) }, modifier = Modifier.weight(1f)) {
+                            Text("تجهيز", fontSize = 11.sp)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                if (order.status == OrderStatus.PREPARING.name && !hasShipment) {
+                                    showWaybillPromptOnShip = true
+                                } else {
+                                    onUpdateStatus(OrderStatus.SHIPPED)
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("شحن", fontSize = 11.sp)
+                        }
+                        Button(
+                            onClick = { onUpdateStatus(OrderStatus.DELIVERED) },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32)),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("تسليم", fontSize = 11.sp)
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    OutlinedButton(
+                        onClick = { showCancelOrderDialog = true },
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.Cancel, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("إلغاء الطلب (حفظ كطلب ملغي)", fontSize = 12.sp)
+                    }
+                } else if (order.status == OrderStatus.DELIVERED.name || order.saleId != null) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = Color(0xFF2E7D32).copy(alpha = 0.12f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Default.CheckCircle, contentDescription = null, tint = Color(0xFF2E7D32), modifier = Modifier.size(20.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "تم تسليم الطلب وإصدار فاتورة بيع للمبيعات والخزينة. الإرجاع يتم حصراً عبر شاشة المرتجعات.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFF1B5E20)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showWaybillPromptOnShip) {
+        AlertDialog(
+            onDismissRequest = { showWaybillPromptOnShip = false },
+            icon = { Icon(Icons.Default.LocalShipping, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
+            title = { Text("عمل بوليصة شحن الآن؟", fontWeight = FontWeight.Bold) },
+            text = {
+                Text("سيتم تحويل حالة الطلب #${com.example.util.InvoiceNumbering.format(order.orderNumber)} إلى «تم الشحن». هل تريد إعداد وطباعة بوليصة الشحن الآن؟")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showWaybillPromptOnShip = false
+                        onUpdateStatus(OrderStatus.SHIPPED)
+                        if (onOpenWaybill != null) {
+                            onOpenWaybill()
+                        } else {
+                            showInternalWaybillDialog = true
+                        }
+                    },
+                    modifier = Modifier.testTag("waybill_prompt_yes_button")
+                ) {
+                    Text("نعم")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(
+                    onClick = {
+                        showWaybillPromptOnShip = false
+                        onUpdateStatus(OrderStatus.SHIPPED)
+                    },
+                    modifier = Modifier.testTag("waybill_prompt_later_button")
+                ) {
+                    Text("لاحقاً")
+                }
+            }
+        )
+    }
+
+    if (showInternalWaybillDialog) {
+        ShipmentDialog(
+            order = order,
+            viewModel = viewModel,
+            onDismiss = { showInternalWaybillDialog = false }
+        )
+    }
+
+    if (showCancelOrderDialog) {
+        AlertDialog(
+            onDismissRequest = { showCancelOrderDialog = false },
+            icon = { Icon(Icons.Default.Warning, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
+            title = { Text("إلغاء الطلب؟", fontWeight = FontWeight.Bold) },
+            text = {
+                Text("هل أنت متأكد من إلغاء هذا الطلب؟ سيتم حفظ الطلب كـ 'ملغي' في السجل مع الاحتفاظ بكافة بياناته وتاريخه دون حذفه نهائياً.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onUpdateStatus(OrderStatus.CANCELLED)
+                        showCancelOrderDialog = false
+                        onDismiss()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                ) {
+                    Text("نعم، إلغاء الطلب")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { showCancelOrderDialog = false }) {
+                    Text("تراجع")
+                }
+            }
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ShipmentDialog(
+    order: OrderEntity,
+    viewModel: MainViewModel,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val settingsState by viewModel.storeSettings.collectAsStateWithLifecycle()
+    val effectiveSettings = settingsState ?: StoreSettingsEntity()
+    val allShipments by viewModel.shipments.collectAsStateWithLifecycle()
+
+    val existingShipment = remember(allShipments, order.id) {
+        allShipments.firstOrNull { it.orderId == order.id }
+    }
+
+    var orderItems by remember { mutableStateOf<List<OrderItemEntity>>(emptyList()) }
+    LaunchedEffect(order.id) {
+        orderItems = viewModel.getOrderItems(order.id)
+    }
+
+    val companies = remember(effectiveSettings.shippingCompaniesJson) {
+        parseShippingCompaniesJson(effectiveSettings.shippingCompaniesJson)
+    }
+    val companyNames = remember(companies) { companies.map { it.name } }
+
+    var initializedForShipmentId by remember { mutableStateOf<String?>(null) }
+
+    val initialCompany = existingShipment?.shippingCompany ?: companies.firstOrNull()?.name.orEmpty()
+    val isInitialCustomCompany = initialCompany.isNotBlank() && companyNames.none { it.equals(initialCompany, ignoreCase = true) }
+
+    var selectedCompanyChip by remember {
+        mutableStateOf(if (isInitialCustomCompany) "أخرى" else initialCompany)
+    }
+    var customCompanyName by remember {
+        mutableStateOf(if (isInitialCustomCompany) initialCompany else "")
+    }
+    var trackingNumber by remember { mutableStateOf(existingShipment?.trackingNumber.orEmpty()) }
+    var trackingUrl by remember { mutableStateOf(existingShipment?.trackingUrl.orEmpty()) }
+
+    val initialGov = existingShipment?.governorate.orEmpty()
+    val isInitialCustomGov = initialGov.isNotBlank() && EGYPT_GOVERNORATES.none { it == initialGov }
+    var selectedGovernorate by remember {
+        mutableStateOf(if (isInitialCustomGov) "أخرى" else initialGov)
+    }
+    var customGovernorate by remember {
+        mutableStateOf(if (isInitialCustomGov) initialGov else "")
+    }
+    var govMenuExpanded by remember { mutableStateOf(false) }
+
+    var city by remember { mutableStateOf(existingShipment?.city.orEmpty()) }
+    var receiverPhone2 by remember { mutableStateOf(existingShipment?.receiverPhone2.orEmpty()) }
+    var parcelCountText by remember { mutableStateOf((existingShipment?.parcelCount ?: 1).toString()) }
+    var weightKgText by remember { mutableStateOf(existingShipment?.weightKg?.toString().orEmpty()) }
+    var codAmountText by remember {
+        mutableStateOf(
+            String.format(Locale.US, "%.2f", existingShipment?.codAmount ?: defaultCodAmount(order))
+        )
+    }
+    var allowOpenPackage by remember { mutableStateOf(existingShipment?.allowOpenPackage ?: false) }
+    var isFragile by remember { mutableStateOf(existingShipment?.isFragile ?: false) }
+    var deliveryNotes by remember {
+        mutableStateOf(existingShipment?.deliveryNotes ?: order.notes)
+    }
+    var showItemsOnLabel by remember { mutableStateOf(existingShipment?.showItemsOnLabel ?: true) }
+    var selectedPaperCode by remember {
+        mutableStateOf(effectiveSettings.waybillPaperSize.ifBlank { "A6" })
+    }
+
+    LaunchedEffect(existingShipment?.id) {
+        val sh = existingShipment
+        if (sh != null && initializedForShipmentId != sh.id) {
+            initializedForShipmentId = sh.id
+            val isCustomComp = sh.shippingCompany.isNotBlank() && companyNames.none { it.equals(sh.shippingCompany, ignoreCase = true) }
+            selectedCompanyChip = if (isCustomComp) "أخرى" else sh.shippingCompany
+            customCompanyName = if (isCustomComp) sh.shippingCompany else ""
+            trackingNumber = sh.trackingNumber
+            trackingUrl = sh.trackingUrl
+            val isCustomG = sh.governorate.isNotBlank() && EGYPT_GOVERNORATES.none { it == sh.governorate }
+            selectedGovernorate = if (isCustomG) "أخرى" else sh.governorate
+            customGovernorate = if (isCustomG) sh.governorate else ""
+            city = sh.city
+            receiverPhone2 = sh.receiverPhone2
+            parcelCountText = sh.parcelCount.toString()
+            weightKgText = sh.weightKg?.toString().orEmpty()
+            codAmountText = String.format(Locale.US, "%.2f", sh.codAmount)
+            allowOpenPackage = sh.allowOpenPackage
+            isFragile = sh.isFragile
+            deliveryNotes = sh.deliveryNotes
+            showItemsOnLabel = sh.showItemsOnLabel
+        }
+    }
+
+    val resolvedCompanyName = if (selectedCompanyChip == "أخرى") {
+        customCompanyName.trim()
+    } else {
+        selectedCompanyChip.trim()
+    }
+
+    val resolvedGovernorate = if (selectedGovernorate == "أخرى") {
+        customGovernorate.trim()
+    } else {
+        selectedGovernorate.trim()
+    }
+
+    val parsedParcelCount = parcelCountText.toIntOrNull()?.coerceAtLeast(1) ?: 1
+    val parsedWeightKg = weightKgText.toDoubleOrNull()?.takeIf { it > 0.0 }
+    val parsedCodAmount = codAmountText.toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
+
+    val defaultCreatedAt = remember(existingShipment?.id, order.id) {
+        existingShipment?.createdAt ?: System.currentTimeMillis()
+    }
+
+    val draftShipment = remember(
+        existingShipment,
+        order.id,
+        resolvedCompanyName,
+        trackingNumber,
+        trackingUrl,
+        receiverPhone2,
+        resolvedGovernorate,
+        city,
+        parsedParcelCount,
+        parsedWeightKg,
+        parsedCodAmount,
+        allowOpenPackage,
+        isFragile,
+        deliveryNotes,
+        showItemsOnLabel,
+        defaultCreatedAt
+    ) {
+        ShipmentEntity(
+            id = existingShipment?.id ?: "draft_${order.id}",
+            orderId = order.id,
+            shippingCompany = resolvedCompanyName,
+            trackingNumber = trackingNumber.trim(),
+            trackingUrl = trackingUrl.trim(),
+            receiverPhone2 = receiverPhone2.trim(),
+            governorate = resolvedGovernorate,
+            city = city.trim(),
+            parcelCount = parsedParcelCount,
+            weightKg = parsedWeightKg,
+            codAmount = parsedCodAmount,
+            allowOpenPackage = allowOpenPackage,
+            isFragile = isFragile,
+            deliveryNotes = deliveryNotes.trim(),
+            showItemsOnLabel = showItemsOnLabel,
+            createdAt = defaultCreatedAt,
+            updatedAt = defaultCreatedAt,
+            printedCount = existingShipment?.printedCount ?: 0,
+            lastPrintedAt = existingShipment?.lastPrintedAt
+        )
+    }
+
+    val selectedPaperSpec = remember(selectedPaperCode) {
+        PaperSpec.fromWaybillCode(selectedPaperCode)
+    }
+
+    val waybillDocument = remember(order, orderItems, draftShipment, effectiveSettings) {
+        WaybillDocument.from(
+            order = order,
+            items = orderItems,
+            shipment = draftShipment,
+            storeSettings = effectiveSettings
+        )
+    }
+
+    var previewBitmap by remember {
+        mutableStateOf<Bitmap?>(
+            WaybillRenderer.renderPreviewBitmap(context, waybillDocument, selectedPaperSpec)
+        )
+    }
+    val previewImageBitmap = remember(previewBitmap) {
+        previewBitmap?.asImageBitmap()
+    }
+    var isInitialPreview by remember { mutableStateOf(true) }
+
+    LaunchedEffect(waybillDocument, selectedPaperSpec) {
+        if (isInitialPreview) {
+            isInitialPreview = false
+            return@LaunchedEffect
+        }
+        val bmp = if (com.example.util.invoice.InvoiceRenderer.isRobolectricRuntime()) {
+            WaybillRenderer.renderPreviewBitmap(context, waybillDocument, selectedPaperSpec)
+        } else {
+            delay(300)
+            withContext(Dispatchers.Default) {
+                WaybillRenderer.renderPreviewBitmap(context, waybillDocument, selectedPaperSpec)
+            }
+        }
+        previewBitmap = bmp
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            modifier = Modifier
+                .dialogMaxWidth(540.dp)
+                .fillMaxHeight(0.92f)
+                .testTag("shipment_dialog")
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                // Header
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column {
+                        Text(
+                            text = "بوليصة شحن — طلب #${com.example.util.InvoiceNumbering.format(order.orderNumber)}",
+                            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold)
+                        )
+                        if ((existingShipment?.printedCount ?: 0) > 0) {
+                            Text(
+                                text = "تمت الطباعة ${existingShipment?.printedCount} مرة",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color(0xFF2E7D32)
+                            )
+                        }
+                    }
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Default.Close, contentDescription = "إغلاق")
+                    }
+                }
+
+                HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
+
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    // 1. Live Waybill Preview Card
+                    Card(
+                        shape = RoundedCornerShape(12.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("shipment_live_preview")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "معاينة البوليصة (${selectedPaperSpec.arabicLabel})",
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold)
+                                )
+                                Text(
+                                    text = order.customerName,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(200.dp)
+                                    .background(Color(0xFFE5E7EB), RoundedCornerShape(8.dp))
+                                    .padding(6.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                previewImageBitmap?.let { imgBmp ->
+                                    Image(
+                                        bitmap = imgBmp,
+                                        contentDescription = "معاينة البوليصة",
+                                        contentScale = ContentScale.Fit,
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .testTag("shipment_preview_bitmap")
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // 2. Paper Size Selector
+                    Text("مقاس الطباعة:", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        PaperSpec.waybillEntries.forEach { spec ->
+                            FilterChip(
+                                selected = selectedPaperSpec == spec,
+                                onClick = { selectedPaperCode = spec.code },
+                                label = { Text(spec.arabicLabel, fontSize = 12.sp) },
+                                modifier = Modifier.testTag("shipment_paper_chip_${spec.code}")
+                            )
+                        }
+                    }
+
+                    // 3. Shipping Company Selector
+                    val allCompanyOptions = remember(companyNames) { companyNames + "أخرى" }
+                    Text("شركة الشحن:", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        allCompanyOptions.forEach { compName ->
+                            FilterChip(
+                                selected = selectedCompanyChip.equals(compName, ignoreCase = true),
+                                onClick = { selectedCompanyChip = compName },
+                                label = { Text(compName, fontSize = 12.sp) },
+                                modifier = Modifier.testTag("shipment_company_chip_$compName")
+                            )
+                        }
+                    }
+                    if (selectedCompanyChip == "أخرى") {
+                        OutlinedTextField(
+                            value = customCompanyName,
+                            onValueChange = { customCompanyName = it },
+                            label = { Text("اسم شركة الشحن") },
+                            singleLine = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("shipment_company_custom_input")
+                        )
+                    }
+
+                    // 4. Tracking Number + Paste Button
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = trackingNumber,
+                            onValueChange = { trackingNumber = normalizeArabicDigits(it) },
+                            label = { Text("رقم التتبع / البوليصة") },
+                            singleLine = true,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("shipment_tracking_input")
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                val pasted = clipboard?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
+                                if (pasted.isNotEmpty()) {
+                                    trackingNumber = normalizeArabicDigits(pasted)
+                                }
+                            },
+                            modifier = Modifier.testTag("shipment_paste_tracking_button")
+                        ) {
+                            Icon(Icons.Default.ContentPaste, contentDescription = "لصق", modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("لصق", fontSize = 12.sp)
+                        }
+                    }
+
+                    // 5. Governorate & City/Area
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Box(modifier = Modifier.weight(1f)) {
+                            OutlinedTextField(
+                                value = selectedGovernorate.ifBlank { "اختر المحافظة" },
+                                onValueChange = {},
+                                readOnly = true,
+                                label = { Text("المحافظة") },
+                                trailingIcon = {
+                                    IconButton(onClick = { govMenuExpanded = !govMenuExpanded }) {
+                                        Icon(
+                                            if (govMenuExpanded) Icons.Default.ArrowDropUp else Icons.Default.ArrowDropDown,
+                                            contentDescription = "اختيار المحافظة"
+                                        )
+                                    }
+                                },
+                                singleLine = true,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { govMenuExpanded = true }
+                                    .testTag("shipment_governorate_selector")
+                            )
+                            if (govMenuExpanded) {
+                                DropdownMenu(
+                                    expanded = true,
+                                    onDismissRequest = { govMenuExpanded = false }
+                                ) {
+                                    (EGYPT_GOVERNORATES + "أخرى").forEach { gov ->
+                                        DropdownMenuItem(
+                                            text = { Text(gov) },
+                                            onClick = {
+                                                selectedGovernorate = gov
+                                                govMenuExpanded = false
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        OutlinedTextField(
+                            value = city,
+                            onValueChange = { city = it },
+                            label = { Text("المنطقة / المدينة") },
+                            singleLine = true,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("shipment_city_input")
+                        )
+                    }
+
+                    if (selectedGovernorate == "أخرى") {
+                        OutlinedTextField(
+                            value = customGovernorate,
+                            onValueChange = { customGovernorate = it },
+                            label = { Text("اسم المحافظة") },
+                            singleLine = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("shipment_governorate_custom_input")
+                        )
+                    }
+
+                    // 6. Receiver Phone 2 & Parcel Count & Weight
+                    OutlinedTextField(
+                        value = receiverPhone2,
+                        onValueChange = { receiverPhone2 = normalizeArabicDigits(it) },
+                        label = { Text("تليفون ثانٍ (اختياري)") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("shipment_phone2_input")
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = parcelCountText,
+                            onValueChange = { parcelCountText = normalizeArabicDigits(it).filter { ch -> ch.isDigit() } },
+                            label = { Text("عدد الطرود") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            singleLine = true,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("shipment_parcel_count_input")
+                        )
+                        OutlinedTextField(
+                            value = weightKgText,
+                            onValueChange = { weightKgText = normalizeArabicDigits(it) },
+                            label = { Text("الوزن كجم") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            singleLine = true,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("shipment_weight_input")
+                        )
+                    }
+
+                    // 7. COD Amount + Warning if different from order.finalAmount
+                    OutlinedTextField(
+                        value = codAmountText,
+                        onValueChange = { codAmountText = normalizeArabicDigits(it) },
+                        label = { Text("مبلغ التحصيل عند الاستلام (${effectiveSettings.currencySymbol})") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        singleLine = true,
+                        trailingIcon = {
+                            TextButton(
+                                onClick = {
+                                    codAmountText = String.format(Locale.US, "%.2f", defaultCodAmount(order))
+                                },
+                                modifier = Modifier.testTag("shipment_cod_reset_button")
+                            ) {
+                                Text("الافتراضي", fontSize = 11.sp)
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("shipment_cod_input")
+                    )
+
+                    if (abs(parsedCodAmount - order.finalAmount) > 0.01) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = Color(0xFFFFF3E0),
+                            border = BorderStroke(1.dp, Color(0xFFFFB74D)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("shipment_cod_mismatch_warning")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    Icons.Default.Warning,
+                                    contentDescription = null,
+                                    tint = Color(0xFFE65100),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "تنبيه: مبلغ التحصيل (${formatCurrencyAmount(parsedCodAmount)}) يختلف عن إجمالي الطلب (${formatCurrencyAmount(order.finalAmount)}) — هذا التعديل على البوليصة فقط ولا يغير حسابات الطلب.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color(0xFFE65100)
+                                )
+                            }
+                        }
+                    }
+
+                    // 8. Package Flags & Show Items Toggle
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        FilterChip(
+                            selected = isFragile,
+                            onClick = { isFragile = !isFragile },
+                            label = { Text("⚠️ قابل للكسر (هش)") },
+                            modifier = Modifier.testTag("shipment_fragile_toggle")
+                        )
+                        FilterChip(
+                            selected = allowOpenPackage,
+                            onClick = { allowOpenPackage = !allowOpenPackage },
+                            label = { Text("📦 يُفتح عند الاستلام") },
+                            modifier = Modifier.testTag("shipment_open_package_toggle")
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("إظهار الأصناف على البوليصة (اسم وكمية فقط بدون أسعار)", fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                        Switch(
+                            checked = showItemsOnLabel,
+                            onCheckedChange = { showItemsOnLabel = it },
+                            modifier = Modifier.testTag("shipment_show_items_switch")
+                        )
+                    }
+
+                    // 9. Delivery Notes
+                    OutlinedTextField(
+                        value = deliveryNotes,
+                        onValueChange = { deliveryNotes = it },
+                        label = { Text("تعليمات التسليم للمندوب") },
+                        minLines = 2,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("shipment_delivery_notes_input")
+                    )
+                }
+
+                HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+
+                // Action Buttons
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch {
+                                    viewModel.saveShipmentSuspend(draftShipment)
+                                    viewModel.showMessage("تم حفظ بوليصة الشحن")
+                                }
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("shipment_save_button")
+                        ) {
+                            Icon(Icons.Default.Save, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("حفظ", fontSize = 12.sp)
+                        }
+
+                        Button(
+                            onClick = {
+                                scope.launch {
+                                    val saveRes = viewModel.saveShipmentSuspend(draftShipment)
+                                    if (saveRes.isSuccess) {
+                                        val savedDoc = WaybillDocument.from(
+                                            order = order,
+                                            items = orderItems,
+                                            shipment = saveRes.getOrNull(),
+                                            storeSettings = effectiveSettings
+                                        )
+                                        PrintCoordinator(context).printDocument(
+                                            doc = WaybillPrintableDocument(savedDoc),
+                                            paper = selectedPaperSpec,
+                                            onPrinted = { viewModel.markShipmentPrinted(order.id) },
+                                            onMessage = { viewModel.showMessage(it) }
+                                        )
+                                    }
+                                }
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("shipment_print_button")
+                        ) {
+                            Icon(Icons.Default.Print, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("طباعة", fontSize = 12.sp)
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch {
+                                    val saveRes = viewModel.saveShipmentSuspend(draftShipment)
+                                    if (saveRes.isSuccess) {
+                                        val savedDoc = WaybillDocument.from(
+                                            order = order,
+                                            items = orderItems,
+                                            shipment = saveRes.getOrNull(),
+                                            storeSettings = effectiveSettings
+                                        )
+                                        ShareHelper.shareWaybillPdf(context, savedDoc, selectedPaperSpec)
+                                    }
+                                }
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("shipment_share_pdf_button")
+                        ) {
+                            Icon(Icons.Default.PictureAsPdf, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("مشاركة PDF", fontSize = 11.sp)
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch {
+                                    val saveRes = viewModel.saveShipmentSuspend(draftShipment)
+                                    if (saveRes.isSuccess) {
+                                        val savedDoc = WaybillDocument.from(
+                                            order = order,
+                                            items = orderItems,
+                                            shipment = saveRes.getOrNull(),
+                                            storeSettings = effectiveSettings
+                                        )
+                                        ShareHelper.shareWaybillImage(context, savedDoc, selectedPaperSpec)
+                                    }
+                                }
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("shipment_share_image_button")
+                        ) {
+                            Icon(Icons.Default.Image, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("مشاركة صورة", fontSize = 11.sp)
+                        }
+                    }
+
+                    Button(
+                        onClick = {
+                            scope.launch {
+                                val saveRes = viewModel.saveShipmentSuspend(draftShipment)
+                                val savedSh = saveRes.getOrDefault(draftShipment)
+                                val matchingComp = companies.firstOrNull {
+                                    it.name.equals(savedSh.shippingCompany, ignoreCase = true)
+                                }
+                                val resolvedUrl = resolveTrackingUrl(
+                                    trackingNumber = savedSh.trackingNumber,
+                                    explicitTrackingUrl = savedSh.trackingUrl,
+                                    companyTemplate = matchingComp?.trackingUrlTemplate
+                                )
+                                val waMsg = formatWhatsAppShippingMessage(
+                                    template = effectiveSettings.whatsappShippingTemplate,
+                                    customerName = order.customerName,
+                                    orderNumber = order.orderNumber,
+                                    shippingCompany = savedSh.shippingCompany,
+                                    trackingNumber = savedSh.trackingNumber,
+                                    codAmount = savedSh.codAmount,
+                                    currencySymbol = effectiveSettings.currencySymbol,
+                                    trackingUrl = resolvedUrl
+                                )
+                                ShareHelper.openWhatsAppChat(
+                                    context = context,
+                                    phone = order.customerPhone,
+                                    message = waMsg,
+                                    defaultCountryCode = effectiveSettings.defaultCountryCode
+                                )
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF25D366)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("shipment_whatsapp_button")
+                    ) {
+                        Icon(Icons.Default.Send, contentDescription = null, modifier = Modifier.size(16.dp), tint = Color.White)
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("إرسال للعميل على واتساب", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+    }
+}

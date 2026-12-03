@@ -1,0 +1,980 @@
+package com.example.ui.screens
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.data.model.AccountEntity
+import com.example.data.model.ProductEntity
+import com.example.data.model.PurchaseEntity
+import com.example.data.model.StoreSettingsEntity
+import com.example.data.model.SupplierEntity
+import com.example.ui.MainViewModel
+import com.example.ui.PurchaseCartItem
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.ui.components.BarcodeScannerDialog
+import com.example.ui.components.EmptyState
+import com.example.ui.components.UnifiedQuantityStepper
+import com.example.ui.components.dialogMaxWidth
+import com.example.util.PdfInvoiceGenerator
+import com.example.util.ShareHelper
+import com.example.util.invoice.InvoiceDocument
+import com.example.util.invoice.PrintCoordinator
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalCoroutinesApi::class)
+@Composable
+fun PurchasesScreen(
+    viewModel: MainViewModel,
+    onBack: () -> Unit
+) {
+    BackHandler { onBack() }
+
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var selectedTab by remember { mutableIntStateOf(0) }
+    val totalPurchasesCount by viewModel.totalPurchasesCount.collectAsStateWithLifecycle()
+    val products by viewModel.products.collectAsStateWithLifecycle()
+    val suppliers by viewModel.suppliers.collectAsStateWithLifecycle()
+    val accounts by viewModel.accounts.collectAsStateWithLifecycle()
+    val purchaseCart by viewModel.purchaseCart.collectAsStateWithLifecycle()
+    val selectedSupplier by viewModel.selectedSupplier.collectAsStateWithLifecycle()
+    val settings by viewModel.storeSettings.collectAsStateWithLifecycle()
+    val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
+    val currency = settings?.currencySymbol ?: "ج.م"
+
+    var search by remember { mutableStateOf("") }
+    var debouncedSearch by remember { mutableStateOf("") }
+    var limit by remember { mutableIntStateOf(200) }
+
+    LaunchedEffect(search) {
+        val trimmed = search.trim()
+        if (trimmed.isEmpty()) {
+            debouncedSearch = ""
+            limit = 200
+        } else {
+            kotlinx.coroutines.delay(250)
+            debouncedSearch = trimmed
+            limit = 200
+        }
+    }
+
+    val queryState by rememberUpdatedState(Pair(debouncedSearch, limit))
+    val purchases by remember(viewModel) {
+        snapshotFlow { queryState }
+            .flatMapLatest { (q, lim) -> viewModel.getPurchasesHistoryPaged(q, lim) }
+    }.collectAsStateWithLifecycle(initialValue = emptyList())
+
+    val searchState by rememberUpdatedState(debouncedSearch)
+    val matchingCount by remember(viewModel) {
+        snapshotFlow { searchState }
+            .flatMapLatest { q -> viewModel.getPurchasesHistoryMatchingCount(q) }
+    }.collectAsStateWithLifecycle(initialValue = 0)
+
+    var showProductPicker by remember { mutableStateOf(false) }
+    var showSupplierPicker by remember { mutableStateOf(false) }
+    var showBarcodeScanner by remember { mutableStateOf(false) }
+    var viewingPurchase by remember { mutableStateOf<PurchaseEntity?>(null) }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("إدارة المشتريات والتوريدات", fontWeight = FontWeight.Bold) },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "رجوع")
+                    }
+                }
+            )
+        }
+    ) { padding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .testTag("purchases_screen")
+        ) {
+            TabRow(selectedTabIndex = selectedTab) {
+                Tab(
+                    selected = selectedTab == 0,
+                    onClick = { selectedTab = 0 },
+                    text = { Text("فاتورة شراء جديدة") },
+                    icon = { Icon(Icons.Default.AddShoppingCart, contentDescription = null) }
+                )
+                Tab(
+                    selected = selectedTab == 1,
+                    onClick = { selectedTab = 1 },
+                    text = { Text("سجل المشتريات ($totalPurchasesCount)") },
+                    icon = { Icon(Icons.Default.History, contentDescription = null) }
+                )
+            }
+
+            if (selectedTab == 0) {
+                // New Purchase Form
+                NewPurchaseForm(
+                    viewModel = viewModel,
+                    products = products,
+                    suppliers = suppliers,
+                    accounts = accounts,
+                    purchaseCart = purchaseCart,
+                    selectedSupplier = selectedSupplier,
+                    currency = currency,
+                    onOpenProductPicker = { showProductPicker = true },
+                    onOpenSupplierPicker = { showSupplierPicker = true },
+                    onOpenBarcodeScanner = { showBarcodeScanner = true },
+                    onSuccess = { selectedTab = 1 }
+                )
+            } else {
+                // Purchases History List
+                Column(modifier = Modifier.fillMaxSize()) {
+                    OutlinedTextField(
+                        value = search,
+                        onValueChange = { search = it },
+                        placeholder = { Text("ابحث برقم الفاتورة أو اسم المورد أو الهاتف...") },
+                        leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 10.dp)
+                            .testTag("purchases_search_input"),
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp)
+                    )
+
+                    if (purchases.isEmpty()) {
+                        EmptyState(
+                            icon = Icons.Default.ShoppingBag,
+                            title = "لا توجد فواتير شراء",
+                            message = "قم بإنشاء أول فاتورة شراء لتسجيل التوريدات وتزويد المخزون"
+                        )
+                    } else {
+                        val effectiveSettings = settings ?: StoreSettingsEntity()
+                        val productsById = remember(products) { products.associateBy { it.id } }
+                        LazyColumn(
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            items(purchases, key = { it.id }, contentType = { "purchase" }) { purchase ->
+                                PurchaseHistoryCard(
+                                    purchase = purchase,
+                                    currency = currency,
+                                    onClick = { viewingPurchase = purchase },
+                                    onPrintClick = {
+                                        scope.launch {
+                                            val details = viewModel.getPurchaseDetails(purchase.id)
+                                            val supPhone = suppliers.find { it.id == purchase.supplierId }?.phone.orEmpty()
+                                            val doc = InvoiceDocument.fromPurchase(
+                                                purchase = purchase,
+                                                items = details.second,
+                                                settings = effectiveSettings,
+                                                supplierPhone = supPhone,
+                                                userName = currentUser?.fullName.orEmpty(),
+                                                productsById = productsById,
+                                                isReprint = true
+                                            )
+                                            PrintCoordinator(context).print(doc, effectiveSettings) { msg ->
+                                                viewModel.showMessage(msg)
+                                            }
+                                        }
+                                    }
+                                )
+                            }
+                            if (purchases.size < matchingCount) {
+                                item(key = "load_more_purchases") {
+                                    OutlinedButton(
+                                        onClick = { limit += 200 },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 8.dp)
+                                            .testTag("load_more_purchases_button")
+                                    ) {
+                                        Text("عرض المزيد (${purchases.size} من $matchingCount)")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Purchase Details & Void Dialog
+    viewingPurchase?.let { p ->
+        PurchaseDetailsDialog(
+            purchase = p,
+            currency = currency,
+            viewModel = viewModel,
+            onDismiss = { viewingPurchase = null }
+        )
+    }
+
+    // Barcode Scanner for Purchases
+    if (showBarcodeScanner) {
+        BarcodeScannerDialog(
+            products = products,
+            onProductFound = { foundProduct ->
+                if (foundProduct.itemType != com.example.data.model.ItemType.SERVICE.name) {
+                    viewModel.addToPurchaseCart(foundProduct)
+                    viewModel.showMessage("✓ تمت إضافة: ${foundProduct.name} لفاتورة الشراء")
+                } else {
+                    viewModel.showMessage("الخدمات ليس لها مخزون للشراء")
+                }
+            },
+            onBarcodeScanned = { code ->
+                val match = products.find { it.barcode.equals(code, ignoreCase = true) || it.sku.equals(code, ignoreCase = true) }
+                if (match != null && match.itemType != com.example.data.model.ItemType.SERVICE.name) {
+                    viewModel.addToPurchaseCart(match)
+                    viewModel.showMessage("✓ تمت إضافة: ${match.name} لفاتورة الشراء")
+                } else if (match != null) {
+                    viewModel.showMessage("الخدمات ليس لها مخزون للشراء")
+                } else {
+                    viewModel.showMessage("لا يوجد صنف مسجل بهذا الباركود ($code)")
+                }
+            },
+            onDismiss = { showBarcodeScanner = false }
+        )
+    }
+
+    // Pickers
+    if (showProductPicker) {
+        ProductPickerForPurchaseDialog(
+            products = products,
+            onSelect = {
+                viewModel.addToPurchaseCart(it)
+                showProductPicker = false
+            },
+            onDismiss = { showProductPicker = false }
+        )
+    }
+
+    if (showSupplierPicker) {
+        SupplierPickerDialog(
+            suppliers = suppliers,
+            onSelect = {
+                viewModel.selectSupplier(it)
+                showSupplierPicker = false
+            },
+            onDismiss = { showSupplierPicker = false }
+        )
+    }
+}
+
+@Composable
+fun NewPurchaseForm(
+    viewModel: MainViewModel,
+    products: List<ProductEntity>,
+    suppliers: List<SupplierEntity>,
+    accounts: List<AccountEntity>,
+    purchaseCart: List<PurchaseCartItem>,
+    selectedSupplier: SupplierEntity?,
+    currency: String,
+    onOpenProductPicker: () -> Unit,
+    onOpenSupplierPicker: () -> Unit,
+    onOpenBarcodeScanner: () -> Unit,
+    onSuccess: () -> Unit
+) {
+    val subtotal = remember(purchaseCart) { purchaseCart.sumOf { it.subtotal } }
+    var paidAmountInput by remember { mutableStateOf(if (subtotal > 0) String.format(Locale.US, "%.2f", subtotal) else "") }
+    var selectedAccountId by remember { mutableStateOf(accounts.firstOrNull { it.isDefault }?.id ?: accounts.firstOrNull()?.id) }
+    var paymentMethod by remember { mutableStateOf("نقدي") }
+    var notes by remember { mutableStateOf("") }
+
+    LaunchedEffect(subtotal) {
+        paidAmountInput = String.format(Locale.US, "%.2f", subtotal)
+    }
+
+    val paidAmount = paidAmountInput.toDoubleOrNull() ?: subtotal
+    val remaining = (subtotal - paidAmount).coerceAtLeast(0.0)
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(16.dp)
+    ) {
+        // Supplier Selector Card
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { onOpenSupplierPicker() }
+        ) {
+            Row(
+                modifier = Modifier.padding(14.dp).fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.LocalShipping, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column {
+                        Text("المورد المورد:", style = MaterialTheme.typography.labelSmall)
+                        Text(selectedSupplier?.name ?: "مورد عام (نقدي)", fontWeight = FontWeight.Bold)
+                    }
+                }
+                Text("تغيير المورد", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium)
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        // Add Products & Barcode Scanner Actions Row
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Button(
+                onClick = onOpenProductPicker,
+                modifier = Modifier.weight(1f).testTag("add_item_to_purchase_button")
+            ) {
+                Icon(Icons.Default.Add, contentDescription = null)
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("إضافة أصناف للفاتورة")
+            }
+            IconButton(
+                onClick = onOpenBarcodeScanner,
+                modifier = Modifier
+                    .size(48.dp)
+                    .background(MaterialTheme.colorScheme.primaryContainer, RoundedCornerShape(12.dp))
+                    .testTag("purchase_barcode_scanner_button")
+            ) {
+                Icon(Icons.Default.QrCodeScanner, contentDescription = "مسح باركود", tint = MaterialTheme.colorScheme.onPrimaryContainer)
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        // Items in Purchase Cart with UnifiedQuantityStepper (- [ qty ] +)
+        if (purchaseCart.isEmpty()) {
+            Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                Text("لم يتم اختيار أي أصناف بعد", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(purchaseCart, key = { it.product.id }, contentType = { "purchase_cart_item" }) { item ->
+                    val isMaterial = item.product.itemType == com.example.data.model.ItemType.MATERIAL.name
+                    val allowDecimals = item.product.unit in listOf("متر", "سم", "كجم", "جرام", "لتر", "مل", "رول")
+
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp).fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(item.product.name, fontWeight = FontWeight.Bold)
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Surface(
+                                        shape = RoundedCornerShape(4.dp),
+                                        color = if (isMaterial) androidx.compose.ui.graphics.Color(0xFFE65100).copy(alpha = 0.15f)
+                                        else MaterialTheme.colorScheme.primary.copy(alpha = 0.15f)
+                                    ) {
+                                        Text(
+                                            text = if (isMaterial) "خامة" else "منتج",
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (isMaterial) androidx.compose.ui.graphics.Color(0xFFE65100) else MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                                        )
+                                    }
+                                }
+                                Text("سعر الشراء: ${item.unitBuyPrice} $currency • الإجمالي: ${item.subtotal} $currency", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                            }
+
+                            UnifiedQuantityStepper(
+                                quantity = item.quantity,
+                                onQuantityChange = { newQty ->
+                                    viewModel.updatePurchaseCartItem(item.product.id, newQty, item.unitBuyPrice)
+                                },
+                                unit = item.product.unit,
+                                title = "كمية الشراء: ${item.product.name}",
+                                allowDecimals = allowDecimals,
+                                canDeleteWhenMin = true,
+                                onDelete = { viewModel.updatePurchaseCartItem(item.product.id, 0.0, 0.0) }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        Divider(modifier = Modifier.padding(vertical = 8.dp))
+
+        // Total & Payment
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("إجمالي الفاتورة:", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold))
+            Text(String.format(Locale.US, "%.2f %s", subtotal, currency), style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold), color = MaterialTheme.colorScheme.primary)
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(
+                value = paidAmountInput,
+                onValueChange = { paidAmountInput = it },
+                label = { Text("المدفوع نقداً") },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                modifier = Modifier.weight(1f),
+                singleLine = true
+            )
+            OutlinedTextField(
+                value = String.format(Locale.US, "%.2f", remaining),
+                onValueChange = {},
+                readOnly = true,
+                label = { Text("المتبقي (آجل للمورد)") },
+                modifier = Modifier.weight(1f)
+            )
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Button(
+            onClick = {
+                viewModel.checkoutPurchase(
+                    paidAmount = paidAmount,
+                    paymentMethod = paymentMethod,
+                    accountId = selectedAccountId,
+                    notes = notes,
+                    onSuccess = onSuccess
+                )
+            },
+            enabled = purchaseCart.isNotEmpty(),
+            modifier = Modifier.fillMaxWidth().testTag("confirm_purchase_button")
+        ) {
+            Icon(Icons.Default.Save, contentDescription = null)
+            Spacer(modifier = Modifier.width(8.dp))
+            Text("حفظ فاتورة الشراء وتحديث المخزون")
+        }
+    }
+}
+
+@Composable
+fun PurchaseHistoryCard(
+    purchase: PurchaseEntity,
+    currency: String,
+    onClick: () -> Unit,
+    onPrintClick: (() -> Unit)? = null
+) {
+    val df = remember { SimpleDateFormat("yyyy/MM/dd hh:mm a", Locale.getDefault()) }
+    val isVoided = purchase.status == "VOIDED"
+    Card(
+        shape = RoundedCornerShape(12.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+        modifier = Modifier.fillMaxWidth().clickable { onClick() }
+    ) {
+        Row(
+            modifier = Modifier.padding(14.dp).fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("فاتورة توريد #${com.example.util.InvoiceNumbering.format(purchase.invoiceNumber)}", fontWeight = FontWeight.Bold)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    if (isVoided) {
+                        com.example.ui.components.StatusBadge(text = "ملغاة", color = androidx.compose.ui.graphics.Color.Gray)
+                    }
+                }
+                Text("المورد: ${purchase.supplierName} • ${df.format(Date(purchase.createdAt))}", style = MaterialTheme.typography.bodySmall)
+                if (!isVoided && purchase.remainingAmount > 0) {
+                    Text("متبقي للمورد: ${purchase.remainingAmount} $currency", color = androidx.compose.ui.graphics.Color.Red, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(horizontalAlignment = Alignment.End) {
+                    Text(
+                        text = String.format(Locale.US, "%.2f %s", purchase.finalAmount, currency),
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        color = if (isVoided) androidx.compose.ui.graphics.Color.Gray else MaterialTheme.colorScheme.primary
+                    )
+                    Text(purchase.paymentMethod, style = MaterialTheme.typography.labelSmall)
+                }
+                if (onPrintClick != null) {
+                    Spacer(modifier = Modifier.width(6.dp))
+                    IconButton(
+                        onClick = onPrintClick,
+                        modifier = Modifier.testTag("history_print_purchase_${purchase.id}")
+                    ) {
+                        Icon(
+                            Icons.Default.Print,
+                            contentDescription = "طباعة فاتورة الشراء",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun PurchaseDetailsDialog(
+    purchase: PurchaseEntity,
+    currency: String,
+    viewModel: MainViewModel,
+    isReprint: Boolean = true,
+    onDismiss: () -> Unit
+) {
+    var items by remember { mutableStateOf<List<com.example.data.model.PurchaseItemEntity>>(emptyList()) }
+    var showVoidDialog by remember { mutableStateOf(false) }
+    var voidReason by remember { mutableStateOf("طلب المستخدم") }
+    val isVoided = purchase.status == "VOIDED"
+
+    LaunchedEffect(purchase.id) {
+        val details = viewModel.getPurchaseDetails(purchase.id)
+        items = details.second
+    }
+
+    androidx.compose.ui.window.Dialog(onDismissRequest = onDismiss) {
+        Surface(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth().dialogMaxWidth().fillMaxHeight(0.85f)) {
+            Column(modifier = Modifier.padding(18.dp)) {
+                // Header
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = "فاتورة شراء #${com.example.util.InvoiceNumbering.format(purchase.invoiceNumber)}",
+                                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold)
+                            )
+                            if (isVoided) {
+                                Spacer(modifier = Modifier.width(8.dp))
+                                com.example.ui.components.StatusBadge(text = "ملغاة", color = androidx.compose.ui.graphics.Color.Gray)
+                            }
+                        }
+                        Text(
+                            text = SimpleDateFormat("yyyy/MM/dd hh:mm a", Locale.getDefault()).format(Date(purchase.createdAt)),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Default.Close, contentDescription = "إغلاق")
+                    }
+                }
+
+                if (isVoided) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(modifier = Modifier.padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Default.Cancel, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "فاتورة شراء ملغاة - تم خصم المخزون المستلم وعكس المبالغ للخزينة",
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 11.sp
+                            )
+                        }
+                    }
+                }
+
+                Divider(modifier = Modifier.padding(vertical = 10.dp))
+
+                Text("المورد: ${purchase.supplierName}", fontWeight = FontWeight.Bold)
+                Text("طريقة السداد: ${purchase.paymentMethod}", style = MaterialTheme.typography.bodySmall)
+
+                Spacer(modifier = Modifier.height(10.dp))
+                Text("الأصناف المشتراة:", style = MaterialTheme.typography.labelLarge)
+
+                LazyColumn(modifier = Modifier.weight(1f).padding(vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(items, key = { it.id }, contentType = { "purchase_item" }) { item ->
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column {
+                                    Text(item.productName, fontWeight = FontWeight.SemiBold)
+                                    Text("${item.quantity} × ${item.unitBuyPrice} $currency", style = MaterialTheme.typography.bodySmall)
+                                }
+                                Text(
+                                    text = String.format(Locale.US, "%.2f %s", item.subtotal, currency),
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Financial Box
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(10.dp)) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("إجمالي الفاتورة:", fontWeight = FontWeight.Bold)
+                            Text(String.format(Locale.US, "%.2f %s", purchase.finalAmount, currency), fontWeight = FontWeight.Bold)
+                        }
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("المدفوع: %.2f | المتبقي: %.2f".format(purchase.paidAmount, purchase.remainingAmount), style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                val context = LocalContext.current
+                val settingsState by viewModel.storeSettings.collectAsStateWithLifecycle()
+                val effectiveSettings = settingsState ?: StoreSettingsEntity()
+                val products by viewModel.products.collectAsStateWithLifecycle()
+                val suppliers by viewModel.suppliers.collectAsStateWithLifecycle()
+                val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
+                val productsById = remember(products) { products.associateBy { it.id } }
+                val supplierPhone = remember(suppliers, purchase.supplierId) {
+                    suppliers.find { it.id == purchase.supplierId }?.phone.orEmpty()
+                }
+                val purchaseDoc = remember(purchase, items, effectiveSettings, supplierPhone, currentUser, productsById, isReprint) {
+                    InvoiceDocument.fromPurchase(
+                        purchase = purchase,
+                        items = items,
+                        settings = effectiveSettings,
+                        supplierPhone = supplierPhone,
+                        userName = currentUser?.fullName.orEmpty(),
+                        productsById = productsById,
+                        isReprint = isReprint
+                    )
+                }
+
+                val failedPrintState by PrintCoordinator.failedPrintState.collectAsStateWithLifecycle()
+                if (failedPrintState != null) {
+                    FailedPrintRetryBanner(
+                        failedState = failedPrintState!!,
+                        onDismiss = { PrintCoordinator.dismissFailedPrintState() },
+                        modifier = Modifier.padding(bottom = 6.dp)
+                    )
+                }
+
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Button(
+                        onClick = {
+                            PrintCoordinator(context, viewModel.customPrinterTransportFactory).print(purchaseDoc, effectiveSettings) { msg ->
+                                viewModel.showMessage(msg)
+                            }
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                        modifier = Modifier
+                            .weight(1.1f)
+                            .testTag("purchase_print_button")
+                    ) {
+                        Icon(Icons.Default.Print, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("طباعة", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            val pdfFile = PdfInvoiceGenerator.generateInvoicePdf(
+                                context = context,
+                                document = purchaseDoc,
+                                settings = effectiveSettings
+                            )
+                            if (pdfFile != null) {
+                                ShareHelper.sharePdfFile(context, pdfFile, "فاتورة شراء #${com.example.util.InvoiceNumbering.format(purchase.invoiceNumber)}")
+                            } else {
+                                viewModel.showMessage("حدث خطأ أثناء إنشاء ملف PDF")
+                            }
+                        },
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                        modifier = Modifier
+                            .weight(0.9f)
+                            .testTag("purchase_pdf_button")
+                    ) {
+                        Icon(Icons.Default.PictureAsPdf, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(modifier = Modifier.width(3.dp))
+                        Text("PDF", fontSize = 12.sp)
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            val pngFile = PdfInvoiceGenerator.generateInvoicePng(
+                                context = context,
+                                document = purchaseDoc,
+                                settings = effectiveSettings
+                            )
+                            if (pngFile != null) {
+                                ShareHelper.shareImageFile(context, pngFile, "فاتورة شراء #${com.example.util.InvoiceNumbering.format(purchase.invoiceNumber)}")
+                            } else {
+                                viewModel.showMessage("حدث خطأ أثناء إنشاء صورة الفاتورة")
+                            }
+                        },
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                        modifier = Modifier
+                            .weight(1.1f)
+                            .testTag("purchase_share_image_button")
+                    ) {
+                        Icon(Icons.Default.Image, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(modifier = Modifier.width(3.dp))
+                        Text("مشاركة كصورة", fontSize = 11.sp)
+                    }
+                }
+
+                if (!isVoided) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    OutlinedButton(
+                        onClick = { showVoidDialog = true },
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.Cancel, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("إلغاء فاتورة الشراء", fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+    }
+
+    if (showVoidDialog) {
+        AlertDialog(
+            onDismissRequest = { showVoidDialog = false },
+            icon = { Icon(Icons.Default.Warning, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
+            title = { Text("⚠️ إلغاء فاتورة الشراء؟", fontWeight = FontWeight.Bold) },
+            text = {
+                Column {
+                    Text("سيتم خصم الكميات الموردة من المخزون، وعكس سداد التكلفة للخزينة، وإلغاء مديونية المورد المرتبطة.\n\nلن يتم حذف الفاتورة نهائياً، بل ستُسجل كفاتورة ملغاة للحفاظ على تسلسل الأرقام وتاريخ العمليات.")
+                    Spacer(modifier = Modifier.height(10.dp))
+                    OutlinedTextField(
+                        value = voidReason,
+                        onValueChange = { voidReason = it },
+                        label = { Text("سبب الإلغاء") },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.voidPurchase(purchase.id, voidReason.ifBlank { "طلب المستخدم" }) {
+                            showVoidDialog = false
+                            onDismiss()
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                ) {
+                    Text("تأكيد الإلغاء")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { showVoidDialog = false }) {
+                    Text("تراجع")
+                }
+            }
+        )
+    }
+}
+
+@Composable
+fun ProductPickerForPurchaseDialog(
+    products: List<ProductEntity>,
+    onSelect: (ProductEntity) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var search by remember { mutableStateOf("") }
+    var selectedType by remember { mutableStateOf("ALL") } // ALL, PRODUCT, MATERIAL
+    var showPickerBarcodeScanner by remember { mutableStateOf(false) }
+
+    val purchasableItems = remember(products) {
+        products.filter { it.isActive && it.itemType != com.example.data.model.ItemType.SERVICE.name }
+    }
+
+    val filtered = remember(purchasableItems, search, selectedType) {
+        purchasableItems.filter { p ->
+            val matchType = when (selectedType) {
+                "PRODUCT" -> p.itemType == com.example.data.model.ItemType.PRODUCT.name
+                "MATERIAL" -> p.itemType == com.example.data.model.ItemType.MATERIAL.name
+                else -> true
+            }
+            val matchSearch = search.isBlank() || p.name.contains(search, ignoreCase = true) || p.sku.contains(search) || p.barcode.contains(search)
+            matchType && matchSearch
+        }
+    }
+
+    if (showPickerBarcodeScanner) {
+        BarcodeScannerDialog(
+            products = purchasableItems,
+            onProductFound = { found ->
+                onSelect(found)
+                showPickerBarcodeScanner = false
+            },
+            onBarcodeScanned = { code ->
+                val match = purchasableItems.find { it.barcode.equals(code, ignoreCase = true) || it.sku.equals(code, ignoreCase = true) }
+                if (match != null) {
+                    onSelect(match)
+                    showPickerBarcodeScanner = false
+                } else {
+                    search = code
+                }
+            },
+            onDismiss = { showPickerBarcodeScanner = false }
+        )
+    }
+
+    androidx.compose.ui.window.Dialog(onDismissRequest = onDismiss) {
+        Surface(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth().dialogMaxWidth().fillMaxHeight(0.75f)) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Text("اختر صنفاً للتوريد (منتج أو خامة)", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold))
+                Spacer(modifier = Modifier.height(8.dp))
+
+                // Type filter chips
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilterChip(
+                        selected = selectedType == "ALL",
+                        onClick = { selectedType = "ALL" },
+                        label = { Text("الكل") }
+                    )
+                    FilterChip(
+                        selected = selectedType == "PRODUCT",
+                        onClick = { selectedType = "PRODUCT" },
+                        label = { Text("📦 منتجات") }
+                    )
+                    FilterChip(
+                        selected = selectedType == "MATERIAL",
+                        onClick = { selectedType = "MATERIAL" },
+                        label = { Text("🧱 خامات") }
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = search,
+                        onValueChange = { search = it },
+                        placeholder = { Text("بحث بالاسم، الكود، الباركود...") },
+                        modifier = Modifier.weight(1f),
+                        singleLine = true
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    IconButton(
+                        onClick = { showPickerBarcodeScanner = true },
+                        modifier = Modifier.size(50.dp).background(MaterialTheme.colorScheme.primaryContainer, RoundedCornerShape(12.dp))
+                    ) {
+                        Icon(Icons.Default.QrCodeScanner, contentDescription = "مسح باركود", tint = MaterialTheme.colorScheme.onPrimaryContainer)
+                    }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+
+                LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(filtered, key = { it.id }, contentType = { "product" }) { p ->
+                        val isMaterial = p.itemType == com.example.data.model.ItemType.MATERIAL.name
+                        Card(
+                            modifier = Modifier.fillMaxWidth().clickable { onSelect(p) },
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(12.dp).fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text(p.name, fontWeight = FontWeight.Bold)
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Surface(
+                                            shape = RoundedCornerShape(4.dp),
+                                            color = if (isMaterial) androidx.compose.ui.graphics.Color(0xFFE65100).copy(alpha = 0.15f)
+                                            else MaterialTheme.colorScheme.primary.copy(alpha = 0.15f)
+                                        ) {
+                                            Text(
+                                                text = if (isMaterial) "خامة" else "منتج",
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (isMaterial) androidx.compose.ui.graphics.Color(0xFFE65100) else MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                                            )
+                                        }
+                                    }
+                                    Text("المخزون الحالي: ${p.currentStock} ${p.unit}", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                Text("تكلفة الوحدة: ${p.buyPrice} / ${p.unit}", fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun SupplierPickerDialog(
+    suppliers: List<SupplierEntity>,
+    onSelect: (SupplierEntity?) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val activeSuppliers = remember(suppliers) { suppliers.filter { it.isActive } }
+    androidx.compose.ui.window.Dialog(onDismissRequest = onDismiss) {
+        Surface(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth().dialogMaxWidth().fillMaxHeight(0.6f)) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Text("اختيار المورد", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold))
+                Spacer(modifier = Modifier.height(8.dp))
+                LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    item {
+                        Card(
+                            modifier = Modifier.fillMaxWidth().clickable { onSelect(null) },
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)
+                        ) {
+                            Text("مورد عام (نقدي)", modifier = Modifier.padding(12.dp), fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    items(activeSuppliers, key = { it.id }, contentType = { "supplier" }) { s ->
+                        Card(
+                            modifier = Modifier.fillMaxWidth().clickable { onSelect(s) },
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+                        ) {
+                            Row(modifier = Modifier.padding(12.dp).fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(s.name, fontWeight = FontWeight.Bold)
+                                Text(s.phone)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
