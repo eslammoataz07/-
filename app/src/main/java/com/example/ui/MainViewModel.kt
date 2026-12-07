@@ -1945,7 +1945,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } catch (e: Exception) {
                 e.printStackTrace()
             }
-            repository.clearOperationalData(currentUser.value)
+            cloudSyncManager.pauseSyncForRestore()
+            try {
+                repository.clearOperationalData(currentUser.value)
+            } finally {
+                cloudSyncManager.resumeSyncAfterRestore()
+            }
+            if (cloudSyncManager.isCloudLinkActive()) {
+                cloudSyncManager.markRequiresExplicitSyncConfirmation(
+                    "تم تصفير البيانات التشغيلية؛ أُوقفت المزامنة التلقائية مؤقتاً حتى تؤكد المتابعة يدوياً."
+                )
+            }
             googleDriveManager.signOut()
             clearCart()
             clearPurchaseCart()
@@ -2120,7 +2130,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         adminPin: String,
         backupPassword: String? = null,
         rawBytes: ByteArray? = null,
-        resetDriveOnSuccess: Boolean = true
+        resetDriveOnSuccess: Boolean = true,
+        forceAdminPin: Boolean = false
     ): Result<com.example.util.RestoreOutcome> {
         if (cloudSyncManager.isSecondaryDeviceRestricted()) {
             val err = com.example.cloud.CloudSyncManager.PRIMARY_ONLY_MESSAGE
@@ -2128,7 +2139,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return Result.failure(SecurityException(err))
         }
         val opDesc = "استعادة نسخة احتياطية للبيانات"
-        val approvedAdmin: UserEntity? = if (appLockEnabled.value) {
+        val approvedAdmin: UserEntity? = if (appLockEnabled.value || forceAdminPin) {
             val pinRes = authManager.verifyAdminPin(adminPin.trim(), opDesc)
             if (pinRes.isFailure) {
                 val err = pinRes.exceptionOrNull()?.message ?: "رمز PIN للمدير غير صحيح"
@@ -2146,17 +2157,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         return try {
-            val outcome = repository.restoreBackup(
-                jsonString = jsonString,
-                currentUser = currentUser.value,
-                context = getApplication(),
-                backupPassword = backupPassword,
-                rawBytes = rawBytes,
-                resetDriveOnSuccess = resetDriveOnSuccess
-            )
+            cloudSyncManager.pauseSyncForRestore()
+            val outcome = try {
+                repository.restoreBackup(
+                    jsonString = jsonString,
+                    currentUser = currentUser.value,
+                    context = getApplication(),
+                    backupPassword = backupPassword,
+                    rawBytes = rawBytes,
+                    resetDriveOnSuccess = resetDriveOnSuccess
+                )
+            } finally {
+                cloudSyncManager.resumeSyncAfterRestore()
+            }
             if (outcome.success) {
                 if (resetDriveOnSuccess) {
                     googleDriveManager.signOut()
+                }
+                if (cloudSyncManager.isCloudLinkActive()) {
+                    cloudSyncManager.markRequiresExplicitSyncConfirmation(
+                        "تمت استعادة نسخة احتياطية؛ أُوقفت المزامنة التلقائية مؤقتاً حتى تؤكد صراحةً رغبتك في متابعة المزامنة."
+                    )
                 }
                 authManager.syncSessionWithDatabase()
                 clearCart()
@@ -2825,6 +2846,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         googleDriveManager.setWifiOnly(wifiOnly)
     }
 
+    fun acceptDrivePrivacyNotice() {
+        googleDriveManager.acceptPrivacyNotice()
+    }
+
     fun recordOffDeviceBackup(uri: android.net.Uri?) {
         if (uri != null && com.example.util.isCloudUri(uri, getApplication<Application>().packageName)) {
             val now = System.currentTimeMillis()
@@ -2895,7 +2920,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 adminPin = adminPin,
                 backupPassword = password,
                 rawBytes = bytes,
-                resetDriveOnSuccess = false
+                resetDriveOnSuccess = false,
+                forceAdminPin = true
             )
             if (restoreRes.isSuccess) {
                 onResult(restoreRes.getOrThrow())

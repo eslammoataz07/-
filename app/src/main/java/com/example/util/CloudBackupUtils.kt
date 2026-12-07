@@ -12,7 +12,7 @@ import java.util.Locale
  * Feature flag controlling whether direct Google Drive API / OAuth integration is enabled.
  * When false, the app uses Android's Storage Access Framework (SAF) exclusively for Drive backups.
  */
-const val ENABLE_DRIVE_API_LINKING = false
+const val ENABLE_DRIVE_API_LINKING = true
 
 /**
  * Determines whether the given document [Uri] belongs to a remote cloud storage provider

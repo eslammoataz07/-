@@ -105,19 +105,25 @@ class AuthManager private constructor(
         _currentUser.value = user
     }
 
+    private val securityStateLock = Any()
+
     fun setAppLockEnabled(enabled: Boolean) {
-        securityPrefs.edit()
-            .putBoolean(KEY_EXPLICITLY_DISABLED_BY_ADMIN, !enabled)
-            .apply()
-        setAppLockEnabledInternal(enabled)
+        synchronized(securityStateLock) {
+            securityPrefs.edit()
+                .putBoolean(KEY_EXPLICITLY_DISABLED_BY_ADMIN, !enabled)
+                .apply()
+            setAppLockEnabledInternal(enabled)
+        }
     }
 
     fun setAppLockEnabledInternal(enabled: Boolean) {
-        securityPrefs.edit()
-            .putBoolean(KEY_APP_LOCK_ENABLED, enabled)
-            .putBoolean(KEY_APP_LOCK_INITIALIZED, true)
-            .apply()
-        _appLockEnabled.value = enabled
+        synchronized(securityStateLock) {
+            securityPrefs.edit()
+                .putBoolean(KEY_APP_LOCK_ENABLED, enabled)
+                .putBoolean(KEY_APP_LOCK_INITIALIZED, true)
+                .apply()
+            _appLockEnabled.value = enabled
+        }
         if (!enabled) {
             biometricSettings.resetAllBiometrics()
         }
@@ -139,26 +145,29 @@ class AuthManager private constructor(
         val anyUserHasPin = users.any { it.pinHash.isNotBlank() || it.mustChangePin }
         val hasMultipleUsers = users.size > 1
 
-        val explicitPrefExists = securityPrefs.getBoolean(KEY_APP_LOCK_INITIALIZED, false) &&
-                securityPrefs.contains(KEY_APP_LOCK_ENABLED)
+        val shouldEnableLock = synchronized(securityStateLock) {
+            val explicitPrefExists = securityPrefs.getBoolean(KEY_APP_LOCK_INITIALIZED, false) &&
+                    securityPrefs.contains(KEY_APP_LOCK_ENABLED)
 
-        val shouldEnableLock = if (explicitPrefExists) {
-            val saved = securityPrefs.getBoolean(KEY_APP_LOCK_ENABLED, false)
-            // If a user with mustChangePin or default 1234 exists in DB and lock wasn't explicitly disabled after setup
-            if (!saved && anyUserHasPin && !securityPrefs.getBoolean(KEY_EXPLICITLY_DISABLED_BY_ADMIN, false)) {
-                true
+            val resolved = if (explicitPrefExists) {
+                val saved = securityPrefs.getBoolean(KEY_APP_LOCK_ENABLED, false)
+                // If a user with mustChangePin or default 1234 exists in DB and lock wasn't explicitly disabled after setup
+                if (!saved && anyUserHasPin && !securityPrefs.getBoolean(KEY_EXPLICITLY_DISABLED_BY_ADMIN, false)) {
+                    true
+                } else {
+                    saved
+                }
             } else {
-                saved
+                hasExistingData || hasMultipleUsers || anyUserHasPin
             }
-        } else {
-            hasExistingData || hasMultipleUsers || anyUserHasPin
-        }
 
-        securityPrefs.edit()
-            .putBoolean(KEY_APP_LOCK_ENABLED, shouldEnableLock)
-            .putBoolean(KEY_APP_LOCK_INITIALIZED, true)
-            .apply()
-        _appLockEnabled.value = shouldEnableLock
+            securityPrefs.edit()
+                .putBoolean(KEY_APP_LOCK_ENABLED, resolved)
+                .putBoolean(KEY_APP_LOCK_INITIALIZED, true)
+                .apply()
+            _appLockEnabled.value = resolved
+            resolved
+        }
 
         if (!shouldEnableLock) {
             val mainAdmin = users.firstOrNull { it.id == "admin_user" && it.isActive }

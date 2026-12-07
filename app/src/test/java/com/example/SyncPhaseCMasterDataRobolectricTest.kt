@@ -282,7 +282,9 @@ class SyncPhaseCMasterDataRobolectricTest {
         val userB = dbB.userDao().getUserById("usr_admin")!!
         assertEquals("admin", userB.username)
         assertEquals(UserRole.ADMIN.name, userB.role)
-        assertTrue(userB.pinHash.isNotBlank())
+        assertTrue("t_users must never upload pinHash to cloud", userB.pinHash.isBlank())
+        assertTrue("t_users must never upload pinSalt to cloud", userB.pinSalt.isBlank())
+        assertTrue("New cloud user on secondary device must require PIN setup (mustChangePin=true)", userB.mustChangePin)
 
         val settingsB = dbB.storeSettingsDao().getSettings()!!
         assertEquals("متجر النخبة", settingsB.storeName)

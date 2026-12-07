@@ -129,11 +129,33 @@ class SyncEngine(
     var clock: () -> Long = { System.currentTimeMillis() },
     private val rateLimiter: SyncRateLimiter = SyncRateLimiter(clock = clock),
     var currentUserIdProvider: () -> String? = { null },
-    var onCurrentUserInvalidated: (suspend (reasonAr: String) -> Unit)? = null
+    var onCurrentUserInvalidated: (suspend (reasonAr: String) -> Unit)? = null,
+    var isAppLockEnabledProvider: (() -> Boolean)? = null
 ) {
     private val applier = SyncLocalApplier(db)
     private val syncMutex = Mutex()
     private val activeListeners = mutableListOf<CloudListenerRegistration>()
+    private val restorePauseCount = java.util.concurrent.atomic.AtomicInteger(0)
+
+    fun isPausedForRestore(): Boolean = restorePauseCount.get() > 0
+
+    fun pauseForRestore() {
+        restorePauseCount.incrementAndGet()
+        stopRealtimeListeners()
+    }
+
+    fun resumeAfterRestore() {
+        restorePauseCount.updateAndGet { current -> (current - 1).coerceAtLeast(0) }
+    }
+
+    private fun checkPreconditions(): Throwable? {
+        if (isPausedForRestore()) return IllegalStateException("SYNC_PAUSED_FOR_RESTORE")
+        val lockCheck = isAppLockEnabledProvider
+        if (lockCheck != null && !lockCheck()) {
+            return IllegalStateException("APP_LOCK_REQUIRED")
+        }
+        return null
+    }
 
     @Volatile
     var consecutiveFailures: Int = 0
@@ -169,6 +191,7 @@ class SyncEngine(
         onProgress: (SyncProgress) -> Unit = {}
     ): Result<BootstrapResult> = withContext(Dispatchers.IO) {
         syncMutex.withLock {
+            checkPreconditions()?.let { return@withLock Result.failure(it) }
             if (!cloudStore.isAvailable()) {
                 return@withLock Result.failure(IllegalStateException("FIREBASE_NOT_CONFIGURED"))
             }
@@ -265,6 +288,7 @@ class SyncEngine(
         onJoinCompletedResetAuth: (suspend () -> Unit)? = null
     ): Result<SecondaryJoinResult> = withContext(Dispatchers.IO) {
         syncMutex.withLock {
+            checkPreconditions()?.let { return@withLock Result.failure(it) }
             if (!cloudStore.isAvailable()) {
                 return@withLock Result.failure(IllegalStateException("FIREBASE_NOT_CONFIGURED"))
             }
@@ -398,6 +422,7 @@ class SyncEngine(
         onProgress: (SyncProgress) -> Unit = {}
     ): Result<SyncRunResult> = withContext(Dispatchers.IO) {
         syncMutex.withLock {
+            checkPreconditions()?.let { return@withLock Result.failure(it) }
             if (!cloudStore.isAvailable()) {
                 return@withLock Result.failure(IllegalStateException("FIREBASE_NOT_CONFIGURED"))
             }
@@ -762,8 +787,6 @@ class SyncEngine(
             !after.isActive -> "تم تعطيل حسابك من الجهاز الأساسي؛ تم تسجيل الخروج تلقائياً."
             after.role != before.role || after.permissions != before.permissions ->
                 "تم تعديل صلاحيات حسابك من الجهاز الأساسي؛ يرجى إعادة تسجيل الدخول."
-            after.pinHash != before.pinHash || after.pinSalt != before.pinSalt || after.pinCode != before.pinCode ->
-                "تم تغيير رمز PIN لحسابك من الجهاز الأساسي؛ يرجى إعادة تسجيل الدخول."
             else -> null
         }
     }
@@ -777,6 +800,7 @@ class SyncEngine(
         onApplied: () -> Unit = {}
     ) {
         stopRealtimeListeners()
+        if (checkPreconditions() != null) return
         if (!cloudStore.isAvailable()) return
         val myDeviceId = deviceIdProvider()
 

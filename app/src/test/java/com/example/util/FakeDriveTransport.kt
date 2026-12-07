@@ -15,14 +15,17 @@ class FakeDriveTransport : DriveTransport {
         val mimeType: String,
         val parentId: String?,
         val bytes: ByteArray,
-        val createdTime: Long
+        val createdTime: Long,
+        val appProperties: Map<String, String> = emptyMap(),
+        val md5Checksum: String = GoogleDriveManager.md5Hex(bytes)
     )
 
     private data class PendingResumableSession(
         val sessionId: String,
         val name: String,
         val parentId: String,
-        val mimeType: String
+        val mimeType: String,
+        val appProperties: Map<String, String>
     )
 
     val files = mutableMapOf<String, FakeFile>()
@@ -33,18 +36,32 @@ class FakeDriveTransport : DriveTransport {
     var failureMessage: String? = null
     var overrideFailureCode: Int? = null
     var lastUploadType: String? = null
+    var lastUploadParents: List<String> = emptyList()
+    var lastListUrl: String? = null
     val receivedTokens = mutableListOf<String>()
 
-    init {
-        val folderId = "fake_matgari_folder_id"
-        files[folderId] = FakeFile(
-            id = folderId,
-            name = GoogleDriveManager.DRIVE_FOLDER_NAME,
-            mimeType = GoogleDriveManager.MIME_FOLDER,
-            parentId = "root",
-            bytes = ByteArray(0),
-            createdTime = System.currentTimeMillis() - 100000
+    // Fault injection for post-upload verification tests
+    var corruptReturnedSize: Boolean = false
+    var corruptReturnedMd5: Boolean = false
+    var corruptReturnedSha256: Boolean = false
+
+    fun seedForeignFile(
+        id: String = "foreign_${UUID.randomUUID().toString().take(8)}",
+        name: String = "other_app_config.json",
+        bytes: ByteArray = "foreign".toByteArray(Charsets.UTF_8),
+        createdTime: Long = 1_000L
+    ): FakeFile {
+        val file = FakeFile(
+            id = id,
+            name = name,
+            mimeType = "application/json",
+            parentId = GoogleDriveManager.APP_DATA_FOLDER,
+            bytes = bytes,
+            createdTime = createdTime,
+            appProperties = mapOf("app" to "some_other_app")
         )
+        files[id] = file
+        return file
     }
 
     private fun recordToken(headers: Map<String, String>) {
@@ -78,44 +95,63 @@ class FakeDriveTransport : DriveTransport {
         return null
     }
 
+    private fun parseAppProperties(meta: JSONObject): Map<String, String> {
+        val obj = meta.optJSONObject("appProperties") ?: return emptyMap()
+        val map = mutableMapOf<String, String>()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            map[k] = obj.optString(k, "")
+        }
+        return map
+    }
+
+    private fun buildFileJson(f: FakeFile, applyCorruption: Boolean = false): JSONObject {
+        val reportedSize = if (applyCorruption && corruptReturnedSize) f.bytes.size + 13 else f.bytes.size
+        val reportedMd5 = if (applyCorruption && corruptReturnedMd5) "00000000000000000000000000000000" else f.md5Checksum
+        val propsJson = JSONObject()
+        f.appProperties.forEach { (k, v) ->
+            if (applyCorruption && corruptReturnedSha256 && k == GoogleDriveManager.APP_PROPERTY_SHA256_KEY) {
+                propsJson.put(k, "deadbeef")
+            } else {
+                propsJson.put(k, v)
+            }
+        }
+        return JSONObject().apply {
+            put("id", f.id)
+            put("name", f.name)
+            put("size", reportedSize.toString())
+            put("md5Checksum", reportedMd5)
+            put("createdTime", SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).format(Date(f.createdTime)))
+            if (propsJson.length() > 0) {
+                put("appProperties", propsJson)
+            }
+        }
+    }
+
     override suspend fun get(url: String, headers: Map<String, String>): HttpResponse {
         recordToken(headers)
         checkInterceptResponse()?.let { return it }
 
-        if (url.contains("files") && url.contains("parents")) {
-            val folderId = files.values.find { it.name == GoogleDriveManager.DRIVE_FOLDER_NAME }?.id ?: "fake_matgari_folder_id"
-            val folderFiles = files.values.filter { it.parentId == folderId && it.mimeType != GoogleDriveManager.MIME_FOLDER }
+        if (url.contains("spaces=appDataFolder")) {
+            lastListUrl = url
+            val appDataFiles = files.values
+                .filter { it.parentId == GoogleDriveManager.APP_DATA_FOLDER }
                 .sortedByDescending { it.createdTime }
 
             val listJson = JSONObject().apply {
                 val array = JSONArray()
-                folderFiles.forEach { f ->
-                    array.put(JSONObject().apply {
-                        put("id", f.id)
-                        put("name", f.name)
-                        put("size", f.bytes.size.toString())
-                        put("createdTime", SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).format(Date(f.createdTime)))
-                    })
-                }
+                appDataFiles.forEach { f -> array.put(buildFileJson(f)) }
                 put("files", array)
             }
             return HttpResponse(200, listJson.toString())
         }
 
-        if (url.contains("files") && url.contains("name")) {
-            val folder = files.values.find { it.name == GoogleDriveManager.DRIVE_FOLDER_NAME && it.mimeType == GoogleDriveManager.MIME_FOLDER }
-            val listJson = JSONObject().apply {
-                val array = JSONArray()
-                if (folder != null) {
-                    array.put(JSONObject().apply {
-                        put("id", folder.id)
-                        put("name", folder.name)
-                        put("mimeType", folder.mimeType)
-                    })
-                }
-                put("files", array)
-            }
-            return HttpResponse(200, listJson.toString())
+        // Single file metadata GET: /drive/v3/files/{fileId}?fields=...
+        if (url.contains("/drive/v3/files/")) {
+            val id = url.substringAfter("/drive/v3/files/").substringBefore("?")
+            val file = files[id] ?: return HttpResponse(404, "{\"error\": \"Not found\"}")
+            return HttpResponse(200, buildFileJson(file, applyCorruption = true).toString())
         }
 
         return HttpResponse(404, "{\"error\": \"Not found\"}")
@@ -127,16 +163,23 @@ class FakeDriveTransport : DriveTransport {
 
         if (url.contains("uploadType=resumable")) {
             val meta = JSONObject(jsonBody)
-            val name = meta.optString("name", "backup.db")
+            val name = meta.optString("name", "backup.db.crypt")
             val parents = meta.optJSONArray("parents")
-            val parentId = if (parents != null && parents.length() > 0) parents.getString(0) else "root"
+            val parentList = mutableListOf<String>()
+            if (parents != null) {
+                for (i in 0 until parents.length()) parentList.add(parents.getString(i))
+            }
+            lastUploadParents = parentList
+            val parentId = parentList.firstOrNull() ?: GoogleDriveManager.APP_DATA_FOLDER
+            val appProps = parseAppProperties(meta)
             val sessionId = "resumable_" + UUID.randomUUID().toString().take(8)
             val sessionUri = "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=$sessionId"
             resumableSessions[sessionUri] = PendingResumableSession(
                 sessionId = sessionId,
                 name = name,
                 parentId = parentId,
-                mimeType = headers["X-Upload-Content-Type"] ?: "application/octet-stream"
+                mimeType = headers["X-Upload-Content-Type"] ?: "application/octet-stream",
+                appProperties = appProps
             )
             lastUploadType = "resumable"
             return HttpResponse(
@@ -150,13 +193,9 @@ class FakeDriveTransport : DriveTransport {
         val name = json.optString("name", "untitled")
         val mimeType = json.optString("mimeType", "application/octet-stream")
         val id = "fake_" + UUID.randomUUID().toString().take(8)
-        val file = FakeFile(id, name, mimeType, "root", ByteArray(0), System.currentTimeMillis())
+        val file = FakeFile(id, name, mimeType, GoogleDriveManager.APP_DATA_FOLDER, ByteArray(0), System.currentTimeMillis())
         files[id] = file
-        return HttpResponse(200, JSONObject().apply {
-            put("id", id)
-            put("name", name)
-            put("mimeType", mimeType)
-        }.toString())
+        return HttpResponse(200, buildFileJson(file).toString())
     }
 
     override suspend fun postMultipart(
@@ -171,21 +210,30 @@ class FakeDriveTransport : DriveTransport {
 
         lastUploadType = "multipart"
         val meta = JSONObject(metadataJson)
-        val name = meta.optString("name", "backup.db")
+        val name = meta.optString("name", "backup.db.crypt")
         val parents = meta.optJSONArray("parents")
-        val parentId = if (parents != null && parents.length() > 0) parents.getString(0) else "root"
+        val parentList = mutableListOf<String>()
+        if (parents != null) {
+            for (i in 0 until parents.length()) parentList.add(parents.getString(i))
+        }
+        lastUploadParents = parentList
+        val parentId = parentList.firstOrNull() ?: GoogleDriveManager.APP_DATA_FOLDER
+        val appProps = parseAppProperties(meta)
         val id = "file_" + UUID.randomUUID().toString().take(8)
         val maxExisting = files.values.maxOfOrNull { it.createdTime } ?: 0L
         val now = maxOf(System.currentTimeMillis(), maxExisting + 1000L)
-        val file = FakeFile(id, name, mimeType, parentId, fileBytes, now)
+        val file = FakeFile(
+            id = id,
+            name = name,
+            mimeType = mimeType,
+            parentId = parentId,
+            bytes = fileBytes,
+            createdTime = now,
+            appProperties = appProps
+        )
         files[id] = file
 
-        return HttpResponse(200, JSONObject().apply {
-            put("id", id)
-            put("name", name)
-            put("size", fileBytes.size.toString())
-            put("createdTime", SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).format(Date(now)))
-        }.toString())
+        return HttpResponse(200, buildFileJson(file, applyCorruption = true).toString())
     }
 
     override suspend fun putBytes(
@@ -199,21 +247,24 @@ class FakeDriveTransport : DriveTransport {
 
         lastUploadType = "resumable"
         val session = resumableSessions.remove(url)
-        val folderId = files.values.find { it.name == GoogleDriveManager.DRIVE_FOLDER_NAME }?.id ?: "fake_matgari_folder_id"
-        val name = session?.name ?: "resumable_backup.db"
-        val parentId = session?.parentId ?: folderId
+        val name = session?.name ?: "resumable_backup.db.crypt"
+        val parentId = session?.parentId ?: GoogleDriveManager.APP_DATA_FOLDER
+        val appProps = session?.appProperties ?: emptyMap()
         val id = "file_" + UUID.randomUUID().toString().take(8)
         val maxExisting = files.values.maxOfOrNull { it.createdTime } ?: 0L
         val now = maxOf(System.currentTimeMillis(), maxExisting + 1000L)
-        val file = FakeFile(id, name, mimeType, parentId, fileBytes, now)
+        val file = FakeFile(
+            id = id,
+            name = name,
+            mimeType = mimeType,
+            parentId = parentId,
+            bytes = fileBytes,
+            createdTime = now,
+            appProperties = appProps
+        )
         files[id] = file
 
-        return HttpResponse(200, JSONObject().apply {
-            put("id", id)
-            put("name", name)
-            put("size", fileBytes.size.toString())
-            put("createdTime", SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).format(Date(now)))
-        }.toString())
+        return HttpResponse(200, buildFileJson(file, applyCorruption = true).toString())
     }
 
     override suspend fun delete(url: String, headers: Map<String, String>): HttpResponse {

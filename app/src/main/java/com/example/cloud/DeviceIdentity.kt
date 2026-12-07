@@ -172,6 +172,22 @@ class CloudSyncPrefs(context: Context) {
             }
         }
 
+    var requiresExplicitSyncConfirmation: Boolean
+        get() = prefs.getBoolean(KEY_REQUIRES_EXPLICIT_SYNC_CONFIRM, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_REQUIRES_EXPLICIT_SYNC_CONFIRM, value).apply()
+        }
+
+    var requiresExplicitSyncReason: String?
+        get() = prefs.getString(KEY_REQUIRES_EXPLICIT_SYNC_REASON, null)?.takeIf { it.isNotBlank() }
+        set(value) {
+            if (value.isNullOrBlank()) {
+                prefs.edit().remove(KEY_REQUIRES_EXPLICIT_SYNC_REASON).apply()
+            } else {
+                prefs.edit().putString(KEY_REQUIRES_EXPLICIT_SYNC_REASON, value).apply()
+            }
+        }
+
     fun clear() {
         prefs.edit().clear().apply()
     }
@@ -193,5 +209,7 @@ class CloudSyncPrefs(context: Context) {
         private const val KEY_EXPERIMENTAL_CONSENT = "experimental_consent_accepted"
         private const val KEY_LAST_SYNC_TS = "last_sync_timestamp_ms"
         private const val KEY_CLOCK_SKEW_WARNING = "last_clock_skew_warning"
+        private const val KEY_REQUIRES_EXPLICIT_SYNC_CONFIRM = "requires_explicit_sync_confirmation"
+        private const val KEY_REQUIRES_EXPLICIT_SYNC_REASON = "requires_explicit_sync_reason"
     }
 }

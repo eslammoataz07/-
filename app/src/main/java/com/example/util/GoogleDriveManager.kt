@@ -1,9 +1,17 @@
 package com.example.util
 
+import android.Manifest
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.annotation.VisibleForTesting
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import com.example.MainActivity
 import com.example.data.local.AppDatabase
 import com.example.data.model.AuditLogEntity
 import com.google.android.gms.auth.GoogleAuthUtil
@@ -19,6 +27,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStreamWriter
@@ -27,6 +37,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.net.UnknownHostException
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -203,7 +214,7 @@ fun classifyDriveError(
     val combined = "$body $exMsg"
 
     if (statusCode == 401 || combined.contains("HTTP 401")) {
-        return "يحتاج الربط إلى إعادة تسجيل الدخول"
+        return GoogleDriveManager.REAUTH_REQUIRED_MESSAGE
     }
     if (statusCode == 403 || combined.contains("HTTP 403")) {
         if (combined.contains("storageQuotaExceeded", ignoreCase = true) ||
@@ -211,7 +222,7 @@ fun classifyDriveError(
         ) {
             return "مساحة Google Drive ممتلئة"
         }
-        return "غير مصرح بالوصول إلى Google Drive"
+        return "غير مصرح بالوصول إلى Google Drive — أعد الربط"
     }
     if ((statusCode != null && statusCode in 500..599) || Regex("HTTP 5\\d\\d").containsMatchIn(combined)) {
         return "خدمة Google غير متاحة مؤقتاً"
@@ -231,7 +242,9 @@ data class DriveBackupItem(
     val name: String,
     val size: Long,
     val createdTime: Long,
-    val isEncrypted: Boolean
+    val isEncrypted: Boolean,
+    val sha256: String? = null,
+    val md5Checksum: String? = null
 ) {
     val sizeBytes: Long get() = size
 }
@@ -242,13 +255,15 @@ data class DriveState(
     val autoUploadEnabled: Boolean = false,
     val wifiOnly: Boolean = true,
     val needsReauth: Boolean = false,
-    val retentionCount: Int = 10,
+    val retentionCount: Int = GoogleDriveManager.DEFAULT_RETENTION_COUNT,
     val lastOffDeviceBackupAt: Long = 0L,
     val lastDriveUploadAt: Long = 0L,
     val lastDriveError: String? = null,
     val isUploading: Boolean = false,
     val lastUploadFileName: String? = null,
-    val lastUploadSizeBytes: Long = 0L
+    val lastUploadSizeBytes: Long = 0L,
+    val lastLocalBackupPath: String? = null,
+    val hasAcceptedPrivacyNotice: Boolean = false
 ) {
     val isAutoUploadEnabled: Boolean get() = autoUploadEnabled
     val lastUploadTime: Long get() = lastDriveUploadAt
@@ -262,10 +277,9 @@ class GoogleDriveManager(
 ) {
 
     companion object {
-        const val DRIVE_FOLDER_NAME = "متجري - نسخ احتياطية"
-        const val MIME_FOLDER = "application/vnd.google-apps.folder"
+        const val APP_DATA_FOLDER = "appDataFolder"
         const val MIME_OCTET = "application/octet-stream"
-        const val SCOPE_DRIVE_FILE = "https://www.googleapis.com/auth/drive.file"
+        const val SCOPE_DRIVE_APPDATA = "https://www.googleapis.com/auth/drive.appdata"
         const val PREFS_NAME = "matgari_drive_prefs"
 
         const val KEY_CONNECTED_ACCOUNT = "drive_connected_account"
@@ -276,9 +290,26 @@ class GoogleDriveManager(
         const val KEY_LAST_OFF_DEVICE_BACKUP_AT = "lastOffDeviceBackupAt"
         const val KEY_LAST_DRIVE_UPLOAD_AT = "lastDriveUploadAt"
         const val KEY_LAST_DRIVE_ERROR = "lastDriveError"
+        const val KEY_LAST_LOCAL_BACKUP_PATH = "lastDriveLocalBackupPath"
+        const val KEY_PRIVACY_NOTICE_ACCEPTED = "drive_privacy_notice_accepted"
 
+        const val DEFAULT_RETENTION_COUNT = 10
         const val RESUMABLE_THRESHOLD_BYTES = 4 * 1024 * 1024 // 4 MB
-        const val REAUTH_REQUIRED_MESSAGE = "يحتاج الربط إلى إعادة تسجيل الدخول"
+        const val REAUTH_REQUIRED_MESSAGE = "انتهت صلاحية الربط مع Google Drive — أعد الربط لإعادة تسجيل الدخول"
+        const val UNENCRYPTED_UPLOAD_REJECTED_MESSAGE =
+            "الرفع إلى Google Drive مسموح للنسخ المشفرة فقط (AES-256-GCM) لحماية بيانات المتجر"
+        const val ENCRYPTION_PASSWORD_WARNING_AR =
+            "إذا نسيت كلمة مرور النسخ فلن تستطيع استعادتها"
+        const val PRIVACY_NOTICE_AR =
+            "تُرفع النسخ الاحتياطية مشفّرة بالكامل (AES-256-GCM) داخل مجلد التطبيق المخفي (appDataFolder) في حساب Google Drive الخاص بك فقط. لا يستطيع متجري الوصول إلى أي ملفات أخرى في Drive."
+        const val UPLOAD_VERIFICATION_FAILED_MESSAGE =
+            "فشل التحقق من سلامة النسخة المرفوعة على Google Drive (عدم تطابق الحجم أو البصمة)؛ تم الاحتفاظ بالنسخة المحلية سليمة"
+
+        const val NOTIFICATION_ID_DRIVE_FAILURE = 4902
+        const val APP_PROPERTY_APP_KEY = "app"
+        const val APP_PROPERTY_APP_VALUE = "matgari"
+        const val APP_PROPERTY_ENCRYPTED_KEY = "encrypted"
+        const val APP_PROPERTY_SHA256_KEY = "sha256"
 
         val RETENTION_OPTIONS = listOf(5, 10, 30)
 
@@ -298,6 +329,23 @@ class GoogleDriveManager(
             responseBody: String? = null,
             throwable: Throwable? = null
         ): String = com.example.util.classifyDriveError(statusCode, responseBody, throwable)
+
+        fun sha256Hex(bytes: ByteArray): String {
+            val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+            return digest.joinToString("") { "%02x".format(it) }
+        }
+
+        fun md5Hex(bytes: ByteArray): String {
+            val digest = MessageDigest.getInstance("MD5").digest(bytes)
+            return digest.joinToString("") { "%02x".format(it) }
+        }
+
+        fun isMatgariBackupFile(name: String, appProperties: JSONObject? = null): Boolean {
+            if (appProperties?.optString(APP_PROPERTY_APP_KEY) == APP_PROPERTY_APP_VALUE) {
+                return true
+            }
+            return name.startsWith("matgari_backup_") || name.startsWith(AutoBackupManager.AUTO_BACKUP_PREFIX)
+        }
     }
 
     private val prefs: SharedPreferences = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -333,13 +381,15 @@ class GoogleDriveManager(
             autoUploadEnabled = prefs.getBoolean(KEY_AUTO_UPLOAD, false),
             wifiOnly = prefs.getBoolean(KEY_WIFI_ONLY, true),
             needsReauth = prefs.getBoolean(KEY_NEEDS_REAUTH, false),
-            retentionCount = prefs.getInt(KEY_RETENTION_COUNT, 10),
+            retentionCount = prefs.getInt(KEY_RETENTION_COUNT, DEFAULT_RETENTION_COUNT),
             lastOffDeviceBackupAt = prefs.getLong(KEY_LAST_OFF_DEVICE_BACKUP_AT, 0L),
             lastDriveUploadAt = prefs.getLong(KEY_LAST_DRIVE_UPLOAD_AT, 0L),
             lastDriveError = prefs.getString(KEY_LAST_DRIVE_ERROR, null),
             isUploading = false,
             lastUploadFileName = prefs.getString("lastDriveUploadFileName", null),
-            lastUploadSizeBytes = prefs.getLong("lastDriveUploadSizeBytes", 0L)
+            lastUploadSizeBytes = prefs.getLong("lastDriveUploadSizeBytes", 0L),
+            lastLocalBackupPath = prefs.getString(KEY_LAST_LOCAL_BACKUP_PATH, null),
+            hasAcceptedPrivacyNotice = prefs.getBoolean(KEY_PRIVACY_NOTICE_ACCEPTED, false)
         )
     }
 
@@ -347,10 +397,30 @@ class GoogleDriveManager(
         _state.value = block(_state.value)
     }
 
+    fun hasAcceptedPrivacyNotice(): Boolean = prefs.getBoolean(KEY_PRIVACY_NOTICE_ACCEPTED, false)
+
+    fun acceptPrivacyNotice() {
+        prefs.edit().putBoolean(KEY_PRIVACY_NOTICE_ACCEPTED, true).apply()
+        updateState { it.copy(hasAcceptedPrivacyNotice = true) }
+    }
+
+    fun getLocalCloudBackupDir(): File {
+        val extDir = try {
+            context.getExternalFilesDir("cloud_backups_local")
+        } catch (_: Exception) {
+            null
+        }
+        val dir = extDir ?: File(context.filesDir, "cloud_backups_local")
+        if (!dir.exists()) {
+            dir.mkdirs()
+        }
+        return dir
+    }
+
     fun getGoogleSignInClient(): GoogleSignInClient {
         val gso = GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
             .requestEmail()
-            .requestScopes(Scope(SCOPE_DRIVE_FILE))
+            .requestScopes(Scope(SCOPE_DRIVE_APPDATA))
             .build()
         return GoogleSignIn.getClient(context, gso)
     }
@@ -450,10 +520,10 @@ class GoogleDriveManager(
         updateState { it.copy(lastOffDeviceBackupAt = timestamp) }
     }
 
-    fun getRetentionCount(): Int = prefs.getInt(KEY_RETENTION_COUNT, 10)
+    fun getRetentionCount(): Int = prefs.getInt(KEY_RETENTION_COUNT, DEFAULT_RETENTION_COUNT)
 
     fun setRetentionCount(count: Int) {
-        val valid = if (count in RETENTION_OPTIONS) count else 10
+        val valid = if (count in RETENTION_OPTIONS) count else DEFAULT_RETENTION_COUNT
         prefs.edit().putInt(KEY_RETENTION_COUNT, valid).apply()
         updateState { it.copy(retentionCount = valid) }
     }
@@ -461,7 +531,7 @@ class GoogleDriveManager(
     fun getLastError(): String? = state.value.lastDriveError
 
     fun setLastError(error: String?) {
-        val isReauthErr = error?.contains("إعادة تسجيل الدخول") == true
+        val isReauthErr = error?.contains("إعادة تسجيل الدخول") == true || error?.contains("أعد الربط") == true
         prefs.edit().apply {
             if (error != null) putString(KEY_LAST_DRIVE_ERROR, error) else remove(KEY_LAST_DRIVE_ERROR)
             if (isReauthErr) putBoolean(KEY_NEEDS_REAUTH, true)
@@ -515,14 +585,58 @@ class GoogleDriveManager(
         }
     }
 
+    fun sendDriveFailureNotificationIfPermitted(title: String, reason: String) {
+        try {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val channel = android.app.NotificationChannel(
+                    AutoBackupManager.NOTIFICATION_CHANNEL_ID,
+                    AutoBackupManager.NOTIFICATION_CHANNEL_NAME_AR,
+                    NotificationManager.IMPORTANCE_DEFAULT
+                )
+                nm.createNotificationChannel(channel)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val granted = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) == PackageManager.PERMISSION_GRANTED
+                if (!granted) return
+            }
+            val openBackupIntent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                putExtra(AutoBackupManager.EXTRA_OPEN_SCREEN, AutoBackupManager.EXTRA_OPEN_SCREEN_BACKUP)
+            }
+            val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or
+                (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0)
+            val contentPendingIntent = PendingIntent.getActivity(
+                context,
+                NOTIFICATION_ID_DRIVE_FAILURE,
+                openBackupIntent,
+                pendingFlags
+            )
+            val notification = NotificationCompat.Builder(context, AutoBackupManager.NOTIFICATION_CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.stat_notify_error)
+                .setContentTitle(title)
+                .setContentText(reason)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(reason))
+                .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                .setContentIntent(contentPendingIntent)
+                .setAutoCancel(true)
+                .build()
+            nm.notify(NOTIFICATION_ID_DRIVE_FAILURE, notification)
+        } catch (_: Exception) {
+        }
+    }
+
     suspend fun getAccessToken(): String? = withContext(Dispatchers.IO) {
         mockTokenProvider?.let { return@withContext it.invoke() }
         val account = GoogleSignIn.getLastSignedInAccount(context) ?: return@withContext null
         val androidAccount = account.account ?: return@withContext null
         return@withContext try {
-            GoogleAuthUtil.getToken(context, androidAccount, "oauth2:$SCOPE_DRIVE_FILE")
+            GoogleAuthUtil.getToken(context, androidAccount, "oauth2:$SCOPE_DRIVE_APPDATA")
         } catch (e: Exception) {
-            setLastError(e.localizedMessage ?: "فشل الحصول على تصريح الوصول لـ Google Drive")
+            markNeedsReauth(REAUTH_REQUIRED_MESSAGE)
             null
         }
     }
@@ -602,86 +716,45 @@ class GoogleDriveManager(
         return Result.success(token2 to res2)
     }
 
-    suspend fun findOrCreateAppFolder(token: String? = null): Result<Pair<String, String>> = withContext(Dispatchers.IO) {
-        try {
-            val query = URLEncoder.encode("name = '$DRIVE_FOLDER_NAME' and mimeType = '$MIME_FOLDER' and trashed = false", "UTF-8")
-            val url = "https://www.googleapis.com/drive/v3/files?q=$query&fields=files(id,name)"
-            val searchAttempt = executeHttpWithAuthRetry(token) { activeToken ->
-                transport.get(url, mapOf("Authorization" to "Bearer $activeToken"))
-            }
-            if (searchAttempt.isFailure) {
-                return@withContext Result.failure(searchAttempt.exceptionOrNull()!!)
-            }
-
-            val (activeToken, res) = searchAttempt.getOrThrow()
-            if (res.isSuccessful) {
-                val json = JSONObject(res.body)
-                val files = json.optJSONArray("files")
-                if (files != null && files.length() > 0) {
-                    val folderId = files.getJSONObject(0).getString("id")
-                    return@withContext Result.success(activeToken to folderId)
-                }
-            } else {
-                val err = classifyDriveError(res.statusCode, res.body)
-                setLastError(err)
-                return@withContext Result.failure(IllegalStateException(err))
-            }
-
-            // Create folder
-            val createUrl = "https://www.googleapis.com/drive/v3/files"
-            val createBody = JSONObject().apply {
-                put("name", DRIVE_FOLDER_NAME)
-                put("mimeType", MIME_FOLDER)
-            }.toString()
-            val createAttempt = executeHttpWithAuthRetry(activeToken) { tkn ->
-                transport.postJson(createUrl, createBody, mapOf("Authorization" to "Bearer $tkn"))
-            }
-            if (createAttempt.isFailure) {
-                return@withContext Result.failure(createAttempt.exceptionOrNull()!!)
-            }
-            val (finalToken, createRes) = createAttempt.getOrThrow()
-            if (createRes.isSuccessful) {
-                val folderId = JSONObject(createRes.body).getString("id")
-                return@withContext Result.success(finalToken to folderId)
-            } else {
-                val err = classifyDriveError(createRes.statusCode, createRes.body)
-                setLastError(err)
-                return@withContext Result.failure(IllegalStateException(err))
-            }
-        } catch (e: Exception) {
-            val err = classifyDriveError(throwable = e)
-            setLastError(err)
-            Result.failure(IllegalStateException(err, e))
-        }
-    }
-
+    /**
+     * Uploads an encrypted backup payload exclusively to Google Drive's hidden `appDataFolder`,
+     * verifies the uploaded file's size and cryptographic hash (MD5/SHA-256), and prunes oldest
+     * Matgari backups beyond the configured retention count (default 10).
+     */
     suspend fun uploadBackupBytes(
         bytes: ByteArray,
         isEncrypted: Boolean,
         customFileName: String? = null
     ): Result<DriveBackupItem> = withContext(Dispatchers.IO) {
+        if (!isEncrypted || !BackupHelper.isBackupPayloadEncrypted(bytes)) {
+            setLastError(UNENCRYPTED_UPLOAD_REJECTED_MESSAGE)
+            return@withContext Result.failure(IllegalArgumentException(UNENCRYPTED_UPLOAD_REJECTED_MESSAGE))
+        }
+
         updateState { it.copy(isUploading = true) }
         try {
-            val folderRes = findOrCreateAppFolder()
-            if (folderRes.isFailure) {
-                return@withContext Result.failure(folderRes.exceptionOrNull()!!)
-            }
-            val (tokenAfterFolder, folderId) = folderRes.getOrThrow()
-
             val now = System.currentTimeMillis()
             val timeStr = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(now))
-            val ext = if (isEncrypted) "db.crypt" else "db"
-            val fileName = customFileName ?: "matgari_backup_$timeStr.$ext"
+            val fileName = customFileName?.takeIf { it.isNotBlank() } ?: "matgari_backup_$timeStr.db.crypt"
+
+            val expectedSize = bytes.size.toLong()
+            val expectedSha256 = sha256Hex(bytes)
+            val expectedMd5 = md5Hex(bytes)
 
             val metadataJson = JSONObject().apply {
                 put("name", fileName)
-                put("parents", JSONArray().put(folderId))
+                put("parents", JSONArray().put(APP_DATA_FOLDER))
+                put("appProperties", JSONObject().apply {
+                    put(APP_PROPERTY_APP_KEY, APP_PROPERTY_APP_VALUE)
+                    put(APP_PROPERTY_ENCRYPTED_KEY, "true")
+                    put(APP_PROPERTY_SHA256_KEY, expectedSha256)
+                })
             }.toString()
 
+            val uploadFields = "id,name,size,createdTime,md5Checksum,appProperties"
             val uploadAttempt: Result<Pair<String, HttpResponse>> = if (bytes.size > RESUMABLE_THRESHOLD_BYTES) {
-                // Resumable upload (> 4 MB): Step 1 initiate session, Step 2 PUT bytes
-                val initUrl = "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable"
-                val initAttempt = executeHttpWithAuthRetry(tokenAfterFolder) { tkn ->
+                val initUrl = "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=$uploadFields"
+                val initAttempt = executeHttpWithAuthRetry { tkn ->
                     transport.postJson(
                         url = initUrl,
                         jsonBody = metadataJson,
@@ -726,9 +799,8 @@ class GoogleDriveManager(
                     )
                 }
             } else {
-                // Multipart upload (<= 4 MB)
-                val uploadUrl = "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart"
-                executeHttpWithAuthRetry(tokenAfterFolder) { tkn ->
+                val uploadUrl = "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=$uploadFields"
+                executeHttpWithAuthRetry { tkn ->
                     transport.postMultipart(
                         url = uploadUrl,
                         metadataJson = metadataJson,
@@ -752,15 +824,50 @@ class GoogleDriveManager(
 
             val resJson = JSONObject(res.body)
             val fileId = resJson.getString("id")
+
+            // Post-upload verification of size and hash (MD5 + SHA-256 appProperty)
+            val verificationJson = if (resJson.has("size") && (resJson.has("md5Checksum") || resJson.has("appProperties"))) {
+                resJson
+            } else {
+                val verifyUrl = "https://www.googleapis.com/drive/v3/files/$fileId?fields=$uploadFields"
+                val verifyAttempt = executeHttpWithAuthRetry(finalToken) { tkn ->
+                    transport.get(verifyUrl, mapOf("Authorization" to "Bearer $tkn"))
+                }
+                if (verifyAttempt.isFailure || !verifyAttempt.getOrThrow().second.isSuccessful) {
+                    safeCleanupRemoteFile(fileId, finalToken)
+                    setLastError(UPLOAD_VERIFICATION_FAILED_MESSAGE)
+                    return@withContext Result.failure(IllegalStateException(UPLOAD_VERIFICATION_FAILED_MESSAGE))
+                }
+                JSONObject(verifyAttempt.getOrThrow().second.body)
+            }
+
+            val remoteSize = verificationJson.optString("size", "-1").toLongOrNull() ?: -1L
+            val remoteMd5 = verificationJson.optString("md5Checksum", "").trim()
+            val remoteProps = verificationJson.optJSONObject("appProperties")
+            val remoteSha256 = remoteProps?.optString(APP_PROPERTY_SHA256_KEY, "")?.trim().orEmpty()
+
+            val sizeMatches = remoteSize == expectedSize
+            val hasAtLeastOneHash = remoteMd5.isNotEmpty() || remoteSha256.isNotEmpty()
+            val md5Matches = remoteMd5.isEmpty() || remoteMd5.equals(expectedMd5, ignoreCase = true)
+            val shaMatches = remoteSha256.isEmpty() || remoteSha256.equals(expectedSha256, ignoreCase = true)
+
+            if (!sizeMatches || !hasAtLeastOneHash || !md5Matches || !shaMatches) {
+                safeCleanupRemoteFile(fileId, finalToken)
+                setLastError(UPLOAD_VERIFICATION_FAILED_MESSAGE)
+                return@withContext Result.failure(IllegalStateException(UPLOAD_VERIFICATION_FAILED_MESSAGE))
+            }
+
             val item = DriveBackupItem(
                 id = fileId,
                 name = fileName,
-                size = bytes.size.toLong(),
+                size = expectedSize,
                 createdTime = now,
-                isEncrypted = isEncrypted
+                isEncrypted = true,
+                sha256 = expectedSha256,
+                md5Checksum = remoteMd5.ifEmpty { expectedMd5 }
             )
 
-            recordUploadSuccess(fileName, bytes.size.toLong(), now)
+            recordUploadSuccess(fileName, expectedSize, now)
 
             // Log to AuditLog if db available
             db?.auditLogDao()?.insertLog(
@@ -768,12 +875,12 @@ class GoogleDriveManager(
                     userId = "system",
                     userName = "Google Drive",
                     action = "نسخ احتياطي سحابي",
-                    details = "تم رفع نسخة احتياطية سحابية ($fileName - ${formatBytes(bytes.size.toLong())})"
+                    details = "تم رفع نسخة احتياطية مشفّرة والتحقق من سلامتها ($fileName - ${formatBytes(expectedSize)})"
                 )
             )
 
-            // Prune older backups
-            pruneOldBackups(getRetentionCount(), finalToken, folderId)
+            // Prune older Matgari backups ONLY (never touch unrelated files)
+            pruneOldBackups(getRetentionCount(), finalToken)
 
             Result.success(item)
         } catch (e: Exception) {
@@ -785,32 +892,89 @@ class GoogleDriveManager(
         }
     }
 
+    private suspend fun safeCleanupRemoteFile(fileId: String, token: String) {
+        try {
+            transport.delete(
+                "https://www.googleapis.com/drive/v3/files/$fileId",
+                mapOf("Authorization" to "Bearer $token")
+            )
+        } catch (_: Exception) {
+        }
+    }
+
+    /**
+     * Creates an AES-256-GCM encrypted backup locally first, verifies it on disk, and ONLY THEN
+     * uploads it to Google Drive `appDataFolder`. Upload failure NEVER deletes the local backup.
+     */
     suspend fun uploadCurrentDatabase(
         targetDb: AppDatabase,
-        backupPassword: String? = null
+        backupPassword: String? = null,
+        localDirOverride: File? = null
     ): Result<DriveBackupItem> = withContext(Dispatchers.IO) {
+        if (backupPassword.isNullOrBlank() || !SecurityUtils.isValidBackupPassword(backupPassword)) {
+            val msg = "يلزم إدخال كلمة مرور التشفير (${SecurityUtils.MIN_BACKUP_PASSWORD_LENGTH} أحرف على الأقل) قبل الرفع إلى Google Drive"
+            setLastError(msg)
+            return@withContext Result.failure(IllegalArgumentException(msg))
+        }
+
         try {
             val payloadString = BackupHelper.createBackupPayload(targetDb, backupPassword)
             val bytes = BackupHelper.gzipCompress(payloadString.toByteArray(Charsets.UTF_8))
-            val isEncrypted = !backupPassword.isNullOrBlank()
-            uploadBackupBytes(bytes, isEncrypted)
+            if (!BackupHelper.isBackupPayloadEncrypted(bytes)) {
+                setLastError(UNENCRYPTED_UPLOAD_REJECTED_MESSAGE)
+                return@withContext Result.failure(IllegalStateException(UNENCRYPTED_UPLOAD_REJECTED_MESSAGE))
+            }
+
+            val now = System.currentTimeMillis()
+            val timeStr = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(now))
+            val fileName = "matgari_backup_$timeStr.db.crypt"
+
+            // Step 1: Write and verify local backup FIRST
+            val localDir = localDirOverride ?: getLocalCloudBackupDir()
+            if (!localDir.exists()) localDir.mkdirs()
+            val tempFile = File(localDir, "$fileName.tmp")
+            val finalLocalFile = File(localDir, fileName)
+            try {
+                FileOutputStream(tempFile).use { fos ->
+                    fos.write(bytes)
+                    fos.flush()
+                    try { fos.fd.sync() } catch (_: Exception) {}
+                }
+                val readBack = tempFile.readBytes()
+                if (readBack.size != bytes.size || !BackupHelper.isBackupPayloadEncrypted(readBack)) {
+                    tempFile.delete()
+                    throw IOException("فشل التحقق من النسخة المحلية قبل الرفع السحابي")
+                }
+                if (finalLocalFile.exists()) finalLocalFile.delete()
+                if (!tempFile.renameTo(finalLocalFile)) {
+                    tempFile.copyTo(finalLocalFile, overwrite = true)
+                    tempFile.delete()
+                }
+            } catch (e: Exception) {
+                tempFile.delete()
+                val msg = "تعذر حفظ النسخة المحلية المشفّرة قبل الرفع: ${e.message}"
+                setLastError(msg)
+                return@withContext Result.failure(IOException(msg, e))
+            }
+
+            prefs.edit().putString(KEY_LAST_LOCAL_BACKUP_PATH, finalLocalFile.absolutePath).apply()
+            updateState { it.copy(lastLocalBackupPath = finalLocalFile.absolutePath) }
+
+            // Step 2: Upload to Drive appDataFolder (failure never deletes finalLocalFile)
+            uploadBackupBytes(bytes = bytes, isEncrypted = true, customFileName = fileName)
         } catch (e: Exception) {
-            setLastError(e.localizedMessage ?: "فشل إنشاء النسخة الاحتياطية للرفع")
+            val msg = e.localizedMessage ?: "فشل إنشاء النسخة الاحتياطية للرفع"
+            setLastError(msg)
             Result.failure(e)
         }
     }
 
     suspend fun listBackups(): Result<List<DriveBackupItem>> = withContext(Dispatchers.IO) {
         try {
-            val folderRes = findOrCreateAppFolder()
-            if (folderRes.isFailure) {
-                return@withContext Result.failure(folderRes.exceptionOrNull()!!)
-            }
-            val (tokenAfterFolder, folderId) = folderRes.getOrThrow()
-
-            val query = URLEncoder.encode("'$folderId' in parents and trashed = false", "UTF-8")
-            val url = "https://www.googleapis.com/drive/v3/files?q=$query&fields=files(id,name,size,createdTime)&orderBy=createdTime+desc"
-            val listAttempt = executeHttpWithAuthRetry(tokenAfterFolder) { tkn ->
+            val query = URLEncoder.encode("trashed = false", "UTF-8")
+            val fields = URLEncoder.encode("files(id,name,size,createdTime,md5Checksum,appProperties)", "UTF-8")
+            val url = "https://www.googleapis.com/drive/v3/files?spaces=$APP_DATA_FOLDER&q=$query&fields=$fields&orderBy=createdTime+desc"
+            val listAttempt = executeHttpWithAuthRetry { tkn ->
                 transport.get(url, mapOf("Authorization" to "Bearer $tkn"))
             }
             if (listAttempt.isFailure) {
@@ -833,15 +997,29 @@ class GoogleDriveManager(
                 val f = filesArray.getJSONObject(i)
                 val id = f.getString("id")
                 val name = f.getString("name")
-                val size = f.optLong("size", 0L)
+                val appProps = f.optJSONObject("appProperties")
+                if (!isMatgariBackupFile(name, appProps)) continue
+
+                val size = f.optString("size", "0").toLongOrNull() ?: f.optLong("size", 0L)
                 val dateStr = f.optString("createdTime", "")
                 val time = try {
                     if (dateStr.isNotBlank()) isoFormat.parse(dateStr.take(19))?.time ?: System.currentTimeMillis() else System.currentTimeMillis()
                 } catch (_: Exception) {
                     System.currentTimeMillis()
                 }
-                val isEnc = name.endsWith(".crypt") || name.endsWith(".mtgbkp") || name.contains(".enc.")
-                list.add(DriveBackupItem(id = id, name = name, size = size, createdTime = time, isEncrypted = isEnc))
+                val isEnc = appProps?.optString(APP_PROPERTY_ENCRYPTED_KEY) == "true" ||
+                    name.endsWith(".crypt") || name.endsWith(".mtgbkp") || name.contains(".enc.")
+                list.add(
+                    DriveBackupItem(
+                        id = id,
+                        name = name,
+                        size = size,
+                        createdTime = time,
+                        isEncrypted = isEnc,
+                        sha256 = appProps?.optString(APP_PROPERTY_SHA256_KEY)?.takeIf { it.isNotBlank() },
+                        md5Checksum = f.optString("md5Checksum").takeIf { it.isNotBlank() }
+                    )
+                )
             }
             Result.success(list)
         } catch (e: Exception) {
@@ -918,37 +1096,52 @@ class GoogleDriveManager(
         }
     }
 
+    /**
+     * Retains only the newest [retentionCount] Matgari backups inside `appDataFolder`,
+     * deleting the oldest Matgari backups first and NEVER touching foreign files.
+     */
     suspend fun pruneOldBackups(
         retentionCount: Int,
-        token: String? = null,
-        folderId: String? = null
+        token: String? = null
     ): Result<Int> = withContext(Dispatchers.IO) {
         try {
-            val actualToken: String
-            val actualFolderId: String
-            if (token != null && folderId != null) {
-                actualToken = token
-                actualFolderId = folderId
-            } else {
-                val folderPair = findOrCreateAppFolder(token).getOrNull() ?: return@withContext Result.success(0)
-                actualToken = folderPair.first
-                actualFolderId = folder ?: folderPair.second
+            val query = URLEncoder.encode("trashed = false", "UTF-8")
+            val fields = URLEncoder.encode("files(id,name,createdTime,appProperties)", "UTF-8")
+            val url = "https://www.googleapis.com/drive/v3/files?spaces=$APP_DATA_FOLDER&q=$query&fields=$fields&orderBy=createdTime+desc"
+            val listAttempt = executeHttpWithAuthRetry(token) { tkn ->
+                transport.get(url, mapOf("Authorization" to "Bearer $tkn"))
             }
+            if (listAttempt.isFailure) return@withContext Result.success(0)
 
-            val query = URLEncoder.encode("'$actualFolderId' in parents and trashed = false", "UTF-8")
-            val url = "https://www.googleapis.com/drive/v3/files?q=$query&fields=files(id,name,createdTime)&orderBy=createdTime+desc"
-            val res = transport.get(url, mapOf("Authorization" to "Bearer $actualToken"))
+            val (actualToken, res) = listAttempt.getOrThrow()
             if (!res.isSuccessful) return@withContext Result.success(0)
 
             val json = JSONObject(res.body)
             val filesArray = json.optJSONArray("files") ?: return@withContext Result.success(0)
-            var deletedCount = 0
 
-            if (filesArray.length() > retentionCount) {
-                for (i in retentionCount until filesArray.length()) {
-                    val id = filesArray.getJSONObject(i).getString("id")
-                    transport.delete("https://www.googleapis.com/drive/v3/files/$id", mapOf("Authorization" to "Bearer $actualToken"))
-                    deletedCount++
+            // Filter strictly to Matgari backup files so foreign files are NEVER touched
+            val matgariIds = mutableListOf<String>()
+            for (i in 0 until filesArray.length()) {
+                val f = filesArray.getJSONObject(i)
+                val id = f.optString("id", "")
+                val name = f.optString("name", "")
+                val props = f.optJSONObject("appProperties")
+                if (id.isNotBlank() && isMatgariBackupFile(name, props)) {
+                    matgariIds.add(id)
+                }
+            }
+
+            var deletedCount = 0
+            if (matgariIds.size > retentionCount) {
+                // Delete oldest first
+                matgariIds.drop(retentionCount).reversed().forEach { id ->
+                    val delRes = transport.delete(
+                        "https://www.googleapis.com/drive/v3/files/$id",
+                        mapOf("Authorization" to "Bearer $actualToken")
+                    )
+                    if (delRes.isSuccessful || delRes.statusCode == 404) {
+                        deletedCount++
+                    }
                 }
             }
             Result.success(deletedCount)
@@ -956,8 +1149,6 @@ class GoogleDriveManager(
             Result.failure(e)
         }
     }
-
-    private val folder: String? get() = null
 
     private fun formatBytes(bytes: Long): String {
         return when {

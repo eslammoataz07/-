@@ -122,9 +122,11 @@ class MatgariApp : Application(), ImageLoaderFactory {
                 biometricSettings.resetAllBiometrics()
                 biometricSettings.clearAllPatterns()
                 authManager.logout()
-            }
+            },
+            isAppLockEnabledProvider = { authManager.appLockEnabled.value }
         )
         cloudSyncManager.syncEngine = syncEngine
+        cloudSyncManager.isAppLockEnabledProvider = { authManager.appLockEnabled.value }
         cloudSyncManager.onSessionResetAfterSync = {
             biometricSettings.resetAllBiometrics()
             biometricSettings.clearAllPatterns()

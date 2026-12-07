@@ -1,0 +1,95 @@
+package com.example.cloud
+
+import android.content.Context
+import androidx.work.BackoffPolicy
+import androidx.work.Constraints
+import androidx.work.CoroutineWorker
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.WorkerParameters
+import com.example.MatgariApp
+import java.util.concurrent.TimeUnit
+
+/**
+ * عامل WorkManager دوري للمزامنة التزايدية للبيانات الأساسية بالخلفية كل 15 دقيقة.
+ * يلتزم بقيود:
+ * - تفعيل قفل التطبيق (App Lock).
+ * - تفعيل المزامنة التلقائية والموافقة التجريبية والربط النشط.
+ * - عدم وجود حالة تعليق بعد استعادة نسخة احتياطية أو مسح بيانات.
+ * - تفضيل Wi-Fi فقط (UNMETERED) أو أي اتصال (CONNECTED) مع تراجع أسي عند الفشل.
+ */
+class CloudMasterSyncWorker(
+    appContext: Context,
+    workerParams: WorkerParameters
+) : CoroutineWorker(appContext, workerParams) {
+
+    override suspend fun doWork(): Result {
+        val app = applicationContext as? MatgariApp ?: return Result.success()
+        val manager = app.cloudSyncManager
+
+        if (!manager.isCloudLinkActive()) return Result.success()
+        if (!manager.prefs.autoSyncEnabled || !manager.prefs.experimentalConsentAccepted) {
+            return Result.success()
+        }
+
+        val syncRes = manager.syncMasterDataNow(manual = false)
+        return if (syncRes.isSuccess) {
+            Result.success()
+        } else {
+            val msg = syncRes.exceptionOrNull()?.message.orEmpty().uppercase()
+            val nonRetryable = msg.contains("PERMISSION_DENIED") ||
+                msg.contains("DEVICE_DISABLED") ||
+                msg.contains("FIREBASE_NOT_CONFIGURED") ||
+                msg.contains("APP_LOCK_REQUIRED") ||
+                msg.contains("SYNC_CONFIRMATION_REQUIRED") ||
+                msg.contains("SYNC_PAUSED_FOR_RESTORE")
+            if (nonRetryable || runAttemptCount >= MAX_RETRY_ATTEMPTS) {
+                Result.failure()
+            } else {
+                Result.retry()
+            }
+        }
+    }
+
+    companion object {
+        const val WORK_NAME = "matgari_cloud_master_sync_periodic"
+        private const val MAX_RETRY_ATTEMPTS = 4
+
+        fun scheduleOrCancel(
+            context: Context,
+            enabled: Boolean,
+            wifiOnly: Boolean
+        ) {
+            runCatching {
+                val wm = WorkManager.getInstance(context.applicationContext)
+                if (!enabled) {
+                    wm.cancelUniqueWork(WORK_NAME)
+                    return
+                }
+                val constraints = Constraints.Builder()
+                    .setRequiredNetworkType(if (wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED)
+                    .build()
+
+                val request = PeriodicWorkRequestBuilder<CloudMasterSyncWorker>(
+                    15,
+                    TimeUnit.MINUTES
+                )
+                    .setConstraints(constraints)
+                    .setBackoffCriteria(
+                        BackoffPolicy.EXPONENTIAL,
+                        30,
+                        TimeUnit.SECONDS
+                    )
+                    .build()
+
+                wm.enqueueUniquePeriodicWork(
+                    WORK_NAME,
+                    ExistingPeriodicWorkPolicy.UPDATE,
+                    request
+                )
+            }
+        }
+    }
+}

@@ -43,6 +43,8 @@ data class CloudSyncUiState(
     val pendingRowIdsByTable: Map<String, Set<String>> = emptyMap(),
     val hasPendingResumableJoin: Boolean = false,
     val lastBootstrapSummaryAr: String? = null,
+    val requiresExplicitSyncConfirmation: Boolean = false,
+    val requiresExplicitSyncReasonAr: String? = null,
     val errorCode: String? = null,
     val errorMessageAr: String? = null,
     val infoMessageAr: String? = null
@@ -69,7 +71,11 @@ data class CloudSyncUiState(
 
     /** هل يمكن تنفيذ المزامنة التزايدية للبيانات الأساسية الآن */
     val canSyncMasterData: Boolean
-        get() = isLinkedActive && isBootstrapCompleted && experimentalConsentAccepted && !hasPendingResumableJoin
+        get() = isLinkedActive &&
+            isBootstrapCompleted &&
+            experimentalConsentAccepted &&
+            !hasPendingResumableJoin &&
+            !requiresExplicitSyncConfirmation
 }
 
 /**
@@ -90,6 +96,7 @@ class CloudSyncManager(
         get() = backend.identityProvider
 
     var onSessionResetAfterSync: (suspend (reasonAr: String) -> Unit)? = null
+    var isAppLockEnabledProvider: (() -> Boolean)? = null
 
     private var debounceSyncJob: Job? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -117,9 +124,59 @@ class CloudSyncManager(
             lastSyncTimestampMillis = lastTs,
             lastSyncLabelAr = formatSyncTimeLabel(lastTs, prefs.lastSyncStatus),
             clockSkewWarningAr = prefs.lastClockSkewWarning,
+            requiresExplicitSyncConfirmation = prefs.requiresExplicitSyncConfirmation,
+            requiresExplicitSyncReasonAr = prefs.requiresExplicitSyncReason,
             errorCode = prefs.lastErrorCode,
             errorMessageAr = prefs.lastErrorArabic
         )
+    }
+
+    private fun isAppLockSatisfied(): Boolean {
+        val provider = isAppLockEnabledProvider ?: return true
+        return provider()
+    }
+
+    fun pauseSyncForRestore() {
+        debounceSyncJob?.cancel()
+        syncEngine?.pauseForRestore()
+    }
+
+    fun resumeSyncAfterRestore() {
+        syncEngine?.resumeAfterRestore()
+    }
+
+    fun markRequiresExplicitSyncConfirmation(reasonAr: String) {
+        debounceSyncJob?.cancel()
+        stopForegroundSync()
+        prefs.requiresExplicitSyncConfirmation = true
+        prefs.requiresExplicitSyncReason = reasonAr
+        prefs.autoSyncEnabled = false
+        updatePeriodicSyncSchedule()
+        _state.update {
+            it.copy(
+                autoSyncEnabled = false,
+                requiresExplicitSyncConfirmation = true,
+                requiresExplicitSyncReasonAr = reasonAr,
+                infoMessageAr = reasonAr
+            )
+        }
+        logStore.append("all", "sync_paused", reasonAr)
+    }
+
+    fun confirmSyncAfterRestoreOrWipe() {
+        prefs.requiresExplicitSyncConfirmation = false
+        prefs.requiresExplicitSyncReason = null
+        _state.update {
+            it.copy(
+                requiresExplicitSyncConfirmation = false,
+                requiresExplicitSyncReasonAr = null,
+                errorCode = null,
+                errorMessageAr = null,
+                infoMessageAr = "تم تأكيد متابعة المزامنة. يمكنك الآن المزامنة يدوياً أو تفعيل المزامنة التلقائية."
+            )
+        }
+        updatePeriodicSyncSchedule()
+        logStore.append("all", "sync_confirmed", "أكّد المستخدم متابعة المزامنة بعد الاستعادة أو المسح")
     }
 
     fun isCloudLinkActive(): Boolean {
@@ -178,6 +235,8 @@ class CloudSyncManager(
     private fun updatePeriodicSyncSchedule() {
         val shouldSchedule = prefs.autoSyncEnabled &&
             prefs.experimentalConsentAccepted &&
+            !prefs.requiresExplicitSyncConfirmation &&
+            isAppLockSatisfied() &&
             isCloudLinkActive()
         CloudMasterSyncWorker.scheduleOrCancel(
             context = appContext,
@@ -638,6 +697,11 @@ class CloudSyncManager(
             recordError(err)
             return Result.failure(err)
         }
+        if (!isAppLockSatisfied()) {
+            val err = IllegalStateException("APP_LOCK_REQUIRED")
+            recordError(err)
+            return Result.failure(err)
+        }
         if (!prefs.experimentalConsentAccepted) {
             val err = IllegalStateException(EXPERIMENTAL_CONSENT_REQUIRED_AR)
             recordError(err)
@@ -689,6 +753,11 @@ class CloudSyncManager(
 
         if (!meta.bootstrapCompleted) {
             val err = IllegalStateException(PRIMARY_BOOTSTRAP_REQUIRED_AR)
+            recordError(err)
+            return Result.failure(err)
+        }
+        if (!isAppLockSatisfied()) {
+            val err = IllegalStateException("APP_LOCK_REQUIRED")
             recordError(err)
             return Result.failure(err)
         }
@@ -763,6 +832,24 @@ class CloudSyncManager(
         val engine = syncEngine
             ?: return Result.failure(IllegalStateException("محرك المزامنة غير مهيّأ"))
 
+        if (!isAppLockSatisfied()) {
+            val err = IllegalStateException("APP_LOCK_REQUIRED")
+            if (manual) recordError(err)
+            return Result.failure(err)
+        }
+
+        if (engine.isPausedForRestore()) {
+            val err = IllegalStateException("SYNC_PAUSED_FOR_RESTORE")
+            if (manual) recordError(err)
+            return Result.failure(err)
+        }
+
+        if (prefs.requiresExplicitSyncConfirmation) {
+            val err = IllegalStateException("SYNC_CONFIRMATION_REQUIRED")
+            if (manual) recordError(err)
+            return Result.failure(err)
+        }
+
         if (!prefs.experimentalConsentAccepted) {
             val err = IllegalStateException(EXPERIMENTAL_CONSENT_REQUIRED_AR)
             if (manual) recordError(err)
@@ -831,15 +918,23 @@ class CloudSyncManager(
 
     fun onLocalMasterTableChanged(scope: CoroutineScope) {
         if (!isCloudLinkActive()) return
+        if (syncEngine?.isPausedForRestore() == true) return
         scope.launch(Dispatchers.IO) {
             refreshLocalSyncStats()
         }
         if (!prefs.autoSyncEnabled || !prefs.experimentalConsentAccepted) return
+        if (prefs.requiresExplicitSyncConfirmation || !isAppLockSatisfied()) return
         if (_state.value.hasPendingResumableJoin) return
         debounceSyncJob?.cancel()
         debounceSyncJob = scope.launch(Dispatchers.IO) {
             delay(AUTO_SYNC_DEBOUNCE_MS)
-            if (prefs.autoSyncEnabled && prefs.experimentalConsentAccepted && isCloudLinkActive() && isNetworkEligibleForAutoSync()) {
+            if (prefs.autoSyncEnabled &&
+                prefs.experimentalConsentAccepted &&
+                !prefs.requiresExplicitSyncConfirmation &&
+                isAppLockSatisfied() &&
+                isCloudLinkActive() &&
+                isNetworkEligibleForAutoSync()
+            ) {
                 syncMasterDataNow(manual = false)
             }
         }
@@ -849,12 +944,15 @@ class CloudSyncManager(
         val engine = syncEngine ?: return
         val storeId = _state.value.storeMeta?.storeId ?: prefs.linkedStoreId ?: return
         if (!isCloudLinkActive() || !prefs.experimentalConsentAccepted) return
+        if (prefs.requiresExplicitSyncConfirmation || !isAppLockSatisfied() || engine.isPausedForRestore()) return
         (appContext as? com.example.MatgariApp)?.ensureCloudMasterSyncHooksRegistered()
 
         scope.launch(Dispatchers.IO) {
             refreshLocalSyncStats()
             val canLive = (_state.value.isBootstrapCompleted || prefs.lastSyncTimestampMillis > 0L) &&
                 !_state.value.hasPendingResumableJoin &&
+                !prefs.requiresExplicitSyncConfirmation &&
+                isAppLockSatisfied() &&
                 isNetworkEligibleForAutoSync()
             if (canLive) {
                 engine.startRealtimeListeners(storeId, scope) {
@@ -881,7 +979,13 @@ class CloudSyncManager(
                 override fun onAvailable(network: Network) {
                     val (online, wifi) = checkConnectivitySnapshot()
                     _state.update { it.copy(isOnline = online, isWifiConnected = wifi) }
-                    if (prefs.autoSyncEnabled && prefs.experimentalConsentAccepted && isCloudLinkActive() && isNetworkEligibleForAutoSync()) {
+                    if (prefs.autoSyncEnabled &&
+                        prefs.experimentalConsentAccepted &&
+                        !prefs.requiresExplicitSyncConfirmation &&
+                        isAppLockSatisfied() &&
+                        isCloudLinkActive() &&
+                        isNetworkEligibleForAutoSync()
+                    ) {
                         scope.launch(Dispatchers.IO) {
                             syncMasterDataNow(manual = false)
                         }

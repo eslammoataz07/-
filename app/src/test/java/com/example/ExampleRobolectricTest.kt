@@ -6611,31 +6611,39 @@ class ExampleRobolectricTest {
       driveManager.mockTokenProvider = { "mock-test-token" }
       driveManager.setConnectedAccount("store_owner@gmail.com")
 
-      val testPayload = "{\"version\":1,\"products\":[]}".toByteArray(Charsets.UTF_8)
-      val uploadRes = driveManager.uploadBackupBytes(
-          bytes = testPayload,
+      // Plaintext upload must be rejected
+      val plainPayload = "{\"version\":1,\"products\":[]}".toByteArray(Charsets.UTF_8)
+      val plainRes = driveManager.uploadBackupBytes(
+          bytes = plainPayload,
           isEncrypted = false,
-          customFileName = "matgari_backup_test.db"
+          customFileName = "matgari_backup_plain.db"
+      )
+      org.junit.Assert.assertTrue("Unencrypted upload must be rejected", plainRes.isFailure)
+
+      // AES-256-GCM encrypted payload succeeds into appDataFolder
+      val encPayload = com.example.util.SecurityUtils.encryptBackupBytes(plainPayload, "StrongTestPass123!")
+      val uploadRes = driveManager.uploadBackupBytes(
+          bytes = encPayload,
+          isEncrypted = true,
+          customFileName = "matgari_backup_test.db.crypt"
       )
 
-      org.junit.Assert.assertTrue("Upload should succeed", uploadRes.isSuccess)
+      org.junit.Assert.assertTrue("Encrypted upload should succeed: ${uploadRes.exceptionOrNull()?.message}", uploadRes.isSuccess)
       val item = uploadRes.getOrThrow()
-      org.junit.Assert.assertEquals("matgari_backup_test.db", item.name)
-      org.junit.Assert.assertEquals(testPayload.size.toLong(), item.size)
-      org.junit.Assert.assertFalse(item.isEncrypted)
+      org.junit.Assert.assertEquals("matgari_backup_test.db.crypt", item.name)
+      org.junit.Assert.assertEquals(encPayload.size.toLong(), item.size)
+      org.junit.Assert.assertTrue(item.isEncrypted)
 
-      // Verify file is saved in fake transport inside the app folder
-      val folder = fakeTransport.files.values.find { it.name == com.example.util.GoogleDriveManager.DRIVE_FOLDER_NAME }
-      org.junit.Assert.assertNotNull("Folder should be created", folder)
+      // Verify file is saved inside hidden appDataFolder
       val uploadedFakeFile = fakeTransport.files[item.id]
       org.junit.Assert.assertNotNull("Uploaded file should exist in transport", uploadedFakeFile)
-      org.junit.Assert.assertEquals(folder!!.id, uploadedFakeFile!!.parentId)
-      org.junit.Assert.assertArrayEquals(testPayload, uploadedFakeFile.bytes)
+      org.junit.Assert.assertEquals(com.example.util.GoogleDriveManager.APP_DATA_FOLDER, uploadedFakeFile!!.parentId)
+      org.junit.Assert.assertArrayEquals(encPayload, uploadedFakeFile.bytes)
 
       // State check
       org.junit.Assert.assertEquals("store_owner@gmail.com", driveManager.state.value.connectedAccount)
       org.junit.Assert.assertTrue(driveManager.state.value.isConnected)
-      org.junit.Assert.assertEquals("matgari_backup_test.db", driveManager.state.value.lastUploadFileName)
+      org.junit.Assert.assertEquals("matgari_backup_test.db.crypt", driveManager.state.value.lastUploadFileName)
   }
 
   @Test
@@ -6649,13 +6657,15 @@ class ExampleRobolectricTest {
       driveManager.setConnectedAccount("test@gmail.com")
       driveManager.setRetentionCount(5)
 
-      // Upload 7 backups
+      // Upload 7 encrypted backups
       for (i in 1..7) {
-          driveManager.uploadBackupBytes(
-              bytes = "backup_$i".toByteArray(),
-              isEncrypted = false,
-              customFileName = "backup_$i.db"
+          val enc = com.example.util.SecurityUtils.encryptBackupBytes("backup_$i".toByteArray(), "StrongTestPass123!")
+          val r = driveManager.uploadBackupBytes(
+              bytes = enc,
+              isEncrypted = true,
+              customFileName = "matgari_backup_$i.db.crypt"
           )
+          org.junit.Assert.assertTrue("Upload $i should succeed", r.isSuccess)
       }
 
       val listRes = driveManager.listBackups()
@@ -6688,18 +6698,19 @@ class ExampleRobolectricTest {
       )
       db.productDao().insertProduct(product)
 
-      // Upload to Drive
-      val uploadRes = driveManager.uploadCurrentDatabase(db, null)
-      org.junit.Assert.assertTrue("Upload should succeed", uploadRes.isSuccess)
+      // Upload encrypted backup to Drive
+      val backupPwd = "CloudRestorePass123!"
+      val uploadRes = driveManager.uploadCurrentDatabase(db, backupPwd)
+      org.junit.Assert.assertTrue("Upload should succeed: ${uploadRes.exceptionOrNull()?.message}", uploadRes.isSuccess)
       val fileId = uploadRes.getOrThrow().id
 
       // Delete product to simulate data loss
       db.productDao().deleteProduct(product)
       org.junit.Assert.assertNull(db.productDao().getProductById(product.id))
 
-      // Restore from Drive
-      val restoreRes = driveManager.restoreFromDrive(fileId, db, null)
-      org.junit.Assert.assertTrue("Restore should succeed", restoreRes.success)
+      // Restore from Drive with decryption password
+      val restoreRes = driveManager.restoreFromDrive(fileId, db, backupPwd)
+      org.junit.Assert.assertTrue("Restore should succeed: ${restoreRes.message}", restoreRes.success)
 
       // Verify product is restored
       val restoredProduct = db.productDao().getProductById(product.id)
@@ -6721,10 +6732,11 @@ class ExampleRobolectricTest {
       fakeTransport.shouldFailNext = true
       fakeTransport.overrideFailureCode = 503
 
+      val encBytes = com.example.util.SecurityUtils.encryptBackupBytes("test".toByteArray(), "StrongTestPass123!")
       val uploadRes = driveManager.uploadBackupBytes(
-          bytes = "test".toByteArray(),
-          isEncrypted = false,
-          customFileName = "fail.db"
+          bytes = encBytes,
+          isEncrypted = true,
+          customFileName = "matgari_backup_fail.db.crypt"
       )
 
       org.junit.Assert.assertTrue("Upload should report failure", uploadRes.isFailure)
@@ -6966,8 +6978,9 @@ class ExampleRobolectricTest {
       app.googleDriveManager.mockTokenProvider = { "mock-sec-token" }
       app.googleDriveManager.setConnectedAccount("admin@matgari.com")
 
-      val uploadRes = app.googleDriveManager.uploadCurrentDatabase(app.database, null)
-      org.junit.Assert.assertTrue(uploadRes.isSuccess)
+      val backupPassword = "DriveSecPass123!"
+      val uploadRes = app.googleDriveManager.uploadCurrentDatabase(app.database, backupPassword)
+      org.junit.Assert.assertTrue("Upload must succeed: ${uploadRes.exceptionOrNull()?.message}", uploadRes.isSuccess)
       val fileId = uploadRes.getOrThrow().id
 
       // Delete the product locally so we can verify whether restore changes data
@@ -6985,7 +6998,7 @@ class ExampleRobolectricTest {
 
       // 1. Attempt restore with wrong Admin PIN -> rejected without changing data or clearing patterns
       var wrongOutcome: com.example.util.RestoreOutcome? = null
-      vm.restoreFromDrive(fileId, "0000", null) { outcome ->
+      vm.restoreFromDrive(fileId, "0000", backupPassword) { outcome ->
           wrongOutcome = outcome
       }
       val startWrong = System.currentTimeMillis()
@@ -7001,7 +7014,7 @@ class ExampleRobolectricTest {
 
       // 2. Attempt restore with valid Admin PIN ("9514") -> succeeds, clears patterns & biometrics, writes audit log
       var okOutcome: com.example.util.RestoreOutcome? = null
-      vm.restoreFromDrive(fileId, "9514", null) { outcome ->
+      vm.restoreFromDrive(fileId, "9514", backupPassword) { outcome ->
           okOutcome = outcome
       }
       val startOk = System.currentTimeMillis()
@@ -7042,7 +7055,7 @@ class ExampleRobolectricTest {
       val result = worker.doWork()
 
       org.junit.Assert.assertEquals(androidx.work.ListenableWorker.Result.failure(), result)
-      val uploadedBackups = fakeTransport.files.values.filter { it.mimeType != com.example.util.GoogleDriveManager.MIME_FOLDER }
+      val uploadedBackups = fakeTransport.files.values
       org.junit.Assert.assertTrue("No file should be uploaded when no local backup exists", uploadedBackups.isEmpty())
       org.junit.Assert.assertEquals(
           "لا توجد نسخة تلقائية محلية لرفعها، شغّل نسخة تلقائية أولاً",
@@ -7054,11 +7067,23 @@ class ExampleRobolectricTest {
   fun `DriveUploadWorker retries on transient failure and stops after 5 attempts (runAttemptCount 4)`() = kotlinx.coroutines.runBlocking {
       val context = ApplicationProvider.getApplicationContext<Context>()
       val app = context as MatgariApp
-      app.getSharedPreferences("matgari_google_drive_prefs", Context.MODE_PRIVATE).edit().clear().commit()
-      app.getSharedPreferences("matgari_auto_backup_prefs", Context.MODE_PRIVATE).edit().clear().commit()
+      app.getSharedPreferences(com.example.util.GoogleDriveManager.PREFS_NAME, Context.MODE_PRIVATE).edit().clear().commit()
+      app.getSharedPreferences(com.example.util.AutoBackupManager.PREFS_NAME, Context.MODE_PRIVATE).edit().clear().commit()
 
-      val localBackupRes = app.autoBackupManager.executeAutoBackupNow()
-      org.junit.Assert.assertTrue("Local auto-backup must succeed first", localBackupRes.isSuccess)
+      // Use a test key wrapper so Robolectric does not depend on AndroidKeyStore
+      val testAutoBackupManager = com.example.util.AutoBackupManager(
+          context = context,
+          db = app.database,
+          keyWrapper = object : com.example.util.BackupKeyWrapper {
+              override fun wrapKey(rawKey: ByteArray): Pair<ByteArray, ByteArray> = rawKey.copyOf() to ByteArray(12) { 7 }
+              override fun unwrapKey(wrappedKey: ByteArray, iv: ByteArray): ByteArray = wrappedKey.copyOf()
+              override fun clearKey() {}
+          }
+      )
+      org.junit.Assert.assertTrue(testAutoBackupManager.enableBackupEncryption("WorkerEncPass123!").isSuccess)
+      val localBackupRes = testAutoBackupManager.executeAutoBackupNow()
+      org.junit.Assert.assertTrue("Encrypted local auto-backup must succeed first", localBackupRes.isSuccess)
+      com.example.util.DriveUploadWorker.autoBackupManagerProviderForTesting = { testAutoBackupManager }
 
       val fakeTransport = com.example.util.FakeDriveTransport()
       fakeTransport.shouldFailNext = true
@@ -7068,26 +7093,30 @@ class ExampleRobolectricTest {
       app.googleDriveManager.setConnectedAccount("worker@matgari.com")
       app.googleDriveManager.setAutoUploadEnabled(true)
 
-      // Attempts 0, 1, 2, 3 -> Result.retry()
-      for (attempt in 0..3) {
+      try {
+          // Attempts 0, 1, 2, 3 -> Result.retry()
+          for (attempt in 0..3) {
+              fakeTransport.shouldFailNext = true
+              fakeTransport.overrideFailureCode = 503
+              val workerRetry = androidx.work.testing.TestListenableWorkerBuilder<com.example.util.DriveUploadWorker>(context)
+                  .setRunAttemptCount(attempt)
+                  .build()
+              val res = workerRetry.doWork()
+              org.junit.Assert.assertEquals("Attempt $attempt must retry", androidx.work.ListenableWorker.Result.retry(), res)
+          }
+
+          // Attempt 4 (5th attempt overall) -> Result.failure()
           fakeTransport.shouldFailNext = true
           fakeTransport.overrideFailureCode = 503
-          val workerRetry = androidx.work.testing.TestListenableWorkerBuilder<com.example.util.DriveUploadWorker>(context)
-              .setRunAttemptCount(attempt)
+          val workerFifthAttempt = androidx.work.testing.TestListenableWorkerBuilder<com.example.util.DriveUploadWorker>(context)
+              .setRunAttemptCount(4)
               .build()
-          val res = workerRetry.doWork()
-          org.junit.Assert.assertEquals("Attempt $attempt must retry", androidx.work.ListenableWorker.Result.retry(), res)
+          val finalRes = workerFifthAttempt.doWork()
+          org.junit.Assert.assertEquals("5th attempt (runAttemptCount=4) must stop retrying and fail", androidx.work.ListenableWorker.Result.failure(), finalRes)
+          org.junit.Assert.assertEquals("خدمة Google غير متاحة مؤقتاً", app.googleDriveManager.getLastError())
+      } finally {
+          com.example.util.DriveUploadWorker.autoBackupManagerProviderForTesting = null
       }
-
-      // Attempt 4 (5th attempt overall) -> Result.failure()
-      fakeTransport.shouldFailNext = true
-      fakeTransport.overrideFailureCode = 503
-      val workerFifthAttempt = androidx.work.testing.TestListenableWorkerBuilder<com.example.util.DriveUploadWorker>(context)
-          .setRunAttemptCount(4)
-          .build()
-      val finalRes = workerFifthAttempt.doWork()
-      org.junit.Assert.assertEquals("5th attempt (runAttemptCount=4) must stop retrying and fail", androidx.work.ListenableWorker.Result.failure(), finalRes)
-      org.junit.Assert.assertEquals("خدمة Google غير متاحة مؤقتاً", app.googleDriveManager.getLastError())
   }
 
   @Test
@@ -7107,7 +7136,7 @@ class ExampleRobolectricTest {
           com.example.util.GoogleDriveManager.classifyDriveError(403, "{\"error\":{\"errors\":[{\"reason\":\"quotaExceeded\"}]}}")
       )
       org.junit.Assert.assertEquals(
-          "يحتاج الربط إلى إعادة تسجيل الدخول",
+          com.example.util.GoogleDriveManager.REAUTH_REQUIRED_MESSAGE,
           com.example.util.GoogleDriveManager.classifyDriveError(401, "Unauthorized")
       )
       org.junit.Assert.assertEquals(
@@ -7139,32 +7168,34 @@ class ExampleRobolectricTest {
       fakeTransport.shouldFailNext = true
       fakeTransport.overrideFailureCode = 401
 
+      val retryEnc = com.example.util.SecurityUtils.encryptBackupBytes("retry_payload".toByteArray(), "RetryPass123!")
       val uploadAfter401 = driveManager.uploadBackupBytes(
-          bytes = "retry_payload".toByteArray(),
+          bytes = retryEnc,
           isEncrypted = true,
-          customFileName = "retry_test.enc.db"
+          customFileName = "matgari_backup_retry.db.crypt"
       )
-      org.junit.Assert.assertTrue("Upload should succeed after 1 retry on 401", uploadAfter401.isSuccess)
+      org.junit.Assert.assertTrue("Upload should succeed after 1 retry on 401: ${uploadAfter401.exceptionOrNull()?.message}", uploadAfter401.isSuccess)
       org.junit.Assert.assertEquals("clearToken must be called once with expired token", listOf("token_v1"), clearedTokens)
       org.junit.Assert.assertFalse("needsReauth should be false after successful retry", driveManager.state.value.needsReauth)
 
-      // 3. Persistent 401 even after retry sets needsReauth = true and error message
+      // 3. Persistent 401 even after retry sets needsReauth = true and error message containing أعد الربط
       fakeTransport.failCountRemaining = 2
       fakeTransport.overrideFailureCode = 401
       val listPersistent401 = driveManager.listBackups()
       org.junit.Assert.assertTrue(listPersistent401.isFailure)
       org.junit.Assert.assertTrue("needsReauth must be true when retry also returns 401", driveManager.state.value.needsReauth)
-      org.junit.Assert.assertEquals("يحتاج الربط إلى إعادة تسجيل الدخول", driveManager.getLastError())
+      org.junit.Assert.assertEquals(com.example.util.GoogleDriveManager.REAUTH_REQUIRED_MESSAGE, driveManager.getLastError())
 
-      // 4. Resumable upload used when payload > 4 MB
+      // 4. Resumable upload used when encrypted payload > 4 MB
       fakeTransport.lastUploadType = null
-      val largePayload = ByteArray(4 * 1024 * 1024 + 512) { (it % 251).toByte() }
+      val largeRaw = ByteArray(4 * 1024 * 1024 + 512) { (it % 251).toByte() }
+      val largePayload = com.example.util.SecurityUtils.encryptBackupBytes(largeRaw, "LargePass123!")
       val largeUploadRes = driveManager.uploadBackupBytes(
           bytes = largePayload,
           isEncrypted = true,
-          customFileName = "large_backup.enc.db"
+          customFileName = "matgari_backup_large.db.crypt"
       )
-      org.junit.Assert.assertTrue("Large >4MB upload must succeed via resumable session", largeUploadRes.isSuccess)
+      org.junit.Assert.assertTrue("Large >4MB upload must succeed via resumable session: ${largeUploadRes.exceptionOrNull()?.message}", largeUploadRes.isSuccess)
       org.junit.Assert.assertEquals("Resumable session must be used", "resumable", fakeTransport.lastUploadType)
       org.junit.Assert.assertEquals(largePayload.size.toLong(), largeUploadRes.getOrThrow().sizeBytes)
       org.junit.Assert.assertFalse("needsReauth should clear on successful upload", driveManager.state.value.needsReauth)
@@ -7395,7 +7426,7 @@ class ExampleRobolectricTest {
   }
 
   @Test
-  fun `ENABLE_DRIVE_API_LINKING is false and prevents DriveUploadWorker scheduling`() {
+  fun `ENABLE_DRIVE_API_LINKING is true and schedules DriveUploadWorker with backoff`() {
       val context = ApplicationProvider.getApplicationContext<Context>()
       val config = androidx.work.Configuration.Builder()
           .setMinimumLoggingLevel(android.util.Log.DEBUG)
@@ -7407,17 +7438,12 @@ class ExampleRobolectricTest {
       }
       val workManager = androidx.work.WorkManager.getInstance(context)
 
-      // Verify constant is false as required
-      org.junit.Assert.assertFalse("ENABLE_DRIVE_API_LINKING must be false", com.example.util.ENABLE_DRIVE_API_LINKING)
-
-      // Ensure allowSchedulingInTests is false
-      com.example.util.DriveUploadWorker.allowSchedulingInTests = false
+      org.junit.Assert.assertTrue("ENABLE_DRIVE_API_LINKING must be true", com.example.util.ENABLE_DRIVE_API_LINKING)
       workManager.cancelUniqueWork(com.example.util.DriveUploadWorker.WORK_NAME)
 
-      // Attempt scheduling -> must not schedule anything
-      com.example.util.DriveUploadWorker.schedule(context)
+      com.example.util.DriveUploadWorker.schedule(context, wifiOnly = true)
       val infos = workManager.getWorkInfosForUniqueWork(com.example.util.DriveUploadWorker.WORK_NAME).get()
-      org.junit.Assert.assertTrue("Worker must not be scheduled when ENABLE_DRIVE_API_LINKING is false", infos.isEmpty())
+      org.junit.Assert.assertTrue("Worker must be scheduled when ENABLE_DRIVE_API_LINKING is true", infos.isNotEmpty())
   }
 
   @OptIn(androidx.compose.ui.test.ExperimentalTestApi::class)
@@ -7585,7 +7611,7 @@ class ExampleRobolectricTest {
 
   @OptIn(androidx.compose.ui.test.ExperimentalTestApi::class)
   @Test
-  fun `ENABLE_DRIVE_API_LINKING false hides legacy Drive cards and displays SAF Drive section in BackupScreen`() = androidx.compose.ui.test.runComposeUiTest {
+  fun `ENABLE_DRIVE_API_LINKING true displays encrypted Google Drive card and SAF Drive section in BackupScreen`() = androidx.compose.ui.test.runComposeUiTest {
       val context = ApplicationProvider.getApplicationContext<Context>()
       val app = context as MatgariApp
 
@@ -7616,15 +7642,10 @@ class ExampleRobolectricTest {
       }
       waitForIdle()
 
-      // 1. Verify constant is false
-      org.junit.Assert.assertFalse(com.example.util.ENABLE_DRIVE_API_LINKING)
+      // 1. Verify constant is true
+      org.junit.Assert.assertTrue(com.example.util.ENABLE_DRIVE_API_LINKING)
 
-      // 2. Legacy Drive card and buttons must NOT exist
-      onNode(androidx.compose.ui.test.hasTestTag("google_drive_backup_card")).assertDoesNotExist()
-      onNode(androidx.compose.ui.test.hasTestTag("drive_connect_button")).assertDoesNotExist()
-      onNode(androidx.compose.ui.test.hasTestTag("drive_auto_upload_switch")).assertDoesNotExist()
-
-      // 3. New SAF Drive card and buttons MUST exist
+      // 2. SAF Drive card and buttons MUST exist
       onNode(androidx.compose.ui.test.hasTestTag("backup_screen"))
           .performScrollToNode(androidx.compose.ui.test.hasTestTag("drive_saf_card"))
       onNode(androidx.compose.ui.test.hasTestTag("drive_saf_card")).assertExists()
@@ -7633,6 +7654,12 @@ class ExampleRobolectricTest {
       onNode(androidx.compose.ui.test.hasTestTag("drive_saf_pick_folder_btn")).assertExists()
       onNode(androidx.compose.ui.test.hasTestTag("drive_saf_restore_btn")).assertExists()
       onNode(androidx.compose.ui.test.hasTestTag("drive_saf_restore_note")).assertExists()
+
+      // 3. Encrypted Google Drive API card MUST exist with warning and connect button
+      onNode(androidx.compose.ui.test.hasTestTag("backup_screen"))
+          .performScrollToNode(androidx.compose.ui.test.hasTestTag("google_drive_backup_card"))
+      onNode(androidx.compose.ui.test.hasTestTag("google_drive_backup_card")).assertExists()
+      onNode(androidx.compose.ui.test.hasTestTag("drive_security_warning")).assertExists()
   }
 
   @OptIn(androidx.compose.ui.test.ExperimentalTestApi::class)

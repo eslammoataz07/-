@@ -377,10 +377,14 @@ class NotesFeatureRobolectricTest {
         val app = context as MatgariApp
         runBlocking {
             app.database.noteDao().deleteAll()
+            app.repository.initializeCleanDatabase()
         }
 
         val viewModel = MainViewModel(app)
         viewModel.authManager.setAppLockEnabled(false)
+        runBlocking {
+            viewModel.authManager.syncInitialSecurityState()
+        }
 
         setContent {
             MatgariRootApp(viewModel = viewModel)
@@ -400,6 +404,11 @@ class NotesFeatureRobolectricTest {
 
         // 2. Open Notes Dialog
         onNodeWithTag("topbar_notes_btn").performClick()
+        waitUntil(timeoutMillis = 5_000L) {
+            mainClock.advanceTimeBy(50L)
+            Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            onAllNodes(hasTestTag("notes_fab")).fetchSemanticsNodes().isNotEmpty()
+        }
         waitForIdle()
         onNodeWithTag("notes_fab").assertExists()
         onNodeWithTag("notes_search").assertExists()

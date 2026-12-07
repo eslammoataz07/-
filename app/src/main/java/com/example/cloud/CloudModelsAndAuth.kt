@@ -201,6 +201,37 @@ fun translateAuthError(errorCodeOrMessage: String?): CloudAuthErrorTranslation {
             messageAr = "تم تعطيل هذا الجهاز من قِبل الجهاز الأساسي. تم إيقاف الربط على هذا الجهاز."
         )
 
+        upper.contains("RESOURCE_EXHAUSTED") ||
+            upper.contains("QUOTA") -> CloudAuthErrorTranslation(
+            code = "RESOURCE_EXHAUSTED",
+            messageAr = "تم تجاوز الحصة المسموح بها في Firestore مؤقتاً (RESOURCE_EXHAUSTED). يرجى المحاولة لاحقاً."
+        )
+
+        upper.contains("APP_LOCK_REQUIRED") -> CloudAuthErrorTranslation(
+            code = "APP_LOCK_REQUIRED",
+            messageAr = "لا يمكن تشغيل المزامنة السحابية إلا بعد تفعيل قفل التطبيق (حماية المستخدمين برمز PIN)."
+        )
+
+        upper.contains("SYNC_CONFIRMATION_REQUIRED") -> CloudAuthErrorTranslation(
+            code = "SYNC_CONFIRMATION_REQUIRED",
+            messageAr = "تم إيقاف المزامنة مؤقتاً بعد استعادة نسخة احتياطية أو مسح البيانات. أكّد المتابعة يدوياً قبل استئناف الرفع السحابي."
+        )
+
+        upper.contains("SYNC_PAUSED_FOR_RESTORE") -> CloudAuthErrorTranslation(
+            code = "SYNC_PAUSED_FOR_RESTORE",
+            messageAr = "المزامنة متوقفة مؤقتاً أثناء استعادة النسخة الاحتياطية."
+        )
+
+        upper.contains("RATE_LIMIT_EXCEEDED") -> CloudAuthErrorTranslation(
+            code = "RATE_LIMIT_EXCEEDED",
+            messageAr = "تم تجاوز الحد المؤقت لعمليات المزامنة في الدقيقة لحماية حصة Firestore. حاول بعد قليل."
+        )
+
+        upper.contains("PAYLOAD_TOO_LARGE") -> CloudAuthErrorTranslation(
+            code = "PAYLOAD_TOO_LARGE",
+            messageAr = "حجم أحد السجلات يتجاوز الحد الأقصى المسموح به في Firestore (500 كيلوبايت)."
+        )
+
         upper.contains("STORE_ALREADY_EXISTS") -> CloudAuthErrorTranslation(
             code = "STORE_ALREADY_EXISTS",
             messageAr = "يوجد متجر سحابي مرتبط بهذا الحساب بالفعل. يمكنك الانضمام إليه كجهاز ثانوي."

@@ -55,6 +55,9 @@ private val YawmiErrorText = Color(0xFFFCA5A5)
 private const val ACCOUNT_SHARED_WARNING_AR =
     "هذا الحساب مشترك بين كل أجهزة المتجر: كل من يعرف كلمة مروره يستطيع الدخول إلى بيانات المتجر من أي جهاز وتجاوز صلاحيات المستخدمين داخل التطبيق. استخدم Gmail مخصصاً للمتجر فقط، وفعّل التحقق بخطوتين ليوافق المالك على كل جهاز جديد، ولا تشاركه إلا مع من تثق فيه."
 
+private const val ACCOUNT_2FA_SYNC_WARNING_AR =
+    "فعّل التحقق بخطوتين على حساب جوجل المستخدم في المزامنة، فكل أجهزة المتجر تشترك في حسابه"
+
 private const val SETUP_2FA_STEP_AR =
     "فعّل التحقق بخطوتين على حساب Gmail الخاص بالمتجر"
 
@@ -272,6 +275,52 @@ fun CloudSyncSettingsPage(
                             style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
                             color = YawmiTextPrimary
                         )
+                    }
+                }
+            }
+        }
+
+        // تنبيه تعليق المزامنة بعد استعادة نسخة احتياطية أو مسح البيانات (يتطلب تأكيداً صريحاً قبل أي رفع تلقائي)
+        if (uiState.requiresExplicitSyncConfirmation) {
+            item {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = YawmiWarningBg,
+                    border = BorderStroke(1.5.dp, YawmiWarningBorder),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("cloud_post_restore_confirm_banner")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.Top) {
+                            Icon(
+                                imageVector = Icons.Default.PauseCircle,
+                                contentDescription = "المزامنة معلّقة للتأكيد",
+                                tint = YawmiWarningText,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = uiState.requiresExplicitSyncReasonAr
+                                    ?: "تمت استعادة نسخة احتياطية أو مسح بيانات محلية. أُوقفت المزامنة التلقائية مؤقتاً حتى تؤكد المتابعة.",
+                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
+                                color = YawmiWarningText
+                            )
+                        }
+                        Button(
+                            onClick = { cloudManager.confirmSyncAfterRestoreOrWipe() },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("cloud_confirm_sync_after_restore_button")
+                        ) {
+                            Icon(Icons.Default.CheckCircle, contentDescription = null)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("أؤكد استئناف المزامنة السحابية", fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
             }
@@ -514,11 +563,19 @@ fun CloudSyncSettingsPage(
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = ACCOUNT_SHARED_WARNING_AR,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = YawmiWarningText
-                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = ACCOUNT_2FA_SYNC_WARNING_AR,
+                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
+                                color = YawmiWarningText,
+                                modifier = Modifier.testTag("cloud_2fa_warning_text")
+                            )
+                            Text(
+                                text = ACCOUNT_SHARED_WARNING_AR,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = YawmiWarningText
+                            )
+                        }
                     }
                 }
 

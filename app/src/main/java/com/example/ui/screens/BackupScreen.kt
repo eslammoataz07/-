@@ -133,6 +133,11 @@ fun BackupScreen(
     var driveRestoreAdminPin by remember { mutableStateOf("") }
     var driveRestorePinError by remember { mutableStateOf<String?>(null) }
     var driveBackupToDelete by remember { mutableStateOf<com.example.util.DriveBackupItem?>(null) }
+    var showDrivePrivacyNoticeDialog by remember { mutableStateOf(false) }
+    var showDriveUploadPasswordDialog by remember { mutableStateOf(false) }
+    var driveUploadPassword by remember { mutableStateOf("") }
+    var driveUploadPasswordError by remember { mutableStateOf<String?>(null) }
+    var pendingDriveUploadAfterPrivacy by remember { mutableStateOf(false) }
 
     val driveSignInLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -1108,7 +1113,7 @@ fun BackupScreen(
                                 }
                             }
 
-                            // Security warning
+                            // Security & encryption warning (encrypted-only policy)
                             Surface(
                                 shape = RoundedCornerShape(8.dp),
                                 color = Color(0xFFFFF3E0),
@@ -1121,11 +1126,34 @@ fun BackupScreen(
                                     Icon(Icons.Default.Security, contentDescription = null, tint = Color(0xFFE65100), modifier = Modifier.size(20.dp))
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Text(
-                                        text = "تحذير أمني: نوصي بشدة بتفعيل تشفير النسخ بكلمة مرور قبل الرفع السحابي لحماية بياناتك المالية من الاطلاع في حال اختراق حسابك.",
+                                        text = "الرفع إلى Google Drive يتم مشفّراً فقط (AES-256-GCM) داخل مجلد التطبيق المخفي (appDataFolder). تنبيه هام: ${com.example.util.GoogleDriveManager.ENCRYPTION_PASSWORD_WARNING_AR}.",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = Color(0xFFE65100),
                                         fontWeight = FontWeight.Medium
                                     )
+                                }
+                            }
+
+                            if (driveState.needsReauth) {
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = MaterialTheme.colorScheme.errorContainer,
+                                    modifier = Modifier.fillMaxWidth().testTag("drive_reauth_banner")
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Icon(Icons.Default.Warning, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(20.dp))
+                                        Text(
+                                            text = com.example.util.GoogleDriveManager.REAUTH_REQUIRED_MESSAGE,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onErrorContainer,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
                                 }
                             }
 
@@ -1138,11 +1166,16 @@ fun BackupScreen(
                                 ) {
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text("رفع تلقائي بعد كل نسخة محلية", style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold))
-                                        Text("يتم رفع أحدث نسخة احتياطية إلى Google Drive عند توفر اتصال إنترنت وبطارية كافية", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Text("يتم رفع أحدث نسخة محلية مشفّرة تلقائياً إلى appDataFolder مع إعادة المحاولة عند انقطاع الشبكة", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
                                     Switch(
                                         checked = driveState.isAutoUploadEnabled,
-                                        onCheckedChange = { viewModel.setDriveAutoUploadEnabled(it) },
+                                        onCheckedChange = { enabled ->
+                                            if (enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !autoBackupManager.isNotificationPermissionGranted()) {
+                                                showNotificationRationaleDialog = true
+                                            }
+                                            viewModel.setDriveAutoUploadEnabled(enabled)
+                                        },
                                         modifier = Modifier.testTag("drive_auto_upload_switch")
                                     )
                                 }
@@ -1207,17 +1240,28 @@ fun BackupScreen(
                                     )
                                 }
 
-                                // Upload Now Button
+                                // Upload Now Button (Encrypted-only + privacy notice on first upload)
                                 Button(
                                     onClick = {
-                                        val pwd = if (encryptionEnabled && encryptionPassword.length >= SecurityUtils.MIN_BACKUP_PASSWORD_LENGTH) {
-                                            encryptionPassword
-                                        } else null
-                                        viewModel.uploadToDriveNow(pwd) { success, _ ->
-                                            if (success) {
-                                                viewModel.listDriveBackups { list ->
-                                                    driveBackupsList = list
+                                        if (!driveState.hasAcceptedPrivacyNotice) {
+                                            pendingDriveUploadAfterPrivacy = true
+                                            showDrivePrivacyNoticeDialog = true
+                                        } else {
+                                            val pwd = if (encryptionEnabled && encryptionPassword.length >= SecurityUtils.MIN_BACKUP_PASSWORD_LENGTH) {
+                                                encryptionPassword
+                                            } else null
+                                            if (pwd != null) {
+                                                viewModel.uploadToDriveNow(pwd) { success, _ ->
+                                                    if (success) {
+                                                        viewModel.listDriveBackups { list ->
+                                                            driveBackupsList = list
+                                                        }
+                                                    }
                                                 }
+                                            } else {
+                                                driveUploadPassword = ""
+                                                driveUploadPasswordError = null
+                                                showDriveUploadPasswordDialog = true
                                             }
                                         }
                                     },
@@ -2068,7 +2112,137 @@ fun BackupScreen(
         )
     }
 
-    // Restore from Google Drive Dialog
+    // Privacy notice dialog before first Google Drive upload
+    if (showDrivePrivacyNoticeDialog) {
+        AlertDialog(
+            onDismissRequest = {
+                showDrivePrivacyNoticeDialog = false
+                pendingDriveUploadAfterPrivacy = false
+            },
+            modifier = Modifier.testTag("drive_privacy_notice_dialog"),
+            icon = { Icon(Icons.Default.Security, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
+            title = { Text("إشعار الخصوصية والرفع السحابي", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(com.example.util.GoogleDriveManager.PRIVACY_NOTICE_AR, style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        text = com.example.util.GoogleDriveManager.ENCRYPTION_PASSWORD_WARNING_AR,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.acceptDrivePrivacyNotice()
+                        showDrivePrivacyNoticeDialog = false
+                        if (pendingDriveUploadAfterPrivacy) {
+                            pendingDriveUploadAfterPrivacy = false
+                            val pwd = if (encryptionEnabled && encryptionPassword.length >= SecurityUtils.MIN_BACKUP_PASSWORD_LENGTH) {
+                                encryptionPassword
+                            } else null
+                            if (pwd != null) {
+                                viewModel.uploadToDriveNow(pwd) { success, _ ->
+                                    if (success) {
+                                        viewModel.listDriveBackups { list -> driveBackupsList = list }
+                                    }
+                                }
+                            } else {
+                                driveUploadPassword = ""
+                                driveUploadPasswordError = null
+                                showDriveUploadPasswordDialog = true
+                            }
+                        }
+                    },
+                    modifier = Modifier.testTag("drive_privacy_notice_accept_btn")
+                ) {
+                    Text("موافق ومتابعة")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    showDrivePrivacyNoticeDialog = false
+                    pendingDriveUploadAfterPrivacy = false
+                }) {
+                    Text("إلغاء")
+                }
+            }
+        )
+    }
+
+    // Encrypted-only password dialog for Google Drive upload
+    if (showDriveUploadPasswordDialog) {
+        AlertDialog(
+            onDismissRequest = {
+                showDriveUploadPasswordDialog = false
+                driveUploadPassword = ""
+                driveUploadPasswordError = null
+            },
+            modifier = Modifier.testTag("drive_upload_password_dialog"),
+            title = { Text("كلمة مرور تشفير النسخة السحابية", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = com.example.util.GoogleDriveManager.ENCRYPTION_PASSWORD_WARNING_AR,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        fontWeight = FontWeight.Bold
+                    )
+                    OutlinedTextField(
+                        value = driveUploadPassword,
+                        onValueChange = {
+                            driveUploadPassword = it
+                            driveUploadPasswordError = null
+                        },
+                        label = { Text("كلمة مرور التشفير (${SecurityUtils.MIN_BACKUP_PASSWORD_LENGTH} أحرف على الأقل)") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("drive_upload_password_input")
+                    )
+                    if (driveUploadPasswordError != null) {
+                        Text(
+                            text = driveUploadPasswordError!!,
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (!SecurityUtils.isValidBackupPassword(driveUploadPassword)) {
+                            driveUploadPasswordError = "كلمة المرور يجب ألا تقل عن ${SecurityUtils.MIN_BACKUP_PASSWORD_LENGTH} أحرف"
+                        } else {
+                            val pwd = driveUploadPassword
+                            showDriveUploadPasswordDialog = false
+                            driveUploadPassword = ""
+                            viewModel.uploadToDriveNow(pwd) { success, _ ->
+                                if (success) {
+                                    viewModel.listDriveBackups { list -> driveBackupsList = list }
+                                }
+                            }
+                        }
+                    },
+                    modifier = Modifier.testTag("drive_upload_password_confirm_btn")
+                ) {
+                    Text("تشفير ورفع الآن")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    showDriveUploadPasswordDialog = false
+                    driveUploadPassword = ""
+                }) {
+                    Text("إلغاء")
+                }
+            }
+        )
+    }
+
+    // Restore from Google Drive Dialog (ALWAYS requires manual ADMIN PIN, no biometrics)
     driveBackupToRestore?.let { item ->
         AlertDialog(
             onDismissRequest = {
@@ -2081,39 +2255,29 @@ fun BackupScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        if (appLockEnabled) {
-                            "استرجاع النسخة «${item.name}» سيستبدل بيانات المتجر الحالية بالكامل. يرجى إدخال PIN المدير للتأكيد:"
-                        } else {
-                            "استرجاع النسخة «${item.name}» سيستبدل بيانات المتجر الحالية بالكامل. اكتب كلمة «استعادة» للتأكيد:"
-                        }
+                        "استرجاع النسخة «${item.name}» سيستبدل بيانات المتجر الحالية بالكامل بعد حفظ نسخة أمان تلقائية. يلزم إدخال رمز PIN للمدير يدوياً (البصمة غير مسموحة في الاسترجاع):"
                     )
-                    if (item.isEncrypted) {
-                        OutlinedTextField(
-                            value = driveRestorePassword,
-                            onValueChange = {
-                                driveRestorePassword = it
-                                driveRestorePinError = null
-                            },
-                            label = { Text("كلمة مرور فك تشفير النسخة") },
-                            visualTransformation = PasswordVisualTransformation(),
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth().testTag("drive_restore_password_input")
-                        )
-                    }
+                    OutlinedTextField(
+                        value = driveRestorePassword,
+                        onValueChange = {
+                            driveRestorePassword = it
+                            driveRestorePinError = null
+                        },
+                        label = { Text("كلمة مرور فك تشفير النسخة") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("drive_restore_password_input")
+                    )
                     OutlinedTextField(
                         value = driveRestoreAdminPin,
                         onValueChange = {
-                            if (appLockEnabled) {
-                                if (it.length <= 8 && it.all { c -> c.isDigit() }) {
-                                    driveRestoreAdminPin = it
-                                    driveRestorePinError = null
-                                }
-                            } else {
+                            if (it.length <= 8 && it.all { c -> c.isDigit() }) {
                                 driveRestoreAdminPin = it
                                 driveRestorePinError = null
                             }
                         },
-                        label = { Text(if (appLockEnabled) "رمز PIN للمدير" else "اكتب: استعادة") },
+                        label = { Text("رمز PIN للمدير (كتابة يدوية)") },
+                        visualTransformation = PasswordVisualTransformation(),
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth().testTag("drive_restore_admin_pin_input")
                     )
