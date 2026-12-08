@@ -8,10 +8,18 @@ import coil.ImageLoaderFactory
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import coil.request.CachePolicy
+import com.example.cloud.CloudIdentityProvider
 import com.example.cloud.CloudMasterSyncWorker
-import com.example.cloud.CloudStore
-import com.example.cloud.FirestoreCloudStore
+import com.example.cloud.CloudSyncManager
+import com.example.cloud.CloudSyncPrefs
+import com.example.cloud.DeviceIdentity
+import com.example.cloud.DriveAuthProvider
+import com.example.cloud.DriveSyncTransport
+import com.example.cloud.GoogleDriveAuthProvider
+import com.example.cloud.GoogleIdentityProvider
+import com.example.cloud.HttpDriveSyncTransport
 import com.example.cloud.SyncEngine
+import com.example.cloud.SyncKeyStore
 import com.example.cloud.SyncLogStore
 import com.example.cloud.SyncTableRegistry
 import com.example.core.security.AndroidBiometricAuthenticator
@@ -21,6 +29,7 @@ import com.example.core.security.BiometricSettingsManager
 import com.example.data.local.AppDatabase
 import com.example.data.repository.StoreRepository
 import com.example.util.AutoBackupManager
+import com.example.util.DatabaseBackupUtils
 import com.example.util.DisplayRefreshRateHelper
 import com.example.util.PerfDiagnostics
 import kotlinx.coroutines.CoroutineScope
@@ -48,38 +57,45 @@ class MatgariApp : Application(), ImageLoaderFactory {
     lateinit var googleDriveManager: com.example.util.GoogleDriveManager
         private set
 
-    val deviceIdentity: com.example.cloud.DeviceIdentity by lazy {
-        com.example.cloud.DeviceIdentity(this)
+    val deviceIdentity: DeviceIdentity by lazy {
+        DeviceIdentity(this)
     }
 
-    val cloudSyncPrefs: com.example.cloud.CloudSyncPrefs by lazy {
-        com.example.cloud.CloudSyncPrefs(this)
+    val cloudSyncPrefs: CloudSyncPrefs by lazy {
+        CloudSyncPrefs(this)
     }
 
-    val cloudIdentityProvider: com.example.cloud.CloudIdentityProvider by lazy {
-        com.example.cloud.GoogleIdentityProvider(this)
+    val cloudIdentityProvider: CloudIdentityProvider by lazy {
+        GoogleIdentityProvider(this)
+    }
+
+    val driveAuthProvider: DriveAuthProvider by lazy {
+        GoogleDriveAuthProvider(this)
+    }
+
+    val driveSyncTransport: DriveSyncTransport by lazy {
+        HttpDriveSyncTransport()
+    }
+
+    val syncKeyStore: SyncKeyStore by lazy {
+        SyncKeyStore(this)
     }
 
     val syncLogStore: SyncLogStore by lazy {
         SyncLogStore(this)
     }
 
-    val cloudStore: CloudStore by lazy {
-        FirestoreCloudStore(this)
-    }
-
     lateinit var syncEngine: SyncEngine
         private set
 
-    val cloudSyncManager: com.example.cloud.CloudSyncManager by lazy {
-        com.example.cloud.CloudSyncManager(
+    val cloudSyncManager: CloudSyncManager by lazy {
+        CloudSyncManager(
             appContext = this,
-            backend = com.example.cloud.FirebaseCloudBackend(
-                appContext = this,
-                identityProvider = cloudIdentityProvider
-            ),
+            identityProvider = cloudIdentityProvider,
+            driveAuthProvider = driveAuthProvider,
             deviceIdentity = deviceIdentity,
             prefs = cloudSyncPrefs,
+            keyStore = syncKeyStore,
             syncEngine = if (::syncEngine.isInitialized) syncEngine else null,
             logStore = syncLogStore
         )
@@ -111,29 +127,39 @@ class MatgariApp : Application(), ImageLoaderFactory {
             biometricSettings.onBackupRestoreOrWipe()
         }
 
-        // تهيئة محرك مزامنة البيانات الأساسية (المرحلة ج) وربط إبطال الجلسات وتصفير البصمة والنمط
+        // تهيئة محرك المزامنة الكاملة عبر Google Drive (appDataFolder) بتشفير E2EE
         syncEngine = SyncEngine(
             db = database,
-            cloudStore = cloudStore,
+            transport = driveSyncTransport,
+            keyStore = syncKeyStore,
             deviceIdProvider = { deviceIdentity.deviceId },
+            deviceNameProvider = { deviceIdentity.deviceName },
+            appVersionProvider = { BuildConfig.VERSION_NAME },
+            onDeviceIndexAssigned = { assignedIdx ->
+                deviceIdentity.deviceIndex = assignedIdx
+            },
             logStore = syncLogStore,
             currentUserIdProvider = { authManager.currentUser.value?.id },
             onCurrentUserInvalidated = {
+                if (authManager.appLockEnabled.value) {
+                    biometricSettings.resetAllBiometrics()
+                    biometricSettings.clearAllPatterns()
+                    authManager.logout()
+                }
+            },
+            isAppLockEnabledProvider = { true }
+        )
+        cloudSyncManager.syncEngine = syncEngine
+        cloudSyncManager.isAppLockEnabledProvider = { true }
+        cloudSyncManager.onSessionResetAfterSync = {
+            if (authManager.appLockEnabled.value) {
                 biometricSettings.resetAllBiometrics()
                 biometricSettings.clearAllPatterns()
                 authManager.logout()
-            },
-            isAppLockEnabledProvider = { authManager.appLockEnabled.value }
-        )
-        cloudSyncManager.syncEngine = syncEngine
-        cloudSyncManager.isAppLockEnabledProvider = { authManager.appLockEnabled.value }
-        cloudSyncManager.onSessionResetAfterSync = {
-            biometricSettings.resetAllBiometrics()
-            biometricSettings.clearAllPatterns()
-            authManager.logout()
+            }
         }
 
-        // مراقبة تعديلات الجداول الأساسية الـ9 والشبكة فقط عندما يكون المتجر مرتبطاً بالسحابة
+        // مراقبة تعديلات جميع الجداول المشمولة في المزامنة والشبكة عند ارتباط المتجر
         if (cloudSyncPrefs.linkedStoreId != null) {
             ensureCloudMasterSyncHooksRegistered()
         }
@@ -149,11 +175,18 @@ class MatgariApp : Application(), ImageLoaderFactory {
             )
         }
 
-        // Initialize clean database without any demo data and sync initial security state
-        applicationScope.launch {
+        // مهام التهيئة والنسخ الاحتياطي التلقائي على خيط IO بدون تجميد الواجهة
+        applicationScope.launch(Dispatchers.IO) {
             database.syncDao().setDeviceId(deviceIdentity.deviceId)
             repository.initializeCleanDatabase()
             authManager.syncInitialSecurityState()
+            runCatching {
+                DatabaseBackupUtils.backupDatabaseFile(
+                    context = this@MatgariApp,
+                    tag = "auto_startup",
+                    database = database
+                )
+            }
             autoBackupManager.startScheduleAndCatchUp()
             if (cloudSyncManager.isCloudLinkActive()) {
                 ensureCloudMasterSyncHooksRegistered()
@@ -161,7 +194,7 @@ class MatgariApp : Application(), ImageLoaderFactory {
                 cloudSyncManager.refreshLocalSyncStats()
                 CloudMasterSyncWorker.scheduleOrCancel(
                     context = this@MatgariApp,
-                    enabled = cloudSyncPrefs.autoSyncEnabled && cloudSyncPrefs.experimentalConsentAccepted,
+                    enabled = cloudSyncPrefs.autoSyncEnabled && !cloudSyncPrefs.requiresExplicitSyncConfirmation,
                     wifiOnly = cloudSyncPrefs.wifiOnlySync
                 )
             }
@@ -176,9 +209,9 @@ class MatgariApp : Application(), ImageLoaderFactory {
         synchronized(this) {
             if (cloudMasterHooksRegistered) return
             cloudMasterHooksRegistered = true
-            val masterTableNames = SyncTableRegistry.TABLE_NAMES.toTypedArray()
+            val trackedTables = SyncTableRegistry.ALL_TABLE_NAMES.toTypedArray()
             database.invalidationTracker.addObserver(
-                object : InvalidationTracker.Observer(masterTableNames) {
+                object : InvalidationTracker.Observer(trackedTables) {
                     override fun onInvalidated(tables: Set<String>) {
                         cloudSyncManager.onLocalMasterTableChanged(applicationScope)
                     }

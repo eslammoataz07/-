@@ -39,8 +39,17 @@ class DeviceIdentity(context: Context) {
                 .apply()
         }
 
-    val deviceName: String
-        get() = formatDeviceName(Build.MANUFACTURER, Build.MODEL)
+    var deviceName: String
+        get() = prefs.getString(KEY_CUSTOM_DEVICE_NAME, null)?.takeIf { it.isNotBlank() }
+            ?: formatDeviceName(Build.MANUFACTURER, Build.MODEL)
+        set(value) {
+            val trimmed = value.trim()
+            if (trimmed.isBlank()) {
+                prefs.edit().remove(KEY_CUSTOM_DEVICE_NAME).apply()
+            } else {
+                prefs.edit().putString(KEY_CUSTOM_DEVICE_NAME, trimmed).apply()
+            }
+        }
 
     val appVersion: String
         get() = BuildConfig.VERSION_NAME
@@ -49,6 +58,7 @@ class DeviceIdentity(context: Context) {
         const val PREFS_NAME = "matgari_device_identity_prefs"
         private const val KEY_DEVICE_ID = "device_id"
         private const val KEY_DEVICE_INDEX = "device_index"
+        private const val KEY_CUSTOM_DEVICE_NAME = "custom_device_name"
         const val DEFAULT_DEVICE_INDEX = 0
         const val MIN_DEVICE_INDEX = 0
         const val MAX_DEVICE_INDEX = 35
@@ -133,7 +143,7 @@ class CloudSyncPrefs(context: Context) {
         }
 
     var wifiOnlySync: Boolean
-        get() = prefs.getBoolean(KEY_WIFI_ONLY_SYNC, true)
+        get() = prefs.getBoolean(KEY_WIFI_ONLY_SYNC, false)
         set(value) {
             prefs.edit().putBoolean(KEY_WIFI_ONLY_SYNC, value).apply()
         }
@@ -188,9 +198,17 @@ class CloudSyncPrefs(context: Context) {
             }
         }
 
+    var linkedAccountEmail: String?
+        get() = signedInEmail
+        set(value) {
+            signedInEmail = value
+        }
+
     fun clear() {
         prefs.edit().clear().apply()
     }
+
+    fun clearAll() = clear()
 
     companion object {
         const val PREFS_NAME = "matgari_cloud_link_prefs"

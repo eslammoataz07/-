@@ -502,6 +502,9 @@ interface SaleDao {
     @Query("DELETE FROM sales")
     suspend fun deleteAllSales()
 
+    @Query("SELECT * FROM sale_items")
+    suspend fun getAllSaleItemsSync(): List<SaleItemEntity>
+
     @Query("DELETE FROM sale_items")
     suspend fun deleteAllSaleItems()
 }
@@ -583,6 +586,9 @@ interface PurchaseDao {
     @Query("SELECT * FROM purchase_items")
     fun getAllPurchaseItems(): Flow<List<PurchaseItemEntity>>
 
+    @Query("SELECT * FROM purchase_items")
+    suspend fun getAllPurchaseItemsSync(): List<PurchaseItemEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertPurchaseItems(items: List<PurchaseItemEntity>)
 
@@ -658,6 +664,9 @@ interface ReturnDao {
 
     @Query("SELECT * FROM return_items")
     fun getAllReturnItems(): Flow<List<ReturnItemEntity>>
+
+    @Query("SELECT * FROM return_items")
+    suspend fun getAllReturnItemsSync(): List<ReturnItemEntity>
 
     @Query("""
         SELECT return_items.* FROM return_items
@@ -942,6 +951,9 @@ interface InventoryCountDao {
     @Query("SELECT * FROM inventory_count_items")
     fun getAllCountItems(): Flow<List<InventoryCountItemEntity>>
 
+    @Query("SELECT * FROM inventory_count_items")
+    suspend fun getAllCountItemsSync(): List<InventoryCountItemEntity>
+
     @Query("DELETE FROM inventory_counts")
     suspend fun deleteAllInventoryCounts()
 
@@ -1080,6 +1092,9 @@ interface SaleItemMaterialDao {
     @Query("SELECT * FROM sale_item_materials ORDER BY id DESC")
     fun getAllConsumedMaterials(): Flow<List<SaleItemMaterialEntity>>
 
+    @Query("SELECT * FROM sale_item_materials")
+    suspend fun getAllMaterialsSync(): List<SaleItemMaterialEntity>
+
     @Query("DELETE FROM sale_item_materials WHERE saleId = :saleId")
     suspend fun deleteMaterialsForSale(saleId: String)
 
@@ -1107,6 +1122,9 @@ interface CustomerLedgerDao {
     @Query("SELECT * FROM customer_ledger ORDER BY date DESC")
     fun getAllEntries(): Flow<List<CustomerLedgerEntryEntity>>
 
+    @Query("SELECT * FROM customer_ledger ORDER BY date ASC, id ASC")
+    suspend fun getAllEntriesSync(): List<CustomerLedgerEntryEntity>
+
     @Query("DELETE FROM customer_ledger WHERE customerId = :customerId")
     suspend fun deleteLedgerForCustomer(customerId: String)
 
@@ -1133,6 +1151,9 @@ interface SupplierLedgerDao {
 
     @Query("SELECT * FROM supplier_ledger ORDER BY date DESC")
     fun getAllEntries(): Flow<List<SupplierLedgerEntryEntity>>
+
+    @Query("SELECT * FROM supplier_ledger ORDER BY date ASC, id ASC")
+    suspend fun getAllEntriesSync(): List<SupplierLedgerEntryEntity>
 
     @Query("DELETE FROM supplier_ledger WHERE supplierId = :supplierId")
     suspend fun deleteLedgerForSupplier(supplierId: String)
@@ -1278,6 +1299,9 @@ interface NoteDao {
     @Query("SELECT * FROM notes ORDER BY updatedAt DESC")
     suspend fun getAllNotesSync(): List<NoteEntity>
 
+    @Query("SELECT * FROM notes ORDER BY updatedAt DESC")
+    suspend fun getAllNotesIncludingDeletedSync(): List<NoteEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertNote(note: NoteEntity)
 
@@ -1358,7 +1382,71 @@ interface SyncDao {
 
     @Query("DELETE FROM sync_tombstones")
     suspend fun deleteAllTombstones()
+
+    // --- Outbox ---
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertOutboxEntry(entry: SyncOutboxEntity): Long
+
+    @Query("SELECT * FROM sync_outbox WHERE uploaded = 0 ORDER BY seq ASC LIMIT :limit")
+    suspend fun getPendingOutboxBatch(limit: Int): List<SyncOutboxEntity>
+
+    @Query("SELECT COUNT(*) FROM sync_outbox WHERE uploaded = 0")
+    suspend fun countPendingOutbox(): Int
+
+    @Query("SELECT COUNT(*) FROM sync_outbox WHERE uploaded = 0 AND tableName = :tableName")
+    suspend fun countPendingOutboxForTable(tableName: String): Int
+
+    @Query("UPDATE sync_outbox SET uploaded = 1 WHERE seq <= :maxSeq AND uploaded = 0")
+    suspend fun markOutboxUploadedUpTo(maxSeq: Long)
+
+    @Query("DELETE FROM sync_outbox WHERE uploaded = 1 AND seq <= :maxSeq")
+    suspend fun pruneUploadedOutboxUpTo(maxSeq: Long)
+
+    @Query("DELETE FROM sync_outbox")
+    suspend fun deleteAllOutbox()
+
+    // --- Sync Events (VOID / ORDER_STATUS) ---
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertEventIgnore(event: SyncEventEntity)
+
+    @Query("SELECT * FROM sync_events WHERE id = :id LIMIT 1")
+    suspend fun getEventById(id: String): SyncEventEntity?
+
+    @Query("SELECT * FROM sync_events ORDER BY createdAt ASC, id ASC")
+    suspend fun getAllEvents(): List<SyncEventEntity>
+
+    @Query("SELECT * FROM sync_events WHERE targetId = :targetId AND eventType = :eventType ORDER BY hlc ASC, createdAt ASC, id ASC")
+    suspend fun getEventsForTarget(targetId: String, eventType: String): List<SyncEventEntity>
+
+    @Query("SELECT * FROM sync_events WHERE eventType = :eventType")
+    suspend fun getEventsByType(eventType: String): List<SyncEventEntity>
+
+    @Query("DELETE FROM sync_events")
+    suspend fun deleteAllEvents()
+
+    // --- Sync Conflicts ---
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertConflict(conflict: SyncConflictEntity)
+
+    @Query("SELECT * FROM sync_conflicts WHERE resolved = 0 ORDER BY createdAt DESC")
+    fun observeUnresolvedConflicts(): Flow<List<SyncConflictEntity>>
+
+    @Query("SELECT * FROM sync_conflicts WHERE resolved = 0 ORDER BY createdAt DESC")
+    suspend fun getUnresolvedConflicts(): List<SyncConflictEntity>
+
+    @Query("SELECT * FROM sync_conflicts ORDER BY createdAt DESC")
+    suspend fun getAllConflicts(): List<SyncConflictEntity>
+
+    @Query("UPDATE sync_conflicts SET resolved = 1 WHERE id = :conflictId")
+    suspend fun resolveConflict(conflictId: String)
+
+    @Query("DELETE FROM sync_conflicts WHERE id = :conflictId")
+    suspend fun deleteConflict(conflictId: String)
+
+    @Query("DELETE FROM sync_conflicts")
+    suspend fun deleteAllConflicts()
 }
+
 
 
 

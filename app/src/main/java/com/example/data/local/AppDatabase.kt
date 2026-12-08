@@ -41,9 +41,12 @@ import com.example.data.model.*
         OrderItemMaterialEntity::class,
         NoteEntity::class,
         SyncTombstoneEntity::class,
-        SyncStateEntity::class
+        SyncStateEntity::class,
+        SyncOutboxEntity::class,
+        SyncEventEntity::class,
+        SyncConflictEntity::class
     ],
-    version = 17,
+    version = 18,
     exportSchema = true
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -535,6 +538,71 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_17_18 = object : Migration(17, 18) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `sync_outbox` (
+                        `seq` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `tableName` TEXT NOT NULL,
+                        `entityId` TEXT NOT NULL,
+                        `opType` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `uploaded` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_sync_outbox_uploaded_seq` ON `sync_outbox` (`uploaded`, `seq`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_sync_outbox_tableName_entityId` ON `sync_outbox` (`tableName`, `entityId`)"
+                )
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `sync_events` (
+                        `id` TEXT NOT NULL,
+                        `eventType` TEXT NOT NULL,
+                        `targetId` TEXT NOT NULL,
+                        `payloadJson` TEXT NOT NULL,
+                        `hlc` TEXT NOT NULL,
+                        `deviceId` TEXT,
+                        `createdAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_sync_events_targetId_eventType` ON `sync_events` (`targetId`, `eventType`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_sync_events_createdAt` ON `sync_events` (`createdAt`)"
+                )
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `sync_conflicts` (
+                        `id` TEXT NOT NULL,
+                        `type` TEXT NOT NULL,
+                        `entityType` TEXT NOT NULL,
+                        `entityId` TEXT NOT NULL,
+                        `titleAr` TEXT NOT NULL,
+                        `detailsAr` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `resolved` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_sync_conflicts_resolved_createdAt` ON `sync_conflicts` (`resolved`, `createdAt`)"
+                )
+
+                SyncTriggers.installAll(db, forceReinstall = true)
+            }
+        }
+
         val SYNC_TRIGGERS_CALLBACK = object : Callback() {
             override fun onOpen(db: SupportSQLiteDatabase) {
                 super.onOpen(db)
@@ -544,13 +612,6 @@ abstract class AppDatabase : RoomDatabase() {
 
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
-                // Phase 0: Automatic database backup before migration / startup
-                try {
-                    com.example.util.DatabaseBackupUtils.backupDatabaseFile(context.applicationContext, "auto_startup")
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                }
-
                 val instance = Room.databaseBuilder(
                     context.applicationContext,
                     AppDatabase::class.java,
@@ -572,7 +633,8 @@ abstract class AppDatabase : RoomDatabase() {
                     MIGRATION_13_14,
                     MIGRATION_14_15,
                     MIGRATION_15_16,
-                    MIGRATION_16_17
+                    MIGRATION_16_17,
+                    MIGRATION_17_18
                 )
                 .addCallback(SYNC_TRIGGERS_CALLBACK)
                 .build()

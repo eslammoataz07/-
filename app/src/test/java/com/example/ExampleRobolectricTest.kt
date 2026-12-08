@@ -1473,8 +1473,8 @@ class ExampleRobolectricTest {
     }
     tablesCursor.close()
 
-    org.junit.Assert.assertEquals("AppDatabase must have 31 entity tables", 31, roomTables.size)
-    val syncInternalTables = setOf("sync_tombstones", "sync_state")
+    org.junit.Assert.assertEquals("AppDatabase must have 34 entity tables", 34, roomTables.size)
+    val syncInternalTables = setOf("sync_tombstones", "sync_state", "sync_outbox", "sync_events", "sync_conflicts")
     for (syncTable in syncInternalTables) {
         org.junit.Assert.assertFalse(
             "Internal sync table '$syncTable' must NOT be exported in BackupHelper JSON",
@@ -5134,8 +5134,8 @@ class ExampleRobolectricTest {
             entityTableNames.add(cursor.getString(0))
         }
     }
-    org.junit.Assert.assertEquals("AppDatabase must have 31 entity tables", 31, entityTableNames.size)
-    val syncInternalTables = setOf("sync_tombstones", "sync_state")
+    org.junit.Assert.assertEquals("AppDatabase must have 34 entity tables", 34, entityTableNames.size)
+    val syncInternalTables = setOf("sync_tombstones", "sync_state", "sync_outbox", "sync_events", "sync_conflicts")
 
     // 2. Export full backup JSON and compare every table's row count in SQLite with its JSON key
     val backupJson = com.example.util.BackupHelper.createFullBackupJson(sourceDb)
@@ -10715,7 +10715,12 @@ class ExampleRobolectricTest {
       vm.addToCart(prodToDisable, 1.0)
       vm.addToCart(prodTurnMaterial, 1.0)
       vm.addToCart(serviceProd, 1.0)
-      org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+      var waitAttempts = 0
+      while (vm.cart.value.none { it.product.id == serviceProd.id } && waitAttempts < 50) {
+          kotlinx.coroutines.delay(10)
+          org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+          waitAttempts++
+      }
       val srvMat = com.example.data.model.CustomJobMaterialInput(
           materialId = "m-ink",
           materialName = "حبر طباعة",

@@ -1,0 +1,221 @@
+package com.example.cloud
+
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * سطر واحد داخل ملف سجل `log_<deviceId>_<seq>.msync` أو لقطة `snapshot_<time>.msync` (JSON Lines).
+ */
+data class SyncLogLine(
+    val table: String,
+    val id: String,
+    val op: String, // "UPSERT" | "DELETE" | "EVENT"
+    val hlc: String,
+    val deviceId: String,
+    val updatedAt: Long,
+    val payload: JSONObject? = null
+) {
+    fun toJsonLine(): String = JSONObject().apply {
+        put("t", table)
+        put("id", id)
+        put("op", op)
+        put("hlc", hlc)
+        put("dev", deviceId)
+        put("ts", updatedAt)
+        if (payload != null) put("p", payload)
+    }.toString()
+
+    companion object {
+        fun fromJsonLine(line: String): SyncLogLine? {
+            val trimmed = line.trim()
+            if (trimmed.isEmpty()) return null
+            val obj = JSONObject(trimmed)
+            return SyncLogLine(
+                table = obj.getString("t"),
+                id = obj.getString("id"),
+                op = obj.optString("op", "UPSERT"),
+                hlc = obj.optString("hlc", ""),
+                deviceId = obj.optString("dev", ""),
+                updatedAt = obj.optLong("ts", 0L),
+                payload = obj.optJSONObject("p")
+            )
+        }
+    }
+}
+
+/**
+ * أسماء ملفات بروتوكول المزامنة على Google Drive (`appDataFolder`) ومحوّلات JSON الخاصة بها.
+ */
+object DriveProtocolCodec {
+
+    const val MIME_JSON = "application/json"
+    const val MIME_MSYNC = "application/octet-stream"
+
+    const val STORE_META_FILE_NAME = "store_meta.json"
+    const val JOIN_REQUEST_PREFIX = "join_request_"
+    const val DEVICE_STATE_PREFIX = "device_"
+    const val LOG_SEGMENT_PREFIX = "log_"
+    const val SNAPSHOT_PREFIX = "snapshot_"
+
+    fun joinRequestFileName(deviceId: String): String = "$JOIN_REQUEST_PREFIX$deviceId.json"
+
+    fun deviceStateFileName(deviceId: String): String = "$DEVICE_STATE_PREFIX$deviceId.json"
+
+    fun logSegmentFileName(deviceId: String, seq: Long): String =
+        "${LOG_SEGMENT_PREFIX}${deviceId}_${seq.toString().padStart(8, '0')}.msync"
+
+    fun snapshotFileName(timestampMs: Long): String = "${SNAPSHOT_PREFIX}${timestampMs}.msync"
+
+    data class ParsedSegmentName(
+        val deviceId: String,
+        val seq: Long
+    )
+
+    /**
+     * يحلل اسم ملف سجل `log_<deviceId>_<seq>.msync` بأمان (حتى لو احتوى deviceId على شرطة سفلية).
+     */
+    fun parseLogSegmentName(fileName: String): ParsedSegmentName? {
+        if (!fileName.startsWith(LOG_SEGMENT_PREFIX) || !fileName.endsWith(".msync")) return null
+        val body = fileName.removePrefix(LOG_SEGMENT_PREFIX).removeSuffix(".msync")
+        val lastUnderscore = body.lastIndexOf('_')
+        if (lastUnderscore <= 0 || lastUnderscore >= body.length - 1) return null
+        val deviceId = body.substring(0, lastUnderscore)
+        val seq = body.substring(lastUnderscore + 1).toLongOrNull() ?: return null
+        return ParsedSegmentName(deviceId = deviceId, seq = seq)
+    }
+
+    fun parseSnapshotTimestamp(fileName: String): Long? {
+        if (!fileName.startsWith(SNAPSHOT_PREFIX) || !fileName.endsWith(".msync")) return null
+        return fileName.removePrefix(SNAPSHOT_PREFIX).removeSuffix(".msync").toLongOrNull()
+    }
+
+    // --- store_meta.json ---
+    fun encodeStoreMeta(meta: CloudStoreMeta): ByteArray {
+        val arr = JSONArray()
+        for (dev in meta.approvedDevices) {
+            arr.put(
+                JSONObject().apply {
+                    put("deviceId", dev.deviceId)
+                    put("name", dev.name)
+                    put("role", dev.role.name)
+                    put("deviceIndex", dev.deviceIndex)
+                    put("active", dev.active)
+                    put("appVersion", dev.appVersion)
+                    put("createdAt", dev.createdAt)
+                    put("lastSeenAt", dev.lastSeenAt)
+                }
+            )
+        }
+        val root = JSONObject().apply {
+            put("storeId", meta.storeId)
+            put("name", meta.name)
+            put("createdAt", meta.createdAt)
+            put("schemaVersion", meta.schemaVersion)
+            put("primaryDeviceId", meta.primaryDeviceId)
+            put("primaryDeviceName", meta.primaryDeviceName)
+            put("requiresAppLock", meta.requiresAppLock)
+            put("bootstrapCompleted", meta.bootstrapCompleted)
+            put("approvedDevices", arr)
+            put("encryptionSaltB64", meta.encryptionSaltB64)
+            put("encryptionVerifierB64", meta.encryptionVerifierB64)
+            put("keyVersion", meta.keyVersion)
+            put("latestSnapshotFileId", meta.latestSnapshotFileId ?: JSONObject.NULL)
+            put("latestSnapshotTime", meta.latestSnapshotTime)
+            put("latestSnapshotHlc", meta.latestSnapshotHlc ?: JSONObject.NULL)
+        }
+        return root.toString().toByteArray(Charsets.UTF_8)
+    }
+
+    fun decodeStoreMeta(bytes: ByteArray): CloudStoreMeta {
+        val root = JSONObject(String(bytes, Charsets.UTF_8))
+        val arr = root.optJSONArray("approvedDevices") ?: JSONArray()
+        val devices = ArrayList<CloudDevice>(arr.length())
+        for (i in 0 until arr.length()) {
+            val d = arr.getJSONObject(i)
+            devices.add(
+                CloudDevice(
+                    deviceId = d.getString("deviceId"),
+                    name = d.optString("name", ""),
+                    role = CloudDeviceRole.fromString(d.optString("role")) ?: CloudDeviceRole.SECONDARY,
+                    deviceIndex = d.optInt("deviceIndex", i),
+                    active = d.optBoolean("active", true),
+                    appVersion = d.optString("appVersion", "1.0"),
+                    createdAt = d.optLong("createdAt", 0L),
+                    lastSeenAt = d.optLong("lastSeenAt", 0L)
+                )
+            )
+        }
+        return CloudStoreMeta(
+            storeId = root.optString("storeId", ""),
+            name = root.optString("name", "متجري"),
+            createdAt = root.optLong("createdAt", 0L),
+            schemaVersion = root.optInt("schemaVersion", CloudStoreMeta.CURRENT_SYNC_SCHEMA_VERSION),
+            primaryDeviceId = root.optString("primaryDeviceId", ""),
+            primaryDeviceName = root.optString("primaryDeviceName", ""),
+            requiresAppLock = root.optBoolean("requiresAppLock", true),
+            bootstrapCompleted = root.optBoolean("bootstrapCompleted", false),
+            approvedDevices = devices,
+            encryptionSaltB64 = root.optString("encryptionSaltB64", ""),
+            encryptionVerifierB64 = root.optString("encryptionVerifierB64", ""),
+            keyVersion = root.optInt("keyVersion", 1),
+            latestSnapshotFileId = root.optString("latestSnapshotFileId", "").takeIf { it.isNotBlank() && it != "null" },
+            latestSnapshotTime = root.optLong("latestSnapshotTime", 0L),
+            latestSnapshotHlc = root.optString("latestSnapshotHlc", "").takeIf { it.isNotBlank() && it != "null" }
+        )
+    }
+
+    // --- join_request_<deviceId>.json ---
+    fun encodeJoinRequest(req: JoinRequestEntry): ByteArray {
+        return JSONObject().apply {
+            put("deviceId", req.deviceId)
+            put("deviceName", req.deviceName)
+            put("appVersion", req.appVersion)
+            put("requestedAt", req.requestedAt)
+        }.toString().toByteArray(Charsets.UTF_8)
+    }
+
+    fun decodeJoinRequest(bytes: ByteArray): JoinRequestEntry {
+        val obj = JSONObject(String(bytes, Charsets.UTF_8))
+        return JoinRequestEntry(
+            deviceId = obj.getString("deviceId"),
+            deviceName = obj.optString("deviceName", "جهاز جديد"),
+            appVersion = obj.optString("appVersion", "1.0"),
+            requestedAt = obj.optLong("requestedAt", System.currentTimeMillis())
+        )
+    }
+
+    // --- device_<deviceId>.json (يُشفَّر عبر SyncCrypto قبل الرفع!) ---
+    fun encodeRemoteDeviceState(state: RemoteDeviceState): ByteArray {
+        val appliedObj = JSONObject()
+        state.lastAppliedSeqByDevice.forEach { (dev, seq) -> appliedObj.put(dev, seq) }
+        return JSONObject().apply {
+            put("deviceId", state.deviceId)
+            put("deviceName", state.deviceName)
+            put("lastAppliedSeqByDevice", appliedObj)
+            put("lastUploadedSeq", state.lastUploadedSeq)
+            put("lastSeenAt", state.lastSeenAt)
+            put("keyVersion", state.keyVersion)
+        }.toString().toByteArray(Charsets.UTF_8)
+    }
+
+    fun decodeRemoteDeviceState(bytes: ByteArray): RemoteDeviceState {
+        val obj = JSONObject(String(bytes, Charsets.UTF_8))
+        val appliedObj = obj.optJSONObject("lastAppliedSeqByDevice")
+        val map = mutableMapOf<String, Long>()
+        if (appliedObj != null) {
+            val keys = appliedObj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                map[k] = appliedObj.optLong(k, 0L)
+            }
+        }
+        return RemoteDeviceState(
+            deviceId = obj.getString("deviceId"),
+            deviceName = obj.optString("deviceName", ""),
+            lastAppliedSeqByDevice = map,
+            lastUploadedSeq = obj.optLong("lastUploadedSeq", 0L),
+            lastSeenAt = obj.optLong("lastSeenAt", 0L),
+            keyVersion = obj.optInt("keyVersion", 1)
+        )
+    }
+}

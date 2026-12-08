@@ -13,12 +13,13 @@ import com.example.MatgariApp
 import java.util.concurrent.TimeUnit
 
 /**
- * عامل WorkManager دوري للمزامنة التزايدية للبيانات الأساسية بالخلفية كل 15 دقيقة.
+ * عامل WorkManager دوري لمزامنة Google Drive المشفّرة بالخلفية كل 15 دقيقة.
  * يلتزم بقيود:
  * - تفعيل قفل التطبيق (App Lock).
- * - تفعيل المزامنة التلقائية والموافقة التجريبية والربط النشط.
+ * - تفعيل المزامنة التلقائية والربط النشط.
  * - عدم وجود حالة تعليق بعد استعادة نسخة احتياطية أو مسح بيانات.
- * - تفضيل Wi-Fi فقط (UNMETERED) أو أي اتصال (CONNECTED) مع تراجع أسي عند الفشل.
+ * - إذا احتاج تفويض Google Drive لتدخل المستخدم، يتوقف بأمان ويُرسل إشعار «أعد ربط حساب جوجل».
+ * - تفضيل Wi-Fi فقط (UNMETERED) أو أي اتصال (CONNECTED) مع تراجع أسي عند الفشل (403/429/5xx).
  */
 class CloudMasterSyncWorker(
     appContext: Context,
@@ -30,18 +31,22 @@ class CloudMasterSyncWorker(
         val manager = app.cloudSyncManager
 
         if (!manager.isCloudLinkActive()) return Result.success()
-        if (!manager.prefs.autoSyncEnabled || !manager.prefs.experimentalConsentAccepted) {
+        if (!manager.prefs.autoSyncEnabled || manager.prefs.requiresExplicitSyncConfirmation) {
             return Result.success()
         }
 
-        val syncRes = manager.syncMasterDataNow(manual = false)
+        val syncRes = manager.syncNow(manual = false, allowInteractiveAuth = false)
         return if (syncRes.isSuccess) {
             Result.success()
         } else {
             val msg = syncRes.exceptionOrNull()?.message.orEmpty().uppercase()
-            val nonRetryable = msg.contains("PERMISSION_DENIED") ||
+            val nonRetryable = msg.contains("REAUTH_REQUIRED") ||
+                msg.contains("DRIVE_AUTH_REQUIRED") ||
                 msg.contains("DEVICE_DISABLED") ||
-                msg.contains("FIREBASE_NOT_CONFIGURED") ||
+                msg.contains("DEVICE_NOT_APPROVED") ||
+                msg.contains("SYNC_PASSWORD_INVALID") ||
+                msg.contains("SYNC_KEY_ROTATED") ||
+                msg.contains("GOOGLE_SIGNIN_NOT_CONFIGURED") ||
                 msg.contains("APP_LOCK_REQUIRED") ||
                 msg.contains("SYNC_CONFIRMATION_REQUIRED") ||
                 msg.contains("SYNC_PAUSED_FOR_RESTORE")
@@ -54,7 +59,7 @@ class CloudMasterSyncWorker(
     }
 
     companion object {
-        const val WORK_NAME = "matgari_cloud_master_sync_periodic"
+        const val WORK_NAME = "matgari_cloud_drive_sync_periodic"
         private const val MAX_RETRY_ATTEMPTS = 4
 
         fun scheduleOrCancel(

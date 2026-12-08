@@ -5,7 +5,7 @@ import androidx.room.Index
 import androidx.room.PrimaryKey
 
 /**
- * سجل محلي للكيانات المحذوفة (Tombstones) لاستخدامه في المزامنة المستقبلية.
+ * سجل محلي للكيانات المحذوفة (Tombstones) للبيانات الأساسية.
  * محلي للجهاز فقط ولا يدخل ضمن النسخ الاحتياطي.
  */
 @Entity(
@@ -23,10 +23,11 @@ data class SyncTombstoneEntity(
 )
 
 /**
- * جدول حالة محلية لمشغّلات تتبّع التغييرات (SQLite triggers) والمزامنة المستقبلية.
+ * جدول حالة محلية لمشغّلات تتبّع التغييرات (SQLite triggers) ومزامنة Google Drive.
  * المفاتيح القياسية:
  * - "deviceId": معرّف الجهاز الحالي من DeviceIdentity
  * - "applyingRemote": "0" في الوضع العادي، و"1" أثناء تطبيق بيانات قادمة أو استعادة نسخة احتياطية
+ * - "sync_triggers_version": إصدار المشغّلات المثبّتة لإعادة بنائها تلقائياً عند الترقية
  */
 @Entity(tableName = "sync_state")
 data class SyncStateEntity(
@@ -36,5 +37,89 @@ data class SyncStateEntity(
     companion object {
         const val KEY_DEVICE_ID = "deviceId"
         const val KEY_APPLYING_REMOTE = "applyingRemote"
+        const val KEY_TRIGGERS_VERSION = "sync_triggers_version"
+        const val KEY_HLC_LAST = "hlc_last"
+        const val KEY_DRIVE_START_PAGE_TOKEN = "drive_start_page_token"
+        const val KEY_LOCAL_OUTBOX_UPLOADED_SEQ = "local_outbox_uploaded_seq"
+        const val KEY_LOCAL_SEGMENT_SEQ = "local_segment_seq"
+    }
+}
+
+/**
+ * طابور محلي متزايد الرتابة للتغييرات المحلية (Outbox) تُغذّيه مشغّلات SQLite تلقائياً
+ * لكل الجداول الأساسية والتشغيلية وأحداث الحالة، لتجميعها ورفعها في ملفات `log_<deviceId>_<seq>.msync`.
+ * محلي للجهاز فقط ولا يدخل ضمن النسخ الاحتياطي.
+ */
+@Entity(
+    tableName = "sync_outbox",
+    indices = [
+        Index(value = ["uploaded", "seq"]),
+        Index(value = ["tableName", "entityId"])
+    ]
+)
+data class SyncOutboxEntity(
+    @PrimaryKey(autoGenerate = true) val seq: Long = 0L,
+    val tableName: String,
+    val entityId: String,
+    val opType: String, // "UPSERT", "DELETE", "EVENT"
+    val createdAt: Long = System.currentTimeMillis(),
+    val uploaded: Boolean = false
+)
+
+/**
+ * أحداث تغيير الحالة غير القابلة للتعديل (Append-Only Events) للحقول المتغيرة
+ * مثل إلغاء فاتورة بيع (SALE_VOID)، إلغاء شراء (PURCHASE_VOID)، وتغيير حالة طلب (ORDER_STATUS).
+ * محلي وتزامني فقط (لا يدخل ضمن BackupHelper JSON للنسخ الاحتياطي التقليدي).
+ */
+@Entity(
+    tableName = "sync_events",
+    indices = [
+        Index(value = ["targetId", "eventType"]),
+        Index(value = ["createdAt"])
+    ]
+)
+data class SyncEventEntity(
+    @PrimaryKey val id: String,
+    val eventType: String, // "SALE_VOID", "PURCHASE_VOID", "ORDER_STATUS"
+    val targetId: String,
+    val payloadJson: String = "{}",
+    val hlc: String = "",
+    val deviceId: String? = null,
+    val createdAt: Long = System.currentTimeMillis()
+) {
+    companion object {
+        const val TYPE_SALE_VOID = "SALE_VOID"
+        const val TYPE_PURCHASE_VOID = "PURCHASE_VOID"
+        const val TYPE_ORDER_STATUS = "ORDER_STATUS"
+    }
+}
+
+/**
+ * سجل تنبيهات وتعارضات المزامنة المرئية للمدير (مثل مخزون سالب بعد الدمج، تجاوز حد الائتمان،
+ * بيع صنف محذوف على جهاز آخر، تعارض مرتجع مع إلغاء فاتورة، أو انحراف ساعة الجهاز).
+ * لا يُحذف أي سجل تجاري بصمت — بل يُسجّل التعارض هنا ليراجعه المدير ويضغط «تم».
+ */
+@Entity(
+    tableName = "sync_conflicts",
+    indices = [
+        Index(value = ["resolved", "createdAt"])
+    ]
+)
+data class SyncConflictEntity(
+    @PrimaryKey val id: String,
+    val type: String, // "NEGATIVE_STOCK", "CREDIT_LIMIT_EXCEEDED", "DELETED_PRODUCT_SOLD", "SALE_VOID_RETURN_CONFLICT", "CLOCK_SKEW"
+    val entityType: String,
+    val entityId: String,
+    val titleAr: String,
+    val detailsAr: String,
+    val createdAt: Long = System.currentTimeMillis(),
+    val resolved: Boolean = false
+) {
+    companion object {
+        const val TYPE_NEGATIVE_STOCK = "NEGATIVE_STOCK"
+        const val TYPE_CREDIT_LIMIT_EXCEEDED = "CREDIT_LIMIT_EXCEEDED"
+        const val TYPE_DELETED_PRODUCT_SOLD = "DELETED_PRODUCT_SOLD"
+        const val TYPE_SALE_VOID_RETURN_CONFLICT = "SALE_VOID_RETURN_CONFLICT"
+        const val TYPE_CLOCK_SKEW = "CLOCK_SKEW"
     }
 }

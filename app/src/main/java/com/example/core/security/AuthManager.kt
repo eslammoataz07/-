@@ -462,6 +462,71 @@ class AuthManager private constructor(
         return Result.success(Unit)
     }
 
+    /**
+     * يتحقق مما إذا كان المستخدم النشط قادماً من المزامنة السحابية على جهاز ثانوي
+     * (أو مستخدم جديد من الأساسي) ويحتاج إلى تعيين رمز PIN محلي لأول مرة دون الحاجة لرمز قديم.
+     */
+    fun requiresFirstTimeLocalPinSetup(user: UserEntity?): Boolean {
+        return user != null &&
+            user.isActive &&
+            user.mustChangePin &&
+            user.pinHash.isBlank() &&
+            user.pinSalt.isBlank()
+    }
+
+    /**
+     * تدفق «تعيين PIN محلي لأول مرة» للمستخدمين القادمين من المزامنة السحابية على جهاز ثانوي:
+     * - يرفض 1234 والرموز الضعيفة عبر [validatePinStrength].
+     * - يحفظ `pinHash`/`pinSalt` محلياً فقط ويضبط `mustChangePin = false` دون إثارة رفع جدول `users`.
+     * - يسجّل دخول المستخدم تلقائياً فور الحفظ.
+     */
+    suspend fun setupFirstTimeLocalPin(
+        userId: String,
+        newPin: String,
+        confirmPin: String
+    ): Result<UserEntity> {
+        if (newPin.trim() != confirmPin.trim()) {
+            return Result.failure(IllegalArgumentException("تأكيد رمز PIN غير مطابق"))
+        }
+        val validPinRes = validatePinStrength(newPin)
+        if (validPinRes.isFailure) {
+            return Result.failure(validPinRes.exceptionOrNull()!!)
+        }
+        val pin = validPinRes.getOrThrow()
+
+        val user = db.userDao().getUserById(userId)
+            ?: return Result.failure(IllegalArgumentException("المستخدم غير موجود"))
+
+        if (!user.isActive) {
+            return Result.failure(SecurityException("حساب المستخدم معطل حالياً"))
+        }
+        if (!requiresFirstTimeLocalPinSetup(user)) {
+            return Result.failure(IllegalStateException("هذا الحساب يملك رمز PIN بالفعل"))
+        }
+
+        val newSalt = SecurityUtils.generateSalt()
+        val newHash = SecurityUtils.hashPin(pin, newSalt)
+        val updatedUser = user.copy(
+            pinCode = "",
+            pinSalt = newSalt,
+            pinHash = newHash,
+            mustChangePin = false
+        )
+        db.userDao().updateUser(updatedUser)
+
+        if (!_appLockEnabled.value) {
+            setAppLockEnabledInternal(true)
+        }
+        biometricSettings.disableForUser(userId)
+        biometricSettings.clearPatternForUser(userId)
+
+        return completeCredentialSessionAndAudit(
+            user = updatedUser,
+            action = "تعيين رمز PIN محلي لأول مرة",
+            details = "تم تعيين رمز PIN محلي لأول مرة للمستخدم ${updatedUser.fullName} بعد المزامنة السحابية"
+        )
+    }
+
     suspend fun enableAppLock(
         newPin: String,
         question1: String,
@@ -827,6 +892,16 @@ class AuthManager private constructor(
 
         if (user.pinHash.isNotBlank() && !_appLockEnabled.value) {
             setAppLockEnabledInternal(true)
+        }
+
+        if (requiresFirstTimeLocalPinSetup(user)) {
+            setAppLockEnabledInternal(true)
+            biometricSettings.disableForUser(user.id)
+            _currentUser.value = null
+            _isLocked.value = true
+            _pendingPinChangeUser.value = user
+            _selectedLoginUserId.value = user.id
+            return Result.failure(IllegalStateException("يجب تعيين رمز PIN محلي لأول مرة قبل الدخول"))
         }
 
         val normalizedPin = pin.trim()
@@ -1741,6 +1816,9 @@ class AuthManager private constructor(
                 instance ?: AuthManager(context.applicationContext, db).also { instance = it }
             }
         }
+
+        internal fun createForTesting(context: Context, db: AppDatabase): AuthManager =
+            AuthManager(context.applicationContext, db)
 
         fun createInstanceForTesting(
             context: Context,

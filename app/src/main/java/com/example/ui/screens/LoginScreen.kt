@@ -35,6 +35,7 @@ import com.example.data.model.UserRole
 import com.example.ui.MainViewModel
 import com.example.ui.components.dialogMaxWidth
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 @Composable
 fun LoginScreen(
@@ -597,6 +598,27 @@ fun LoginScreen(
         )
     }
 
+    // First-time local PIN setup dialog for synced users on secondary devices (pinHash & pinSalt blank + mustChangePin)
+    val firstTimeSetupUser = selectedUser?.takeIf { viewModel.authManager.requiresFirstTimeLocalPinSetup(it) }
+    var dismissedFirstTimeForUserId by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(selectedUser?.id) {
+        if (dismissedFirstTimeForUserId != selectedUser?.id) {
+            dismissedFirstTimeForUserId = null
+        }
+    }
+    if (firstTimeSetupUser != null && dismissedFirstTimeForUserId != firstTimeSetupUser.id && mustChangePinUser == null) {
+        FirstTimeLocalPinSetupDialog(
+            user = firstTimeSetupUser,
+            authManager = viewModel.authManager,
+            onDismiss = { dismissedFirstTimeForUserId = firstTimeSetupUser.id },
+            onSuccess = {
+                pinInput = ""
+                errorMessage = null
+                onLoginSuccess()
+            }
+        )
+    }
+
     // Mandatory Change PIN Dialog (mustChangePin / first login with 1234)
     if (renderMustChangeDialog && mustChangePinUser != null) {
         MustChangePinDialog(
@@ -607,6 +629,89 @@ fun LoginScreen(
             }
         )
     }
+}
+
+@Composable
+private fun FirstTimeLocalPinSetupDialog(
+    user: UserEntity,
+    authManager: com.example.core.security.AuthManager,
+    onDismiss: () -> Unit,
+    onSuccess: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var newPin by remember { mutableStateOf("") }
+    var confirmPin by remember { mutableStateOf("") }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+    var isSaving by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = { Icon(Icons.Default.LockReset, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
+        title = {
+            Text(
+                text = "تعيين رمز PIN محلي لأول مرة",
+                fontWeight = FontWeight.Bold
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "مرحباً ${user.fullName}. هذا الحساب قادم من المزامنة السحابية ولا يُنقل رمز PIN عبر السحابة لأسباب أمنية. اختر رمز PIN محلياً لهذا الجهاز (4 إلى 8 أرقام، ولا يُقبل 1234).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = newPin,
+                    onValueChange = { if (it.length <= 8 && it.all { ch -> ch.isDigit() }) { newPin = it; errorMsg = null } },
+                    label = { Text("رمز PIN الجديد") },
+                    singleLine = true,
+                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth().testTag("first_time_pin_input")
+                )
+                OutlinedTextField(
+                    value = confirmPin,
+                    onValueChange = { if (it.length <= 8 && it.all { ch -> ch.isDigit() }) { confirmPin = it; errorMsg = null } },
+                    label = { Text("تأكيد رمز PIN") },
+                    singleLine = true,
+                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth().testTag("first_time_pin_confirm_input")
+                )
+                if (errorMsg != null) {
+                    Text(
+                        text = errorMsg!!,
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = !isSaving && newPin.length >= 4 && confirmPin.length >= 4,
+                onClick = {
+                    isSaving = true
+                    errorMsg = null
+                    scope.launch {
+                        val res = authManager.setupFirstTimeLocalPin(user.id, newPin, confirmPin)
+                        isSaving = false
+                        if (res.isSuccess) {
+                            onSuccess()
+                        } else {
+                            errorMsg = res.exceptionOrNull()?.message ?: "تعذر حفظ رمز PIN"
+                        }
+                    }
+                },
+                modifier = Modifier.testTag("first_time_pin_save_btn")
+            ) {
+                Text("حفظ والدخول")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("تبديل المستخدم")
+            }
+        }
+    )
 }
 
 @Composable

@@ -1,0 +1,604 @@
+package com.example.cloud
+
+import androidx.room.withTransaction
+import com.example.data.local.AppDatabase
+import com.example.data.model.*
+import com.example.util.IntegrityChecker
+import com.example.util.IntegrityDiscrepancy
+import com.example.util.IntegrityEntityType
+import com.example.util.round2
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import kotlin.math.abs
+
+data class AffectedEntities(
+    val productIds: MutableSet<String> = linkedSetOf(),
+    val customerIds: MutableSet<String> = linkedSetOf(),
+    val supplierIds: MutableSet<String> = linkedSetOf(),
+    val accountIds: MutableSet<String> = linkedSetOf(),
+    val saleIds: MutableSet<String> = linkedSetOf(),
+    val purchaseIds: MutableSet<String> = linkedSetOf(),
+    val orderIds: MutableSet<String> = linkedSetOf()
+) {
+    fun isEmpty(): Boolean =
+        productIds.isEmpty() && customerIds.isEmpty() && supplierIds.isEmpty() &&
+            accountIds.isEmpty() && saleIds.isEmpty() && purchaseIds.isEmpty() && orderIds.isEmpty()
+}
+
+data class RecomputationReport(
+    val productsUpdated: Int = 0,
+    val customersUpdated: Int = 0,
+    val suppliersUpdated: Int = 0,
+    val accountsUpdated: Int = 0,
+    val salesUpdated: Int = 0,
+    val purchasesUpdated: Int = 0,
+    val ordersUpdated: Int = 0,
+    val conflictsDetected: Int = 0
+)
+
+/**
+ * محرك إعادة حساب الأرصدة والمخزون والحقول المشتقة للفواتير من الحركات والأحداث فقط.
+ *
+ * القواعد الإلزامية:
+ * 1. الأرصدة المشتقة = الرصيد الافتتاحي (OPENING / INITIAL_STOCK / INITIAL_BALANCE) + مجموع الحركات.
+ * 2. لا يثق بـ `remainingStockAfter` أو `runningBalance` القادمة من جهاز آخر — يعيد حسابها زمنياً محلياً.
+ * 3. الحقول المتغيرة على `sales` (`status`, `returnedAmount`, `refundedCash`, `debtOffsetAmount`,
+ *    `creditIssued`, `paidAmount`, `remainingAmount`) تُشتق من `returns` و `customer_ledger` وأحداث `SALE_VOID`.
+ * 4. قاعدة حتمية عند تعارض `(VOID على جهاز أ + مرتجع على جهاز ب لنفس الفاتورة)`:
+ *    - لا يُفقد أي حدث (تبقى سجلات المرتجع وحركاته محفوظة).
+ *    - `status = VOIDED` (الإلغاء يحسم حالة الفاتورة حتمياً على كل الأجهزة).
+ *    - يُسجّل تنبيه تعارض مرئي من نوع `SALE_VOID_RETURN_CONFLICT` ليراجعه المدير ويضغط «تم».
+ * 5. المخزون السالب وتجاوز حد الائتمان وبيع صنف محذوف تُسجّل في `sync_conflicts` دون حذف أي سجل بصمت.
+ */
+class LedgerRecomputer(private val db: AppDatabase) {
+
+    /**
+     * عند تفعيل المزامنة لأول مرة على الجهاز الأساسي:
+     * يضمن وجود قيود رصيد افتتاحي (`INITIAL_STOCK` / `INITIAL_BALANCE` / `OPENING`) لكل صنف وخزينة وعميل ومورد
+     * له رصيد مخزّن غير مغطّى بحركات حالية، بحيث يعطي مجموع الحركات نفس الرصيد بالضبط على كل الأجهزة الجديدة.
+     */
+    suspend fun ensureOpeningMovementsForPrimary(
+        actor: UserEntity? = null
+    ): Int = withContext(Dispatchers.IO) {
+        val discrepancies = IntegrityChecker(db).checkAll()
+        if (discrepancies.isEmpty()) return@withContext 0
+
+        val now = System.currentTimeMillis()
+        val actorId = actor?.id ?: ""
+        var created = 0
+
+        db.withTransaction {
+            for (d in discrepancies) {
+                val diff = d.difference
+                when (d.type) {
+                    IntegrityEntityType.PRODUCT -> {
+                        if (abs(diff) <= IntegrityChecker.STOCK_TOLERANCE) continue
+                        db.stockMovementDao().insertMovement(
+                            StockMovementEntity(
+                                id = "opening_stock_${d.entityId}",
+                                productId = d.entityId,
+                                productName = d.entityName,
+                                type = StockMovementType.INITIAL_STOCK.name,
+                                quantityChange = diff,
+                                remainingStockAfter = d.storedValue,
+                                referenceNumber = "OPENING",
+                                notes = "رصيد مخزون افتتاحي قبل تفعيل المزامنة",
+                                userId = actorId,
+                                date = 1L // أقدم طابع زمني ليسبق كل الحركات
+                            )
+                        )
+                        created++
+                    }
+
+                    IntegrityEntityType.ACCOUNT -> {
+                        if (abs(diff) <= IntegrityChecker.MONEY_TOLERANCE) continue
+                        db.accountDao().insertTransaction(
+                            FinancialTransactionEntity(
+                                id = "opening_acc_${d.entityId}",
+                                accountId = d.entityId,
+                                type = TransactionType.INITIAL_BALANCE.name,
+                                amount = round2(diff),
+                                referenceNumber = "OPENING",
+                                category = "رصيد افتتاحي",
+                                notes = "رصيد خزينة افتتاحي قبل تفعيل المزامنة",
+                                userId = actorId,
+                                date = 1L
+                            )
+                        )
+                        created++
+                    }
+
+                    IntegrityEntityType.CUSTOMER -> {
+                        if (abs(diff) <= IntegrityChecker.MONEY_TOLERANCE) continue
+                        db.customerLedgerDao().insertEntry(
+                            CustomerLedgerEntryEntity(
+                                id = "opening_cust_${d.entityId}",
+                                customerId = d.entityId,
+                                date = 1L,
+                                type = CustomerLedgerType.OPENING.name,
+                                refNumber = "OPENING",
+                                debit = if (diff > 0) round2(diff) else 0.0,
+                                credit = if (diff < 0) round2(-diff) else 0.0,
+                                runningBalance = d.storedValue,
+                                userId = actorId,
+                                notes = "رصيد عميل افتتاحي قبل تفعيل المزامنة"
+                            )
+                        )
+                        created++
+                    }
+
+                    IntegrityEntityType.SUPPLIER -> {
+                        if (abs(diff) <= IntegrityChecker.MONEY_TOLERANCE) continue
+                        db.supplierLedgerDao().insertEntry(
+                            SupplierLedgerEntryEntity(
+                                id = "opening_supp_${d.entityId}",
+                                supplierId = d.entityId,
+                                date = 1L,
+                                type = SupplierLedgerType.OPENING.name,
+                                refNumber = "OPENING",
+                                debit = if (diff > 0) round2(diff) else 0.0,
+                                credit = if (diff < 0) round2(-diff) else 0.0,
+                                runningBalance = d.storedValue,
+                                userId = actorId,
+                                notes = "رصيد مورد افتتاحي قبل تفعيل المزامنة"
+                            )
+                        )
+                        created++
+                    }
+                }
+            }
+            if (created > 0) {
+                db.auditLogDao().insertLog(
+                    AuditLogEntity(
+                        userId = actorId,
+                        userName = actor?.fullName ?: "النظام",
+                        action = "إنشاء قيود افتتاحية للمزامنة",
+                        details = "تم إنشاء $created قيد رصيد افتتاحي لضمان تطابق الأرصدة والمخزون عبر الأجهزة",
+                        timestamp = now
+                    )
+                )
+            }
+        }
+        created
+    }
+
+    /**
+     * إعادة حساب الكيانات المتأثرة فقط داخل Transaction واحدة في Room (مع تفعيل `applyingRemote = 1`).
+     */
+    suspend fun recomputeAffected(
+        affected: AffectedEntities,
+        setApplyingRemoteFlag: Boolean = true
+    ): RecomputationReport = withContext(Dispatchers.IO) {
+        if (affected.isEmpty()) return@withContext RecomputationReport()
+        db.withTransaction {
+            if (setApplyingRemoteFlag) db.syncDao().setApplyingRemote(true)
+            try {
+                recomputeInternal(affected)
+            } finally {
+                if (setApplyingRemoteFlag) db.syncDao().setApplyingRemote(false)
+            }
+        }
+    }
+
+    /**
+     * إعادة حساب شاملة لكل الكيانات في قاعدة البيانات (لزر «إعادة الحساب» وفحص التطابق).
+     */
+    suspend fun recomputeAll(
+        setApplyingRemoteFlag: Boolean = true
+    ): RecomputationReport = withContext(Dispatchers.IO) {
+        db.withTransaction {
+            if (setApplyingRemoteFlag) db.syncDao().setApplyingRemote(true)
+            try {
+                val sqliteDb = db.openHelper.writableDatabase
+                val all = AffectedEntities()
+                sqliteDb.query("SELECT id FROM products").use { c -> while (c.moveToNext()) all.productIds.add(c.getString(0)) }
+                sqliteDb.query("SELECT id FROM customers").use { c -> while (c.moveToNext()) all.customerIds.add(c.getString(0)) }
+                sqliteDb.query("SELECT id FROM suppliers").use { c -> while (c.moveToNext()) all.supplierIds.add(c.getString(0)) }
+                sqliteDb.query("SELECT id FROM accounts").use { c -> while (c.moveToNext()) all.accountIds.add(c.getString(0)) }
+                sqliteDb.query("SELECT id FROM sales").use { c -> while (c.moveToNext()) all.saleIds.add(c.getString(0)) }
+                sqliteDb.query("SELECT id FROM purchases").use { c -> while (c.moveToNext()) all.purchaseIds.add(c.getString(0)) }
+                sqliteDb.query("SELECT id FROM orders").use { c -> while (c.moveToNext()) all.orderIds.add(c.getString(0)) }
+                recomputeInternal(all)
+            } finally {
+                if (setApplyingRemoteFlag) db.syncDao().setApplyingRemote(false)
+            }
+        }
+    }
+
+    suspend fun verifyConsistency(): List<IntegrityDiscrepancy> = IntegrityChecker(db).checkAll()
+
+    private suspend fun recomputeInternal(affected: AffectedEntities): RecomputationReport {
+        val sqliteDb = db.openHelper.writableDatabase
+        val now = System.currentTimeMillis()
+        var productsUpdated = 0
+        var customersUpdated = 0
+        var suppliersUpdated = 0
+        var accountsUpdated = 0
+        var salesUpdated = 0
+        var purchasesUpdated = 0
+        var ordersUpdated = 0
+        var conflictsDetected = 0
+
+        // 1. Products currentStock & stock_movements.remainingStockAfter
+        for (productId in affected.productIds) {
+            val product = db.productDao().getProductById(productId) ?: continue
+            if (product.itemType == ItemType.SERVICE.name) continue
+
+            val movements = mutableListOf<Pair<String, Double>>()
+            sqliteDb.query(
+                "SELECT id, quantityChange FROM stock_movements WHERE productId = ? ORDER BY date ASC, id ASC",
+                arrayOf(productId)
+            ).use { c ->
+                while (c.moveToNext()) {
+                    movements.add(c.getString(0) to c.getDouble(1))
+                }
+            }
+            var running = 0.0
+            for ((movId, qtyChange) in movements) {
+                running += qtyChange
+                sqliteDb.execSQL(
+                    "UPDATE stock_movements SET remainingStockAfter = ? WHERE id = ?",
+                    arrayOf<Any>(running, movId)
+                )
+            }
+            sqliteDb.execSQL(
+                "UPDATE products SET currentStock = ? WHERE id = ?",
+                arrayOf<Any>(running, productId)
+            )
+            productsUpdated++
+
+            // Detect negative stock conflict (never delete any sale!)
+            val negConflictId = "${SyncConflictEntity.TYPE_NEGATIVE_STOCK}:$productId"
+            if (running < -0.0001) {
+                db.syncDao().upsertConflict(
+                    SyncConflictEntity(
+                        id = negConflictId,
+                        type = SyncConflictEntity.TYPE_NEGATIVE_STOCK,
+                        entityType = SyncTableRegistry.TABLE_PRODUCTS,
+                        entityId = productId,
+                        titleAr = "مخزون سالب بعد دمج المزامنة: ${product.name}",
+                        detailsAr = "أصبح رصيد الصنف «${product.name}» يساوي ${IntegrityChecker.formatNum(running, true)} بعد دمج عمليات الأجهزة. لم تُحذف أي فاتورة — يرجى مراجعة الجرد الفعلي وتسوية الفرق.",
+                        createdAt = now,
+                        resolved = false
+                    )
+                )
+                conflictsDetected++
+            }
+        }
+
+        // 2. Customers balance & customer_ledger.runningBalance
+        for (customerId in affected.customerIds) {
+            val customer = db.customerDao().getCustomerById(customerId) ?: continue
+            val entries = mutableListOf<Triple<String, Double, Double>>()
+            sqliteDb.query(
+                "SELECT id, debit, credit FROM customer_ledger WHERE customerId = ? ORDER BY date ASC, id ASC",
+                arrayOf(customerId)
+            ).use { c ->
+                while (c.moveToNext()) {
+                    entries.add(Triple(c.getString(0), c.getDouble(1), c.getDouble(2)))
+                }
+            }
+            var running = 0.0
+            for ((entryId, debit, credit) in entries) {
+                running = round2(running + debit - credit)
+                sqliteDb.execSQL(
+                    "UPDATE customer_ledger SET runningBalance = ? WHERE id = ?",
+                    arrayOf<Any>(running, entryId)
+                )
+            }
+            sqliteDb.execSQL(
+                "UPDATE customers SET balance = ? WHERE id = ?",
+                arrayOf<Any>(running, customerId)
+            )
+            customersUpdated++
+
+            // Detect credit limit exceeded conflict
+            if (customer.creditLimit > 0.0 && running > customer.creditLimit + 0.01) {
+                db.syncDao().upsertConflict(
+                    SyncConflictEntity(
+                        id = "${SyncConflictEntity.TYPE_CREDIT_LIMIT_EXCEEDED}:$customerId",
+                        type = SyncConflictEntity.TYPE_CREDIT_LIMIT_EXCEEDED,
+                        entityType = SyncTableRegistry.TABLE_CUSTOMERS,
+                        entityId = customerId,
+                        titleAr = "تجاوز حد الائتمان بعد المزامنة: ${customer.name}",
+                        detailsAr = "بلغ رصيد العميل «${customer.name}» مبلغ $running ج.م متجاوزاً حد الائتمان (${customer.creditLimit} ج.م) بعد دمج فواتير الأجهزة.",
+                        createdAt = now,
+                        resolved = false
+                    )
+                )
+                conflictsDetected++
+            }
+        }
+
+        // 3. Suppliers balance & supplier_ledger.runningBalance
+        for (supplierId in affected.supplierIds) {
+            val supplier = db.supplierDao().getSupplierById(supplierId) ?: continue
+            val entries = mutableListOf<Triple<String, Double, Double>>()
+            sqliteDb.query(
+                "SELECT id, debit, credit FROM supplier_ledger WHERE supplierId = ? ORDER BY date ASC, id ASC",
+                arrayOf(supplierId)
+            ).use { c ->
+                while (c.moveToNext()) {
+                    entries.add(Triple(c.getString(0), c.getDouble(1), c.getDouble(2)))
+                }
+            }
+            var running = 0.0
+            for ((entryId, debit, credit) in entries) {
+                running = round2(running + debit - credit)
+                sqliteDb.execSQL(
+                    "UPDATE supplier_ledger SET runningBalance = ? WHERE id = ?",
+                    arrayOf<Any>(running, entryId)
+                )
+            }
+            sqliteDb.execSQL(
+                "UPDATE suppliers SET balance = ? WHERE id = ?",
+                arrayOf<Any>(running, supplierId)
+            )
+            suppliersUpdated++
+        }
+
+        // 4. Accounts balance from signed financial_transactions
+        for (accountId in affected.accountIds) {
+            if (db.accountDao().getAccountById(accountId) == null) continue
+            var derivedBalance = 0.0
+            sqliteDb.query(
+                """
+                SELECT COALESCE(SUM(
+                    CASE type
+                        WHEN 'INCOME' THEN amount
+                        WHEN 'SALE_PAYMENT' THEN amount
+                        WHEN 'CUSTOMER_PAYMENT' THEN amount
+                        WHEN 'PURCHASE_RETURN_COLLECT' THEN amount
+                        WHEN 'TRANSFER_IN' THEN amount
+                        WHEN 'PERSONAL_DEPOSIT' THEN amount
+                        WHEN 'INITIAL_BALANCE' THEN amount
+                        WHEN 'ADJUSTMENT' THEN amount
+                        WHEN 'EXPENSE' THEN -amount
+                        WHEN 'PURCHASE_PAYMENT' THEN -amount
+                        WHEN 'SUPPLIER_PAYMENT' THEN -amount
+                        WHEN 'SALE_RETURN_REFUND' THEN -amount
+                        WHEN 'TRANSFER_OUT' THEN -amount
+                        WHEN 'PERSONAL_WITHDRAWAL' THEN -amount
+                        WHEN 'CUSTOMER_CREDIT_PAYOUT' THEN -amount
+                        ELSE 0.0
+                    END
+                ), 0.0)
+                FROM financial_transactions
+                WHERE accountId = ?
+                """.trimIndent(),
+                arrayOf(accountId)
+            ).use { c ->
+                if (c.moveToFirst()) derivedBalance = round2(c.getDouble(0))
+            }
+            sqliteDb.execSQL(
+                "UPDATE accounts SET balance = ? WHERE id = ?",
+                arrayOf<Any>(derivedBalance, accountId)
+            )
+            accountsUpdated++
+        }
+
+        // 5. Sales derived mutable fields (returns + SALE_VOID events + FIFO customer payments)
+        // Collect all sales for affected customers as well so FIFO payment distribution is exact!
+        val allSalesToRecompute = LinkedHashSet<String>(affected.saleIds)
+        for (customerId in affected.customerIds) {
+            sqliteDb.query("SELECT id FROM sales WHERE customerId = ?", arrayOf(customerId)).use { c ->
+                while (c.moveToNext()) allSalesToRecompute.add(c.getString(0))
+            }
+        }
+        val voidedSaleIds = db.syncDao().getEventsByType(SyncEventEntity.TYPE_SALE_VOID)
+            .map { it.targetId }
+            .toSet()
+
+        // Group customer payments by customerId for deterministic FIFO distribution
+        val salesByCustomer = linkedMapOf<String, MutableList<SaleEntity>>()
+        val standaloneSales = mutableListOf<SaleEntity>()
+        val deletedProductTombstones = db.syncDao()
+            .getTombstonesForTable(SyncTableRegistry.TABLE_PRODUCTS)
+            .map { it.entityId }
+            .toSet()
+
+        for (saleId in allSalesToRecompute) {
+            val sale = db.saleDao().getSaleById(saleId) ?: continue
+            if (!sale.customerId.isNullOrBlank()) {
+                salesByCustomer.getOrPut(sale.customerId) { mutableListOf() }.add(sale)
+            } else {
+                standaloneSales.add(sale)
+            }
+        }
+
+        suspend fun recomputeSingleSale(sale: SaleEntity, fifoPaidExtra: Double) {
+            val saleReturns = db.returnDao().getReturnsForInvoice(sale.id)
+            val isVoided = sale.id in voidedSaleIds
+
+            val totalReturned = round2(saleReturns.sumOf { it.totalAmount })
+            val totalRefundedCash = round2(saleReturns.sumOf { it.cashRefunded })
+            val totalDebtOffset = round2(saleReturns.sumOf { it.debtOffset })
+            val totalCreditIssued = round2(saleReturns.sumOf { it.creditIssued })
+
+            // Detect deterministic conflict: VOID on Device A + Return on Device B for the same sale!
+            if (isVoided && saleReturns.isNotEmpty()) {
+                db.syncDao().upsertConflict(
+                    SyncConflictEntity(
+                        id = "${SyncConflictEntity.TYPE_SALE_VOID_RETURN_CONFLICT}:${sale.id}",
+                        type = SyncConflictEntity.TYPE_SALE_VOID_RETURN_CONFLICT,
+                        entityType = SyncTableRegistry.TABLE_SALES,
+                        entityId = sale.id,
+                        titleAr = "تعارض إلغاء ومرتجع على فاتورة #${sale.invoiceNumber}",
+                        detailsAr = "تم إلغاء الفاتورة #${sale.invoiceNumber} على جهاز وعمل ${saleReturns.size} مرتجع بقيمة $totalReturned ج.م على جهاز آخر دون اتصال. تم اعتماد حالة الفاتورة (ملغاة) مع حفظ كل سجلات المرتجع دون حذف — يرجى مراجعة المخزون والخزينة.",
+                        createdAt = now,
+                        resolved = false
+                    )
+                )
+                conflictsDetected++
+            }
+
+            // Detect deleted product sold on another device
+            val saleItems = db.saleDao().getItemsForSaleSync(sale.id)
+            for (item in saleItems) {
+                if (item.itemType == ItemType.PRODUCT.name) {
+                    val prod = db.productDao().getProductById(item.productId)
+                    if (prod == null || item.productId in deletedProductTombstones) {
+                        db.syncDao().upsertConflict(
+                            SyncConflictEntity(
+                                id = "${SyncConflictEntity.TYPE_DELETED_PRODUCT_SOLD}:${sale.id}:${item.productId}",
+                                type = SyncConflictEntity.TYPE_DELETED_PRODUCT_SOLD,
+                                entityType = SyncTableRegistry.TABLE_SALES,
+                                entityId = sale.id,
+                                titleAr = "بيع صنف محذوف في فاتورة #${sale.invoiceNumber}",
+                                detailsAr = "تتضمن الفاتورة #${sale.invoiceNumber} الصنف «${item.productName}» الذي تم حذفه على جهاز آخر. تم حفظ الفاتورة بالكامل — يرجى مراجعة الصنف.",
+                                createdAt = now,
+                                resolved = false
+                            )
+                        )
+                        conflictsDetected++
+                    }
+                }
+            }
+
+            val derivedStatus = when {
+                isVoided -> SaleStatus.VOIDED.name
+                saleReturns.isEmpty() -> SaleStatus.COMPLETED.name
+                else -> {
+                    val allReturnedItems = db.returnDao().getReturnedItemsForInvoice(sale.id)
+                    val isFullyReturned = saleItems.isNotEmpty() && saleItems.all { sItem ->
+                        val retQty = allReturnedItems.filter {
+                            it.saleItemId == sItem.id || (it.saleItemId.isBlank() && it.productId == sItem.productId)
+                        }.sumOf { it.quantity }
+                        retQty >= sItem.quantity - 0.0001
+                    }
+                    if (isFullyReturned) SaleStatus.RETURNED.name else SaleStatus.PARTIALLY_RETURNED.name
+                }
+            }
+
+            val basePaid = if (sale.paidAtSale > 0.0 || sale.creditAtSale > 0.0) sale.paidAtSale else sale.paidAmount
+            val baseCredit = if (sale.paidAtSale > 0.0 || sale.creditAtSale > 0.0) sale.creditAtSale else sale.remainingAmount
+            val newPaid = round2(basePaid + fifoPaidExtra)
+            val newRemaining = round2(maxOf(0.0, baseCredit - fifoPaidExtra))
+
+            sqliteDb.execSQL(
+                """
+                UPDATE sales
+                SET status = ?,
+                    returnedAmount = ?,
+                    refundedCash = ?,
+                    debtOffsetAmount = ?,
+                    creditIssued = ?,
+                    paidAmount = ?,
+                    remainingAmount = ?
+                WHERE id = ?
+                """.trimIndent(),
+                arrayOf<Any>(
+                    derivedStatus,
+                    totalReturned,
+                    totalRefundedCash,
+                    totalDebtOffset,
+                    totalCreditIssued,
+                    newPaid,
+                    newRemaining,
+                    sale.id
+                )
+            )
+            salesUpdated++
+        }
+
+        for (sale in standaloneSales) {
+            recomputeSingleSale(sale, 0.0)
+        }
+
+        for ((customerId, custSales) in salesByCustomer) {
+            // Total customer payments from customer_ledger
+            var totalPayments = 0.0
+            sqliteDb.query(
+                "SELECT COALESCE(SUM(credit), 0.0) FROM customer_ledger WHERE customerId = ? AND type = ?",
+                arrayOf(customerId, CustomerLedgerType.PAYMENT.name)
+            ).use { c ->
+                if (c.moveToFirst()) totalPayments = round2(c.getDouble(0))
+            }
+
+            // Recompute FIFO across ALL sales of this customer sorted deterministically
+            val allCustomerSales = mutableListOf<SaleEntity>()
+            sqliteDb.query(
+                "SELECT id FROM sales WHERE customerId = ? ORDER BY createdAt ASC, id ASC",
+                arrayOf(customerId)
+            ).use { c ->
+                while (c.moveToNext()) {
+                    db.saleDao().getSaleById(c.getString(0))?.let { allCustomerSales.add(it) }
+                }
+            }
+
+            var remainingPool = totalPayments
+            for (sale in allCustomerSales) {
+                val isVoided = sale.id in voidedSaleIds
+                val saleReturns = db.returnDao().getReturnsForInvoice(sale.id)
+                val debtOffset = round2(saleReturns.sumOf { it.debtOffset })
+                val baseCredit = if (sale.paidAtSale > 0.0 || sale.creditAtSale > 0.0) sale.creditAtSale else sale.remainingAmount
+                val allocatable = if (!isVoided) round2(maxOf(0.0, baseCredit - debtOffset)) else 0.0
+                val payForThis = if (remainingPool > 0.0001 && allocatable > 0.0001) {
+                    minOf(allocatable, remainingPool).also { remainingPool = round2(remainingPool - it) }
+                } else {
+                    0.0
+                }
+                recomputeSingleSale(sale, payForThis)
+            }
+        }
+
+        // 6. Purchases status from PURCHASE_VOID events
+        val voidedPurchaseIds = db.syncDao().getEventsByType(SyncEventEntity.TYPE_PURCHASE_VOID)
+            .map { it.targetId }
+            .toSet()
+        for (purchaseId in affected.purchaseIds) {
+            if (db.purchaseDao().getPurchaseById(purchaseId) == null) continue
+            val derivedStatus = if (purchaseId in voidedPurchaseIds) "VOIDED" else "COMPLETED"
+            sqliteDb.execSQL(
+                "UPDATE purchases SET status = ? WHERE id = ?",
+                arrayOf<Any>(derivedStatus, purchaseId)
+            )
+            purchasesUpdated++
+        }
+
+        // 7. Orders status/paymentStatus/deliveredAt/saleId from latest HLC ORDER_STATUS event
+        for (orderId in affected.orderIds) {
+            val order = db.orderDao().getOrderById(orderId) ?: continue
+            val events = db.syncDao().getEventsForTarget(orderId, SyncEventEntity.TYPE_ORDER_STATUS)
+            if (events.isEmpty()) continue
+            val latest = events.maxWithOrNull { a, b ->
+                val hlcCmp = HlcTimestamp.compareEncoded(a.hlc, b.hlc)
+                if (hlcCmp != 0) hlcCmp else {
+                    val tCmp = a.createdAt.compareTo(b.createdAt)
+                    if (tCmp != 0) tCmp else a.id.compareTo(b.id)
+                }
+            } ?: continue
+            try {
+                val payload = JSONObject(latest.payloadJson)
+                val status = payload.optString("status", order.status)
+                val paymentStatus = payload.optString("paymentStatus", order.paymentStatus)
+                val deliveredAt: Long? = if (payload.has("deliveredAt") && !payload.isNull("deliveredAt")) {
+                    payload.optLong("deliveredAt")
+                } else order.deliveredAt
+                val saleId: String? = if (payload.has("saleId") && !payload.isNull("saleId")) {
+                    payload.optString("saleId").takeIf { it.isNotBlank() }
+                } else order.saleId
+
+                sqliteDb.execSQL(
+                    "UPDATE orders SET status = ?, paymentStatus = ?, deliveredAt = ?, saleId = ? WHERE id = ?",
+                    arrayOf<Any?>(status, paymentStatus, deliveredAt, saleId, orderId)
+                )
+                ordersUpdated++
+            } catch (_: Exception) {
+                // Ignore malformed event payload
+            }
+        }
+
+        return RecomputationReport(
+            productsUpdated = productsUpdated,
+            customersUpdated = customersUpdated,
+            suppliersUpdated = suppliersUpdated,
+            accountsUpdated = accountsUpdated,
+            salesUpdated = salesUpdated,
+            purchasesUpdated = purchasesUpdated,
+            ordersUpdated = ordersUpdated,
+            conflictsDetected = conflictsDetected
+        )
+    }
+}
