@@ -30,16 +30,35 @@ data class SyncCycleReport(
     val segmentsGarbageCollected: Int = 0,
     val clockSkewWarningAr: String? = null,
     val currentUserInvalidated: Boolean = false,
+    val deviceIndexAssigned: Int? = null,
     val storeMeta: CloudStoreMeta? = null
 )
 
+sealed class ConnectToStoreResult {
+    data class Connected(
+        val report: SyncCycleReport,
+        val safetyBackupPath: String? = null
+    ) : ConnectToStoreResult()
+
+    data class NeedsInitialChoice(
+        val conflict: InitialSyncConflict
+    ) : ConnectToStoreResult()
+
+    data object Cancelled : ConnectToStoreResult()
+}
+
+data class LegacyResetOutcome(
+    val storeMeta: CloudStoreMeta,
+    val safetyBackupPath: String?
+)
+
 /**
- * محرك المزامنة الكامل عبر Google Drive (`appDataFolder`) بتشفير طرف-لطرف (AES-256-GCM + PBKDF2 310k).
+ * محرك المزامنة المتساوي بين أجهزة المالك عبر Google Drive (`appDataFolder`) بتشفير طرف-لطرف (AES-256-GCM + PBKDF2 310k).
  *
  * المبادئ المعمارية:
- * - كل جهاز يكتب ملفاته فقط (`log_<deviceId>_<seq>.msync` و `device_<deviceId>.json`) -> لا تعارض كتابة على Drive.
- * - ملف `store_meta.json` يكتبه الجهاز الأساسي فقط (قائمة الأجهزة المعتمدة + `deviceIndex` + ملح ومُتحقّق كلمة مرور المزامنة).
- * - الأجهزة غير المعتمدة تكتب `join_request_<deviceId>.json` فقط ولا تطبّق ولا ترفع أي بيانات تجارية قبل موافقة الأساسي.
+ * - جميع الأجهزة متساوية تماماً (Peer-to-Peer): لا جهاز أساسي ولا ثانوي ولا طلبات انضمام ولا موافقات.
+ * - كل جهاز يكتب ملفاته الخاصة (`log_<deviceId>_<seq>.msync` و `device_<deviceId>.json`) -> لا تعارض كتابة.
+ * - تخصيص `deviceIndex` (0..35) تلقائي وحتمي مع كشف التصادم وإعادة تعيين الجهاز الأحدث بترتيب `(registeredAt, deviceId)`.
  * - بعد كل سحب، يُعيد [LedgerRecomputer] حساب الأرصدة والمخزون والحقول المشتقة للفواتير في معاملة Room واحدة.
  */
 class SyncEngine(
@@ -49,12 +68,13 @@ class SyncEngine(
     private val deviceIdProvider: () -> String,
     private val deviceNameProvider: () -> String = { "جهاز متجري" },
     private val appVersionProvider: () -> String = { "1.0" },
+    private val deviceIndexProvider: () -> Int = { 0 },
     private val onDeviceIndexAssigned: (Int) -> Unit = {},
+    private val registeredAtProvider: () -> Long = { 0L },
+    private val onRegisteredAtAssigned: (Long) -> Unit = {},
     private val logStore: SyncLogStore? = null,
     private val currentUserIdProvider: () -> String? = { null },
     private val onCurrentUserInvalidated: (suspend () -> Unit)? = null,
-    private val onJoinCompletedPostReset: (suspend () -> Unit)? = null,
-    private val isAppLockEnabledProvider: () -> Boolean = { true },
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val retryBaseDelayMs: Long = DEFAULT_RETRY_BASE_DELAY_MS,
     private val snapshotIntervalSegments: Int = DEFAULT_SNAPSHOT_INTERVAL_SEGMENTS
@@ -79,42 +99,42 @@ class SyncEngine(
 
     fun isPausedForRestore(): Boolean = pausedForRestore.get()
 
-    private fun requireGuardsSatisfied() {
+    private fun requireNotPausedForRestore() {
         if (pausedForRestore.get()) throw IllegalStateException("SYNC_PAUSED_FOR_RESTORE")
-        if (!isAppLockEnabledProvider()) throw IllegalStateException("APP_LOCK_REQUIRED")
     }
 
-    /**
-     * يضمن قبل رفع اللقطة الأولية من الجهاز الأساسي أن جميع المستخدمين النشطين لديهم
-     * `pinHash` و `pinSalt` مشتقّان بـ PBKDF2 (مع ترقية تلقائية محلية لأي `pinCode` نصي قديم إن وُجد).
-     */
-    private suspend fun ensureActiveUsersHaveHashedPins() {
-        val activeUsers = db.userDao().getAllUsersList().filter { it.isActive }
-        for (user in activeUsers) {
-            if ((user.pinHash.isBlank() || user.pinSalt.isBlank()) && user.pinCode.isNotBlank()) {
-                val salt = com.example.util.SecurityUtils.generateSalt()
-                val hash = com.example.util.SecurityUtils.hashPin(user.pinCode, salt)
-                db.userDao().insertUser(
-                    user.copy(
-                        pinCode = "",
-                        pinHash = hash,
-                        pinSalt = salt,
-                        updatedAt = clock()
-                    )
-                )
+    // =========================================================================
+    // 1. Inspect Remote Store on Google Drive
+    // =========================================================================
+
+    suspend fun inspectRemoteStore(accessToken: String): Result<RemoteStoreInspection> = withContext(Dispatchers.IO) {
+        runCatching {
+            val file = findFileByExactName(accessToken, DriveProtocolCodec.STORE_META_FILE_NAME)
+                ?: return@runCatching RemoteStoreInspection.NoStore
+            val bytes = retryWithBackoff { transport.downloadFile(accessToken, file.id) }
+            val meta = DriveProtocolCodec.decodeStoreMeta(bytes)
+            if (meta.isLegacyProtocol) {
+                RemoteStoreInspection.LegacyStore(meta)
+            } else {
+                RemoteStoreInspection.ActiveStore(meta)
             }
         }
-        val refreshed = db.userDao().getAllUsersList().filter { it.isActive }
-        if (refreshed.any { it.pinHash.isBlank() || it.pinSalt.isBlank() }) {
-            throw IllegalStateException("USERS_PIN_REQUIRED")
+    }
+
+    suspend fun fetchStoreMeta(accessToken: String): Result<CloudStoreMeta?> = withContext(Dispatchers.IO) {
+        runCatching {
+            val file = findFileByExactName(accessToken, DriveProtocolCodec.STORE_META_FILE_NAME)
+                ?: return@runCatching null
+            val bytes = retryWithBackoff { transport.downloadFile(accessToken, file.id) }
+            DriveProtocolCodec.decodeStoreMeta(bytes)
         }
     }
 
     // =========================================================================
-    // 1. Primary Store Setup (إنشاء المتجر كجهاز أساسي + E2EE + لقطة أولية)
+    // 2. First Device Setup (إنشاء المتجر لأول مرة + كلمة مرور المزامنة + رفع تلقائي)
     // =========================================================================
 
-    suspend fun createStoreAsPrimary(
+    suspend fun createNewStore(
         accessToken: String,
         storeId: String,
         storeName: String,
@@ -124,286 +144,174 @@ class SyncEngine(
     ): Result<CloudStoreMeta> = withContext(Dispatchers.IO) {
         syncMutex.withLock {
             runCatching {
-                requireGuardsSatisfied()
-                val validPass = SyncCrypto.validateSyncPassword(syncPassword).getOrThrow()
-                ensureActiveUsersHaveHashedPins()
-
-                // Check if store_meta.json already exists on Drive
-                val existingMetaFile = findFileByExactName(accessToken, DriveProtocolCodec.STORE_META_FILE_NAME)
-                if (existingMetaFile != null) {
-                    throw IllegalStateException("STORE_ALREADY_EXISTS")
-                }
-
-                onProgress?.invoke(SyncProgress(phaseLabelAr = "تجهيز القيود الافتتاحية للأرصدة والمخزون...", completedSteps = 1, totalSteps = 5))
-                recomputer.ensureOpeningMovementsForPrimary(actor)
-
-                onProgress?.invoke(SyncProgress(phaseLabelAr = "اشتقاق مفتاح التشفير (PBKDF2)...", completedSteps = 2, totalSteps = 5))
-                val salt = SyncCrypto.generateSalt()
-                val keyBytes = SyncCrypto.deriveKey(validPass, salt)
-                val verifier = SyncCrypto.createVerifier(keyBytes)
-                val saltB64 = Base64.encodeToString(salt, Base64.NO_WRAP)
-                keyStore.saveKey(keyBytes, keyVersion = 1)
-
-                val myDeviceId = deviceIdProvider()
-                val myDeviceName = deviceNameProvider()
-                onDeviceIndexAssigned(0)
-                db.syncDao().setDeviceId(myDeviceId)
-
-                val now = clock()
-                val snapHlc = hlc.tick().encode()
-                db.syncDao().putState(SyncStateEntity(SyncStateEntity.KEY_HLC_LAST, snapHlc))
-
-                onProgress?.invoke(SyncProgress(phaseLabelAr = "تصدير وتشفير اللقطة الأولية للمتجر...", completedSteps = 3, totalSteps = 5))
-                val snapshotLines = applier.exportFullSnapshotLines(myDeviceId, snapHlc)
-                val snapshotPlain = snapshotLines.joinToString("\n") { it.toJsonLine() }.toByteArray(Charsets.UTF_8)
-                val snapshotEnc = SyncCrypto.encryptEnvelope(
-                    keyBytes = keyBytes,
-                    plaintext = snapshotPlain,
-                    keyVersion = 1,
-                    deviceId = myDeviceId,
-                    seq = 0L,
-                    payloadType = "SNAPSHOT"
-                )
-                val snapshotFile = retryWithBackoff {
-                    transport.uploadFile(
-                        accessToken = accessToken,
-                        name = DriveProtocolCodec.snapshotFileName(now),
-                        mimeType = DriveProtocolCodec.MIME_MSYNC,
-                        bytes = snapshotEnc
-                    )
-                }
-
-                onProgress?.invoke(SyncProgress(phaseLabelAr = "حفظ بيانات المتجر (store_meta.json) على Google Drive...", completedSteps = 4, totalSteps = 5))
-                val primaryDevice = CloudDevice(
-                    deviceId = myDeviceId,
-                    name = myDeviceName,
-                    role = CloudDeviceRole.PRIMARY,
-                    deviceIndex = 0,
-                    active = true,
-                    appVersion = appVersionProvider(),
-                    createdAt = now,
-                    lastSeenAt = now
-                )
-                val meta = CloudStoreMeta(
-                    storeId = storeId,
-                    name = storeName.ifBlank { "متجري" },
-                    createdAt = now,
-                    schemaVersion = CloudStoreMeta.CURRENT_SYNC_SCHEMA_VERSION,
-                    primaryDeviceId = myDeviceId,
-                    primaryDeviceName = myDeviceName,
-                    requiresAppLock = true,
-                    bootstrapCompleted = true,
-                    approvedDevices = listOf(primaryDevice),
-                    encryptionSaltB64 = saltB64,
-                    encryptionVerifierB64 = verifier,
-                    keyVersion = 1,
-                    latestSnapshotFileId = snapshotFile.id,
-                    latestSnapshotTime = now,
-                    latestSnapshotHlc = snapHlc
-                )
-                retryWithBackoff {
-                    transport.uploadFile(
-                        accessToken = accessToken,
-                        name = DriveProtocolCodec.STORE_META_FILE_NAME,
-                        mimeType = DriveProtocolCodec.MIME_JSON,
-                        bytes = DriveProtocolCodec.encodeStoreMeta(meta)
-                    )
-                }
-
-                // Upload encrypted device_<primaryId>.json
-                val devState = RemoteDeviceState(
-                    deviceId = myDeviceId,
-                    deviceName = myDeviceName,
-                    lastAppliedSeqByDevice = emptyMap(),
-                    lastUploadedSeq = 0L,
-                    lastSeenAt = now,
-                    keyVersion = 1
-                )
-                uploadDeviceState(accessToken, keyBytes, 1, devState, existingFileId = null)
-
-                // Clear pre-bootstrap outbox since everything is already in snapshot
-                db.syncDao().deleteAllOutbox()
-                db.syncDao().putStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ, 0L)
-                db.syncDao().putStateLong(KEY_SEGMENTS_SINCE_SNAPSHOT, 0L)
-                val startToken = retryWithBackoff { transport.getStartPageToken(accessToken) }
-                db.syncDao().putState(SyncStateEntity(SyncStateEntity.KEY_DRIVE_START_PAGE_TOKEN, startToken))
-
-                onProgress?.invoke(SyncProgress(phaseLabelAr = "تم تفعيل المزامنة السحابية على Google Drive", completedSteps = 5, totalSteps = 5))
-                logStore?.append("all", "bootstrap_primary", "تم إنشاء المتجر على Google Drive ورفع اللقطة الأولية (${snapshotLines.size} سجل)")
-                meta
+                createNewStoreLocked(accessToken, storeId, storeName, syncPassword, actor, onProgress)
             }
         }
     }
 
-    /**
-     * ربط ومزامنة فورية بضغطة واحدة عبر حساب Gmail فقط (بدون كلمة مرور مزامنة إضافية وبدون خطوة موافقة يدوية):
-     * - إذا كان هذا أول جهاز على حساب Gmail: ينشئ المتجر تلقائياً كجهاز أساسي ويرفع لقطة أولية مشفّرة.
-     * - إذا كان المتجر موجوداً بالفعل على نفس حساب Gmail: يسجّل الجهاز تلقائياً ويسحب كافة بيانات المتجر ويعيد حساب الأرصدة والمخزون فوراً.
-     */
-    suspend fun autoConnectWithGmail(
+    private suspend fun createNewStoreLocked(
         accessToken: String,
         storeId: String,
         storeName: String,
+        syncPassword: String,
         actor: UserEntity? = null,
         onProgress: ((SyncProgress) -> Unit)? = null
-    ): Result<SyncCycleReport> = withContext(Dispatchers.IO) {
+    ): CloudStoreMeta {
+        requireNotPausedForRestore()
+        val validPass = SyncCrypto.validateSyncPassword(syncPassword).getOrThrow()
+
+        val existingMetaFile = findFileByExactName(accessToken, DriveProtocolCodec.STORE_META_FILE_NAME)
+        if (existingMetaFile != null) {
+            val existingMeta = DriveProtocolCodec.decodeStoreMeta(
+                retryWithBackoff { transport.downloadFile(accessToken, existingMetaFile.id) }
+            )
+            if (existingMeta.isLegacyProtocol) {
+                throw IllegalStateException("LEGACY_PROTOCOL_STORE")
+            }
+            throw IllegalStateException("STORE_ALREADY_EXISTS")
+        }
+
+        onProgress?.invoke(SyncProgress(phaseLabelAr = "تجهيز الأرصدة الافتتاحية...", completedSteps = 1, totalSteps = 5))
+        recomputer.ensureOpeningMovementsForPrimary(actor)
+
+        onProgress?.invoke(SyncProgress(phaseLabelAr = "تجهيز مفتاح التشفير (PBKDF2)...", completedSteps = 2, totalSteps = 5))
+        val salt = SyncCrypto.generateSalt()
+        val keyBytes = SyncCrypto.deriveKey(validPass, salt)
+        val verifier = SyncCrypto.createVerifier(keyBytes)
+        val saltB64 = Base64.encodeToString(salt, Base64.NO_WRAP)
+        keyStore.saveKey(keyBytes, keyVersion = 1)
+
+        val myDeviceId = deviceIdProvider()
+        val myDeviceName = deviceNameProvider()
+        val now = clock()
+        onDeviceIndexAssigned(0)
+        onRegisteredAtAssigned(now)
+        db.syncDao().setDeviceId(myDeviceId)
+
+        val snapHlc = hlc.tick().encode()
+        db.syncDao().putState(SyncStateEntity(SyncStateEntity.KEY_HLC_LAST, snapHlc))
+
+        onProgress?.invoke(SyncProgress(phaseLabelAr = "تشفير ورفع بيانات المتجر...", completedSteps = 3, totalSteps = 5))
+        val snapshotLines = applier.exportFullSnapshotLines(myDeviceId, snapHlc)
+        val snapshotPlain = snapshotLines.joinToString("\n") { it.toJsonLine() }.toByteArray(Charsets.UTF_8)
+        val snapshotEnc = SyncCrypto.encryptEnvelope(
+            keyBytes = keyBytes,
+            plaintext = snapshotPlain,
+            keyVersion = 1,
+            deviceId = myDeviceId,
+            seq = 0L,
+            payloadType = "SNAPSHOT"
+        )
+        val snapshotFile = retryWithBackoff {
+            transport.uploadFile(
+                accessToken = accessToken,
+                name = DriveProtocolCodec.snapshotFileName(now),
+                mimeType = DriveProtocolCodec.MIME_MSYNC,
+                bytes = snapshotEnc
+            )
+        }
+
+        onProgress?.invoke(SyncProgress(phaseLabelAr = "حفظ تعريف المزامنة على Google Drive...", completedSteps = 4, totalSteps = 5))
+        val firstDevice = CloudDevice(
+            deviceId = myDeviceId,
+            name = myDeviceName,
+            deviceIndex = 0,
+            appVersion = appVersionProvider(),
+            registeredAt = now,
+            lastSeenAt = now
+        )
+        val meta = CloudStoreMeta(
+            storeId = storeId,
+            name = storeName.ifBlank { "متجري" },
+            createdAt = now,
+            protocolVersion = CloudStoreMeta.CURRENT_PROTOCOL_VERSION,
+            schemaVersion = CloudStoreMeta.CURRENT_SYNC_SCHEMA_VERSION,
+            bootstrapCompleted = true,
+            devices = listOf(firstDevice),
+            encryptionSaltB64 = saltB64,
+            encryptionVerifierB64 = verifier,
+            keyVersion = 1,
+            latestSnapshotFileId = snapshotFile.id,
+            latestSnapshotTime = now,
+            latestSnapshotHlc = snapHlc
+        )
+        retryWithBackoff {
+            transport.uploadFile(
+                accessToken = accessToken,
+                name = DriveProtocolCodec.STORE_META_FILE_NAME,
+                mimeType = DriveProtocolCodec.MIME_JSON,
+                bytes = DriveProtocolCodec.encodeStoreMeta(meta)
+            )
+        }
+
+        val devState = RemoteDeviceState(
+            deviceId = myDeviceId,
+            deviceName = myDeviceName,
+            deviceIndex = 0,
+            registeredAt = now,
+            lastAppliedSeqByDevice = emptyMap(),
+            lastUploadedSeq = 0L,
+            lastSeenAt = now,
+            keyVersion = 1
+        )
+        uploadDeviceState(accessToken, keyBytes, 1, devState, existingFileId = null)
+
+        db.syncDao().deleteAllOutbox()
+        db.syncDao().putStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ, 0L)
+        db.syncDao().putStateLong(KEY_SEGMENTS_SINCE_SNAPSHOT, 0L)
+        val startToken = retryWithBackoff { transport.getStartPageToken(accessToken) }
+        db.syncDao().putState(SyncStateEntity(SyncStateEntity.KEY_DRIVE_START_PAGE_TOKEN, startToken))
+
+        onProgress?.invoke(SyncProgress(phaseLabelAr = "تم تفعيل المزامنة بنجاح", completedSteps = 5, totalSteps = 5))
+        logStore?.append("all", "create_store", "تم إنشاء بيانات المزامنة على Google Drive ورفع ${snapshotLines.size} سجل")
+        return meta
+    }
+
+    // =========================================================================
+    // 3. Peer Connect to Existing Store (انضمام فوري بكلمة مرور المزامنة فقط — بلا موافقات)
+    // =========================================================================
+
+    /**
+     * ربط جهاز بمتجر موجود على Google Drive:
+     * - يتحقق من كلمة مرور المزامنة أولاً (الرفض الفوري بدون لمس قاعدة البيانات المحلية).
+     * - جهاز فارغ + سحابة بها بيانات -> سحب صامت تلقائي.
+     * - سحابة فارغة + جهاز به بيانات -> رفع صامت تلقائي.
+     * - بيانات على الطرفين + `initialChoice == null` -> يرجع [ConnectToStoreResult.NeedsInitialChoice] دون تعديل أي طرف.
+     * - قبل أي استبدال عند وجود بيانات على الطرفين -> ينشئ نسخة احتياطية محلية تلقائياً عبر [createSafetyBackup].
+     * - عند `InitialSyncChoice.CANCEL` -> لا يغيّر شيئاً إطلاقاً.
+     */
+    suspend fun connectToExistingStore(
+        accessToken: String,
+        syncPassword: String,
+        initialChoice: InitialSyncChoice? = null,
+        createSafetyBackup: (suspend () -> String?)? = null,
+        actor: UserEntity? = null,
+        onProgress: ((SyncProgress) -> Unit)? = null
+    ): Result<ConnectToStoreResult> = withContext(Dispatchers.IO) {
         syncMutex.withLock {
             runCatching {
-                if (pausedForRestore.get()) throw IllegalStateException("SYNC_PAUSED_FOR_RESTORE")
-                val autoPassword = deriveAutoSyncPassword(storeId)
-                val myDeviceId = deviceIdProvider()
-                val myDeviceName = deviceNameProvider()
-                val now = clock()
-
-                val existingMetaFile = findFileByExactName(accessToken, DriveProtocolCodec.STORE_META_FILE_NAME)
-                if (existingMetaFile == null) {
-                    // أول جهاز على حساب Gmail -> إنشاء المتجر تلقائياً ورفع اللقطة الأولية
-                    ensureActiveUsersHaveHashedPins()
-                    onProgress?.invoke(SyncProgress(phaseLabelAr = "تجهيز بيانات المتجر للرفع الأولي...", completedSteps = 1, totalSteps = 4))
-                    recomputer.ensureOpeningMovementsForPrimary(actor)
-
-                    val salt = SyncCrypto.generateSalt()
-                    val keyBytes = SyncCrypto.deriveKey(autoPassword, salt)
-                    val verifier = SyncCrypto.createVerifier(keyBytes)
-                    val saltB64 = Base64.encodeToString(salt, Base64.NO_WRAP)
-                    keyStore.saveKey(keyBytes, keyVersion = 1)
-
-                    onDeviceIndexAssigned(0)
-                    db.syncDao().setDeviceId(myDeviceId)
-                    val snapHlc = hlc.tick().encode()
-                    db.syncDao().putState(SyncStateEntity(SyncStateEntity.KEY_HLC_LAST, snapHlc))
-
-                    onProgress?.invoke(SyncProgress(phaseLabelAr = "رفع بيانات المتجر على Google Drive...", completedSteps = 2, totalSteps = 4))
-                    val snapshotLines = applier.exportFullSnapshotLines(myDeviceId, snapHlc)
-                    val snapshotPlain = snapshotLines.joinToString("\n") { it.toJsonLine() }.toByteArray(Charsets.UTF_8)
-                    val snapshotEnc = SyncCrypto.encryptEnvelope(
-                        keyBytes = keyBytes,
-                        plaintext = snapshotPlain,
-                        keyVersion = 1,
-                        deviceId = myDeviceId,
-                        seq = 0L,
-                        payloadType = "SNAPSHOT"
-                    )
-                    val snapshotFile = retryWithBackoff {
-                        transport.uploadFile(
-                            accessToken = accessToken,
-                            name = DriveProtocolCodec.snapshotFileName(now),
-                            mimeType = DriveProtocolCodec.MIME_MSYNC,
-                            bytes = snapshotEnc
-                        )
-                    }
-
-                    onProgress?.invoke(SyncProgress(phaseLabelAr = "تفعيل المزامنة على هذا الجهاز...", completedSteps = 3, totalSteps = 4))
-                    val primaryDevice = CloudDevice(
-                        deviceId = myDeviceId,
-                        name = myDeviceName,
-                        role = CloudDeviceRole.PRIMARY,
-                        deviceIndex = 0,
-                        active = true,
-                        appVersion = appVersionProvider(),
-                        createdAt = now,
-                        lastSeenAt = now
-                    )
-                    val meta = CloudStoreMeta(
-                        storeId = storeId,
-                        name = storeName.ifBlank { "متجري" },
-                        createdAt = now,
-                        schemaVersion = CloudStoreMeta.CURRENT_SYNC_SCHEMA_VERSION,
-                        primaryDeviceId = myDeviceId,
-                        primaryDeviceName = myDeviceName,
-                        requiresAppLock = false,
-                        bootstrapCompleted = true,
-                        approvedDevices = listOf(primaryDevice),
-                        encryptionSaltB64 = saltB64,
-                        encryptionVerifierB64 = verifier,
-                        keyVersion = 1,
-                        latestSnapshotFileId = snapshotFile.id,
-                        latestSnapshotTime = now,
-                        latestSnapshotHlc = snapHlc
-                    )
-                    retryWithBackoff {
-                        transport.uploadFile(
-                            accessToken = accessToken,
-                            name = DriveProtocolCodec.STORE_META_FILE_NAME,
-                            mimeType = DriveProtocolCodec.MIME_JSON,
-                            bytes = DriveProtocolCodec.encodeStoreMeta(meta)
-                        )
-                    }
-
-                    val devState = RemoteDeviceState(
-                        deviceId = myDeviceId,
-                        deviceName = myDeviceName,
-                        lastAppliedSeqByDevice = emptyMap(),
-                        lastUploadedSeq = 0L,
-                        lastSeenAt = now,
-                        keyVersion = 1
-                    )
-                    uploadDeviceState(accessToken, keyBytes, 1, devState, existingFileId = null)
-                    db.syncDao().deleteAllOutbox()
-                    db.syncDao().putStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ, 0L)
-                    db.syncDao().putStateLong(KEY_SEGMENTS_SINCE_SNAPSHOT, 0L)
-                    val startToken = retryWithBackoff { transport.getStartPageToken(accessToken) }
-                    db.syncDao().putState(SyncStateEntity(SyncStateEntity.KEY_DRIVE_START_PAGE_TOKEN, startToken))
-
-                    onProgress?.invoke(SyncProgress(phaseLabelAr = "تم ربط الجهاز وتفعيل المزامنة بنجاح", completedSteps = 4, totalSteps = 4))
-                    logStore?.append("all", "gmail_auto_primary", "تم ربط الجهاز الأول بحساب Gmail ورفع ${snapshotLines.size} سجل")
-                    return@runCatching SyncCycleReport(
-                        pushedRecords = snapshotLines.size,
-                        segmentsUploaded = 1,
-                        snapshotCreated = true,
-                        storeMeta = meta
-                    )
+                requireNotPausedForRestore()
+                if (initialChoice == InitialSyncChoice.CANCEL) {
+                    return@runCatching ConnectToStoreResult.Cancelled
                 }
 
-                // المتجر موجود بالفعل على نفس حساب Gmail -> تسجيل تلقائي + سحب كامل البيانات
-                onProgress?.invoke(SyncProgress(phaseLabelAr = "جاري ربط الجهاز بالمتجر...", completedSteps = 1, totalSteps = 4))
+                val metaFile = findFileByExactName(accessToken, DriveProtocolCodec.STORE_META_FILE_NAME)
+                    ?: throw IllegalStateException("CLOUD_DATA_DELETED")
                 var meta = DriveProtocolCodec.decodeStoreMeta(
-                    retryWithBackoff { transport.downloadFile(accessToken, existingMetaFile.id) }
+                    retryWithBackoff { transport.downloadFile(accessToken, metaFile.id) }
                 )
+                if (meta.isLegacyProtocol) {
+                    throw IllegalStateException("LEGACY_PROTOCOL_STORE")
+                }
 
+                onProgress?.invoke(SyncProgress(phaseLabelAr = "التحقق من كلمة مرور المزامنة...", completedSteps = 1, totalSteps = 5))
                 val derivedKey = SyncCrypto.verifyPassword(
-                    password = autoPassword,
+                    password = syncPassword.trim(),
                     saltB64 = meta.encryptionSaltB64,
                     expectedVerifierB64 = meta.encryptionVerifierB64
-                ) ?: keyStore.loadKey()?.takeIf { keyStore.getKeyVersion() == meta.keyVersion }
-                    ?: throw SecurityException("SYNC_PASSWORD_INVALID")
+                ) ?: throw SecurityException("SYNC_PASSWORD_INVALID")
 
-                keyStore.saveKey(derivedKey, meta.keyVersion)
-
-                val existingDevice = meta.findDevice(myDeviceId)
-                val myDeviceEntry = if (existingDevice != null) {
-                    if (!existingDevice.active) throw SecurityException("DEVICE_DISABLED")
-                    existingDevice
-                } else {
-                    val assignedIndex = meta.nextFreeDeviceIndex()
-                    val added = CloudDevice(
-                        deviceId = myDeviceId,
-                        name = myDeviceName,
-                        role = CloudDeviceRole.SECONDARY,
-                        deviceIndex = assignedIndex,
-                        active = true,
-                        appVersion = appVersionProvider(),
-                        createdAt = now,
-                        lastSeenAt = now
-                    )
-                    meta = meta.copy(approvedDevices = meta.approvedDevices + added)
-                    retryWithBackoff {
-                        transport.uploadFile(
-                            accessToken = accessToken,
-                            name = DriveProtocolCodec.STORE_META_FILE_NAME,
-                            mimeType = DriveProtocolCodec.MIME_JSON,
-                            bytes = DriveProtocolCodec.encodeStoreMeta(meta),
-                            existingFileId = existingMetaFile.id
-                        )
-                    }
-                    added
-                }
-
-                onDeviceIndexAssigned(myDeviceEntry.deviceIndex)
-                db.syncDao().setDeviceId(myDeviceId)
-
-                onProgress?.invoke(SyncProgress(phaseLabelAr = "جاري تحميل بيانات المتجر والمستخدمين...", completedSteps = 2, totalSteps = 4))
-                val isFirstFreshPull = existingDevice == null || existingDevice.role == CloudDeviceRole.SECONDARY
+                onProgress?.invoke(SyncProgress(phaseLabelAr = "قراءة بيانات السحابة...", completedSteps = 2, totalSteps = 5))
                 val snapId = meta.latestSnapshotFileId
                 val snapshotLines: List<SyncLogLine> = if (!snapId.isNullOrBlank()) {
                     val snapBytes = retryWithBackoff { transport.downloadFile(accessToken, snapId) }
@@ -415,450 +323,278 @@ class SyncEngine(
                 } else {
                     emptyList()
                 }
-                val deltaBatch = downloadPendingSegmentsForJoin(accessToken, meta, derivedKey)
-                meta.latestSnapshotHlc?.let { hlc.restore(it) }
-                for (seg in deltaBatch.segments) {
-                    val segDevId = DriveProtocolCodec.parseLogSegmentName(seg.fileName)?.deviceId
-                    for (line in seg.lines) {
-                        if (segDevId != null && line.deviceId == segDevId) {
-                            HlcTimestamp.parse(line.hlc)?.let { hlc.receive(it) }
+                val deltaBatch = downloadAllPeerSegmentsInMemory(accessToken, meta, derivedKey)
+
+                val (localHasData, localSummary) = applier.inspectLocalBusinessData()
+                val (cloudHasData, cloudSummary) = applier.inspectCloudBusinessData(snapshotLines, deltaBatch.segments)
+
+                val effectiveChoice: InitialSyncChoice = when {
+                    localHasData && cloudHasData -> {
+                        if (initialChoice == null) {
+                            return@runCatching ConnectToStoreResult.NeedsInitialChoice(
+                                InitialSyncConflict(
+                                    storeName = meta.name,
+                                    localSummary = localSummary,
+                                    cloudSummary = cloudSummary
+                                )
+                            )
                         }
+                        initialChoice
                     }
+                    localHasData && !cloudHasData -> InitialSyncChoice.UPLOAD_LOCAL
+                    else -> InitialSyncChoice.USE_CLOUD
                 }
 
-                onProgress?.invoke(SyncProgress(phaseLabelAr = "تطبيق بيانات المتجر والمستخدمين وإعادة حساب الأرصدة...", completedSteps = 3, totalSteps = 4))
-                val pulledRecords: Int
-                if (isFirstFreshPull) {
-                    val requireActiveUser = snapshotLines.any { it.table == SyncTableRegistry.TABLE_USERS } ||
-                        deltaBatch.segments.any { seg -> seg.lines.any { it.table == SyncTableRegistry.TABLE_USERS } } ||
-                        db.userDao().getAllUsersList().any { it.isActive }
-                    val applyRes = applier.replaceAllDataAtomicallyForJoin(
-                        snapshotLines = snapshotLines,
-                        deltaSegments = deltaBatch.segments,
-                        primaryDeviceId = meta.primaryDeviceId,
-                        requireAtLeastOneActiveUser = requireActiveUser
-                    ) {
-                        recomputer.recomputeAllInCurrentTransaction()
-                    }
-                    pulledRecords = applyRes.appliedCount
+                // Automatic safety backup BEFORE any overwrite when both sides have data
+                val safetyBackupPath: String? = if (localHasData && cloudHasData) {
+                    onProgress?.invoke(SyncProgress(phaseLabelAr = "حفظ نسخة احتياطية محلية قبل الاستبدال...", completedSteps = 3, totalSteps = 5))
+                    createSafetyBackup?.invoke()
                 } else {
-                    var count = 0
-                    if (snapshotLines.isNotEmpty()) {
-                        count += applier.applyLinesChunked(snapshotLines, meta.primaryDeviceId, isSnapshot = true).appliedCount
-                    }
-                    for (seg in deltaBatch.segments) {
-                        if (seg.lines.isNotEmpty()) {
-                            count += applier.applyLinesChunked(
-                                lines = seg.lines,
-                                primaryDeviceId = meta.primaryDeviceId,
-                                isSnapshot = false,
-                                sourceFileName = seg.fileName
-                            ).appliedCount
-                        }
-                    }
-                    recomputer.recomputeAll()
-                    pulledRecords = count
+                    null
                 }
-                for ((devId, seq) in deltaBatch.maxSeqByDevice) {
-                    setAppliedSeqForDevice(devId, seq)
-                }
-                db.syncDao().putState(SyncStateEntity(SyncStateEntity.KEY_HLC_LAST, hlc.current().encode()))
 
-                val myState = RemoteDeviceState(
-                    deviceId = myDeviceId,
-                    deviceName = myDeviceName,
-                    lastAppliedSeqByDevice = loadAppliedSeqMap(),
-                    lastUploadedSeq = db.syncDao().getStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ, 0L),
-                    lastSeenAt = clock(),
-                    keyVersion = meta.keyVersion
-                )
-                val existingStateFile = findFileByExactName(accessToken, DriveProtocolCodec.deviceStateFileName(myDeviceId))
-                uploadDeviceState(accessToken, derivedKey, meta.keyVersion, myState, existingStateFile?.id)
-                db.syncDao().deleteAllOutbox()
-
-                val startToken = retryWithBackoff { transport.getStartPageToken(accessToken) }
-                db.syncDao().putState(SyncStateEntity(SyncStateEntity.KEY_DRIVE_START_PAGE_TOKEN, startToken))
-
-                onProgress?.invoke(SyncProgress(phaseLabelAr = "تم ربط الجهاز ومزامنة البيانات بنجاح", completedSteps = 4, totalSteps = 4))
-                if (isFirstFreshPull) {
-                    (onJoinCompletedPostReset ?: onCurrentUserInvalidated)?.invoke()
-                }
-                logStore?.append("all", "gmail_auto_join", "تم ربط الجهاز تلقائياً بحساب Gmail وسحب $pulledRecords سجل (فهرس #${myDeviceEntry.deviceIndex})")
-                SyncCycleReport(
-                    pulledRecords = pulledRecords,
-                    segmentsDownloaded = deltaBatch.segmentsDownloaded + if (!snapId.isNullOrBlank()) 1 else 0,
-                    corruptFilesSkipped = 0,
-                    clockSkewWarningAr = deltaBatch.clockSkewWarningAr,
-                    currentUserInvalidated = isFirstFreshPull,
-                    storeMeta = meta
-                )
-            }
-        }
-    }
-
-    // =========================================================================
-    // 2. Fetch store_meta.json & Join Request Flow (Secondary Device)
-    // =========================================================================
-
-    suspend fun fetchStoreMeta(accessToken: String): Result<CloudStoreMeta?> = withContext(Dispatchers.IO) {
-        runCatching {
-            val file = findFileByExactName(accessToken, DriveProtocolCodec.STORE_META_FILE_NAME)
-                ?: return@runCatching null
-            val bytes = retryWithBackoff { transport.downloadFile(accessToken, file.id) }
-            DriveProtocolCodec.decodeStoreMeta(bytes)
-        }
-    }
-
-    /**
-     * يرسل الجهاز الثانوي طلب انضمام `join_request_<deviceId>.json` بعد التحقق من كلمة مرور المزامنة محلياً.
-     * عند كلمة مرور خاطئة: يرفض فوراً بـ `SYNC_PASSWORD_INVALID` دون أي تعديل على قاعدة البيانات المحلية!
-     */
-    suspend fun requestJoinAsSecondary(
-        accessToken: String,
-        syncPassword: String
-    ): Result<CloudStoreMeta> = withContext(Dispatchers.IO) {
-        syncMutex.withLock {
-            runCatching {
-                requireGuardsSatisfied()
-                val meta = fetchStoreMeta(accessToken).getOrThrow()
-                    ?: throw IllegalStateException("STORE_NOT_FOUND")
-
-                val derivedKey = SyncCrypto.verifyPassword(
-                    password = syncPassword.trim(),
-                    saltB64 = meta.encryptionSaltB64,
-                    expectedVerifierB64 = meta.encryptionVerifierB64
-                ) ?: throw SecurityException("SYNC_PASSWORD_INVALID")
-
+                // Persist key ONLY after choice is confirmed and backup (if needed) succeeded
                 keyStore.saveKey(derivedKey, meta.keyVersion)
 
                 val myDeviceId = deviceIdProvider()
-                val alreadyApproved = meta.findDevice(myDeviceId)
-                if (alreadyApproved == null) {
-                    val req = JoinRequestEntry(
+                val myDeviceName = deviceNameProvider()
+                val now = clock()
+                db.syncDao().setDeviceId(myDeviceId)
+
+                val registration = registerPeerAndResolveDeviceIndex(
+                    accessToken = accessToken,
+                    metaFileId = metaFile.id,
+                    currentMeta = meta,
+                    keyBytes = derivedKey,
+                    now = now
+                )
+                meta = registration.updatedMeta
+                val myIndex = registration.assignedDeviceIndex
+                val myRegAt = registration.registeredAt
+
+                if (effectiveChoice == InitialSyncChoice.USE_CLOUD) {
+                    onProgress?.invoke(SyncProgress(phaseLabelAr = "تطبيق بيانات السحابة وإعادة حساب الأرصدة...", completedSteps = 4, totalSteps = 5))
+                    val applyRes = applier.replaceAllDataAtomicallyFromCloud(
+                        snapshotLines = snapshotLines,
+                        deltaSegments = deltaBatch.segments
+                    ) {
+                        recomputer.recomputeAllInCurrentTransaction()
+                    }
+
+                    meta.latestSnapshotHlc?.let { hlc.restore(it) }
+                    for (seg in deltaBatch.segments) {
+                        val segDevId = DriveProtocolCodec.parseLogSegmentName(seg.fileName)?.deviceId
+                        for (line in seg.lines) {
+                            if (segDevId != null && line.deviceId == segDevId) {
+                                HlcTimestamp.parse(line.hlc)?.let { hlc.receive(it) }
+                            }
+                        }
+                    }
+                    for ((devId, seq) in deltaBatch.maxSeqByDevice) {
+                        setAppliedSeqForDevice(devId, seq)
+                    }
+                    db.syncDao().putState(SyncStateEntity(SyncStateEntity.KEY_HLC_LAST, hlc.current().encode()))
+
+                    val myState = RemoteDeviceState(
                         deviceId = myDeviceId,
-                        deviceName = deviceNameProvider(),
-                        appVersion = appVersionProvider(),
-                        requestedAt = clock()
+                        deviceName = myDeviceName,
+                        deviceIndex = myIndex,
+                        registeredAt = myRegAt,
+                        lastAppliedSeqByDevice = loadAppliedSeqMap(),
+                        lastUploadedSeq = 0L,
+                        lastSeenAt = clock(),
+                        keyVersion = meta.keyVersion
                     )
-                    val fileName = DriveProtocolCodec.joinRequestFileName(myDeviceId)
-                    val existing = findFileByExactName(accessToken, fileName)
+                    val existingStateFile = findFileByExactName(accessToken, DriveProtocolCodec.deviceStateFileName(myDeviceId))
+                    uploadDeviceState(accessToken, derivedKey, meta.keyVersion, myState, existingStateFile?.id)
+                    db.syncDao().putStateLong(KEY_SEGMENTS_SINCE_SNAPSHOT, 0L)
+
+                    val startToken = retryWithBackoff { transport.getStartPageToken(accessToken) }
+                    db.syncDao().putState(SyncStateEntity(SyncStateEntity.KEY_DRIVE_START_PAGE_TOKEN, startToken))
+
+                    // Only notify if current logged-in user no longer exists or is deactivated (NO forced logout!)
+                    if (applyRes.currentUserInvalidated) {
+                        onCurrentUserInvalidated?.invoke()
+                    }
+
+                    onProgress?.invoke(SyncProgress(phaseLabelAr = "تم ربط الجهاز ومزامنة البيانات بنجاح", completedSteps = 5, totalSteps = 5))
+                    logStore?.append("all", "peer_connect_pull", "تم ربط الجهاز وسحب ${applyRes.appliedCount} سجل (فهرس #$myIndex)")
+                    ConnectToStoreResult.Connected(
+                        report = SyncCycleReport(
+                            pulledRecords = applyRes.appliedCount,
+                            segmentsDownloaded = deltaBatch.segmentsDownloaded + if (!snapId.isNullOrBlank()) 1 else 0,
+                            clockSkewWarningAr = deltaBatch.clockSkewWarningAr,
+                            currentUserInvalidated = applyRes.currentUserInvalidated,
+                            deviceIndexAssigned = myIndex,
+                            storeMeta = meta
+                        ),
+                        safetyBackupPath = safetyBackupPath
+                    )
+                } else {
+                    // UPLOAD_LOCAL: replace cloud snapshot & segments with this device's local data
+                    onProgress?.invoke(SyncProgress(phaseLabelAr = "رفع بيانات هذا الجهاز إلى Google Drive...", completedSteps = 4, totalSteps = 5))
+                    recomputer.ensureOpeningMovementsForPrimary(actor)
+
+                    // Delete old snapshots and log segments so other peers do not replay stale cloud data
+                    deleteFilesWithPrefix(accessToken, DriveProtocolCodec.SNAPSHOT_PREFIX)
+                    deleteFilesWithPrefix(accessToken, DriveProtocolCodec.LOG_SEGMENT_PREFIX)
+
+                    val snapHlc = hlc.tick().encode()
+                    db.syncDao().putState(SyncStateEntity(SyncStateEntity.KEY_HLC_LAST, snapHlc))
+                    val localLines = applier.exportFullSnapshotLines(myDeviceId, snapHlc)
+                    val snapPlain = localLines.joinToString("\n") { it.toJsonLine() }.toByteArray(Charsets.UTF_8)
+                    val snapEnc = SyncCrypto.encryptEnvelope(
+                        keyBytes = derivedKey,
+                        plaintext = snapPlain,
+                        keyVersion = meta.keyVersion,
+                        deviceId = myDeviceId,
+                        seq = 0L,
+                        payloadType = "SNAPSHOT"
+                    )
+                    val newSnapFile = retryWithBackoff {
+                        transport.uploadFile(
+                            accessToken = accessToken,
+                            name = DriveProtocolCodec.snapshotFileName(now),
+                            mimeType = DriveProtocolCodec.MIME_MSYNC,
+                            bytes = snapEnc
+                        )
+                    }
+                    meta = meta.copy(
+                        latestSnapshotFileId = newSnapFile.id,
+                        latestSnapshotTime = now,
+                        latestSnapshotHlc = snapHlc
+                    )
                     retryWithBackoff {
                         transport.uploadFile(
                             accessToken = accessToken,
-                            name = fileName,
+                            name = DriveProtocolCodec.STORE_META_FILE_NAME,
                             mimeType = DriveProtocolCodec.MIME_JSON,
-                            bytes = DriveProtocolCodec.encodeJoinRequest(req),
-                            existingFileId = existing?.id
+                            bytes = DriveProtocolCodec.encodeStoreMeta(meta),
+                            existingFileId = metaFile.id
                         )
                     }
-                    logStore?.append("all", "join_request_sent", "تم إرسال طلب انضمام بانتظار موافقة الجهاز الأساسي")
+
+                    db.syncDao().deleteAllOutbox()
+                    db.syncDao().putStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ, 0L)
+                    db.syncDao().putStateLong(KEY_SEGMENTS_SINCE_SNAPSHOT, 0L)
+
+                    val myState = RemoteDeviceState(
+                        deviceId = myDeviceId,
+                        deviceName = myDeviceName,
+                        deviceIndex = myIndex,
+                        registeredAt = myRegAt,
+                        lastAppliedSeqByDevice = emptyMap(),
+                        lastUploadedSeq = 0L,
+                        lastSeenAt = clock(),
+                        keyVersion = meta.keyVersion
+                    )
+                    val existingStateFile = findFileByExactName(accessToken, DriveProtocolCodec.deviceStateFileName(myDeviceId))
+                    uploadDeviceState(accessToken, derivedKey, meta.keyVersion, myState, existingStateFile?.id)
+
+                    val startToken = retryWithBackoff { transport.getStartPageToken(accessToken) }
+                    db.syncDao().putState(SyncStateEntity(SyncStateEntity.KEY_DRIVE_START_PAGE_TOKEN, startToken))
+
+                    onProgress?.invoke(SyncProgress(phaseLabelAr = "تم رفع بيانات هذا الجهاز بنجاح", completedSteps = 5, totalSteps = 5))
+                    logStore?.append("all", "peer_connect_upload", "تم رفع بيانات هذا الجهاز (${localLines.size} سجل) إلى السحابة (فهرس #$myIndex)")
+                    ConnectToStoreResult.Connected(
+                        report = SyncCycleReport(
+                            pushedRecords = localLines.size,
+                            segmentsUploaded = 1,
+                            snapshotCreated = true,
+                            deviceIndexAssigned = myIndex,
+                            storeMeta = meta
+                        ),
+                        safetyBackupPath = safetyBackupPath
+                    )
                 }
-                meta
             }
         }
     }
 
+    // =========================================================================
+    // 4. Legacy Protocol Reset & Delete All Cloud Sync Data
+    // =========================================================================
+
     /**
-     * يستكمل الجهاز الثانوي الانضمام بعد موافقة مدير الجهاز الأساسي:
-     * يمسح البيانات المحلية، ينزّل آخر لقطة مشفّرة + السجلات الأحدث، ويعيد حساب الأرصدة والمخزون.
-     * يرفض تماماً أي تنفيذ إذا لم يكن الجهاز معتمداً ونشطاً في `store_meta.json`!
+     * حذف جميع ملفات المزامنة من Google Drive (`appDataFolder`) دون المساس ببيانات الجهاز المحلية.
      */
-    suspend fun completeJoinIfApproved(
+    suspend fun deleteAllCloudSyncData(accessToken: String): Result<Int> = withContext(Dispatchers.IO) {
+        syncMutex.withLock {
+            runCatching {
+                deleteAllCloudSyncDataLocked(accessToken)
+            }
+        }
+    }
+
+    private suspend fun deleteAllCloudSyncDataLocked(accessToken: String): Int {
+        var deleted = 0
+        val prefixes = listOf(
+            DriveProtocolCodec.STORE_META_FILE_NAME,
+            DriveProtocolCodec.SNAPSHOT_PREFIX,
+            DriveProtocolCodec.LOG_SEGMENT_PREFIX,
+            DriveProtocolCodec.DEVICE_STATE_PREFIX,
+            DriveProtocolCodec.LEGACY_JOIN_REQUEST_PREFIX
+        )
+        val seenIds = mutableSetOf<String>()
+        for (prefix in prefixes) {
+            val files = listAllFilesWithPrefix(accessToken, prefix)
+            for (file in files) {
+                if (seenIds.add(file.id)) {
+                    runCatching {
+                        retryWithBackoff { transport.deleteFile(accessToken, file.id) }
+                        deleted++
+                    }
+                }
+            }
+        }
+        logStore?.append("all", "delete_cloud_data", "تم حذف $deleted ملف مزامنة من Google Drive")
+        return deleted
+    }
+
+    /**
+     * حذف بيانات المزامنة القديمة (بروتوكول < 3) والبدء من جديد بعد أخذ نسخة احتياطية محلية تلقائياً أولاً.
+     */
+    suspend fun resetLegacyStoreAndCreateFresh(
         accessToken: String,
+        storeId: String,
+        storeName: String,
+        syncPassword: String,
+        createSafetyBackup: (suspend () -> String?)? = null,
+        actor: UserEntity? = null,
         onProgress: ((SyncProgress) -> Unit)? = null
-    ): Result<SyncCycleReport> = withContext(Dispatchers.IO) {
+    ): Result<LegacyResetOutcome> = withContext(Dispatchers.IO) {
         syncMutex.withLock {
             runCatching {
-                requireGuardsSatisfied()
-                val meta = fetchStoreMeta(accessToken).getOrThrow()
-                    ?: throw IllegalStateException("STORE_NOT_FOUND")
-                val myDeviceId = deviceIdProvider()
-                val myEntry = meta.findDevice(myDeviceId)
-                    ?: throw SecurityException("DEVICE_NOT_APPROVED")
-                if (!myEntry.active) {
-                    throw SecurityException("DEVICE_DISABLED")
-                }
-
-                val keyBytes = keyStore.loadKey()
-                    ?: throw SecurityException("SYNC_PASSWORD_INVALID")
-                if (keyStore.getKeyVersion() != meta.keyVersion) {
-                    throw SecurityException("SYNC_KEY_ROTATED")
-                }
-
-                onProgress?.invoke(SyncProgress(phaseLabelAr = "جاري تحميل بيانات المتجر والمستخدمين...", completedSteps = 1, totalSteps = 4))
-
-                // 1) Download & decrypt snapshot + all post-snapshot segments into memory FIRST.
-                //    Local DB stays 100% untouched if network/decryption fails!
-                val snapId = meta.latestSnapshotFileId
-                val snapshotLines: List<SyncLogLine> = if (!snapId.isNullOrBlank()) {
-                    val snapBytes = retryWithBackoff { transport.downloadFile(accessToken, snapId) }
-                    val decrypted = SyncCrypto.decryptEnvelope(keyBytes, snapBytes, expectedKeyVersion = meta.keyVersion)
-                    String(decrypted.plaintext, Charsets.UTF_8)
-                        .lineSequence()
-                        .mapNotNull { SyncLogLine.fromJsonLine(it) }
-                        .toList()
-                } else {
-                    emptyList()
-                }
-
-                onProgress?.invoke(SyncProgress(phaseLabelAr = "جاري تحميل التعديلات اللاحقة...", completedSteps = 2, totalSteps = 4))
-                val deltaBatch = downloadPendingSegmentsForJoin(accessToken, meta, keyBytes)
-
-                // 2) Atomically wipe local data (including local default admin), apply snapshot + deltas,
-                //    verify active users exist, and recompute balances/stock inside ONE Room transaction.
-                onProgress?.invoke(SyncProgress(phaseLabelAr = "تطبيق بيانات المتجر والمستخدمين وإعادة حساب الأرصدة...", completedSteps = 3, totalSteps = 4))
-                val requireActiveUser = snapshotLines.any { it.table == SyncTableRegistry.TABLE_USERS } ||
-                    deltaBatch.segments.any { seg -> seg.lines.any { it.table == SyncTableRegistry.TABLE_USERS } } ||
-                    db.userDao().getAllUsersList().any { it.isActive }
-                val applyRes = applier.replaceAllDataAtomicallyForJoin(
-                    snapshotLines = snapshotLines,
-                    deltaSegments = deltaBatch.segments,
-                    primaryDeviceId = meta.primaryDeviceId,
-                    requireAtLeastOneActiveUser = requireActiveUser
-                ) {
-                    recomputer.recomputeAllInCurrentTransaction()
-                }
-                val pulledRecords = applyRes.appliedCount
-
-                // 3) Persist device index, HLC, applied segment cursors, and Drive state AFTER atomic DB commit
-                onDeviceIndexAssigned(myEntry.deviceIndex)
-                db.syncDao().setDeviceId(myDeviceId)
-                meta.latestSnapshotHlc?.let { hlc.restore(it) }
-                for (seg in deltaBatch.segments) {
-                    val segDevId = DriveProtocolCodec.parseLogSegmentName(seg.fileName)?.deviceId
-                    for (line in seg.lines) {
-                        if (segDevId != null && line.deviceId == segDevId) {
-                            HlcTimestamp.parse(line.hlc)?.let { hlc.receive(it) }
-                        }
-                    }
-                }
-                for ((devId, seq) in deltaBatch.maxSeqByDevice) {
-                    setAppliedSeqForDevice(devId, seq)
-                }
-                db.syncDao().putState(SyncStateEntity(SyncStateEntity.KEY_HLC_LAST, hlc.current().encode()))
-
-                val myState = RemoteDeviceState(
-                    deviceId = myDeviceId,
-                    deviceName = deviceNameProvider(),
-                    lastAppliedSeqByDevice = loadAppliedSeqMap(),
-                    lastUploadedSeq = 0L,
-                    lastSeenAt = clock(),
-                    keyVersion = meta.keyVersion
-                )
-                val existingStateFile = findFileByExactName(accessToken, DriveProtocolCodec.deviceStateFileName(myDeviceId))
-                uploadDeviceState(accessToken, keyBytes, meta.keyVersion, myState, existingStateFile?.id)
-
-                val startToken = retryWithBackoff { transport.getStartPageToken(accessToken) }
-                db.syncDao().putState(SyncStateEntity(SyncStateEntity.KEY_DRIVE_START_PAGE_TOKEN, startToken))
-
-                onProgress?.invoke(SyncProgress(phaseLabelAr = "اكتمل انضمام الجهاز الثانوي بنجاح", completedSteps = 4, totalSteps = 4))
-                (onJoinCompletedPostReset ?: onCurrentUserInvalidated)?.invoke()
-                logStore?.append("all", "join_completed", "اكتمل سحب اللقطة والبيانات ($pulledRecords سجل، deviceIndex=${myEntry.deviceIndex})")
-
-                SyncCycleReport(
-                    pulledRecords = pulledRecords,
-                    segmentsDownloaded = deltaBatch.segmentsDownloaded,
-                    corruptFilesSkipped = 0,
-                    clockSkewWarningAr = deltaBatch.clockSkewWarningAr,
-                    currentUserInvalidated = true,
-                    storeMeta = meta
-                )
+                requireNotPausedForRestore()
+                SyncCrypto.validateSyncPassword(syncPassword).getOrThrow()
+                onProgress?.invoke(SyncProgress(phaseLabelAr = "حفظ نسخة احتياطية محلية قبل البدء من جديد...", completedSteps = 1, totalSteps = 6))
+                val backupPath = createSafetyBackup?.invoke()
+                onProgress?.invoke(SyncProgress(phaseLabelAr = "حذف بيانات المزامنة القديمة من Google Drive...", completedSteps = 2, totalSteps = 6))
+                deleteAllCloudSyncDataLocked(accessToken)
+                val meta = createNewStoreLocked(accessToken, storeId, storeName, syncPassword, actor, onProgress)
+                LegacyResetOutcome(storeMeta = meta, safetyBackupPath = backupPath)
             }
         }
     }
 
     // =========================================================================
-    // 3. Primary Device Admin Operations (Approve/Reject/Transfer/Remove)
+    // 5. Sync Password Rotation (callable from ANY equal peer)
     // =========================================================================
 
-    suspend fun listPendingJoinRequests(accessToken: String): Result<List<JoinRequestEntry>> = withContext(Dispatchers.IO) {
-        runCatching {
-            val page = retryWithBackoff {
-                transport.listFiles(accessToken, namePrefix = DriveProtocolCodec.JOIN_REQUEST_PREFIX)
-            }
-            val list = mutableListOf<JoinRequestEntry>()
-            for (file in page.files) {
-                try {
-                    val bytes = retryWithBackoff { transport.downloadFile(accessToken, file.id) }
-                    list.add(DriveProtocolCodec.decodeJoinRequest(bytes))
-                } catch (_: Exception) {
-                    // Skip malformed join request file
-                }
-            }
-            list.sortedByDescending { it.requestedAt }
-        }
-    }
-
-    suspend fun approveJoinRequest(
-        accessToken: String,
-        request: JoinRequestEntry
-    ): Result<CloudStoreMeta> = withContext(Dispatchers.IO) {
-        syncMutex.withLock {
-            runCatching {
-                val metaFile = findFileByExactName(accessToken, DriveProtocolCodec.STORE_META_FILE_NAME)
-                    ?: throw IllegalStateException("STORE_NOT_FOUND")
-                val meta = DriveProtocolCodec.decodeStoreMeta(retryWithBackoff { transport.downloadFile(accessToken, metaFile.id) })
-                val myDeviceId = deviceIdProvider()
-                if (meta.primaryDeviceId != myDeviceId) {
-                    throw SecurityException("ONLY_PRIMARY_CAN_APPROVE")
-                }
-
-                val existing = meta.findDevice(request.deviceId)
-                val now = clock()
-                val updatedDevices = if (existing != null) {
-                    meta.approvedDevices.map {
-                        if (it.deviceId == request.deviceId) it.copy(active = true, name = request.deviceName, lastSeenAt = now)
-                        else it
-                    }
-                } else {
-                    val assignedIndex = meta.nextFreeDeviceIndex()
-                    meta.approvedDevices + CloudDevice(
-                        deviceId = request.deviceId,
-                        name = request.deviceName,
-                        role = CloudDeviceRole.SECONDARY,
-                        deviceIndex = assignedIndex,
-                        active = true,
-                        appVersion = request.appVersion,
-                        createdAt = now,
-                        lastSeenAt = now
-                    )
-                }
-
-                val updatedMeta = meta.copy(approvedDevices = updatedDevices)
-                retryWithBackoff {
-                    transport.uploadFile(
-                        accessToken = accessToken,
-                        name = DriveProtocolCodec.STORE_META_FILE_NAME,
-                        mimeType = DriveProtocolCodec.MIME_JSON,
-                        bytes = DriveProtocolCodec.encodeStoreMeta(updatedMeta),
-                        existingFileId = metaFile.id
-                    )
-                }
-
-                // Delete join_request_<deviceId>.json
-                findFileByExactName(accessToken, DriveProtocolCodec.joinRequestFileName(request.deviceId))?.let {
-                    runCatching { transport.deleteFile(accessToken, it.id) }
-                }
-
-                logStore?.append("all", "approve_device", "تمت الموافقة على انضمام الجهاز «${request.deviceName}»")
-                updatedMeta
-            }
-        }
-    }
-
-    suspend fun rejectJoinRequest(accessToken: String, deviceId: String): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
-            findFileByExactName(accessToken, DriveProtocolCodec.joinRequestFileName(deviceId))?.let {
-                retryWithBackoff { transport.deleteFile(accessToken, it.id) }
-            }
-            Unit
-        }
-    }
-
-    suspend fun setDeviceActive(
-        accessToken: String,
-        targetDeviceId: String,
-        active: Boolean
-    ): Result<CloudStoreMeta> = withContext(Dispatchers.IO) {
-        syncMutex.withLock {
-            runCatching {
-                val metaFile = findFileByExactName(accessToken, DriveProtocolCodec.STORE_META_FILE_NAME)
-                    ?: throw IllegalStateException("STORE_NOT_FOUND")
-                val meta = DriveProtocolCodec.decodeStoreMeta(retryWithBackoff { transport.downloadFile(accessToken, metaFile.id) })
-                if (meta.primaryDeviceId != deviceIdProvider()) {
-                    throw SecurityException("ONLY_PRIMARY_CAN_MANAGE_DEVICES")
-                }
-                if (targetDeviceId == meta.primaryDeviceId && !active) {
-                    throw IllegalStateException("لا يمكن تعطيل الجهاز الأساسي قبل نقل الدور الأساسي لجهاز آخر")
-                }
-                val updated = meta.copy(
-                    approvedDevices = meta.approvedDevices.map {
-                        if (it.deviceId == targetDeviceId) it.copy(active = active) else it
-                    }
-                )
-                retryWithBackoff {
-                    transport.uploadFile(
-                        accessToken = accessToken,
-                        name = DriveProtocolCodec.STORE_META_FILE_NAME,
-                        mimeType = DriveProtocolCodec.MIME_JSON,
-                        bytes = DriveProtocolCodec.encodeStoreMeta(updated),
-                        existingFileId = metaFile.id
-                    )
-                }
-                updated
-            }
-        }
-    }
-
-    /**
-     * نقل صريح لدور الجهاز الأساسي بموافقة الجهاز الأساسي الحالي مع الحفاظ على `deviceIndex` لكل جهاز
-     * لمنع أي تضارب في نطاقات ترقيم الفواتير (`InvoiceNumbering`)!
-     */
-    suspend fun transferPrimaryRole(
-        accessToken: String,
-        newPrimaryDeviceId: String
-    ): Result<CloudStoreMeta> = withContext(Dispatchers.IO) {
-        syncMutex.withLock {
-            runCatching {
-                val metaFile = findFileByExactName(accessToken, DriveProtocolCodec.STORE_META_FILE_NAME)
-                    ?: throw IllegalStateException("STORE_NOT_FOUND")
-                val meta = DriveProtocolCodec.decodeStoreMeta(retryWithBackoff { transport.downloadFile(accessToken, metaFile.id) })
-                if (meta.primaryDeviceId != deviceIdProvider()) {
-                    throw SecurityException("ONLY_PRIMARY_CAN_TRANSFER_ROLE")
-                }
-                val target = meta.findDevice(newPrimaryDeviceId)
-                    ?: throw IllegalArgumentException("الجهاز المستهدف غير موجود في قائمة الأجهزة المعتمدة")
-                if (!target.active) {
-                    throw IllegalStateException("لا يمكن نقل الدور الأساسي لجهاز معطّل")
-                }
-                val updatedDevices = meta.approvedDevices.map { dev ->
-                    when (dev.deviceId) {
-                        newPrimaryDeviceId -> dev.copy(role = CloudDeviceRole.PRIMARY)
-                        meta.primaryDeviceId -> dev.copy(role = CloudDeviceRole.SECONDARY)
-                        else -> dev
-                    }
-                }
-                val updatedMeta = meta.copy(
-                    primaryDeviceId = newPrimaryDeviceId,
-                    primaryDeviceName = target.name,
-                    approvedDevices = updatedDevices
-                )
-                retryWithBackoff {
-                    transport.uploadFile(
-                        accessToken = accessToken,
-                        name = DriveProtocolCodec.STORE_META_FILE_NAME,
-                        mimeType = DriveProtocolCodec.MIME_JSON,
-                        bytes = DriveProtocolCodec.encodeStoreMeta(updatedMeta),
-                        existingFileId = metaFile.id
-                    )
-                }
-                logStore?.append("all", "transfer_primary", "تم نقل الدور الأساسي إلى «${target.name}» مع الحفاظ على نطاقات الفواتير")
-                updatedMeta
-            }
-        }
-    }
-
-    /**
-     * تغيير كلمة مرور المزامنة (من الجهاز الأساسي فقط):
-     * يشتق مفتاحاً جديداً بملح عشوائي جديد (PBKDF2 310k)، يرفع لقطة كاملة مشفّرة بالمفتاح الجديد،
-     * ويرفع `keyVersion` في `store_meta.json` لتنبيه الأجهزة الأخرى.
-     */
     suspend fun changeSyncPassword(
         accessToken: String,
         newSyncPassword: String
     ): Result<CloudStoreMeta> = withContext(Dispatchers.IO) {
         syncMutex.withLock {
             runCatching {
-                requireGuardsSatisfied()
+                requireNotPausedForRestore()
                 val validPass = SyncCrypto.validateSyncPassword(newSyncPassword).getOrThrow()
                 val metaFile = findFileByExactName(accessToken, DriveProtocolCodec.STORE_META_FILE_NAME)
-                    ?: throw IllegalStateException("STORE_NOT_FOUND")
+                    ?: throw IllegalStateException("CLOUD_DATA_DELETED")
                 val meta = DriveProtocolCodec.decodeStoreMeta(retryWithBackoff { transport.downloadFile(accessToken, metaFile.id) })
-                val myDeviceId = deviceIdProvider()
-                if (meta.primaryDeviceId != myDeviceId) {
-                    throw SecurityException("ONLY_PRIMARY_CAN_CHANGE_SYNC_PASSWORD")
-                }
+                if (meta.isLegacyProtocol) throw IllegalStateException("LEGACY_PROTOCOL_STORE")
 
+                val myDeviceId = deviceIdProvider()
                 val newSalt = SyncCrypto.generateSalt()
                 val newKey = SyncCrypto.deriveKey(validPass, newSalt)
                 val newVerifier = SyncCrypto.createVerifier(newKey)
@@ -904,9 +640,12 @@ class SyncEngine(
                 }
 
                 keyStore.saveKey(newKey, newKeyVersion)
+                val myRegAt = registeredAtProvider().takeIf { it > 0L } ?: now
                 val devState = RemoteDeviceState(
                     deviceId = myDeviceId,
                     deviceName = deviceNameProvider(),
+                    deviceIndex = deviceIndexProvider(),
+                    registeredAt = myRegAt,
                     lastAppliedSeqByDevice = loadAppliedSeqMap(),
                     lastUploadedSeq = db.syncDao().getStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ, 0L),
                     lastSeenAt = now,
@@ -920,10 +659,6 @@ class SyncEngine(
         }
     }
 
-    /**
-     * تحديث كلمة مرور المزامنة على جهاز ثانوي بعد تغييرها على الأساسي،
-     * وسحب اللقطة المُعاد تشفيرها بالمفتاح الجديد تلقائياً لتجاوز المقاطع القديمة المشفرة بالإصدار السابق.
-     */
     suspend fun updateLocalSyncPasswordAfterRotation(
         accessToken: String,
         newSyncPassword: String
@@ -931,7 +666,7 @@ class SyncEngine(
         syncMutex.withLock {
             runCatching {
                 val meta = fetchStoreMeta(accessToken).getOrThrow()
-                    ?: throw IllegalStateException("STORE_NOT_FOUND")
+                    ?: throw IllegalStateException("CLOUD_DATA_DELETED")
                 val derived = SyncCrypto.verifyPassword(
                     password = newSyncPassword.trim(),
                     saltB64 = meta.encryptionSaltB64,
@@ -939,7 +674,6 @@ class SyncEngine(
                 ) ?: throw SecurityException("SYNC_PASSWORD_INVALID")
                 keyStore.saveKey(derived, meta.keyVersion)
 
-                // سحب اللقطة المُعاد تشفيرها بالمفتاح الجديد (تتضمن كامل حالة المتجر حتى لحظة التدوير)
                 val snapId = meta.latestSnapshotFileId
                 if (!snapId.isNullOrBlank()) {
                     val snapBytes = retryWithBackoff { transport.downloadFile(accessToken, snapId) }
@@ -948,11 +682,7 @@ class SyncEngine(
                         .lineSequence()
                         .mapNotNull { SyncLogLine.fromJsonLine(it) }
                         .toList()
-                    applier.applyLinesChunked(
-                        lines = lines,
-                        primaryDeviceId = meta.primaryDeviceId,
-                        isSnapshot = true
-                    )
+                    applier.applyLinesChunked(lines = lines, isSnapshot = true)
                     recomputer.recomputeAll()
                 }
                 meta
@@ -961,7 +691,7 @@ class SyncEngine(
     }
 
     // =========================================================================
-    // 4. Full Incremental Sync Cycle (Pull -> Recompute -> Push -> Snapshot & GC)
+    // 6. Full Incremental Peer Sync Cycle (Pull -> Recompute -> Push -> Collision Check -> GC)
     // =========================================================================
 
     suspend fun syncNow(
@@ -971,18 +701,17 @@ class SyncEngine(
     ): Result<SyncCycleReport> = withContext(Dispatchers.IO) {
         syncMutex.withLock {
             runCatching {
-                requireGuardsSatisfied()
+                requireNotPausedForRestore()
                 val metaFile = findFileByExactName(accessToken, DriveProtocolCodec.STORE_META_FILE_NAME)
-                    ?: throw IllegalStateException("STORE_NOT_FOUND")
-                var meta = DriveProtocolCodec.decodeStoreMeta(retryWithBackoff { transport.downloadFile(accessToken, metaFile.id) })
+                    ?: throw IllegalStateException("CLOUD_DATA_DELETED")
+                var meta = DriveProtocolCodec.decodeStoreMeta(
+                    retryWithBackoff { transport.downloadFile(accessToken, metaFile.id) }
+                )
+                if (meta.isLegacyProtocol) {
+                    throw IllegalStateException("LEGACY_PROTOCOL_STORE")
+                }
 
                 val myDeviceId = deviceIdProvider()
-                val myEntry = meta.findDevice(myDeviceId)
-                    ?: throw SecurityException("DEVICE_NOT_APPROVED")
-                if (!myEntry.active) {
-                    throw SecurityException("DEVICE_DISABLED")
-                }
-                onDeviceIndexAssigned(myEntry.deviceIndex)
                 db.syncDao().setDeviceId(myDeviceId)
 
                 val keyBytes = keyStore.loadKey()
@@ -991,17 +720,29 @@ class SyncEngine(
                     throw SecurityException("SYNC_KEY_ROTATED")
                 }
 
+                val now = clock()
+                // Detect & deterministically resolve any concurrent deviceIndex collision (earlier registeredAt keeps index)
+                val registration = registerPeerAndResolveDeviceIndex(
+                    accessToken = accessToken,
+                    metaFileId = metaFile.id,
+                    currentMeta = meta,
+                    keyBytes = keyBytes,
+                    now = now
+                )
+                meta = registration.updatedMeta
+                val myDeviceIndex = registration.assignedDeviceIndex
+                val myRegAt = registration.registeredAt
+
                 // Restore HLC
                 hlc.restore(db.syncDao().getStateValue(SyncStateEntity.KEY_HLC_LAST))
 
-                // A) PULL new segments from other devices
+                // A) PULL new segments from all other peer devices
                 onProgress?.invoke(SyncProgress(phaseLabelAr = "جاري سحب التغييرات من Google Drive...", completedSteps = 1, totalSteps = 4))
                 val pullRes = pullNewSegmentsInternal(accessToken, meta, keyBytes)
 
                 // B) PUSH local outbox changes as ONE immutable encrypted segment
                 onProgress?.invoke(SyncProgress(phaseLabelAr = "جاري رفع التغييرات المحلية المشفّرة...", completedSteps = 2, totalSteps = 4))
-                val isPrimary = meta.primaryDeviceId == myDeviceId
-                val pushRes = pushPendingOutboxInternal(accessToken, keyBytes, meta.keyVersion, isPrimary)
+                val pushRes = pushPendingOutboxInternal(accessToken, keyBytes, meta.keyVersion)
 
                 // C) Update encrypted device_<myDeviceId>.json
                 onProgress?.invoke(SyncProgress(phaseLabelAr = "تحديث حالة الجهاز على Google Drive...", completedSteps = 3, totalSteps = 4))
@@ -1009,6 +750,8 @@ class SyncEngine(
                 val myState = RemoteDeviceState(
                     deviceId = myDeviceId,
                     deviceName = deviceNameProvider(),
+                    deviceIndex = myDeviceIndex,
+                    registeredAt = myRegAt,
                     lastAppliedSeqByDevice = loadAppliedSeqMap(),
                     lastUploadedSeq = myUploadedSeq,
                     lastSeenAt = clock(),
@@ -1017,20 +760,18 @@ class SyncEngine(
                 val existingStateFile = findFileByExactName(accessToken, DriveProtocolCodec.deviceStateFileName(myDeviceId))
                 uploadDeviceState(accessToken, keyBytes, meta.keyVersion, myState, existingStateFile?.id)
 
-                // D) Periodic Snapshot & Safe Garbage Collection (Primary Only)
+                // D) Periodic Snapshot & Safe Garbage Collection (any peer can safely compact once all peers confirmed)
                 var snapshotCreated = false
                 var gcCount = 0
-                if (isPrimary) {
-                    val segsSinceSnap = db.syncDao().getStateLong(KEY_SEGMENTS_SINCE_SNAPSHOT, 0L) +
-                        pullRes.segmentsDownloaded + pushRes.segmentsUploaded
-                    db.syncDao().putStateLong(KEY_SEGMENTS_SINCE_SNAPSHOT, segsSinceSnap)
-                    if (forceSnapshotAndGc || segsSinceSnap >= snapshotIntervalSegments) {
-                        val snapOutcome = createSnapshotAndSafeGc(accessToken, metaFile.id, meta, keyBytes)
-                        meta = snapOutcome.updatedMeta
-                        snapshotCreated = true
-                        gcCount = snapOutcome.deletedSegments
-                        db.syncDao().putStateLong(KEY_SEGMENTS_SINCE_SNAPSHOT, 0L)
-                    }
+                val segsSinceSnap = db.syncDao().getStateLong(KEY_SEGMENTS_SINCE_SNAPSHOT, 0L) +
+                    pullRes.segmentsDownloaded + pushRes.segmentsUploaded
+                db.syncDao().putStateLong(KEY_SEGMENTS_SINCE_SNAPSHOT, segsSinceSnap)
+                if (forceSnapshotAndGc || segsSinceSnap >= snapshotIntervalSegments) {
+                    val snapOutcome = createSnapshotAndSafeGc(accessToken, metaFile.id, meta, keyBytes)
+                    meta = snapOutcome.updatedMeta
+                    snapshotCreated = true
+                    gcCount = snapOutcome.deletedSegments
+                    db.syncDao().putStateLong(KEY_SEGMENTS_SINCE_SNAPSHOT, 0L)
                 }
 
                 db.syncDao().putState(SyncStateEntity(SyncStateEntity.KEY_HLC_LAST, hlc.current().encode()))
@@ -1050,25 +791,22 @@ class SyncEngine(
                     segmentsGarbageCollected = gcCount,
                     clockSkewWarningAr = pullRes.clockSkewWarningAr,
                     currentUserInvalidated = pullRes.currentUserInvalidated,
+                    deviceIndexAssigned = myDeviceIndex,
                     storeMeta = meta
                 )
             }
         }
     }
 
-    /**
-     * بعد استعادة نسخة احتياطية على الجهاز الأساسي وتأكيد المدير يدوياً إعادة رفع البيانات:
-     * ينشئ قيوداً افتتاحية عند الحاجة، ويرفع لقطة جديدة كاملة مشفّرة لتتطابق مع النسخة المستعادة.
-     */
     suspend fun reuploadFullSnapshotAfterRestore(
         accessToken: String,
         actor: UserEntity? = null
     ): Result<CloudStoreMeta> = withContext(Dispatchers.IO) {
         syncMutex.withLock {
             runCatching {
-                requireGuardsSatisfied()
+                requireNotPausedForRestore()
                 val metaFile = findFileByExactName(accessToken, DriveProtocolCodec.STORE_META_FILE_NAME)
-                    ?: throw IllegalStateException("STORE_NOT_FOUND")
+                    ?: throw IllegalStateException("CLOUD_DATA_DELETED")
                 val meta = DriveProtocolCodec.decodeStoreMeta(retryWithBackoff { transport.downloadFile(accessToken, metaFile.id) })
                 val keyBytes = keyStore.loadKey() ?: throw SecurityException("SYNC_PASSWORD_INVALID")
                 recomputer.ensureOpeningMovementsForPrimary(actor)
@@ -1077,6 +815,119 @@ class SyncEngine(
                 outcome.updatedMeta
             }
         }
+    }
+
+    // =========================================================================
+    // 7. Deterministic Automatic deviceIndex Assignment & Collision Resolution
+    // =========================================================================
+
+    private data class PeerRegistrationResult(
+        val updatedMeta: CloudStoreMeta,
+        val assignedDeviceIndex: Int,
+        val registeredAt: Long
+    )
+
+    /**
+     * تخصيص `deviceIndex` (0..35) حتمياً بلا موافقة، مع كشف أي تصادم متزامن وإعادة تعيين الجهاز الأحدث:
+     * 1) يجمع كل الأجهزة المسجّلة من ملفات `device_<id>.json` المشفّرة (المصدر الأحدث لكل جهاز) ومن `store_meta.json`.
+     * 2) يرتّب جميع الأجهزة حتمياً وفق `(registeredAt, deviceId)`.
+     * 3) إذا اشترك جهازان في نفس `deviceIndex`، يحتفظ الأقدم بفهرسه، ويحصل الجهاز الأحدث تلقائياً على أصغر فهرس فارغ (0..35).
+     */
+    private suspend fun registerPeerAndResolveDeviceIndex(
+        accessToken: String,
+        metaFileId: String,
+        currentMeta: CloudStoreMeta,
+        keyBytes: ByteArray,
+        now: Long
+    ): PeerRegistrationResult {
+        val myDeviceId = deviceIdProvider()
+        val myDeviceName = deviceNameProvider()
+
+        // 1) Merge peer registry from store_meta.json + all decrypted device_*.json files
+        val peerMap = LinkedHashMap<String, CloudDevice>()
+        for (dev in currentMeta.devices) {
+            peerMap[dev.deviceId] = dev
+        }
+
+        val stateFiles = listAllFilesWithPrefix(accessToken, DriveProtocolCodec.DEVICE_STATE_PREFIX)
+        for (file in stateFiles) {
+            runCatching {
+                val bytes = retryWithBackoff { transport.downloadFile(accessToken, file.id) }
+                val dec = SyncCrypto.decryptEnvelope(keyBytes, bytes, expectedKeyVersion = currentMeta.keyVersion)
+                val st = DriveProtocolCodec.decodeRemoteDeviceState(dec.plaintext)
+                val existing = peerMap[st.deviceId]
+                val effectiveRegAt = when {
+                    st.registeredAt > 0L -> st.registeredAt
+                    existing != null && existing.registeredAt > 0L -> existing.registeredAt
+                    else -> st.lastSeenAt.takeIf { it > 0L } ?: now
+                }
+                peerMap[st.deviceId] = CloudDevice(
+                    deviceId = st.deviceId,
+                    name = st.deviceName.ifBlank { existing?.name ?: "جهاز متجري" },
+                    deviceIndex = st.deviceIndex.coerceIn(0, 35),
+                    appVersion = existing?.appVersion ?: "1.0",
+                    registeredAt = effectiveRegAt,
+                    lastSeenAt = maxOf(st.lastSeenAt, existing?.lastSeenAt ?: 0L)
+                )
+            }
+        }
+
+        val existingMe = peerMap[myDeviceId]
+        val localRegAt = registeredAtProvider()
+        val myRegisteredAt = when {
+            existingMe != null && existingMe.registeredAt > 0L -> existingMe.registeredAt
+            localRegAt > 0L -> localRegAt
+            else -> now
+        }
+        onRegisteredAtAssigned(myRegisteredAt)
+
+        val initialMyIndex = if (existingMe != null) {
+            existingMe.deviceIndex
+        } else {
+            val occupied = peerMap.values.map { it.deviceIndex }.toSet()
+            currentMeta.nextFreeDeviceIndex(extraOccupied = occupied)
+        }
+
+        peerMap[myDeviceId] = CloudDevice(
+            deviceId = myDeviceId,
+            name = myDeviceName,
+            deviceIndex = initialMyIndex,
+            appVersion = appVersionProvider(),
+            registeredAt = myRegisteredAt,
+            lastSeenAt = now
+        )
+
+        // 2) Deterministic collision resolution in (registeredAt, deviceId) order
+        val resolvedList = resolveDeviceIndexCollisions(peerMap.values.toList())
+        val myResolved = resolvedList.first { it.deviceId == myDeviceId }
+        val finalIndex = myResolved.deviceIndex
+
+        onDeviceIndexAssigned(finalIndex)
+
+        val metaChanged = currentMeta.devices.map { Triple(it.deviceId, it.deviceIndex, it.registeredAt) } !=
+            resolvedList.map { Triple(it.deviceId, it.deviceIndex, it.registeredAt) }
+
+        val updatedMeta = if (metaChanged) {
+            val nextMeta = currentMeta.copy(devices = resolvedList)
+            retryWithBackoff {
+                transport.uploadFile(
+                    accessToken = accessToken,
+                    name = DriveProtocolCodec.STORE_META_FILE_NAME,
+                    mimeType = DriveProtocolCodec.MIME_JSON,
+                    bytes = DriveProtocolCodec.encodeStoreMeta(nextMeta),
+                    existingFileId = metaFileId
+                )
+            }
+            nextMeta
+        } else {
+            currentMeta
+        }
+
+        return PeerRegistrationResult(
+            updatedMeta = updatedMeta,
+            assignedDeviceIndex = finalIndex,
+            registeredAt = myRegisteredAt
+        )
     }
 
     // =========================================================================
@@ -1098,23 +949,17 @@ class SyncEngine(
         val clockSkewWarningAr: String?
     )
 
-    /**
-     * يُنزّل ويفك تشفير كل المقاطع اللاحقة للّقطة في الذاكرة دون تعديل قاعدة البيانات المحلية.
-     * عند فشل التنزيل أو فك التشفير لأي مقطع، يُلقي الاستثناء مباشرةً بحيث تبقى قاعدة البيانات المحلية سليمة.
-     */
-    private suspend fun downloadPendingSegmentsForJoin(
+    private suspend fun downloadAllPeerSegmentsInMemory(
         accessToken: String,
         meta: CloudStoreMeta,
         keyBytes: ByteArray
     ): DownloadedJoinDelta {
         val myDeviceId = deviceIdProvider()
-        val approvedIds = meta.approvedDevices.filter { it.active }.map { it.deviceId }.toSet()
         val allLogFiles = listAllFilesWithPrefix(accessToken, DriveProtocolCodec.LOG_SEGMENT_PREFIX)
         val candidates = allLogFiles
             .mapNotNull { file ->
                 val parsed = DriveProtocolCodec.parseLogSegmentName(file.name) ?: return@mapNotNull null
                 if (parsed.deviceId == myDeviceId) return@mapNotNull null
-                if (parsed.deviceId !in approvedIds) return@mapNotNull null
                 Triple(file, parsed.deviceId, parsed.seq)
             }
             .sortedWith(compareBy<Triple<DriveSyncFile, String, Long>>({ it.second }, { it.third }))
@@ -1134,9 +979,7 @@ class SyncEngine(
                 }
                 throw e
             }
-            // Reject segments whose authenticated envelope header deviceId differs from the filename's deviceId
             if (decrypted.header.deviceId != remoteDevId) {
-                logStore?.append("all", "spoofed_segment_rejected", "تم رفض مقطع مزوّر (${file.name}): عدم تطابق deviceId في ترويسة التشفير")
                 maxSeqByDevice[remoteDevId] = maxOf(maxSeqByDevice[remoteDevId] ?: 0L, seq)
                 continue
             }
@@ -1163,16 +1006,12 @@ class SyncEngine(
         keyBytes: ByteArray
     ): PullOutcome {
         val myDeviceId = deviceIdProvider()
-        val approvedIds = meta.approvedDevices.filter { it.active }.map { it.deviceId }.toSet()
-
-        // List all log_*.msync files in appDataFolder (and track Drive changes token)
         val allLogFiles = listAllFilesWithPrefix(accessToken, DriveProtocolCodec.LOG_SEGMENT_PREFIX)
 
         val candidates = allLogFiles
             .mapNotNull { file ->
                 val parsed = DriveProtocolCodec.parseLogSegmentName(file.name) ?: return@mapNotNull null
                 if (parsed.deviceId == myDeviceId) return@mapNotNull null
-                if (parsed.deviceId !in approvedIds) return@mapNotNull null
                 val appliedSeq = getAppliedSeqForDevice(parsed.deviceId)
                 if (parsed.seq <= appliedSeq) return@mapNotNull null
                 Triple(file, parsed.deviceId, parsed.seq)
@@ -1189,7 +1028,6 @@ class SyncEngine(
 
         for ((file, remoteDevId, seq) in candidates) {
             if (remoteDevId in blockedDevices) {
-                // Keep strict sequential ordering per remote device if an earlier segment was corrupt!
                 continue
             }
             val rawBytes = retryWithBackoff { transport.downloadFile(accessToken, file.id) }
@@ -1197,7 +1035,6 @@ class SyncEngine(
                 SyncCrypto.decryptEnvelope(keyBytes, rawBytes, expectedKeyVersion = meta.keyVersion)
             } catch (e: WrongKeyVersionException) {
                 if (e.envelopeKeyVersion < meta.keyVersion) {
-                    // مقطع قديم من إصدار مفتاح سابق تم تضمينه بالفعل داخل اللقطة المُعاد تشفيرها
                     setAppliedSeqForDevice(remoteDevId, seq)
                     continue
                 }
@@ -1214,10 +1051,8 @@ class SyncEngine(
                 continue
             }
 
-            // Reject segments whose authenticated envelope header deviceId differs from the filename's deviceId
             if (decrypted.header.deviceId != remoteDevId) {
                 corruptCount++
-                logStore?.append("all", "spoofed_segment_rejected", "تم رفض مقطع مزوّر (${file.name}): عدم تطابق deviceId في ترويسة التشفير")
                 setAppliedSeqForDevice(remoteDevId, seq)
                 continue
             }
@@ -1227,7 +1062,6 @@ class SyncEngine(
                 .mapNotNull { SyncLogLine.fromJsonLine(it) }
                 .toList()
 
-            // Advance HLC & detect clock skew (only from lines whose deviceId matches the segment filename)
             for (line in lines) {
                 if (line.deviceId != remoteDevId) continue
                 val remoteHlc = HlcTimestamp.parse(line.hlc)
@@ -1254,7 +1088,6 @@ class SyncEngine(
 
             val applyRes = applier.applyLinesChunked(
                 lines = lines,
-                primaryDeviceId = meta.primaryDeviceId,
                 isSnapshot = false,
                 sourceFileName = file.name
             )
@@ -1293,8 +1126,7 @@ class SyncEngine(
     private suspend fun pushPendingOutboxInternal(
         accessToken: String,
         keyBytes: ByteArray,
-        keyVersion: Int,
-        isPrimary: Boolean
+        keyVersion: Int
     ): PushOutcome {
         val myDeviceId = deviceIdProvider()
         var totalPushed = 0
@@ -1305,7 +1137,6 @@ class SyncEngine(
             if (batch.isEmpty()) break
 
             val maxSeq = batch.maxOf { it.seq }
-            // Deduplicate by (tableName, entityId) keeping last operation in batch
             val dedup = LinkedHashMap<Pair<String, String>, com.example.data.model.SyncOutboxEntity>()
             for (item in batch) {
                 dedup[item.tableName to item.entityId] = item
@@ -1313,11 +1144,7 @@ class SyncEngine(
 
             val lines = ArrayList<SyncLogLine>(dedup.size)
             for (item in dedup.values) {
-                val spec = SyncTableRegistry.BY_TABLE_NAME[item.tableName] ?: continue
-                // Secondary device NEVER uploads primaryWriteOnly tables EXCEPT `users` UPSERT (credentialsOnly PIN changes).
-                if (spec.primaryWriteOnly && !isPrimary) {
-                    if (item.tableName != SyncTableRegistry.TABLE_USERS || item.opType == "DELETE") continue
-                }
+                if (SyncTableRegistry.BY_TABLE_NAME[item.tableName] == null) continue
 
                 val tickHlc = hlc.tick().encode()
                 if (item.opType == "DELETE") {
@@ -1333,7 +1160,7 @@ class SyncEngine(
                         )
                     )
                 } else {
-                    val payload = applier.readRowForUpload(item.tableName, item.entityId, isPrimary = isPrimary) ?: continue
+                    val payload = applier.readRowForUpload(item.tableName, item.entityId) ?: continue
                     val ts = payload.optLong("updatedAt", item.createdAt).takeIf { it > 0L } ?: item.createdAt
                     lines.add(
                         SyncLogLine(
@@ -1430,11 +1257,11 @@ class SyncEngine(
             )
         }
 
-        // Safe Garbage Collection: delete old log_<dev>_<seq>.msync ONLY if ALL active approved devices
-        // (other than <dev>) have confirmed lastAppliedSeqByDevice[<dev>] >= <seq>!
-        val activeDevices = updatedMeta.approvedDevices.filter { it.active }
+        // Safe Garbage Collection: delete old log_<dev>_<seq>.msync ONLY if ALL peer devices
+        // (other than <dev>) have confirmed lastAppliedSeqByDevice[<dev>] >= <seq>.
+        val allPeers = updatedMeta.devices
         val deviceStates = mutableMapOf<String, RemoteDeviceState>()
-        for (dev in activeDevices) {
+        for (dev in allPeers) {
             val stateFile = findFileByExactName(accessToken, DriveProtocolCodec.deviceStateFileName(dev.deviceId)) ?: continue
             runCatching {
                 val bytes = transport.downloadFile(accessToken, stateFile.id)
@@ -1444,12 +1271,12 @@ class SyncEngine(
         }
 
         var deleted = 0
-        if (deviceStates.size == activeDevices.size) {
+        if (deviceStates.size == allPeers.size) {
             val allLogs = listAllFilesWithPrefix(accessToken, DriveProtocolCodec.LOG_SEGMENT_PREFIX)
             for (file in allLogs) {
                 val parsed = DriveProtocolCodec.parseLogSegmentName(file.name) ?: continue
-                val otherActiveDevices = activeDevices.filter { it.deviceId != parsed.deviceId }
-                val allConfirmed = otherActiveDevices.all { other ->
+                val otherPeers = allPeers.filter { it.deviceId != parsed.deviceId }
+                val allConfirmed = otherPeers.all { other ->
                     val applied = deviceStates[other.deviceId]?.lastAppliedSeqByDevice?.get(parsed.deviceId) ?: 0L
                     applied >= parsed.seq
                 }
@@ -1560,9 +1387,15 @@ class SyncEngine(
         return all
     }
 
-    /**
-     * تراجع أسي (Exponential Backoff) عند أخطاء Google Drive المؤقتة (403 / 429 / 5xx).
-     */
+    private suspend fun deleteFilesWithPrefix(accessToken: String, prefix: String) {
+        val files = listAllFilesWithPrefix(accessToken, prefix)
+        for (file in files) {
+            runCatching {
+                retryWithBackoff { transport.deleteFile(accessToken, file.id) }
+            }
+        }
+    }
+
     private suspend fun <T> retryWithBackoff(
         maxAttempts: Int = MAX_BACKOFF_ATTEMPTS,
         block: suspend () -> T
@@ -1590,10 +1423,26 @@ class SyncEngine(
         const val MAX_BACKOFF_ATTEMPTS = 4
 
         /**
-         * يشتق سراً حتمياً للتشفير التلقائي من معرّف حساب Gmail الموحّد للمتجر،
-         * بحيث لا يحتاج المستخدم لإنشاء أو حفظ كلمة مرور مزامنة إضافية مع بقاء ملفات Drive مشفّرة بالكامل.
+         * دالة نقية حتمية لحل أي تصادم في `deviceIndex` (0..35) بين الأجهزة المتساوية:
+         * - الترتيب حسب `(registeredAt, deviceId)` بحيث يحتفظ الجهاز الأقدم بفهرسه.
+         * - أي جهاز أحدث تصادف حصوله على نفس الفهرس يُعاد تعيينه تلقائياً لأصغر فهرس شاغر (0..35).
          */
-        fun deriveAutoSyncPassword(storeId: String): String =
-            "MatgariGmailAutoV1#${storeId.trim()}"
+        fun resolveDeviceIndexCollisions(devices: List<CloudDevice>): List<CloudDevice> {
+            val sorted = devices.sortedWith(compareBy<CloudDevice>({ it.registeredAt }, { it.deviceId }))
+            val claimed = mutableSetOf<Int>()
+            val resolved = ArrayList<CloudDevice>(sorted.size)
+            for (dev in sorted) {
+                val validIdx = dev.deviceIndex in 0..35
+                val finalIdx = if (validIdx && dev.deviceIndex !in claimed) {
+                    dev.deviceIndex
+                } else {
+                    (0..35).firstOrNull { it !in claimed }
+                        ?: throw IllegalStateException("تم بلوغ الحد الأقصى لعدد الأجهزة في المتجر (36 جهازاً)")
+                }
+                claimed.add(finalIdx)
+                resolved.add(if (finalIdx == dev.deviceIndex) dev else dev.copy(deviceIndex = finalIdx))
+            }
+            return resolved
+        }
     }
 }

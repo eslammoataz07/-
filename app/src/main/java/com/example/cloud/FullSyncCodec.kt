@@ -729,11 +729,10 @@ object FullSyncCodec {
 
     /**
      * مساعد موحّد لترميز كيانات المستخدم للمزامنة المشفّرة (AES-256-GCM):
-     * - يضمّن `pinHash`, `pinSalt`, `mustChangePin` فقط (بدون `pinCode` النصي أو بيانات القفل/البصمة/النقش).
-     * - عند `credentialsOnly = true` (تحديث PIN من جهاز ثانوي): يضمّن حقول الاعتماد فقط.
+     * يضمّن كل حقول المستخدم + `pinHash`, `pinSalt`, `mustChangePin` (بدون `pinCode` النصي أو بيانات القفل/البصمة/النقش).
      */
-    fun encodeUserForSync(user: UserEntity, credentialsOnly: Boolean = false): JSONObject {
-        val json = EntityJsonCodec.encodeUserForEncryptedSync(user, credentialsOnly = credentialsOnly)
+    fun encodeUserForSync(user: UserEntity): JSONObject {
+        val json = EntityJsonCodec.encodeUserForEncryptedSync(user)
         assertNoSensitiveKeys(json, SyncTableRegistry.TABLE_USERS)
         return json
     }

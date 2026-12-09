@@ -18,7 +18,6 @@ data class SyncTableSpec(
     val tableName: String,
     val labelAr: String,
     val kind: SyncTableKind,
-    val primaryWriteOnly: Boolean = false,
     val excludedColumns: Set<String> = emptySet()
 )
 
@@ -133,7 +132,6 @@ object SyncTableRegistry {
             tableName = TABLE_USERS,
             labelAr = "المستخدمون والصلاحيات",
             kind = SyncTableKind.MASTER,
-            primaryWriteOnly = true,
             excludedColumns = EntityJsonCodec.USER_SYNC_EXCLUDED_FIELDS
         ),
         SyncTableSpec(

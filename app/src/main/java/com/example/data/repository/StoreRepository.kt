@@ -27,13 +27,6 @@ class StoreRepository(
 
     var onUserBiometricInvalidated: ((String) -> Unit)? = null
     var onAllBiometricsReset: (() -> Unit)? = null
-    var isSecondaryDeviceRestrictedProvider: (() -> Boolean)? = null
-
-    private fun requirePrimaryDeviceForUserManagement() {
-        if (isSecondaryDeviceRestrictedProvider?.invoke() == true) {
-            throw SecurityException(com.example.cloud.CloudSyncManager.PRIMARY_ONLY_MESSAGE)
-        }
-    }
 
     val allProducts: Flow<List<ProductEntity>> = db.productDao().getAllProducts()
     val activeProducts: Flow<List<ProductEntity>> = db.productDao().getActiveProducts()
@@ -294,7 +287,6 @@ class StoreRepository(
         isNew: Boolean,
         currentUser: UserEntity?
     ) {
-        requirePrimaryDeviceForUserManagement()
         val actor = requireAuthorizedActor(currentUser, Permissions.USERS_MANAGE, "إدارة المستخدمين")
         val existingBeforeTx = if (!isNew) {
             db.userDao().getUserById(user.id) ?: throw IllegalArgumentException("المستخدم غير موجود")
@@ -387,7 +379,6 @@ class StoreRepository(
     }
 
     suspend fun deleteOrDeactivateUser(user: UserEntity, currentUser: UserEntity?) = db.withTransaction {
-        requirePrimaryDeviceForUserManagement()
         requireAuthorizedActor(currentUser, Permissions.USERS_MANAGE, "حذف المستخدمين")
 
         if (user.id == currentUser?.id) {
@@ -435,7 +426,6 @@ class StoreRepository(
     }
 
     suspend fun insertUser(user: UserEntity, currentUser: UserEntity?) {
-        requirePrimaryDeviceForUserManagement()
         val actor = requireAuthorizedActor(currentUser, Permissions.USERS_MANAGE, "إضافة مستخدم")
         validateUserPrivilegeEscalation(actor, user, null, isNew = true)
         val normalizedPerms = if (user.role == UserRole.ADMIN.name) {
@@ -461,7 +451,6 @@ class StoreRepository(
     }
 
     suspend fun updateUser(user: UserEntity, currentUser: UserEntity?) {
-        requirePrimaryDeviceForUserManagement()
         val actor = requireAuthorizedActor(currentUser, Permissions.USERS_MANAGE, "تعديل مستخدم")
         val existing = db.userDao().getUserById(user.id)
         validateUserPrivilegeEscalation(actor, user, existing, isNew = false)
@@ -486,7 +475,6 @@ class StoreRepository(
     }
 
     suspend fun deleteUser(user: UserEntity, currentUser: UserEntity?) {
-        requirePrimaryDeviceForUserManagement()
         val actor = requireAuthorizedActor(currentUser, Permissions.USERS_MANAGE, "حذف مستخدم")
         if (actor.role != UserRole.ADMIN.name && user.role == UserRole.ADMIN.name) {
             rejectPrivilegeEscalation(actor, "رفض أمني: غير المدير العام (ADMIN) لا يملك صلاحية حذف حساب مدير عام")
@@ -2982,8 +2970,7 @@ class StoreRepository(
      *   with default PIN 1234 and mustChangePin = true.
      */
     suspend fun initializeCleanDatabase(
-        seedLegacyDefaultPin: Boolean = false,
-        skipDefaultAdminSeed: Boolean = false
+        seedLegacyDefaultPin: Boolean = false
     ) = db.withTransaction {
         val currentSettings = db.storeSettingsDao().getSettings()
         val isSampleFlagged = currentSettings?.sampleDataLoaded == true
@@ -2995,11 +2982,6 @@ class StoreRepository(
         // Safe detection and removal of old development demo/seed records first
         if (isSampleFlagged || hasDemoProduct || hasDemoSale || hasDemoCustomer || hasDemoSupplier) {
             clearOperationalDataInternal()
-        }
-
-        // Linked secondary device must NEVER re-seed a local default admin or sample store data on startup.
-        if (skipDefaultAdminSeed) {
-            return@withTransaction
         }
 
         // 1. Ensure essential Admin User exists if no users are registered

@@ -18,11 +18,11 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 /**
- * اختبارات مزامنة البيانات الأساسية (الجداول التسعة) على محرك Google Drive المشفّر (E2EE):
- * - الرفع الأولي وانضمام جهاز ثانوي واستقبال كل الجداول الأساسية
+ * اختبارات مزامنة البيانات الأساسية (الجداول التسعة) على محرك Google Drive المشفّر (E2EE) بين أجهزة متساوية:
+ * - الرفع الأولي وربط جهاز ثانٍ متساوٍ واستقبال كل الجداول الأساسية
  * - تزامن التعديلات (LWW عبر HLC)
  * - حذف صف عبر Tombstone وإعادة إدراجه مع تنظيف Tombstone
- * - استبعاد الأعمدة الحساسة والمحلية (pinHash, pinSalt, imageUri, activeUserId)
+ * - استبعاد الأعمدة المحلية والحساسة (pinCode, imageUri, activeUserId)
  * - عدم مسح المخزون والأرصدة بـ LWW
  */
 @RunWith(RobolectricTestRunner::class)
@@ -66,8 +66,8 @@ class SyncPhaseCMasterDataRobolectricTest {
             db = dbA,
             transport = transport,
             keyStore = ksA,
-            deviceIdProvider = { "dev_primary_A" },
-            deviceNameProvider = { "الأساسي A" },
+            deviceIdProvider = { "dev_peer_A" },
+            deviceNameProvider = { "جهاز A" },
             clock = { nowMs },
             retryBaseDelayMs = 1L
         )
@@ -75,8 +75,8 @@ class SyncPhaseCMasterDataRobolectricTest {
             db = dbB,
             transport = transport,
             keyStore = ksB,
-            deviceIdProvider = { "dev_secondary_B" },
-            deviceNameProvider = { "الثانوي B" },
+            deviceIdProvider = { "dev_peer_B" },
+            deviceNameProvider = { "جهاز B" },
             clock = { nowMs },
             retryBaseDelayMs = 1L
         )
@@ -88,19 +88,16 @@ class SyncPhaseCMasterDataRobolectricTest {
         dbB.close()
     }
 
-    private suspend fun setupPrimaryAndApproveSecondary() {
-        dbA.syncDao().setDeviceId("dev_primary_A")
-        dbB.syncDao().setDeviceId("dev_secondary_B")
-        engineA.createStoreAsPrimary(token, storeId, "متجر البيانات الأساسية", syncPassword).getOrThrow()
-        engineB.requestJoinAsSecondary(token, syncPassword).getOrThrow()
-        val reqs = engineA.listPendingJoinRequests(token).getOrThrow()
-        assertEquals(1, reqs.size)
-        engineA.approveJoinRequest(token, reqs.first()).getOrThrow()
-        engineB.completeJoinIfApproved(token).getOrThrow()
+    private suspend fun setupTwoEqualPeers() {
+        dbA.syncDao().setDeviceId("dev_peer_A")
+        dbB.syncDao().setDeviceId("dev_peer_B")
+        engineA.createNewStore(token, storeId, "متجر البيانات الأساسية", syncPassword).getOrThrow()
+        val outcome = engineB.connectToExistingStore(token, syncPassword).getOrThrow()
+        assertTrue(outcome is ConnectToStoreResult.Connected)
     }
 
     @Test
-    fun scenario01_primaryBootstrap_andSecondaryJoin_syncsAll9MasterTablesWithoutSensitiveFields() = runBlocking {
+    fun scenario01_bootstrapAndEqualPeerJoin_syncsAll9MasterTablesWithoutForbiddenFields() = runBlocking {
         val salt = SecurityUtils.generateSalt()
         val pinHash = SecurityUtils.hashPin("4829", salt)
 
@@ -150,15 +147,14 @@ class SyncPhaseCMasterDataRobolectricTest {
         dbA.storeSettingsDao().updateSettings(StoreSettingsEntity(id = 1, storeName = "متجر البيانات الأساسية", activeUserId = "user_admin"))
         dbA.noteDao().insertNote(NoteEntity(id = "note_1", title = "تذكير", content = "مراجعة الجرد", ownerUserId = "user_admin", ownerName = "صاحب المتجر"))
 
-        setupPrimaryAndApproveSecondary()
+        setupTwoEqualPeers()
 
-        // التحقق من وصول الجداول الـ9 إلى الجهاز الثانوي B
+        // التحقق من وصول الجداول الـ9 إلى الجهاز B
         assertEquals("إلكترونيات", dbB.categoryDao().getAllCategories().first().first { it.id == "cat_1" }.name)
         assertEquals("مورد النور", dbB.supplierDao().getSupplierById("sup_1")?.name)
         val prodB = dbB.productDao().getProductById("prod_1")!!
         assertEquals("سماعة بلوتوث", prodB.name)
         assertNull("imageUri محلي ولا يُنقل عبر السحابة", prodB.imageUri)
-        // المخزون الافتتاحي نُقل عبر قيد OPENING المحسوب (وليس عبر LWW)
         assertEquals(25.0, prodB.currentStock, 0.001)
 
         assertEquals(1, dbB.serviceRecipeItemDao().getAllRecipeItems().first().size)
@@ -171,7 +167,7 @@ class SyncPhaseCMasterDataRobolectricTest {
         assertEquals("", userB.pinCode)
         assertEquals(pinHash, userB.pinHash)
         assertEquals(salt, userB.pinSalt)
-        assertFalse("المستخدم القادم من المزامنة بالهاش المشفّر يدخل بنفس رقمه السري مباشرة", userB.mustChangePin)
+        assertFalse(userB.mustChangePin)
 
         val settingsB = dbB.storeSettingsDao().getSettings()!!
         assertEquals("متجر البيانات الأساسية", settingsB.storeName)
@@ -182,20 +178,18 @@ class SyncPhaseCMasterDataRobolectricTest {
     @Test
     fun scenario02_masterDataUpdates_andDeletesViaTombstone_syncBidirectionally() = runBlocking {
         dbA.categoryDao().insertCategory(CategoryEntity(id = "cat_sync", name = "تصنيف أصلي"))
-        setupPrimaryAndApproveSecondary()
+        setupTwoEqualPeers()
 
-        // تعديل على الجهاز الثانوي B
         nowMs += 5_000L
         dbB.categoryDao().insertCategory(CategoryEntity(id = "cat_sync", name = "تصنيف معدّل من B"))
-        dbB.customerDao().insertCustomer(CustomerEntity(id = "cust_from_b", name = "عميل من الثانوي", phone = "01555"))
+        dbB.customerDao().insertCustomer(CustomerEntity(id = "cust_from_b", name = "عميل من B", phone = "01555"))
 
         engineB.syncNow(token).getOrThrow()
         engineA.syncNow(token).getOrThrow()
 
         assertEquals("تصنيف معدّل من B", dbA.categoryDao().getAllCategories().first().first { it.id == "cat_sync" }.name)
-        assertEquals("عميل من الثانوي", dbA.customerDao().getCustomerById("cust_from_b")?.name)
+        assertEquals("عميل من B", dbA.customerDao().getCustomerById("cust_from_b")?.name)
 
-        // حذف عميل على الجهاز A -> ينتقل عبر Tombstone إلى الجهاز B
         nowMs += 5_000L
         val custA = dbA.customerDao().getCustomerById("cust_from_b")!!
         dbA.customerDao().deleteCustomer(custA)
@@ -203,12 +197,12 @@ class SyncPhaseCMasterDataRobolectricTest {
         engineA.syncNow(token).getOrThrow()
         engineB.syncNow(token).getOrThrow()
 
-        assertNull("يجب حذف العميل على الجهاز الثانوي بعد استلام Tombstone", dbB.customerDao().getCustomerById("cust_from_b"))
+        assertNull("يجب حذف العميل على الجهاز B بعد استلام Tombstone", dbB.customerDao().getCustomerById("cust_from_b"))
     }
 
     @Test
     fun scenario03_reInsertingDeletedMasterRow_clearsTombstoneAutomatically() = runBlocking {
-        dbA.syncDao().setDeviceId("dev_primary_A")
+        dbA.syncDao().setDeviceId("dev_peer_A")
         val cat = CategoryEntity(id = "cat_reinsert", name = "تصنيف قابل للحذف")
         dbA.categoryDao().insertCategory(cat)
         dbA.categoryDao().deleteCategory(cat)
@@ -218,7 +212,6 @@ class SyncPhaseCMasterDataRobolectricTest {
             dbA.syncDao().getTombstonesForTable("categories").any { it.entityId == "cat_reinsert" }
         )
 
-        // إعادة الإدراج بنفس المعرّف -> المشغّل يحذف tombstone تلقائياً
         dbA.categoryDao().insertCategory(cat.copy(name = "تصنيف مُعاد"))
         assertFalse(
             "يجب مسح tombstone عند إعادة الإدراج",

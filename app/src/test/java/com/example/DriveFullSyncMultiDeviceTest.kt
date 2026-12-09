@@ -29,7 +29,7 @@ import java.util.UUID
 
 /**
  * الاختبارات الشاملة لنظام مزامنة Google Drive (`appDataFolder` فقط) بتشفير طرف-لطرف (E2EE)
- * لجميع جداول متجري الـ29 عبر عدة أجهزة (القسم 7 بالكامل).
+ * بين أجهزة متساوية تماماً لشخص واحد عبر جميع جداول متجري الـ30.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [33])
@@ -48,6 +48,7 @@ class DriveFullSyncMultiDeviceTest {
         val id: String,
         val name: String,
         var index: Int,
+        var registeredAt: Long,
         val db: AppDatabase,
         val repo: StoreRepository,
         val keyStore: SyncKeyStore,
@@ -76,6 +77,8 @@ class DriveFullSyncMultiDeviceTest {
         app.getSharedPreferences(ksPrefsName, Context.MODE_PRIVATE).edit().clear().commit()
         val ks = SyncKeyStore(app, ksPrefsName)
         var currentIndex = initialIndex
+        var currentRegAt = 0L
+        var nodeRef: DeviceNode? = null
         val repo = StoreRepository(db = db, deviceIndexProvider = { currentIndex })
         val engine = SyncEngine(
             db = db,
@@ -83,13 +86,22 @@ class DriveFullSyncMultiDeviceTest {
             keyStore = ks,
             deviceIdProvider = { id },
             deviceNameProvider = { name },
-            onDeviceIndexAssigned = { assigned -> currentIndex = assigned },
+            deviceIndexProvider = { currentIndex },
+            onDeviceIndexAssigned = { assigned ->
+                currentIndex = assigned
+                nodeRef?.index = assigned
+            },
+            registeredAtProvider = { currentRegAt },
+            onRegisteredAtAssigned = { reg ->
+                currentRegAt = reg
+                nodeRef?.registeredAt = reg
+            },
             clock = { nowMs },
             retryBaseDelayMs = 1L
         )
         runBlocking { db.syncDao().setDeviceId(id) }
-        return DeviceNode(id, name, initialIndex, db, repo, ks, engine).also { node ->
-            node.index = currentIndex
+        return DeviceNode(id, name, currentIndex, currentRegAt, db, repo, ks, engine).also {
+            nodeRef = it
         }
     }
 
@@ -112,9 +124,9 @@ class DriveFullSyncMultiDeviceTest {
         return admin
     }
 
-    private suspend fun setupBaseStoreAndJoinTwoDevices(): Triple<DeviceNode, DeviceNode, UserEntity> {
-        val devA = createNode("dev_primary_A", "الكاشير الأساسي", 0)
-        val devB = createNode("dev_secondary_B", "كاشير الفرع", 0)
+    private suspend fun setupBaseStoreAndJoinTwoEqualPeers(): Triple<DeviceNode, DeviceNode, UserEntity> {
+        val devA = createNode("dev_peer_A", "جهاز A", 0)
+        val devB = createNode("dev_peer_B", "جهاز B", 0)
         val admin = createAdminUser(devA.db)
 
         devA.db.storeSettingsDao().updateSettings(StoreSettingsEntity(id = 1, storeName = "متجر النور"))
@@ -135,12 +147,12 @@ class DriveFullSyncMultiDeviceTest {
             )
         )
 
-        devA.engine.createStoreAsPrimary(token, storeId, "متجر النور", syncPassword, admin).getOrThrow()
-        devB.engine.requestJoinAsSecondary(token, syncPassword).getOrThrow()
-        val req = devA.engine.listPendingJoinRequests(token).getOrThrow().first { it.deviceId == devB.id }
-        val approvedMeta = devA.engine.approveJoinRequest(token, req).getOrThrow()
-        devB.index = approvedMeta.findDevice(devB.id)!!.deviceIndex
-        devB.engine.completeJoinIfApproved(token).getOrThrow()
+        devA.engine.createNewStore(token, storeId, "متجر النور", syncPassword, admin).getOrThrow()
+        nowMs += 1_000L
+        val joinOutcome = devB.engine.connectToExistingStore(token, syncPassword).getOrThrow()
+        assertTrue("جهاز فارغ جديد ينضم مباشرة دون سؤال", joinOutcome is ConnectToStoreResult.Connected)
+        assertEquals(0, devA.index)
+        assertEquals(1, devB.index)
 
         assertEquals(0, IntegrityChecker(devA.db).checkAll().size)
         assertEquals(0, IntegrityChecker(devB.db).checkAll().size)
@@ -153,9 +165,8 @@ class DriveFullSyncMultiDeviceTest {
 
     @Test
     fun scenario01_twoOfflineDevices_sellSameProduct_convergeToExactStock3_withZeroDuplicatesOnResync() = runBlocking {
-        val (devA, devB, admin) = setupBaseStoreAndJoinTwoDevices()
+        val (devA, devB, admin) = setupBaseStoreAndJoinTwoEqualPeers()
 
-        // الجهاز A يبيع 3 وحدات أوفلاين
         nowMs += 1_000L
         devA.repo.createSale(
             sale = SaleEntity(
@@ -186,7 +197,6 @@ class DriveFullSyncMultiDeviceTest {
             currentUser = admin
         )
 
-        // الجهاز B يبيع 4 وحدات أوفلاين من نفس الصنف
         nowMs += 1_000L
         val adminB = devB.db.userDao().getUserById(admin.id)!!
         devB.repo.createSale(
@@ -218,19 +228,16 @@ class DriveFullSyncMultiDeviceTest {
             currentUser = adminB
         )
 
-        // مزامنة الجهازين بالتبادل
         devA.engine.syncNow(token).getOrThrow()
         devB.engine.syncNow(token).getOrThrow()
         devA.engine.syncNow(token).getOrThrow()
 
-        // يجب أن يتطابق المخزون على 3.0 على الجهازين (10 - 3 - 4 = 3)
         assertEquals(3.0, devA.db.productDao().getProductById("prod_1")!!.currentStock, 0.001)
         assertEquals(3.0, devB.db.productDao().getProductById("prod_1")!!.currentStock, 0.001)
-        // رصيد الخزينة = 10,000 + 450 + 600 = 11,050
         assertEquals(11_050.0, devA.db.accountDao().getAccountById("acc_cash")!!.balance, 0.001)
         assertEquals(11_050.0, devB.db.accountDao().getAccountById("acc_cash")!!.balance, 0.001)
 
-        // إعادة المزامنة عدة مرات لا تُكرر الحركات ولا تُغيّر الأرقام
+        // Idempotency
         devA.engine.syncNow(token).getOrThrow()
         devB.engine.syncNow(token).getOrThrow()
         assertEquals(3.0, devA.db.productDao().getProductById("prod_1")!!.currentStock, 0.001)
@@ -238,7 +245,6 @@ class DriveFullSyncMultiDeviceTest {
         assertEquals(2, devA.db.saleDao().getAllSales().first().size)
         assertEquals(2, devB.db.saleDao().getAllSales().first().size)
 
-        // فحص التطابق = صفر فروقات
         assertTrue(IntegrityChecker(devA.db).checkAll().isEmpty())
         assertTrue(IntegrityChecker(devB.db).checkAll().isEmpty())
     }
@@ -249,10 +255,9 @@ class DriveFullSyncMultiDeviceTest {
 
     @Test
     fun scenario02_twoOfflineDevices_recordCustomerPaymentsAndCreditSales_convergeToExactBalanceAndRunningBalance() = runBlocking {
-        val (devA, devB, admin) = setupBaseStoreAndJoinTwoDevices()
+        val (devA, devB, admin) = setupBaseStoreAndJoinTwoEqualPeers()
         val adminB = devB.db.userDao().getUserById(admin.id)!!
 
-        // الجهاز A يسجّل بيع آجل بقيمة 600 على العميل (رصيد افتتاحي 1000 -> 1600)
         nowMs += 2_000L
         devA.repo.createSale(
             sale = SaleEntity(
@@ -286,7 +291,6 @@ class DriveFullSyncMultiDeviceTest {
             currentUser = admin
         )
 
-        // الجهاز B يُحصّل دفعة 350 من نفس العميل أوفلاين
         nowMs += 2_000L
         devB.repo.recordCustomerPayment(
             customerId = "cust_1",
@@ -300,11 +304,9 @@ class DriveFullSyncMultiDeviceTest {
         devB.engine.syncNow(token).getOrThrow()
         devA.engine.syncNow(token).getOrThrow()
 
-        // الرصيد النهائي = 1000 + 600 - 350 = 1250
         assertEquals(1_250.0, devA.db.customerDao().getCustomerById("cust_1")!!.balance, 0.001)
         assertEquals(1_250.0, devB.db.customerDao().getCustomerById("cust_1")!!.balance, 0.001)
 
-        // التحقق من تطابق runningBalance لآخر حركة في كشف الحساب على الجهازين
         val ledgerA = devA.db.customerLedgerDao().getAllEntriesSync().filter { it.customerId == "cust_1" }.sortedWith(compareBy({ it.date }, { it.id }))
         val ledgerB = devB.db.customerLedgerDao().getAllEntriesSync().filter { it.customerId == "cust_1" }.sortedWith(compareBy({ it.date }, { it.id }))
         assertEquals(ledgerA.size, ledgerB.size)
@@ -321,14 +323,12 @@ class DriveFullSyncMultiDeviceTest {
 
     @Test
     fun scenario03_twoOfflineDevices_accountTransfersAndExpenses_convergeToExactAccountBalances() = runBlocking {
-        val (devA, devB, admin) = setupBaseStoreAndJoinTwoDevices()
+        val (devA, devB, admin) = setupBaseStoreAndJoinTwoEqualPeers()
         val adminB = devB.db.userDao().getUserById(admin.id)!!
 
-        // A يحوّل 2000 من الخزينة إلى البنك
         nowMs += 1_000L
         devA.repo.transferBetweenAccounts("acc_cash", "acc_bank", 2_000.0, "إيداع بنكي", admin)
 
-        // B يسجّل مصروف 500 من الخزينة ومصروف 300 من البنك
         nowMs += 1_000L
         devB.repo.addExpense(
             ExpenseEntity(id = "exp_B_1", category = "كهرباء", notes = "فاتورة الكهرباء", amount = 500.0, accountId = "acc_cash", date = nowMs, userId = adminB.id),
@@ -343,8 +343,6 @@ class DriveFullSyncMultiDeviceTest {
         devB.engine.syncNow(token).getOrThrow()
         devA.engine.syncNow(token).getOrThrow()
 
-        // الخزينة = 10,000 - 2,000 - 500 = 7,500
-        // البنك   = 5,000 + 2,000 - 300 = 6,700
         assertEquals(7_500.0, devA.db.accountDao().getAccountById("acc_cash")!!.balance, 0.001)
         assertEquals(7_500.0, devB.db.accountDao().getAccountById("acc_cash")!!.balance, 0.001)
         assertEquals(6_700.0, devA.db.accountDao().getAccountById("acc_bank")!!.balance, 0.001)
@@ -360,10 +358,9 @@ class DriveFullSyncMultiDeviceTest {
 
     @Test
     fun scenario04_deviceAReturnsInvoice_whileDeviceBVoidsSameInvoiceOffline_deterministicVoidedWithPreservedReturnAndConflict() = runBlocking {
-        val (devA, devB, admin) = setupBaseStoreAndJoinTwoDevices()
+        val (devA, devB, admin) = setupBaseStoreAndJoinTwoEqualPeers()
         val adminB = devB.db.userDao().getUserById(admin.id)!!
 
-        // فاتورة بيع مشتركة بين الجهازين
         nowMs += 1_000L
         devA.repo.createSale(
             sale = SaleEntity(
@@ -396,7 +393,6 @@ class DriveFullSyncMultiDeviceTest {
         devA.engine.syncNow(token).getOrThrow()
         devB.engine.syncNow(token).getOrThrow()
 
-        // الآن أوفلاين: A يعمل مرتجع وحدة واحدة، و B يلغي نفس الفاتورة بالكامل
         nowMs += 2_000L
         devA.repo.createSaleReturn(
             saleId = "sale_shared_vr",
@@ -420,21 +416,17 @@ class DriveFullSyncMultiDeviceTest {
         nowMs += 1_000L
         devB.repo.voidSale("sale_shared_vr", "إلغاء الفاتورة بالكامل", adminB)
 
-        // مزامنة الطرفين
         devA.engine.syncNow(token).getOrThrow()
         devB.engine.syncNow(token).getOrThrow()
         devA.engine.syncNow(token).getOrThrow()
 
-        // النتيجة الحتمية على الجهازين: الفاتورة VOIDED، وسجل المرتجع محفوظ، وتم تسجيل تعارض SALE_VOID_RETURN_CONFLICT
         assertEquals("VOIDED", devA.db.saleDao().getSaleById("sale_shared_vr")!!.status)
         assertEquals("VOIDED", devB.db.saleDao().getSaleById("sale_shared_vr")!!.status)
         assertEquals(1, devA.db.returnDao().getAllReturns().first().size)
         assertEquals(1, devB.db.returnDao().getAllReturns().first().size)
 
-        val conflictsA = devA.db.syncDao().getUnresolvedConflicts()
-        val conflictsB = devB.db.syncDao().getUnresolvedConflicts()
-        assertTrue("يجب تسجيل تعارض SALE_VOID_RETURN_CONFLICT على A", conflictsA.any { it.type == SyncConflictEntity.TYPE_SALE_VOID_RETURN_CONFLICT })
-        assertTrue("يجب تسجيل تعارض SALE_VOID_RETURN_CONFLICT على B", conflictsB.any { it.type == SyncConflictEntity.TYPE_SALE_VOID_RETURN_CONFLICT })
+        assertTrue(devA.db.syncDao().getUnresolvedConflicts().any { it.type == SyncConflictEntity.TYPE_SALE_VOID_RETURN_CONFLICT })
+        assertTrue(devB.db.syncDao().getUnresolvedConflicts().any { it.type == SyncConflictEntity.TYPE_SALE_VOID_RETURN_CONFLICT })
 
         assertTrue(IntegrityChecker(devA.db).checkAll().isEmpty())
         assertTrue(IntegrityChecker(devB.db).checkAll().isEmpty())
@@ -446,10 +438,9 @@ class DriveFullSyncMultiDeviceTest {
 
     @Test
     fun scenario05_bothDevicesSellLastUnitOffline_allowsNegativeStockMinus1_logsNegativeStockConflict_preservesAllSales() = runBlocking {
-        val (devA, devB, admin) = setupBaseStoreAndJoinTwoDevices()
+        val (devA, devB, admin) = setupBaseStoreAndJoinTwoEqualPeers()
         val adminB = devB.db.userDao().getUserById(admin.id)!!
 
-        // إضافة صنف بمخزون قطعة واحدة فقط ومزامنته
         devA.db.productDao().insertProduct(
             ProductEntity(id = "prod_last", name = "آخر قطعة", categoryId = "cat_1", buyPrice = 50.0, sellPrice = 90.0, currentStock = 1.0)
         )
@@ -467,7 +458,6 @@ class DriveFullSyncMultiDeviceTest {
         devA.engine.syncNow(token).getOrThrow()
         devB.engine.syncNow(token).getOrThrow()
 
-        // كلا الجهازين يبيعان القطعة الوحيدة أوفلاين
         nowMs += 1_000L
         devA.repo.createSale(
             sale = SaleEntity(id = "sale_last_A", invoiceNumber = 4001L, totalAmount = 90.0, finalAmount = 90.0, paidAmount = 90.0, paidAtSale = 90.0, accountId = "acc_cash", userId = admin.id, createdAt = nowMs),
@@ -496,38 +486,78 @@ class DriveFullSyncMultiDeviceTest {
     }
 
     // -------------------------------------------------------------------------
-    // 6. ترقيم الفواتير على 3 أجهزة + نقل دور الأساسي -> صفر تضارب
+    // 6. ترقيم الفواتير على 3 أجهزة متساوية + كشف وتصحيح تصادم deviceIndex تلقائياً
     // -------------------------------------------------------------------------
 
     @Test
-    fun scenario06_threeDevicesInvoiceNumbering_andPrimaryRoleTransfer_zeroCollisions() = runBlocking {
-        val (devA, devB, _) = setupBaseStoreAndJoinTwoDevices()
-        val devC = createNode("dev_secondary_C", "كاشير المخزن", 0)
-        devC.engine.requestJoinAsSecondary(token, syncPassword).getOrThrow()
-        val reqC = devA.engine.listPendingJoinRequests(token).getOrThrow().first { it.deviceId == devC.id }
-        val metaWithC = devA.engine.approveJoinRequest(token, reqC).getOrThrow()
-        devC.index = metaWithC.findDevice(devC.id)!!.deviceIndex
+    fun scenario06_threeEqualPeersInvoiceNumbering_andAutomaticDeviceIndexCollisionResolution_zeroCollisions() = runBlocking {
+        val (devA, devB, _) = setupBaseStoreAndJoinTwoEqualPeers()
+        nowMs += 1_000L
+        val devC = createNode("dev_peer_C", "تابلت المخزن", 0)
+        val joinC = devC.engine.connectToExistingStore(token, syncPassword).getOrThrow()
+        assertTrue(joinC is ConnectToStoreResult.Connected)
 
-        assertEquals(0, metaWithC.findDevice(devA.id)!!.deviceIndex)
-        assertEquals(1, metaWithC.findDevice(devB.id)!!.deviceIndex)
-        assertEquals(2, metaWithC.findDevice(devC.id)!!.deviceIndex)
+        assertEquals(0, devA.index)
+        assertEquals(1, devB.index)
+        assertEquals(2, devC.index)
 
-        // نقل الدور الأساسي من A إلى B -> تبقى deviceIndex ثابتة تماماً (0 و 1 و 2)
-        val afterTransfer = devA.engine.transferPrimaryRole(token, devB.id).getOrThrow()
-        assertEquals(devB.id, afterTransfer.primaryDeviceId)
-        assertEquals(0, afterTransfer.findDevice(devA.id)!!.deviceIndex)
-        assertEquals(1, afterTransfer.findDevice(devB.id)!!.deviceIndex)
-        assertEquals(2, afterTransfer.findDevice(devC.id)!!.deviceIndex)
+        // اختبار حتمي لتصادم deviceIndex: جهازان أخذا نفس الرقم (1) بالصدفة أثناء انضمام متزامن ->
+        // الأقدم بـ (registeredAt, deviceId) يحتفظ برقم 1 والأحدث يُعاد تعيينه تلقائياً إلى أقل رقم فارغ (2)
+        val colliding = listOf(
+            CloudDevice(deviceId = "d_first", name = "الأول", deviceIndex = 0, registeredAt = 1000L),
+            CloudDevice(deviceId = "d_older", name = "الأقدم", deviceIndex = 1, registeredAt = 2000L),
+            CloudDevice(deviceId = "d_newer", name = "الأحدث", deviceIndex = 1, registeredAt = 3000L)
+        )
+        val resolved = SyncEngine.resolveDeviceIndexCollisions(colliding)
+        assertEquals(0, resolved.first { it.deviceId == "d_first" }.deviceIndex)
+        assertEquals(1, resolved.first { it.deviceId == "d_older" }.deviceIndex)
+        assertEquals(2, resolved.first { it.deviceId == "d_newer" }.deviceIndex)
+        assertEquals(3, resolved.map { it.deviceIndex }.toSet().size)
 
-        // توليد 50 رقم فاتورة من كل جهاز -> صفر تضارب بين 150 فاتورة
+        // اختبار end-to-end على Drive: حقن ملف device_<id>.json مشفّر لجهاز أحدث بنفس deviceIndex=1
+        // عند مزامنة الجهاز الأحدث يكتشف التصادم ويعيد تعيين نفسه تلقائياً لرقم فريد!
+        val devRace = createNode("dev_race_newer", "جهاز متصادم", 1)
+        devRace.registeredAt = nowMs + 50_000L
+        devRace.engine.connectToExistingStore(token, syncPassword).getOrThrow()
+        val collidedState = RemoteDeviceState(
+            deviceId = devRace.id,
+            deviceName = devRace.name,
+            deviceIndex = 1, // تصادم مقصود مع devB (index=1, registeredAt أقدم)
+            registeredAt = nowMs + 50_000L,
+            lastSeenAt = nowMs + 50_000L
+        )
+        val devRaceKey = devRace.keyStore.loadKey()!!
+        val collidedEnc = SyncCrypto.encryptEnvelope(
+            keyBytes = devRaceKey,
+            plaintext = DriveProtocolCodec.encodeRemoteDeviceState(collidedState),
+            keyVersion = 1,
+            deviceId = devRace.id,
+            seq = 0L,
+            payloadType = "DEVICE_STATE"
+        )
+        val existingRaceState = transport.listFiles(token).files
+            .firstOrNull { it.name == DriveProtocolCodec.deviceStateFileName(devRace.id) }
+        transport.uploadFile(
+            accessToken = token,
+            name = DriveProtocolCodec.deviceStateFileName(devRace.id),
+            mimeType = DriveProtocolCodec.MIME_MSYNC,
+            bytes = collidedEnc,
+            existingFileId = existingRaceState?.id
+        )
+        devRace.index = 1
+        devRace.engine.syncNow(token).getOrThrow()
+        assertNotEquals("الجهاز الأحدث يجب إعادة تعيينه بعيداً عن index=1 المحجوز للأقدم", 1, devRace.index)
+        assertTrue(devRace.index in 3..35)
+
+        // توليد 50 رقم فاتورة من كل جهاز (0, 1, 2) -> صفر تضارب بين 150 فاتورة
         val allNumbers = mutableSetOf<Long>()
         var maxA: Long? = null
         var maxB: Long? = null
         var maxC: Long? = null
         for (seq in 1..50) {
-            maxA = InvoiceNumbering.nextNumber(0, maxA, 1001L)
-            maxB = InvoiceNumbering.nextNumber(1, maxB, 1001L)
-            maxC = InvoiceNumbering.nextNumber(2, maxC, 1001L)
+            maxA = InvoiceNumbering.nextNumber(devA.index, maxA, 1001L)
+            maxB = InvoiceNumbering.nextNumber(devB.index, maxB, 1001L)
+            maxC = InvoiceNumbering.nextNumber(devC.index, maxC, 1001L)
             assertTrue("تضارب ترقيم للجهاز A: $maxA", allNumbers.add(maxA))
             assertTrue("تضارب ترقيم للجهاز B: $maxB", allNumbers.add(maxB))
             assertTrue("تضارب ترقيم للجهاز C: $maxC", allNumbers.add(maxC))
@@ -541,34 +571,30 @@ class DriveFullSyncMultiDeviceTest {
 
     @Test
     fun scenario07_midPushAndMidPullCrash_corruptSegmentSkipAndRetry_403And429Backoff() = runBlocking {
-        val (devA, devB, _) = setupBaseStoreAndJoinTwoDevices()
+        val (devA, devB, _) = setupBaseStoreAndJoinTwoEqualPeers()
 
-        // 1. حقن 429 ثم 503 -> المحرك يُعيد المحاولة تلقائياً بـ Exponential Backoff وينجح
         devA.db.categoryDao().insertCategory(CategoryEntity(id = "cat_retry", name = "تصنيف إعادة المحاولة"))
         transport.queuedHttpErrors.addLast(429)
         transport.queuedHttpErrors.addLast(503)
         val retryRes = devA.engine.syncNow(token)
         assertTrue("يجب نجاح المزامنة بعد backoff لـ 429 و 503: ${retryRes.exceptionOrNull()}", retryRes.isSuccess)
 
-        // 2. حقن ملف تالف (مبتور) عند أول تنزيل على الجهاز B -> يتجاهله بأمان ثم يسحبه في الدورة التالية
         val segmentName = transport.inspectAllRawFiles().keys.first { it.startsWith("log_${devA.id}_") }
         transport.corruptOnceFileNames.add(segmentName)
 
         val firstPull = devB.engine.syncNow(token).getOrThrow()
         assertTrue("يجب تسجيل تخطي الملف التالف", firstPull.corruptFilesSkipped >= 1)
-        assertNull("لا يجوز تطبيق سجل من ملف تالف", devB.db.categoryDao().getAllCategories().first().firstOrNull { it.id == "cat_retry" })
+        assertNull(devB.db.categoryDao().getAllCategories().first().firstOrNull { it.id == "cat_retry" })
 
-        // في الدورة التالية يصبح الملف سليماً ويُسحب بنجاح
         val secondPull = devB.engine.syncNow(token).getOrThrow()
         assertEquals(0, secondPull.corruptFilesSkipped)
-        assertNotNull("يجب سحب الصنف بعد توفر الملف السليم", devB.db.categoryDao().getAllCategories().first().firstOrNull { it.id == "cat_retry" })
+        assertNotNull(devB.db.categoryDao().getAllCategories().first().firstOrNull { it.id == "cat_retry" })
 
-        // 3. انقطاع أثناء الرفع (failAfterUploads) -> لا يُعلّم outbox كمرفوع ويكتمل في المحاولة التالية
         devB.db.categoryDao().insertCategory(CategoryEntity(id = "cat_crash_up", name = "تصنيف بعد انقطاع"))
         transport.failAfterUploads = transport.uploadCounter.get()
         val failedPush = devB.engine.syncNow(token)
         assertTrue(failedPush.isFailure)
-        assertTrue("يجب بقاء السجل في sync_outbox بعد فشل الرفع", devB.db.syncDao().countPendingOutbox() > 0)
+        assertTrue(devB.db.syncDao().countPendingOutbox() > 0)
 
         transport.failAfterUploads = null
         assertTrue(devB.engine.syncNow(token).isSuccess)
@@ -577,54 +603,86 @@ class DriveFullSyncMultiDeviceTest {
     }
 
     // -------------------------------------------------------------------------
-    // 8. جهاز ثالث ينضم عبر Snapshot + منع الجهاز غير المعتمد
+    // 8. الاختيار الأولي عند وجود بيانات محلية وسحابية مع نسخة احتياطية آمنة وإلغاء آمن
     // -------------------------------------------------------------------------
 
     @Test
-    fun scenario08_thirdDeviceJoinsViaSnapshot_andUnapprovedDeviceBlockedFromPullAndPush() = runBlocking {
-        val (devA, devB, admin) = setupBaseStoreAndJoinTwoDevices()
+    fun scenario08_initialSyncBothHaveData_triggersChoice_createsSafetyBackup_andCancelChangesNothing() = runBlocking {
+        val (devA, _, _) = setupBaseStoreAndJoinTwoEqualPeers()
 
-        // تنفيذ عملية بيع على A ومزامنتها
-        nowMs += 1_000L
-        devA.repo.createSale(
-            sale = SaleEntity(id = "sale_snap_1", invoiceNumber = 5001L, totalAmount = 300.0, finalAmount = 300.0, paidAmount = 300.0, paidAtSale = 300.0, accountId = "acc_cash", userId = admin.id, createdAt = nowMs),
-            items = listOf(SaleItemEntity(id = "si_snap_1", saleId = "sale_snap_1", productId = "prod_1", productName = "شاحن سريع 65W", quantity = 2.0, unitPrice = 150.0, buyCost = 100.0, subtotal = 300.0)),
-            currentUser = admin
-        )
-        devA.engine.syncNow(token).getOrThrow()
-        devB.engine.syncNow(token).getOrThrow()
+        // جهاز جديد C عليه بيانات محلية فعلية (منتج محلي) والسحابة عليها بيانات المتجر (prod_1)
+        val devC = createNode("dev_both_C", "جهاز عليه بيانات", 0)
+        devC.db.productDao().insertProduct(ProductEntity(id = "local_only_prod", name = "منتج محلي على C", sellPrice = 77.0))
 
-        // جهاز ثالث C يطلب الانضمام -> يُمنع من السحب أو الرفع قبل موافقة الأساسي
-        val devC = createNode("dev_third_C", "تابلت الفرع الثالث", 0)
-        devC.engine.requestJoinAsSecondary(token, syncPassword).getOrThrow()
+        // 1) الربط بدون اختيار -> يرجع NeedsInitialChoice دون تعديل أي بيانات
+        val promptRes = devC.engine.connectToExistingStore(token, syncPassword).getOrThrow()
+        assertTrue("يجب إرجاع NeedsInitialChoice عند وجود بيانات على الطرفين", promptRes is ConnectToStoreResult.NeedsInitialChoice)
+        val conflict = (promptRes as ConnectToStoreResult.NeedsInitialChoice).conflict
+        assertTrue(conflict.localSummary.productsCount >= 1)
+        assertTrue(conflict.cloudSummary.productsCount >= 1)
 
-        val blockedComplete = devC.engine.completeJoinIfApproved(token)
-        assertTrue("الجهاز غير المعتمد يجب منعه من سحب البيانات", blockedComplete.isFailure)
-        assertTrue(blockedComplete.exceptionOrNull()?.message?.contains("DEVICE_NOT_APPROVED") == true)
+        // 2) اختيار CANCEL -> لا يغيّر شيئاً في الجهاز ولا السحابة
+        val filesBeforeCancel = transport.inspectAllRawFiles().keys.toSet()
+        val cancelRes = devC.engine.connectToExistingStore(
+            accessToken = token,
+            syncPassword = syncPassword,
+            initialChoice = InitialSyncChoice.CANCEL
+        ).getOrThrow()
+        assertTrue(cancelRes is ConnectToStoreResult.Cancelled)
+        assertNotNull(devC.db.productDao().getProductById("local_only_prod"))
+        assertNull(devC.db.productDao().getProductById("prod_1"))
+        assertEquals(filesBeforeCancel, transport.inspectAllRawFiles().keys.toSet())
 
-        val blockedSync = devC.engine.syncNow(token)
-        assertTrue("الجهاز غير المعتمد يجب منعه من syncNow", blockedSync.isFailure)
+        // 3) اختيار USE_CLOUD -> ينشئ نسخة احتياطية محلية تلقائياً أولاً ثم يستبدل بيانات C ببيانات السحابة
+        var backupCalls = 0
+        val useCloudRes = devC.engine.connectToExistingStore(
+            accessToken = token,
+            syncPassword = syncPassword,
+            initialChoice = InitialSyncChoice.USE_CLOUD,
+            createSafetyBackup = {
+                backupCalls++
+                "/storage/emulated/0/Matgari/safety_before_use_cloud.db"
+            }
+        ).getOrThrow()
+        assertTrue(useCloudRes is ConnectToStoreResult.Connected)
+        assertEquals(1, backupCalls)
+        assertEquals("/storage/emulated/0/Matgari/safety_before_use_cloud.db", (useCloudRes as ConnectToStoreResult.Connected).safetyBackupPath)
+        assertNull(devC.db.productDao().getProductById("local_only_prod"))
+        assertNotNull(devC.db.productDao().getProductById("prod_1"))
 
-        // موافقة الأساسي على الجهاز C ثم إتمام الانضمام عبر اللقطة + المقاطع اللاحقة
-        val reqC = devA.engine.listPendingJoinRequests(token).getOrThrow().first { it.deviceId == devC.id }
-        devA.engine.approveJoinRequest(token, reqC).getOrThrow()
-        devC.engine.completeJoinIfApproved(token).getOrThrow()
+        // 4) جهاز جديد D عليه بيانات محلية ويختار UPLOAD_LOCAL -> ينشئ نسخة احتياطية أولاً ثم يستبدل السحابة ببيانات D
+        val devD = createNode("dev_upload_D", "جهاز رافع", 0)
+        createAdminUser(devD.db, id = "admin_D")
+        devD.db.productDao().insertProduct(ProductEntity(id = "prod_from_D", name = "منتج D المعتمد", sellPrice = 333.0))
+        var uploadBackupCalls = 0
+        val uploadLocalRes = devD.engine.connectToExistingStore(
+            accessToken = token,
+            syncPassword = syncPassword,
+            initialChoice = InitialSyncChoice.UPLOAD_LOCAL,
+            createSafetyBackup = {
+                uploadBackupCalls++
+                "/storage/emulated/0/Matgari/safety_before_upload_local.db"
+            }
+        ).getOrThrow()
+        assertTrue(uploadLocalRes is ConnectToStoreResult.Connected)
+        assertEquals(1, uploadBackupCalls)
+        assertEquals("/storage/emulated/0/Matgari/safety_before_upload_local.db", (uploadLocalRes as ConnectToStoreResult.Connected).safetyBackupPath)
 
-        // الجهاز C يصل بالضبط لنفس المخزون (8.0) ونفس رصيد الخزينة (10,300.0)
-        assertEquals(8.0, devC.db.productDao().getProductById("prod_1")!!.currentStock, 0.001)
-        assertEquals(10_300.0, devC.db.accountDao().getAccountById("acc_cash")!!.balance, 0.001)
-        assertTrue(IntegrityChecker(devC.db).checkAll().isEmpty())
+        // جهاز فارغ E ينضم بعد UPLOAD_LOCAL -> يستقبل بيانات D
+        val devE = createNode("dev_verify_E", "جهاز التحقق E", 0)
+        assertTrue(devE.engine.connectToExistingStore(token, syncPassword).getOrThrow() is ConnectToStoreResult.Connected)
+        assertNotNull(devE.db.productDao().getProductById("prod_from_D"))
+        assertNull(devE.db.productDao().getProductById("prod_1"))
     }
 
     // -------------------------------------------------------------------------
-    // 9. التشفير E2EE: كلمة مرور خاطئة، صفر نص مقروء على Drive، وتدوير المفتاح
+    // 9. التشفير E2EE: كلمة مرور خاطئة، صفر نص مقروء على Drive، وتدوير المفتاح من أي جهاز
     // -------------------------------------------------------------------------
 
     @Test
     fun scenario09_e2ee_wrongPasswordRejected_zeroPlaintextOnDrive_andPasswordRotationWorks() = runBlocking {
-        val (devA, devB, admin) = setupBaseStoreAndJoinTwoDevices()
+        val (devA, devB, admin) = setupBaseStoreAndJoinTwoEqualPeers()
 
-        // إضافة بيانات تجارية بأسماء مميزة ومزامنتها
         val secretProductName = "ساعة_ذهبية_سرية_XYZ987"
         val secretCustomerName = "عميل_سري_فريد_QWE654"
         val secretPhone = "01099887755"
@@ -632,9 +690,8 @@ class DriveFullSyncMultiDeviceTest {
         devA.db.customerDao().insertCustomer(CustomerEntity(id = "cust_sec", name = secretCustomerName, phone = secretPhone, balance = 0.0))
         devA.engine.syncNow(token).getOrThrow()
 
-        // فحص كل بايت مرفوع على InMemoryDriveSyncTransport: ممنوع ظهور أي نص تجاري مقروء!
         val allRawFiles = transport.inspectAllRawFiles()
-        assertTrue("يجب وجود ملفات مشفّرة على Drive", allRawFiles.isNotEmpty())
+        assertTrue(allRawFiles.isNotEmpty())
         val forbiddenPlaintextStrings = listOf(
             secretProductName,
             secretCustomerName,
@@ -648,58 +705,52 @@ class DriveFullSyncMultiDeviceTest {
             admin.pinSalt
         )
         for ((fileName, rawBytes) in allRawFiles) {
-            if (fileName == DriveProtocolCodec.STORE_META_FILE_NAME || fileName.startsWith("join_request_")) {
+            if (fileName == DriveProtocolCodec.STORE_META_FILE_NAME || fileName.startsWith("device_")) {
                 val text = String(rawBytes, Charsets.UTF_8)
-                assertFalse("كلمة مرور المزامنة تسرّبت إلى $fileName", text.contains(syncPassword))
-                assertFalse("بيانات تجارية تسرّبت إلى $fileName", text.contains(secretProductName))
-                assertFalse("بيانات عميل تسرّبت إلى $fileName", text.contains(secretCustomerName))
+                assertFalse(text.contains(syncPassword))
+                assertFalse(text.contains(secretProductName))
+                assertFalse(text.contains(secretCustomerName))
                 continue
             }
             val rawAsUtf8 = String(rawBytes, Charsets.ISO_8859_1)
             for (secret in forbiddenPlaintextStrings) {
-                assertFalse(
-                    "نص غير مشفّر ($secret) ظهر داخل الملف $fileName على Drive!",
-                    rawAsUtf8.contains(secret)
-                )
+                assertFalse("نص غير مشفّر ($secret) ظهر داخل الملف $fileName على Drive!", rawAsUtf8.contains(secret))
             }
         }
 
-        // جهاز جديد بكلمة مرور خاطئة يُرفض دون تعديل قاعدته المحلية
+        // كلمة مرور خاطئة تُرفض دون تعديل القاعدة المحلية
         val devWrong = createNode("dev_wrong_pass", "جهاز بكلمة خاطئة", 0)
         devWrong.db.categoryDao().insertCategory(CategoryEntity(id = "local_keep", name = "بيانات محلية أصلية"))
-        val wrongRes = devWrong.engine.requestJoinAsSecondary(token, "WrongPassword!999")
+        val wrongRes = devWrong.engine.connectToExistingStore(token, "WrongPassword!999")
         assertTrue(wrongRes.isFailure)
         assertTrue(wrongRes.exceptionOrNull()?.message?.contains("SYNC_PASSWORD_INVALID") == true)
-        assertNotNull("يجب عدم تعديل القاعدة المحلية عند كلمة مرور خاطئة", devWrong.db.categoryDao().getAllCategories().first().firstOrNull { it.id == "local_keep" })
+        assertNotNull(devWrong.db.categoryDao().getAllCategories().first().firstOrNull { it.id == "local_keep" })
 
-        // تدوير كلمة مرور المزامنة على الأساسي (keyVersion 1 -> 2)
+        // تدوير كلمة مرور المزامنة (keyVersion 1 -> 2)
         val newPassword = "Rotated#StrongPass!2027"
         val rotatedMeta = devA.engine.changeSyncPassword(token, newPassword).getOrThrow()
         assertEquals(2, rotatedMeta.keyVersion)
 
-        // الجهاز الثانوي يكتشف تدوير المفتاح ويتوقف برسالة SYNC_KEY_ROTATED
         val staleSync = devB.engine.syncNow(token)
         assertTrue(staleSync.isFailure)
         assertTrue(staleSync.exceptionOrNull()?.message?.contains("SYNC_KEY_ROTATED") == true)
 
-        // بعد إدخال الكلمة الجديدة على الجهاز الثانوي تستأنف المزامنة بنجاح
         devB.engine.updateLocalSyncPasswordAfterRotation(token, newPassword).getOrThrow()
         assertTrue(devB.engine.syncNow(token).isSuccess)
         assertEquals(secretProductName, devB.db.productDao().getProductById("prod_sec")?.name)
     }
 
     // -------------------------------------------------------------------------
-    // 10. تدقيق الحمولة الأمنية عبر الـ29 جدولاً
+    // 10. تدقيق الحمولة الأمنية عبر الـ30 جدولاً
     // -------------------------------------------------------------------------
 
     @Test
-    fun scenario10_securityPayloadAudit_all29Tables_neverEmitForbiddenColumns() {
+    fun scenario10_securityPayloadAudit_all30Tables_neverEmitForbiddenColumns() {
         assertEquals(9, SyncTableRegistry.MASTER_TABLES.size)
         assertEquals(20, SyncTableRegistry.OPERATIONAL_TABLES.size)
         assertEquals(1, SyncTableRegistry.EVENT_TABLES.size)
         assertEquals(30, SyncTableRegistry.ALL_TABLES.size)
 
-        // التحقق أن FullSyncCodec.assertNoSensitiveKeys يسمح بـ pinHash على users فقط ويرفضه في أي جدول آخر
         val userCredJson = org.json.JSONObject().apply {
             put("id", "u1")
             put("pinHash", "pbkdf2_hash")
@@ -714,9 +765,8 @@ class DriveFullSyncMultiDeviceTest {
         } catch (_: SecurityException) {
             caughtOnNonUser = true
         }
-        assertTrue("يجب رمي SecurityException عند وجود pinHash في جدول غير users", caughtOnNonUser)
+        assertTrue(caughtOnNonUser)
 
-        // pinCode النصي وبيانات البصمة والقفل والنقش محظورة دائماً حتى على جدول users
         for (forbiddenKey in listOf("pinCode", "failedAttempts", "lockedUntil", "biometricKey", "patternHash", "recoveryHash")) {
             val dirty = org.json.JSONObject().apply {
                 put("id", "u1")
@@ -728,10 +778,9 @@ class DriveFullSyncMultiDeviceTest {
             } catch (_: SecurityException) {
                 caughtForbidden = true
             }
-            assertTrue("يجب رمي SecurityException عند وجود $forbiddenKey حتى في جدول users", caughtForbidden)
+            assertTrue("يجب رمي SecurityException عند وجود $forbiddenKey", caughtForbidden)
         }
 
-        // التحقق من encodeSale لا يُخرج الحقول المشتقة
         val sale = SaleEntity(
             id = "s_audit",
             invoiceNumber = 1L,
@@ -747,7 +796,7 @@ class DriveFullSyncMultiDeviceTest {
         )
         val encodedSale = FullSyncCodec.encodeSale(sale)
         for (col in SyncTableRegistry.SALE_EXCLUDED_MUTABLE_COLUMNS) {
-            assertFalse("العمود المشتق $col لا يجوز رفعه في مبيعات المزامنة", encodedSale.has(col))
+            assertFalse(encodedSale.has(col))
         }
     }
 
@@ -757,7 +806,7 @@ class DriveFullSyncMultiDeviceTest {
 
     @Test
     fun scenario11_backgroundSync_whenDriveAuthRequiresReauth_stopsCleanlyWithReauthRequired() = runBlocking {
-        val devA = createNode("dev_bg_A", "الأساسي", 0)
+        val devA = createNode("dev_bg_A", "جهاز A", 0)
         val fakeIdentity = FakeIdentityProvider(configured = true).apply {
             setIdentityForTest(CloudIdentity(storeId, "bg@gmail.com"))
         }
@@ -784,7 +833,7 @@ class DriveFullSyncMultiDeviceTest {
     }
 
     // -------------------------------------------------------------------------
-    // 12. اختبار الأداء: سحب وتطبيق 20,000 عملية بدفعات بدون تجميد الواجهة
+    // 12. اختبار الأداء: سحب وتطبيق 20,000 عملية بدفعات
     // -------------------------------------------------------------------------
 
     @Test
@@ -793,7 +842,6 @@ class DriveFullSyncMultiDeviceTest {
         val salt = SyncCrypto.generateSalt()
         val keyBytes = SyncCrypto.deriveKey(syncPassword, salt)
 
-        // توليد 20,000 عملية وضغطها وتشفيرها وفكها وتطبيقها بدفعات 500 سجل/معاملة
         val totalOps = 20_000
         val lines = ArrayList<SyncLogLine>(totalOps)
         for (i in 1..totalOps) {
@@ -836,7 +884,7 @@ class DriveFullSyncMultiDeviceTest {
             .toList()
         val applyReport = devTarget.engine.applier.applyLinesChunked(
             lines = decodedLines,
-            primaryDeviceId = "dev_perf_src",
+            isSnapshot = false,
             sourceFileName = DriveProtocolCodec.logSegmentFileName("dev_perf_src", 1L),
             chunkSize = 500
         )
@@ -844,7 +892,7 @@ class DriveFullSyncMultiDeviceTest {
 
         assertEquals(totalOps, applyReport.appliedCount)
         assertEquals(totalOps, devTarget.db.categoryDao().getAllCategories().first().size)
-        assertTrue("تطبيق 20,000 عملية يجب أن يكتمل بسلاسة بدفعات (الزمن الفعلي: ${elapsedMs}ms)", elapsedMs < 30_000L)
+        assertTrue("تطبيق 20,000 عملية يجب أن يكتمل بسلاسة (الزمن: ${elapsedMs}ms)", elapsedMs < 30_000L)
     }
 
     // -------------------------------------------------------------------------
@@ -924,7 +972,7 @@ class DriveFullSyncMultiDeviceTest {
             assertEquals(SyncTriggers.TRIGGERS_VERSION, upgradedDb.syncDao().getStateValue(SyncStateEntity.KEY_TRIGGERS_VERSION))
 
             upgradedDb.categoryDao().insertCategory(CategoryEntity(id = "c_v18", name = "تصنيف 18"))
-            assertTrue("يجب تسجيل الصف الجديد في sync_outbox بعد الترقية إلى 18", upgradedDb.syncDao().countPendingOutboxForTable("categories") >= 1)
+            assertTrue(upgradedDb.syncDao().countPendingOutboxForTable("categories") >= 1)
 
             upgradedDb.syncDao().upsertConflict(
                 SyncConflictEntity(id = "cf_1", type = SyncConflictEntity.TYPE_NEGATIVE_STOCK, entityType = "products", entityId = "p1", titleAr = "مخزون سالب", detailsAr = "تفاصيل")
@@ -937,79 +985,88 @@ class DriveFullSyncMultiDeviceTest {
     }
 
     // -------------------------------------------------------------------------
-    // 14. الربط بضغطة واحدة بحساب Gmail فقط (بدون كلمة مرور إضافية وبدون موافقة يدوية)
+    // 14. فك الربط يحفظ البيانات المحلية + حذف السحابة يوقف باقي الأجهزة بأمان + ترقية البروتوكول القديم v2
     // -------------------------------------------------------------------------
 
     @Test
-    fun scenario14_gmailOnlyOneTapAutoLink_twoDevicesSyncBidirectionallyWithoutPasswordOrApproval() = runBlocking {
-        val gmailStoreId = CloudIdentity.deriveStoreIdFromSub("google_sub_simple_shop_01")
-        val devA = createNode("dev_gmail_A", "موبايل المالك", 0)
-        val devB = createNode("dev_gmail_B", "كاشير المحل", 0)
+    fun scenario14_unlinkKeepsLocalData_deleteCloudStopsOtherPeersGracefully_andLegacyStoreResetCreatesBackup() = runBlocking {
+        val devA = createNode("dev_lc_A", "جهاز A", 0)
+        val devB = createNode("dev_lc_B", "جهاز B", 0)
+        val admin = createAdminUser(devA.db, id = "admin_lc")
+        devA.db.productDao().insertProduct(ProductEntity(id = "prod_keep", name = "منتج مهم", sellPrice = 250.0, currentStock = 5.0))
 
-        // تجهيز صنف وحساب خزينة ومستخدم على الجهاز الأول
-        val admin = createAdminUser(devA.db, id = "admin_gmail_simple")
-        devA.db.accountDao().insertAccount(AccountEntity(id = "acc_g1", name = "الخزينة", type = "CASH", balance = 1000.0, isDefault = true))
-        devA.db.productDao().insertProduct(ProductEntity(id = "p_g1", name = "سماعة بلوتوث", sellPrice = 200.0, buyPrice = 120.0, currentStock = 10.0))
-
-        // 1. الجهاز الأول يربط بحساب Gmail فقط -> ينشئ المتجر ويرفع اللقطة تلقائياً
-        val resA = devA.engine.autoConnectWithGmail(
-            accessToken = token,
-            storeId = gmailStoreId,
-            storeName = "متجر البساطة",
-            actor = admin
-        ).getOrThrow()
-        assertEquals(1, resA.storeMeta?.approvedDevices?.size)
-        assertEquals(0, resA.storeMeta?.findDevice(devA.id)?.deviceIndex)
-
-        // 2. الجهاز الثاني يربط بنفس حساب Gmail فقط -> ينضم تلقائياً ويسحب كل البيانات بدون أي موافقة أو كلمة مرور
-        val resB = devB.engine.autoConnectWithGmail(
-            accessToken = token,
-            storeId = gmailStoreId,
-            storeName = "متجر البساطة"
-        ).getOrThrow()
-        assertEquals(2, resB.storeMeta?.approvedDevices?.size)
-        assertEquals(1, resB.storeMeta?.findDevice(devB.id)?.deviceIndex)
-        assertEquals(10.0, devB.db.productDao().getProductById("p_g1")!!.currentStock, 0.001)
-        assertEquals(1000.0, devB.db.accountDao().getAccountById("acc_g1")!!.balance, 0.001)
-
-        // 3. الجهاز الثاني يبيع 3 قطع نقداً ثم يتزامن، والجهاز الأول يتزامن -> تطابق تام
-        nowMs += 1_000L
-        devB.repo.createSale(
-            sale = SaleEntity(
-                id = "sale_gmail_B_1",
-                invoiceNumber = 1000001L,
-                totalAmount = 600.0,
-                finalAmount = 600.0,
-                paidAmount = 600.0,
-                paidAtSale = 600.0,
-                remainingAmount = 0.0,
-                creditAtSale = 0.0,
-                accountId = "acc_g1",
-                paymentMethod = "CASH",
-                notes = "بيع من الجهاز الثاني",
-                createdAt = nowMs
-            ),
-            items = listOf(
-                SaleItemEntity(
-                    id = "si_g1",
-                    saleId = "sale_gmail_B_1",
-                    productId = "p_g1",
-                    productName = "سماعة بلوتوث",
-                    quantity = 3.0,
-                    unitPrice = 200.0,
-                    buyCost = 120.0,
-                    subtotal = 600.0
-                )
-            ),
-            currentUser = admin
+        val prefsA = CloudSyncPrefs(app).apply { clear() }
+        val mgrA = CloudSyncManager(
+            appContext = app,
+            identityProvider = FakeIdentityProvider(configured = true).apply { setIdentityForTest(CloudIdentity(storeId, "owner@gmail.com")) },
+            driveAuthProvider = FakeDriveAuthProvider(),
+            deviceIdentity = DeviceIdentity(app),
+            prefs = prefsA,
+            keyStore = devA.keyStore,
+            syncEngine = devA.engine
+        )
+        val mgrB = CloudSyncManager(
+            appContext = app,
+            identityProvider = FakeIdentityProvider(configured = true).apply { setIdentityForTest(CloudIdentity(storeId, "owner@gmail.com")) },
+            driveAuthProvider = FakeDriveAuthProvider(),
+            deviceIdentity = DeviceIdentity(app),
+            prefs = CloudSyncPrefs(app).apply { clear() },
+            keyStore = devB.keyStore,
+            syncEngine = devB.engine
         )
 
-        devB.engine.syncNow(token).getOrThrow()
-        devA.engine.syncNow(token).getOrThrow()
+        mgrA.createStoreWithPassword("متجر المالك", syncPassword, admin).getOrThrow()
+        assertTrue(mgrB.joinStoreWithPassword(syncPassword).getOrThrow() is ConnectToStoreResult.Connected)
+        assertNotNull(devB.db.productDao().getProductById("prod_keep"))
 
-        assertEquals(7.0, devA.db.productDao().getProductById("p_g1")!!.currentStock, 0.001)
-        assertEquals(7.0, devB.db.productDao().getProductById("p_g1")!!.currentStock, 0.001)
-        assertEquals(1600.0, devA.db.accountDao().getAccountById("acc_g1")!!.balance, 0.001)
-        assertEquals(1600.0, devB.db.accountDao().getAccountById("acc_g1")!!.balance, 0.001)
+        // 1) فك الربط على A يبقي البيانات المحلية وملفات Drive كما هي
+        mgrA.unlinkThisDevice().getOrThrow()
+        assertFalse(mgrA.state.value.isLinkedActive)
+        assertNotNull("فك الربط يجب ألا يحذف البيانات المحلية", devA.db.productDao().getProductById("prod_keep"))
+        assertTrue("فك الربط لا يحذف ملفات السحابة", transport.inspectAllRawFiles().isNotEmpty())
+
+        // إعادة ربط A ثم حذف بيانات المزامنة من Google Drive
+        mgrA.identityProvider = FakeIdentityProvider(configured = true).apply { setIdentityForTest(CloudIdentity(storeId, "owner@gmail.com")) }
+        mgrA.joinStoreWithPassword(syncPassword).getOrThrow()
+        mgrA.resolveInitialSyncChoice(InitialSyncChoice.USE_CLOUD).getOrThrow()
+
+        val deletedCount = mgrA.deleteCloudSyncDataAndUnlink().getOrThrow()
+        assertTrue(deletedCount > 0)
+        assertTrue("حذف السحابة يمسح ملفات Drive للمزامنة", transport.inspectAllRawFiles().isEmpty())
+        assertNotNull("البيانات المحلية على A تبقى سليمة بعد حذف السحابة", devA.db.productDao().getProductById("prod_keep"))
+
+        // 2) الجهاز B المرتبط يحاول المزامنة -> يتوقف بأمان بدون انهيار ويعرض «تم حذف بيانات المزامنة من Google Drive»
+        val syncAfterDelete = mgrB.syncNow(manual = true)
+        assertTrue(syncAfterDelete.isFailure)
+        assertTrue(mgrB.state.value.isCloudDataDeleted)
+        assertFalse(mgrB.state.value.autoSyncEnabled)
+        assertEquals("تم حذف بيانات المزامنة من Google Drive", mgrB.state.value.errorMessageAr)
+        assertNotNull("البيانات المحلية على B تبقى سليمة", devB.db.productDao().getProductById("prod_keep"))
+
+        // يمكن لـ B إعادة الرفع بنجاح
+        mgrB.reuploadAfterCloudDeleted("متجر المالك", syncPassword).getOrThrow()
+        assertTrue(mgrB.state.value.isLinkedActive)
+        assertFalse(mgrB.state.value.isCloudDataDeleted)
+
+        // 3) محاكاة متجر قديم protocolVersion = 2 على Drive -> يُكتشف كـ LegacyStore ويُصفّر بعد أخذ نسخة احتياطية آمنة
+        val legacyJson = """{"storeId":"legacy_id","name":"متجر قديم","protocolVersion":2,"keyVersion":1,"saltBase64":"AAAA","keyCheckCiphertextBase64":"BBBB","approvedDevices":[]}"""
+        val existingMeta = transport.listFiles(token).files
+            .firstOrNull { it.name == DriveProtocolCodec.STORE_META_FILE_NAME }
+        transport.uploadFile(token, DriveProtocolCodec.STORE_META_FILE_NAME, DriveProtocolCodec.MIME_JSON, legacyJson.toByteArray(), existingMeta?.id)
+
+        val inspection = devA.engine.inspectRemoteStore(token).getOrThrow()
+        assertTrue("يجب اكتشاف البروتوكول القديم كـ LegacyStore", inspection is RemoteStoreInspection.LegacyStore)
+
+        mgrA.identityProvider = FakeIdentityProvider(configured = true).apply { setIdentityForTest(CloudIdentity(storeId, "owner@gmail.com")) }
+        var legacyBackupCalled = false
+        mgrA.safetyBackupCreator = {
+            legacyBackupCalled = true
+            "/storage/emulated/0/Matgari/pre_legacy_reset.db"
+        }
+        val resetOutcome = mgrA.resetLegacyStoreAndStartFresh("متجر جديد", syncPassword).getOrThrow()
+        assertTrue("يجب إنشاء نسخة احتياطية تلقائية قبل حذف بيانات المزامنة القديمة", legacyBackupCalled)
+        assertEquals("/storage/emulated/0/Matgari/pre_legacy_reset.db", resetOutcome.safetyBackupPath)
+        assertEquals(CloudStoreMeta.CURRENT_PROTOCOL_VERSION, resetOutcome.storeMeta.protocolVersion)
+        assertTrue(mgrA.state.value.isLinkedActive)
     }
 }

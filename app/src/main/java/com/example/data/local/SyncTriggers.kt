@@ -17,7 +17,7 @@ import com.example.data.model.SyncStateEntity
  */
 object SyncTriggers {
 
-    const val TRIGGERS_VERSION = "3"
+    const val TRIGGERS_VERSION = "4"
 
     private const val NOW_MS_EXPR =
         "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)"
@@ -227,7 +227,7 @@ object SyncTriggers {
                 WHEN $updateGuard
                 BEGIN
                     UPDATE `$t`
-                    SET `updatedAt` = $NOW_MS_EXPR,
+                    SET `updatedAt` = MAX($NOW_MS_EXPR, COALESCE(OLD.`updatedAt`, 0) + 1),
                         `deviceId` = $DEVICE_ID_EXPR
                     WHERE `id` = NEW.`id`;
                     $outboxInsertUpsert

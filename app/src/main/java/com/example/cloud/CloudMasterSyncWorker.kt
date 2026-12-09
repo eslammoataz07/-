@@ -31,7 +31,10 @@ class CloudMasterSyncWorker(
         val manager = app.cloudSyncManager
 
         if (!manager.isCloudLinkActive()) return Result.success()
-        if (!manager.prefs.autoSyncEnabled || manager.prefs.requiresExplicitSyncConfirmation) {
+        if (!manager.prefs.autoSyncEnabled ||
+            manager.prefs.requiresExplicitSyncConfirmation ||
+            manager.prefs.cloudDataDeletedOnDrive
+        ) {
             return Result.success()
         }
 
@@ -42,12 +45,11 @@ class CloudMasterSyncWorker(
             val msg = syncRes.exceptionOrNull()?.message.orEmpty().uppercase()
             val nonRetryable = msg.contains("REAUTH_REQUIRED") ||
                 msg.contains("DRIVE_AUTH_REQUIRED") ||
-                msg.contains("DEVICE_DISABLED") ||
-                msg.contains("DEVICE_NOT_APPROVED") ||
+                msg.contains("CLOUD_DATA_DELETED") ||
+                msg.contains("LEGACY_PROTOCOL_STORE") ||
                 msg.contains("SYNC_PASSWORD_INVALID") ||
                 msg.contains("SYNC_KEY_ROTATED") ||
                 msg.contains("GOOGLE_SIGNIN_NOT_CONFIGURED") ||
-                msg.contains("APP_LOCK_REQUIRED") ||
                 msg.contains("SYNC_CONFIRMATION_REQUIRED") ||
                 msg.contains("SYNC_PAUSED_FOR_RESTORE")
             if (nonRetryable || runAttemptCount >= MAX_RETRY_ATTEMPTS) {

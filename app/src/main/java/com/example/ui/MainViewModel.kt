@@ -612,12 +612,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         currentPin: String,
         onResult: (Boolean, String?) -> Unit = { _, _ -> }
     ) {
-        if (cloudSyncManager.isCloudLinkActive()) {
-            val err = com.example.cloud.CloudSyncManager.CANNOT_DISABLE_LOCK_WHILE_LINKED
-            showMessage(err)
-            onResult(false, err)
-            return
-        }
         viewModelScope.launch {
             val res = authManager.disableAppLock(currentPin)
             if (res.isSuccess) {
@@ -1848,10 +1842,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // User Management
     fun saveUser(user: UserEntity, newPin: String?, isNew: Boolean, onSuccess: () -> Unit) {
-        if (cloudSyncManager.isSecondaryDeviceRestricted()) {
-            showMessage(com.example.cloud.CloudSyncManager.PRIMARY_ONLY_MESSAGE)
-            return
-        }
         viewModelScope.launch {
             try {
                 repository.saveUser(user, newPin, isNew, currentUser.value)
@@ -1865,10 +1855,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteUser(user: UserEntity) {
-        if (cloudSyncManager.isSecondaryDeviceRestricted()) {
-            showMessage(com.example.cloud.CloudSyncManager.PRIMARY_ONLY_MESSAGE)
-            return
-        }
         viewModelScope.launch {
             try {
                 repository.deleteOrDeactivateUser(user, currentUser.value)
@@ -1913,11 +1899,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     suspend fun executeResetOperationalData(adminPin: String): Result<Unit> {
-        if (cloudSyncManager.isSecondaryDeviceRestricted()) {
-            val err = com.example.cloud.CloudSyncManager.PRIMARY_ONLY_MESSAGE
-            showMessage(err)
-            return Result.failure(SecurityException(err))
-        }
         val opDesc = "تصفير ومسح كافة بيانات المتجر التشغيلية"
         val approvedAdmin: UserEntity? = if (appLockEnabled.value) {
             val pinRes = authManager.verifyAdminPin(adminPin.trim(), opDesc)
@@ -2001,11 +1982,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     suspend fun executeClearAllStoreData(adminPin: String): Result<Unit> {
-        if (cloudSyncManager.isSecondaryDeviceRestricted()) {
-            val err = com.example.cloud.CloudSyncManager.PRIMARY_ONLY_MESSAGE
-            showMessage(err)
-            return Result.failure(SecurityException(err))
-        }
         val opDesc = "مسح كافة بيانات المتجر والبدء من جديد"
         val approvedAdmin: UserEntity? = if (appLockEnabled.value) {
             val pinRes = authManager.verifyAdminPin(adminPin.trim(), opDesc)
@@ -2133,11 +2109,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         resetDriveOnSuccess: Boolean = true,
         forceAdminPin: Boolean = false
     ): Result<com.example.util.RestoreOutcome> {
-        if (cloudSyncManager.isSecondaryDeviceRestricted()) {
-            val err = com.example.cloud.CloudSyncManager.PRIMARY_ONLY_MESSAGE
-            showMessage(err)
-            return Result.failure(SecurityException(err))
-        }
         val opDesc = "استعادة نسخة احتياطية للبيانات"
         val approvedAdmin: UserEntity? = if (appLockEnabled.value || forceAdminPin) {
             val pinRes = authManager.verifyAdminPin(adminPin.trim(), opDesc)
@@ -2893,12 +2864,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         password: String? = null,
         onResult: (com.example.util.RestoreOutcome) -> Unit
     ) {
-        if (cloudSyncManager.isSecondaryDeviceRestricted()) {
-            val msg = com.example.cloud.CloudSyncManager.PRIMARY_ONLY_MESSAGE
-            showMessage(msg)
-            onResult(com.example.util.RestoreOutcome(success = false, message = msg))
-            return
-        }
         val actor = currentUser.value
         if (!canPerformBackup(actor)) {
             val msg = "ليست لديك صلاحية استرجاع النسخ الاحتياطية"

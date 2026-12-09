@@ -2,97 +2,76 @@ package com.example.ui.screens
 
 import android.Manifest
 import android.app.Activity
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
-import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.MatgariApp
 import com.example.cloud.*
 import com.example.ui.MainViewModel
-import com.example.ui.components.dialogMaxWidth
 import kotlinx.coroutines.launch
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
-private val SyncCardDark = Color(0xFF161B26)
-private val SyncCardBorder = Color(0xFF2B3548)
-private val SyncCardInner = Color(0xFF1F2736)
-private val SyncTextPrimary = Color(0xFFF3F6FC)
-private val SyncTextSecondary = Color(0xFFA7B4CC)
-private val SyncAccent = Color(0xFF60A5FA)
-private val SyncSuccess = Color(0xFF34D399)
-private val SyncWarningBg = Color(0xFF2B2112)
-private val SyncWarningBorder = Color(0xFFD97706)
-private val SyncWarningText = Color(0xFFFDE68A)
-private val SyncErrorBg = Color(0xFF31161A)
-private val SyncErrorText = Color(0xFFFCA5A5)
-
-/** ثابت متروك للتوافق — معطّل بعد اكتمال الاختبارات. */
+/** ثابت متروك للتوافق — معطّل. */
 const val SHOW_EXPERIMENTAL_SYNC_BANNER = false
 
-private const val PERIODIC_SYNC_NOTICE_AR =
-    "المزامنة تتم تلقائياً عند توفر الإنترنت"
+private const val PERIODIC_SYNC_NOTICE_AR = "المزامنة دورية وليست لحظية"
+private const val TWO_FACTOR_NOTICE_AR = "فعّل التحقق بخطوتين على حساب جوجل لحماية بيانات متجرك."
+private const val SYNC_PASSWORD_WARNING_AR =
+    "كلمة مرور المزامنة تُشفّر بياناتك على Google Drive ولا يمكن استعادتها عند نسيانها — احفظها في مكان آمن."
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CloudSyncSettingsPage(
     viewModel: MainViewModel,
     currentStoreName: String,
     onBack: () -> Unit,
-    onNavigateToSecurity: () -> Unit = {},
-    onNavigateToUsers: () -> Unit = {}
+    @Suppress("UNUSED_PARAMETER") onNavigateToSecurity: () -> Unit = {},
+    @Suppress("UNUSED_PARAMETER") onNavigateToUsers: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val cloudManager = viewModel.cloudSyncManager
     val uiState by cloudManager.state.collectAsStateWithLifecycle()
-    val unresolvedConflicts by cloudManager.unresolvedConflictsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
-    val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
-    val appLockEnabled by viewModel.appLockEnabled.collectAsStateWithLifecycle()
-    val allUsers by viewModel.users.collectAsStateWithLifecycle()
-    val activeUsers = remember(allUsers) { allUsers.filter { it.isActive } }
-    val eligibility = remember(appLockEnabled, activeUsers, currentUser) {
-        canEnableCloudSync(appLockEnabled, activeUsers, currentUser)
+    val unresolvedConflictsFlow = remember(cloudManager, cloudManager.syncEngine) {
+        cloudManager.unresolvedConflictsFlow
     }
+    val unresolvedConflicts by unresolvedConflictsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+    val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
 
+    var storeNameInput by remember(currentStoreName) {
+        mutableStateOf(currentStoreName.ifBlank { "متجري" })
+    }
     var syncPasswordInput by remember { mutableStateOf("") }
     var syncPasswordConfirmInput by remember { mutableStateOf("") }
-    var joinSyncPasswordInput by remember { mutableStateOf("") }
-    var showAdvancedSection by remember { mutableStateOf(false) }
-    var showDiagnosticsDialog by remember { mutableStateOf(false) }
-    var showSyncLogDialog by remember { mutableStateOf(false) }
-    var showEditDeviceNameDialog by remember { mutableStateOf(false) }
-    var deviceToToggleActive by remember { mutableStateOf<CloudDevice?>(null) }
+    var joinPasswordInput by remember { mutableStateOf("") }
+    var rotatedPasswordInput by remember { mutableStateOf("") }
+    var showPasswordVisible by remember { mutableStateOf(false) }
 
-    // 1. شاشة اختيار حساب Gmail + منح صلاحية Drive في خطوة واحدة
+    var showChangePasswordDialog by remember { mutableStateOf(false) }
+    var showDeleteCloudDialog by remember { mutableStateOf(false) }
+
     val gmailSignInLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { activityResult ->
@@ -100,25 +79,18 @@ fun CloudSyncSettingsPage(
         scope.launch {
             if (provider != null && activityResult.data != null) {
                 val parsed = provider.handleGmailSignInIntentResult(activityResult.data)
-                val res = cloudManager.handleGmailSignInIntentCompleted(
-                    result = parsed,
-                    storeName = currentStoreName,
-                    actor = currentUser
-                )
-                if (res.isSuccess) {
+                cloudManager.handleGoogleSignInIntentResult(parsed)
+                if (cloudManager.isCloudLinkActive()) {
                     (context.applicationContext as? MatgariApp)?.ensureCloudMasterSyncHooksRegistered()
                 }
             } else if (activityResult.resultCode != Activity.RESULT_OK) {
-                cloudManager.handleGmailSignInIntentCompleted(
-                    result = Result.failure(IllegalStateException("CANCELLED")),
-                    storeName = currentStoreName,
-                    actor = currentUser
+                cloudManager.handleGoogleSignInIntentResult(
+                    Result.failure(IllegalStateException("CANCELLED"))
                 )
             }
         }
     }
 
-    // 2. شاشة تفويض Drive الإضافية (عند استخدام Credential Manager)
     val driveAuthLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult()
     ) { activityResult ->
@@ -126,20 +98,18 @@ fun CloudSyncSettingsPage(
         scope.launch {
             if (activityResult.resultCode == Activity.RESULT_OK && provider != null) {
                 val parsed = provider.handleAuthorizationActivityResult(activityResult.data)
-                cloudManager.onDriveAuthorizationCompleted(parsed, currentStoreName)
+                cloudManager.onDriveAuthorizationCompleted(parsed)
                 if (cloudManager.isCloudLinkActive()) {
                     (context.applicationContext as? MatgariApp)?.ensureCloudMasterSyncHooksRegistered()
                 }
             } else {
                 cloudManager.onDriveAuthorizationCompleted(
-                    DriveAuthResult.ReauthRequired("لم تكتمل الموافقة على صلاحية Google Drive."),
-                    currentStoreName
+                    DriveAuthResult.ReauthRequired("لم تكتمل الموافقة على صلاحية Google Drive.")
                 )
             }
         }
     }
 
-    // إذن الإشعارات الاختياري على Android 13+
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { }
@@ -164,505 +134,375 @@ fun CloudSyncSettingsPage(
                 gmailSignInLauncher.launch(idProvider.createGmailSignInIntent())
             }.onFailure { err ->
                 scope.launch {
-                    cloudManager.handleGmailSignInIntentCompleted(
-                        result = Result.failure(err),
-                        storeName = currentStoreName,
-                        actor = currentUser
-                    )
+                    cloudManager.handleGoogleSignInIntentResult(Result.failure(err))
                 }
             }
         } else {
             scope.launch {
-                val res = cloudManager.signInWithGoogle(context)
-                if (res.isSuccess) {
-                    cloudManager.refreshCloudStatus()
-                }
-            }
-        }
-    }
-
-    LaunchedEffect(uiState.pendingDriveAuthIntent) {
-        val pending = uiState.pendingDriveAuthIntent
-        if (pending != null) {
-            runCatching {
-                driveAuthLauncher.launch(IntentSenderRequest.Builder(pending.intentSender).build())
+                cloudManager.signInWithGoogle(context)
             }
         }
     }
 
     LaunchedEffect(Unit) {
-        if (cloudManager.isCloudLinkActive()) {
+        if (uiState.isSignedIn || uiState.isLinkedActive) {
             cloudManager.refreshCloudStatus()
+        } else {
             cloudManager.refreshLocalSyncStats()
         }
     }
 
-    LazyColumn(
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
-        modifier = Modifier
-            .fillMaxSize()
-            .testTag("cloud_sync_settings_page")
-    ) {
-        // شريط العنوان والرجوع
-        item {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                Row(
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("المزامنة عبر Google Drive", fontWeight = FontWeight.Bold) },
+                navigationIcon = {
+                    IconButton(
+                        onClick = onBack,
+                        modifier = Modifier.testTag("cloud_sync_back_btn")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "رجوع"
+                        )
+                    }
+                }
+            )
+        }
+    ) { padding ->
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .testTag("cloud_sync_page"),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            // Fixed single-line periodic sync note
+            item {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .testTag("settings_back_row")
-                        .clickable { onBack() }
-                        .padding(vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                        .testTag("cloud_periodic_notice")
                 ) {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "رجوع للإعدادات")
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Sync,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = PERIODIC_SYNC_NOTICE_AR,
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
                     }
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text(
-                        text = "المزامنة عبر Gmail",
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                        modifier = Modifier.weight(1f)
-                    )
-                    if (uiState.isLinkedActive) {
-                        IconButton(
-                            onClick = { scope.launch { cloudManager.refreshCloudStatus() } },
-                            enabled = !uiState.isLoading && !uiState.isSyncing,
-                            modifier = Modifier.testTag("cloud_refresh_button")
+                }
+            }
+
+            // Inline error or info banner
+            if (!uiState.errorMessageAr.isNullOrBlank()) {
+                item {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("cloud_error_banner")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Icon(Icons.Default.Refresh, contentDescription = "تحديث")
+                            Icon(
+                                imageVector = Icons.Default.ErrorOutline,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                            Text(
+                                text = uiState.errorMessageAr!!,
+                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
                         }
                     }
                 }
-                Text(
-                    text = PERIODIC_SYNC_NOTICE_AR,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier
-                        .padding(start = 48.dp, bottom = 2.dp)
-                        .testTag("cloud_periodic_sync_notice")
-                )
             }
-        }
 
-        // مؤشر التقدم أثناء الربط أو المزامنة
-        if (uiState.isLoading || uiState.isSyncing) {
-            item {
-                val progress = uiState.syncProgress
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    if (progress != null && progress.totalSteps > 0) {
-                        val fraction = (progress.completedSteps.toFloat() / progress.totalSteps.toFloat()).coerceIn(0f, 1f)
-                        LinearProgressIndicator(
-                            progress = { fraction },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("cloud_loading_indicator")
-                        )
-                        Text(
-                            text = progress.phaseLabelAr.ifBlank { "جاري المزامنة..." },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.testTag("cloud_sync_progress_label")
-                        )
-                    } else {
-                        LinearProgressIndicator(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("cloud_loading_indicator")
-                        )
+            if (!uiState.infoMessageAr.isNullOrBlank()) {
+                item {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("cloud_info_banner")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Info,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                            Text(
+                                text = uiState.infoMessageAr!!,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                        }
                     }
                 }
             }
-        }
 
-        // رسالة حالة تحميل واضحة أثناء انضمام الجهاز الثانوي وسحب المستخدمين والبيانات
-        if (uiState.isJoiningStore) {
-            item {
-                SimpleDarkCard(modifier = Modifier.testTag("cloud_joining_banner")) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.5.dp)
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "جاري تحميل بيانات المتجر والمستخدمين",
-                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                                color = SyncTextPrimary
+            // Safety backup path notice if a backup was recently created
+            if (!uiState.lastSafetyBackupPath.isNullOrBlank()) {
+                item {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.6f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("cloud_safety_backup_notice")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Backup,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onTertiaryContainer
                             )
-                            uiState.syncProgress?.phaseLabelAr?.takeIf { it.isNotBlank() }?.let { phase ->
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(
-                                    text = phase,
+                                    text = "تم حفظ نسخة احتياطية محلية آمنة قبل الاستبدال",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer
+                                )
+                                Text(
+                                    text = uiState.lastSafetyBackupPath!!,
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = SyncTextSecondary
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer
                                 )
                             }
                         }
                     }
                 }
             }
-        }
 
-        // رسالة خطأ مختصرة مع زر إعادة المحاولة عند فشل السحب الأولي للانضمام
-        uiState.errorMessageAr?.let { err ->
-            item {
-                Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = SyncErrorBg,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.6f)),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("cloud_error_banner")
-                ) {
-                    Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Row(verticalAlignment = Alignment.Top) {
-                            Icon(
-                                imageVector = Icons.Default.ErrorOutline,
-                                contentDescription = "خطأ في المزامنة",
-                                tint = SyncErrorText
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = err,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = SyncTextPrimary,
-                                modifier = Modifier.weight(1f)
-                            )
+            // State 1: Cloud sync data was deleted from Google Drive
+            if (uiState.isCloudDataDeleted) {
+                item {
+                    CloudDataDeletedCard(
+                        storeName = storeNameInput,
+                        onStoreNameChange = { storeNameInput = it },
+                        password = syncPasswordInput,
+                        onPasswordChange = { syncPasswordInput = it },
+                        confirmPassword = syncPasswordConfirmInput,
+                        onConfirmPasswordChange = { syncPasswordConfirmInput = it },
+                        showPassword = showPasswordVisible,
+                        onToggleShowPassword = { showPasswordVisible = !showPasswordVisible },
+                        isBusy = uiState.isSyncing || uiState.isLoading,
+                        onReupload = {
+                            scope.launch {
+                                val res = cloudManager.reuploadAfterCloudDeleted(
+                                    storeName = storeNameInput.ifBlank { currentStoreName },
+                                    syncPassword = syncPasswordInput,
+                                    actor = currentUser
+                                )
+                                if (res.isSuccess) {
+                                    syncPasswordInput = ""
+                                    syncPasswordConfirmInput = ""
+                                    (context.applicationContext as? MatgariApp)?.ensureCloudMasterSyncHooksRegistered()
+                                }
+                            }
+                        },
+                        onUnlink = {
+                            scope.launch { cloudManager.unlinkThisDevice() }
                         }
-                        if (uiState.lastJoinFailed && !uiState.isLinkedActive) {
-                            Button(
-                                onClick = {
-                                    scope.launch {
-                                        val res = cloudManager.completeSecondaryJoinIfApproved()
-                                        if (res.isSuccess) {
-                                            (context.applicationContext as? MatgariApp)?.ensureCloudMasterSyncHooksRegistered()
-                                        }
+                    )
+                }
+            } else if (!uiState.isSignedIn && !uiState.isLinkedActive) {
+                // State 2: Not signed in yet
+                item {
+                    Card(
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("cloud_sign_in_card")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(18.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MaterialTheme.colorScheme.primaryContainer,
+                                    modifier = Modifier.size(44.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = Icons.Default.CloudSync,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onPrimaryContainer
+                                        )
                                     }
-                                },
+                                }
+                                Column {
+                                    Text(
+                                        text = "مزامنة أجهزتك عبر حساب Gmail واحد",
+                                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                                    )
+                                    Text(
+                                        text = "كل أجهزتك متساوية — بياناتك تُحفظ مشفّرة في مساحة التطبيق الخاصة على Google Drive.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+
+                            Button(
+                                onClick = startGoogleSignIn,
                                 enabled = !uiState.isLoading && !uiState.isSyncing,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .heightIn(min = 48.dp)
-                                    .testTag("cloud_retry_join_button")
+                                    .testTag("cloud_sign_in_btn")
                             ) {
-                                Icon(Icons.Default.Refresh, contentDescription = null)
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text("إعادة المحاولة", fontWeight = FontWeight.Bold)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // رسالة نجاح مختصرة
-        uiState.infoMessageAr?.let { info ->
-            item {
-                Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = Color(0xFF102A24),
-                    border = BorderStroke(1.dp, SyncSuccess.copy(alpha = 0.5f)),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("cloud_info_banner")
-                ) {
-                    Row(
-                        modifier = Modifier.padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.CheckCircleOutline,
-                            contentDescription = "نجاح",
-                            tint = SyncSuccess
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = info,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = SyncTextPrimary
-                        )
-                    }
-                }
-            }
-        }
-
-        // تنبيه تعطيل هذا الجهاز (إن تم إيقافه من جهاز آخر)
-        if (uiState.isDeviceDisabled) {
-            item {
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = SyncErrorBg,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("cloud_device_disabled_banner")
-                ) {
-                    Row(
-                        modifier = Modifier.padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(Icons.Default.Block, contentDescription = "جهاز معطّل", tint = SyncErrorText)
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Text(
-                            text = "تم إيقاف المزامنة على هذا الجهاز.",
-                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
-                            color = SyncTextPrimary
-                        )
-                    }
-                }
-            }
-        }
-
-        // تنبيه تعليق المزامنة بعد استعادة نسخة احتياطية محلية (يظهر فقط عند الحاجة)
-        if (uiState.requiresExplicitSyncConfirmation) {
-            item {
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = SyncWarningBg,
-                    border = BorderStroke(1.5.dp, SyncWarningBorder),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("cloud_post_restore_confirm_banner")
-                ) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Text(
-                            text = uiState.requiresExplicitSyncReasonAr
-                                ?: "تمت استعادة نسخة احتياطية محلية. اضغط للمتابعة ومزامنة البيانات المستعادة.",
-                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
-                            color = SyncWarningText
-                        )
-                        Button(
-                            onClick = {
-                                scope.launch {
-                                    if (uiState.isPrimaryDevice) {
-                                        cloudManager.confirmReuploadAfterRestoreOrWipe(currentUser)
-                                    } else {
-                                        cloudManager.confirmSyncAfterRestoreOrWipe()
-                                    }
+                                if (uiState.isLoading) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(18.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.onPrimary
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                } else {
+                                    Icon(Icons.Default.AccountCircle, contentDescription = null)
+                                    Spacer(Modifier.width(8.dp))
                                 }
-                            },
-                            enabled = !uiState.isSyncing && !uiState.isLoading,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp)
-                                .testTag("cloud_confirm_sync_after_restore_button")
-                        ) {
-                            Text("استئناف المزامنة الآن", fontWeight = FontWeight.Bold)
-                        }
-                    }
-                }
-            }
-        }
-
-        // تنبيهات الأمان الثابتة (الحساب المشترك + 2FA + كلمة مرور المزامنة + دخول الأجهزة الجديدة)
-        item {
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = SyncWarningBg,
-                border = BorderStroke(1.dp, SyncWarningBorder.copy(alpha = 0.7f)),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("cloud_security_warnings_card")
-            ) {
-                Column(
-                    modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = Icons.Default.Shield,
-                            contentDescription = "تنبيهات الأمان",
-                            tint = SyncWarningText,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = "إرشادات أمان المزامنة السحابية",
-                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                            color = SyncWarningText
-                        )
-                    }
-                    Text(
-                        text = "• يُنصح بتخصيص حساب Gmail مشترك للمتجر فقط وتفعيل التحقق بخطوتين (2FA) عليه.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = SyncTextPrimary
-                    )
-                    Text(
-                        text = "• جميع البيانات تُشفّر طرفياً (AES-256-GCM) بكلمة مرور المزامنة ولا يمكن استردادها إذا نُسيت.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = SyncTextPrimary
-                    )
-                    Text(
-                        text = "• الأجهزة الجديدة تدخل بمستخدمي المتجر وأرقامهم السرية.",
-                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
-                        color = SyncWarningText,
-                        modifier = Modifier.testTag("cloud_new_devices_login_notice")
-                    )
-                }
-            }
-        }
-
-        // قائمة متطلبات التفعيل (قفل التطبيق + أرقام PIN لكل مستخدم نشط)
-        if (!uiState.isLinkedActive && !eligibility.isEligible) {
-            item {
-                SimpleDarkCard(modifier = Modifier.testTag("cloud_eligibility_card")) {
-                    Text(
-                        text = "متطلبات تفعيل المزامنة الآمنة",
-                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                        color = SyncWarningText
-                    )
-                    eligibility.requirements.filter { !it.satisfied }.forEach { req ->
-                        Text(
-                            text = "• ${req.titleAr}: ${req.descriptionAr}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = SyncTextPrimary
-                        )
-                    }
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        if (!appLockEnabled) {
-                            OutlinedButton(
-                                onClick = onNavigateToSecurity,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .heightIn(min = 48.dp)
-                                    .testTag("cloud_open_security_button")
-                            ) {
-                                Text("إعدادات الأمان")
+                                Text("تسجيل الدخول بحساب Gmail", fontWeight = FontWeight.Bold)
                             }
                         }
-                        OutlinedButton(
-                            onClick = onNavigateToUsers,
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp)
-                                .testTag("cloud_open_users_button")
+                    }
+                }
+            } else if (uiState.needsDriveAuthorization) {
+                // State 3: Needs Google Drive appDataFolder authorization
+                item {
+                    Card(
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("cloud_drive_auth_card")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            Text("إدارة المستخدمين")
+                            Text(
+                                text = "مطلوب منح صلاحية Google Drive",
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                            )
+                            Text(
+                                text = "سيصل التطبيق فقط إلى مجلد بيانات التطبيق المخفي (appDataFolder) ولن يقرأ ملفاتك الأخرى.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Button(
+                                onClick = {
+                                    val pi = uiState.pendingDriveAuthIntent
+                                    if (pi != null) {
+                                        driveAuthLauncher.launch(IntentSenderRequest.Builder(pi).build())
+                                    } else {
+                                        startGoogleSignIn()
+                                    }
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("cloud_grant_drive_btn")
+                            ) {
+                                Icon(Icons.Default.CloudDone, contentDescription = null)
+                                Spacer(Modifier.width(8.dp))
+                                Text("منح صلاحية Google Drive", fontWeight = FontWeight.Bold)
+                            }
+                            TextButton(
+                                onClick = { scope.launch { cloudManager.unlinkThisDevice() } },
+                                modifier = Modifier.align(Alignment.End)
+                            ) {
+                                Text("إلغاء وتسجيل الخروج")
+                            }
                         }
                     }
                 }
-            }
-        }
-
-        // الحالة 1: غير مربوط بعد -> تسجيل دخول Google ثم إعداد الأساسي أو طلب الانضمام كجهاز ثانوي
-        if (!uiState.isLinkedActive) {
-            item {
-                SimpleDarkCard(modifier = Modifier.testTag("cloud_account_card")) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = Icons.Default.CloudSync,
-                            contentDescription = "المزامنة عبر Gmail",
-                            tint = SyncAccent,
-                            modifier = Modifier.size(34.dp)
-                        )
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "ربط الأجهزة بحساب Gmail المشترك",
-                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                                color = SyncTextPrimary
-                            )
-                            Text(
-                                text = uiState.currentIdentity?.email
-                                    ?: "سجّل بحساب Gmail الخاص بالمتجر على Google Drive بتشفير طرف-لطرف.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = SyncTextSecondary
-                            )
-                        }
-                    }
-
-                    if (!uiState.isSignedIn) {
-                        Button(
-                            onClick = startGoogleSignIn,
-                            enabled = !uiState.isLoading && !uiState.isSyncing,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 52.dp)
-                                .testTag("cloud_sign_in_button")
-                        ) {
-                            Icon(Icons.Default.AccountCircle, contentDescription = null)
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "تسجيل الدخول بحساب Google",
-                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
-                            )
-                        }
-                    } else if (uiState.needsDriveAuthorization) {
-                        Button(
-                            onClick = startGoogleSignIn,
-                            enabled = !uiState.isLoading && !uiState.isSyncing,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 50.dp)
-                                .testTag("cloud_reauth_button")
-                        ) {
-                            Icon(Icons.Default.Refresh, contentDescription = null)
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("إكمال صلاحية Google Drive", fontWeight = FontWeight.Bold)
-                        }
-                    } else if (uiState.isPendingApproval) {
-                        Text(
-                            text = "تم إرسال طلب انضمام هذا الجهاز بانتظار موافقة مدير الجهاز الأساسي.",
-                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
-                            color = SyncWarningText,
-                            modifier = Modifier.testTag("cloud_pending_approval_text")
-                        )
-                        Button(
-                            onClick = {
+            } else if (!uiState.isLinkedActive) {
+                // State 4: Signed in, Drive authorized, inspecting / linking store
+                val pendingChoice = uiState.pendingInitialChoice
+                if (pendingChoice != null) {
+                    item {
+                        InitialSyncChoiceCard(
+                            conflict = pendingChoice,
+                            isBusy = uiState.isSyncing,
+                            onUseCloud = {
                                 scope.launch {
-                                    val res = cloudManager.completeSecondaryJoinIfApproved()
-                                    if (res.isSuccess) {
+                                    val res = cloudManager.resolveInitialSyncChoice(InitialSyncChoice.USE_CLOUD, currentUser)
+                                    if (res.isSuccess && cloudManager.isCloudLinkActive()) {
+                                        joinPasswordInput = ""
                                         (context.applicationContext as? MatgariApp)?.ensureCloudMasterSyncHooksRegistered()
                                     }
                                 }
                             },
-                            enabled = !uiState.isLoading && !uiState.isSyncing,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 50.dp)
-                                .testTag("cloud_complete_join_button")
-                        ) {
-                            Icon(Icons.Default.CloudDownload, contentDescription = null)
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("التحقق من الموافقة واستكمال الانضمام", fontWeight = FontWeight.Bold)
-                        }
-                    } else if (uiState.storeMeta == null) {
-                        // لا يوجد متجر بعد على هذا الحساب -> إنشاء المتجر كجهاز أساسي
-                        Text(
-                            text = "إعداد هذا الجهاز كجهاز أساسي للمتجر",
-                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                            color = SyncTextPrimary
-                        )
-                        OutlinedTextField(
-                            value = syncPasswordInput,
-                            onValueChange = { syncPasswordInput = it },
-                            label = { Text("كلمة مرور المزامنة (8 أحرف على الأقل)") },
-                            singleLine = true,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("cloud_primary_sync_password_input")
-                        )
-                        OutlinedTextField(
-                            value = syncPasswordConfirmInput,
-                            onValueChange = { syncPasswordConfirmInput = it },
-                            label = { Text("تأكيد كلمة مرور المزامنة") },
-                            singleLine = true,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("cloud_primary_sync_password_confirm_input")
-                        )
-                        Button(
-                            onClick = {
+                            onUploadLocal = {
                                 scope.launch {
-                                    val res = cloudManager.createStoreAsPrimary(
-                                        storeName = currentStoreName,
+                                    val res = cloudManager.resolveInitialSyncChoice(InitialSyncChoice.UPLOAD_LOCAL, currentUser)
+                                    if (res.isSuccess && cloudManager.isCloudLinkActive()) {
+                                        joinPasswordInput = ""
+                                        (context.applicationContext as? MatgariApp)?.ensureCloudMasterSyncHooksRegistered()
+                                    }
+                                }
+                            },
+                            onCancel = {
+                                scope.launch {
+                                    cloudManager.resolveInitialSyncChoice(InitialSyncChoice.CANCEL, currentUser)
+                                }
+                            }
+                        )
+                    }
+                } else if (uiState.isLegacyStoreDetected) {
+                    item {
+                        LegacyStoreResetCard(
+                            storeName = storeNameInput,
+                            onStoreNameChange = { storeNameInput = it },
+                            password = syncPasswordInput,
+                            onPasswordChange = { syncPasswordInput = it },
+                            confirmPassword = syncPasswordConfirmInput,
+                            onConfirmPasswordChange = { syncPasswordConfirmInput = it },
+                            showPassword = showPasswordVisible,
+                            onToggleShowPassword = { showPasswordVisible = !showPasswordVisible },
+                            isBusy = uiState.isSyncing || uiState.isLoading,
+                            onResetAndStartFresh = {
+                                scope.launch {
+                                    val res = cloudManager.resetLegacyStoreAndStartFresh(
+                                        storeName = storeNameInput.ifBlank { currentStoreName },
                                         syncPassword = syncPasswordInput,
                                         actor = currentUser
                                     )
@@ -673,636 +513,1149 @@ fun CloudSyncSettingsPage(
                                     }
                                 }
                             },
-                            enabled = eligibility.isEligible &&
-                                SyncCrypto.validateSyncPassword(syncPasswordInput).isSuccess &&
-                                syncPasswordInput.trim() == syncPasswordConfirmInput.trim() &&
-                                !uiState.isLoading && !uiState.isSyncing,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 50.dp)
-                                .testTag("cloud_create_store_button")
-                        ) {
-                            Icon(Icons.Default.CloudUpload, contentDescription = null)
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("إنشاء المتجر السحابي (جهاز أساسي)", fontWeight = FontWeight.Bold)
-                        }
-                    } else {
-                        // المتجر موجود بالفعل على حساب Gmail -> طلب الانضمام كجهاز ثانوي
-                        Text(
-                            text = "تم العثور على المتجر «${uiState.storeMeta?.name ?: currentStoreName}» — انضمام كجهاز ثانوي",
-                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                            color = SyncTextPrimary
+                            onSignOut = {
+                                scope.launch { cloudManager.unlinkThisDevice() }
+                            }
                         )
-                        OutlinedTextField(
-                            value = joinSyncPasswordInput,
-                            onValueChange = { joinSyncPasswordInput = it },
-                            label = { Text("أدخل كلمة مرور المزامنة") },
-                            singleLine = true,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("cloud_join_sync_password_input")
-                        )
-                        Button(
-                            onClick = {
+                    }
+                } else if (uiState.remoteInspection is RemoteStoreInspection.ActiveStore) {
+                    val activeMeta = (uiState.remoteInspection as RemoteStoreInspection.ActiveStore).meta
+                    item {
+                        JoinExistingStoreCard(
+                            accountEmail = uiState.currentIdentity?.email.orEmpty(),
+                            storeName = activeMeta.name,
+                            password = joinPasswordInput,
+                            onPasswordChange = { joinPasswordInput = it },
+                            showPassword = showPasswordVisible,
+                            onToggleShowPassword = { showPasswordVisible = !showPasswordVisible },
+                            isBusy = uiState.isSyncing || uiState.isLoading,
+                            syncProgress = uiState.syncProgress,
+                            onJoin = {
                                 scope.launch {
-                                    val res = cloudManager.requestJoinAsSecondary(joinSyncPasswordInput)
+                                    val res = cloudManager.joinStoreWithPassword(joinPasswordInput, currentUser)
+                                    if (res.isSuccess && res.getOrNull() is ConnectToStoreResult.Connected) {
+                                        joinPasswordInput = ""
+                                        (context.applicationContext as? MatgariApp)?.ensureCloudMasterSyncHooksRegistered()
+                                    }
+                                }
+                            },
+                            onSignOut = {
+                                scope.launch { cloudManager.unlinkThisDevice() }
+                            }
+                        )
+                    }
+                } else {
+                    // No store on Drive yet -> create new encrypted store
+                    item {
+                        CreateNewStoreCard(
+                            accountEmail = uiState.currentIdentity?.email.orEmpty(),
+                            storeName = storeNameInput,
+                            onStoreNameChange = { storeNameInput = it },
+                            password = syncPasswordInput,
+                            onPasswordChange = { syncPasswordInput = it },
+                            confirmPassword = syncPasswordConfirmInput,
+                            onConfirmPasswordChange = { syncPasswordConfirmInput = it },
+                            showPassword = showPasswordVisible,
+                            onToggleShowPassword = { showPasswordVisible = !showPasswordVisible },
+                            isBusy = uiState.isSyncing || uiState.isLoading,
+                            syncProgress = uiState.syncProgress,
+                            onCreate = {
+                                scope.launch {
+                                    val res = cloudManager.createStoreWithPassword(
+                                        storeName = storeNameInput.ifBlank { currentStoreName },
+                                        syncPassword = syncPasswordInput,
+                                        actor = currentUser
+                                    )
                                     if (res.isSuccess) {
-                                        joinSyncPasswordInput = ""
-                                        if (cloudManager.isCloudLinkActive()) {
-                                            (context.applicationContext as? MatgariApp)?.ensureCloudMasterSyncHooksRegistered()
-                                        }
+                                        syncPasswordInput = ""
+                                        syncPasswordConfirmInput = ""
+                                        (context.applicationContext as? MatgariApp)?.ensureCloudMasterSyncHooksRegistered()
                                     }
                                 }
                             },
-                            enabled = SyncCrypto.validateSyncPassword(joinSyncPasswordInput).isSuccess &&
-                                !uiState.isLoading && !uiState.isSyncing,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 50.dp)
-                                .testTag("cloud_request_join_button")
-                        ) {
-                            Icon(Icons.Default.PhonelinkSetup, contentDescription = null)
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("إرسال طلب انضمام لهذا الجهاز", fontWeight = FontWeight.Bold)
-                        }
-                    }
-
-                    if (uiState.isSignedIn) {
-                        TextButton(
-                            onClick = { scope.launch { cloudManager.signOutAndUnlink() } },
-                            enabled = !uiState.isLoading && !uiState.isSyncing,
-                            modifier = Modifier.testTag("cloud_sign_out_unlinked_button")
-                        ) {
-                            Text("تغيير حساب Google / تسجيل الخروج", color = SyncTextSecondary)
-                        }
-                    }
-                }
-            }
-        }
-
-        // الحالة 2: مربوط ونشط -> بطاقة الحالة + زر «مزامنة الآن» + قائمة الأجهزة
-        if (uiState.isLinkedActive) {
-            item {
-                SimpleDarkCard(modifier = Modifier.testTag("cloud_status_card")) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.CloudDone,
-                            contentDescription = "متصل بحساب Gmail",
-                            tint = SyncSuccess,
-                            modifier = Modifier.size(30.dp)
-                        )
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = uiState.currentIdentity?.email
-                                    ?: cloudManager.prefs.linkedAccountEmail
-                                    ?: "حساب Gmail مرتبط",
-                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                                color = SyncTextPrimary
-                            )
-                            Text(
-                                text = "آخر مزامنة: ${uiState.lastSyncLabelAr}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = SyncTextSecondary
-                            )
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = SyncSuccess.copy(alpha = 0.16f),
-                            border = BorderStroke(1.dp, SyncSuccess.copy(alpha = 0.55f))
-                        ) {
-                            Text(
-                                text = "متصل",
-                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                                color = SyncSuccess,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                            )
-                        }
-                    }
-
-                    if (uiState.pendingChangesCount > 0) {
-                        Text(
-                            text = "تغييرات بانتظار الرفع: ${uiState.pendingChangesCount}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = SyncAccent,
-                            modifier = Modifier.testTag("cloud_pending_count")
-                        )
-                    }
-
-                    Button(
-                        onClick = { scope.launch { cloudManager.syncNow(manual = true) } },
-                        enabled = uiState.canSyncNow && !uiState.isSyncing && !uiState.isLoading,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 50.dp)
-                            .testTag("cloud_sync_now_button")
-                    ) {
-                        Icon(Icons.Default.Sync, contentDescription = null)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("مزامنة الآن", fontWeight = FontWeight.Bold)
-                    }
-
-                    HorizontalDivider(color = SyncCardBorder)
-
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "مزامنة تلقائية",
-                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
-                                color = SyncTextPrimary
-                            )
-                            Text(
-                                text = "تزامن التغييرات الجديدة تلقائياً بالخلفية",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = SyncTextSecondary
-                            )
-                        }
-                        Switch(
-                            checked = uiState.autoSyncEnabled,
-                            onCheckedChange = { enabled ->
-                                cloudManager.setAutoSyncEnabled(enabled)
-                                if (enabled) {
-                                    (context.applicationContext as? MatgariApp)?.ensureCloudMasterSyncHooksRegistered()
-                                }
-                            },
-                            modifier = Modifier.testTag("cloud_auto_sync_switch")
-                        )
-                    }
-
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "على الواي فاي فقط",
-                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
-                                color = SyncTextPrimary
-                            )
-                            Text(
-                                text = "أوقفها للمزامنة على باقة الموبايل أيضاً",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = SyncTextSecondary
-                            )
-                        }
-                        Switch(
-                            checked = uiState.wifiOnlySync,
-                            onCheckedChange = { cloudManager.setWifiOnlySync(it) },
-                            modifier = Modifier.testTag("cloud_wifi_only_switch")
+                            onSignOut = {
+                                scope.launch { cloudManager.unlinkThisDevice() }
+                            }
                         )
                     }
                 }
-            }
-
-            // الأجهزة المرتبطة بنفس حساب Gmail
-            item {
-                SimpleDarkCard(modifier = Modifier.testTag("cloud_device_card")) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Devices,
-                            contentDescription = "الأجهزة المرتبطة",
-                            tint = SyncAccent,
-                            modifier = Modifier.size(24.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = "الأجهزة المرتبطة (${uiState.devices.size.coerceAtLeast(1)})",
-                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                            color = SyncTextPrimary,
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("cloud_devices_list")
-                        )
-                        IconButton(
-                            onClick = { showEditDeviceNameDialog = true },
-                            modifier = Modifier.testTag("cloud_edit_device_name_button")
-                        ) {
-                            Icon(Icons.Default.Edit, contentDescription = "تعديل اسم هذا الجهاز", tint = SyncTextSecondary)
+            } else {
+                // State 5: Linked active peer device
+                item {
+                    LinkedStatusCard(
+                        accountEmail = uiState.currentIdentity?.email
+                            ?: cloudManager.prefs.linkedAccountEmail
+                            ?: "حساب Google مرتبط",
+                        storeName = uiState.storeMeta?.name ?: cloudManager.prefs.linkedStoreName ?: currentStoreName,
+                        lastSyncLabel = uiState.lastSyncLabelAr,
+                        pendingCount = uiState.pendingChangesCount,
+                        isSyncing = uiState.isSyncing,
+                        syncProgress = uiState.syncProgress,
+                        canSyncNow = uiState.canSyncNow,
+                        onSyncNow = {
+                            scope.launch { cloudManager.syncNow(manual = true) }
                         }
-                    }
+                    )
+                }
 
-                    uiState.devices.forEach { dev ->
-                        val isMe = dev.deviceId == uiState.currentDeviceId
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = SyncCardInner,
-                            border = BorderStroke(
-                                1.dp,
-                                if (!dev.active) SyncErrorText.copy(alpha = 0.45f)
-                                else if (isMe) SyncAccent.copy(alpha = 0.55f)
-                                else SyncCardBorder
-                            ),
+                // Rotated sync password prompt if another device changed it
+                if (uiState.needsSyncPasswordRotation) {
+                    item {
+                        Card(
+                            shape = RoundedCornerShape(16.dp),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f)),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .testTag("cloud_device_item_${dev.deviceId}")
+                                .testTag("cloud_rotated_password_card")
                         ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(12.dp)
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                Icon(
-                                    imageVector = Icons.Default.Smartphone,
-                                    contentDescription = null,
-                                    tint = if (dev.active) SyncAccent else SyncErrorText
+                                Text(
+                                    text = "تم تغيير كلمة مرور المزامنة من جهاز آخر",
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
                                 )
-                                Spacer(modifier = Modifier.width(10.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = if (isMe) "${dev.name} (هذا الجهاز)" else dev.name,
-                                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
-                                        color = SyncTextPrimary
-                                    )
-                                    Text(
-                                        text = if (dev.active) "نشط ومرتبط" else "معطّل",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = if (dev.active) SyncSuccess else SyncErrorText
-                                    )
-                                }
-                                if (uiState.isPrimaryDevice && !isMe) {
-                                    TextButton(
-                                        onClick = { deviceToToggleActive = dev },
-                                        colors = ButtonDefaults.textButtonColors(
-                                            contentColor = if (dev.active) SyncErrorText else SyncSuccess
-                                        ),
-                                        modifier = Modifier.testTag("cloud_toggle_active_${dev.deviceId}")
-                                    ) {
-                                        Text(
-                                            text = if (dev.active) "إيقاف" else "تفعيل",
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    }
+                                OutlinedTextField(
+                                    value = rotatedPasswordInput,
+                                    onValueChange = { rotatedPasswordInput = it },
+                                    label = { Text("أدخل كلمة مرور المزامنة الجديدة") },
+                                    singleLine = true,
+                                    visualTransformation = if (showPasswordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("cloud_rotated_password_input")
+                                )
+                                Button(
+                                    onClick = {
+                                        scope.launch {
+                                            val res = cloudManager.enterRotatedSyncPassword(rotatedPasswordInput)
+                                            if (res.isSuccess) {
+                                                rotatedPasswordInput = ""
+                                                cloudManager.syncNow(manual = true)
+                                            }
+                                        }
+                                    },
+                                    enabled = rotatedPasswordInput.length >= SyncCrypto.MIN_SYNC_PASSWORD_LENGTH && !uiState.isSyncing,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                        .testTag("cloud_rotated_password_submit_btn")
+                                ) {
+                                    Text("تحديث واستئناف المزامنة", fontWeight = FontWeight.Bold)
                                 }
                             }
                         }
                     }
+                }
 
-                    OutlinedButton(
-                        onClick = { scope.launch { cloudManager.signOutAndUnlink() } },
-                        enabled = !uiState.isLoading && !uiState.isSyncing,
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = SyncErrorText),
-                        border = BorderStroke(1.dp, SyncErrorText.copy(alpha = 0.45f)),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .testTag("cloud_sign_out_button")
-                    ) {
-                        Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = null)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("فصل حساب Gmail عن هذا الجهاز", fontWeight = FontWeight.SemiBold)
+                // Explicit confirmation card after local backup restore
+                if (uiState.requiresExplicitSyncConfirmation) {
+                    item {
+                        Card(
+                            shape = RoundedCornerShape(16.dp),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.6f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("cloud_restore_confirm_card")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(
+                                    text = "المزامنة متوقفة مؤقتاً بعد الاستعادة",
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+                                )
+                                uiState.requiresExplicitSyncReasonAr?.let { reason ->
+                                    Text(text = reason, style = MaterialTheme.typography.bodySmall)
+                                }
+                                Button(
+                                    onClick = {
+                                        scope.launch {
+                                            cloudManager.confirmReuploadAfterRestoreOrWipe(currentUser)
+                                        }
+                                    },
+                                    enabled = !uiState.isSyncing,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                        .testTag("cloud_confirm_reupload_btn")
+                                ) {
+                                    Text("اعتماد البيانات الحالية ورفعها للسحابة", fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
                     }
                 }
-            }
 
-            // طلبات انضمام الأجهزة الجديدة (على الجهاز الأساسي فقط)
-            if (uiState.isPrimaryDevice && uiState.pendingJoinRequests.isNotEmpty()) {
+                // Sync Preferences Card
                 item {
-                    SimpleDarkCard(modifier = Modifier.testTag("cloud_pending_requests_card")) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Default.PersonAddAlt1, contentDescription = "طلبات انضمام", tint = SyncWarningText)
-                            Spacer(modifier = Modifier.width(8.dp))
+                    Card(
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
                             Text(
-                                text = "طلبات انضمام أجهزة جديدة (${uiState.pendingJoinRequests.size})",
-                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                                color = SyncWarningText
+                                text = "خيارات المزامنة",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
                             )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("المزامنة التلقائية", style = MaterialTheme.typography.bodyMedium)
+                                    Text(
+                                        "مزامنة التغييرات تلقائياً في الخلفية",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Switch(
+                                    checked = uiState.autoSyncEnabled,
+                                    onCheckedChange = { cloudManager.setAutoSyncEnabled(it) },
+                                    modifier = Modifier.testTag("cloud_auto_sync_switch")
+                                )
+                            }
+                            HorizontalDivider()
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("عبر Wi-Fi فقط", style = MaterialTheme.typography.bodyMedium)
+                                    Text(
+                                        "إيقاف المزامنة التلقائية على بيانات الهاتف",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Switch(
+                                    checked = uiState.wifiOnlySync,
+                                    onCheckedChange = { cloudManager.setWifiOnlySync(it) },
+                                    modifier = Modifier.testTag("cloud_wifi_only_switch")
+                                )
+                            }
+                            HorizontalDivider()
+                            OutlinedButton(
+                                onClick = {
+                                    scope.launch { cloudManager.recomputeAllBalancesAndStock() }
+                                },
+                                enabled = !uiState.isSyncing,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("cloud_recompute_btn")
+                            ) {
+                                Icon(Icons.Default.Calculate, contentDescription = null)
+                                Spacer(Modifier.width(8.dp))
+                                Text("إعادة الحساب (المخزون والأرصدة)")
+                            }
                         }
-                        uiState.pendingJoinRequests.forEach { req ->
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = SyncCardInner,
-                                border = BorderStroke(1.dp, SyncWarningBorder.copy(alpha = 0.5f)),
-                                modifier = Modifier.fillMaxWidth()
+                    }
+                }
+
+                // Compact Unresolved Conflicts Section
+                if (unresolvedConflicts.isNotEmpty()) {
+                    item {
+                        Card(
+                            shape = RoundedCornerShape(16.dp),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("cloud_conflicts_card")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.padding(12.dp)
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = req.deviceName,
-                                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
-                                            color = SyncTextPrimary
-                                        )
-                                        Text(
-                                            text = "الإصدار: ${req.appVersion}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = SyncTextSecondary
-                                        )
-                                    }
-                                    TextButton(
-                                        onClick = { scope.launch { cloudManager.rejectJoinRequest(req.deviceId) } },
-                                        modifier = Modifier.testTag("cloud_reject_request_${req.deviceId}")
+                                    Icon(
+                                        imageVector = Icons.Default.WarningAmber,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.error
+                                    )
+                                    Text(
+                                        text = "تنبيهات وتعارضات المزامنة (${unresolvedConflicts.size})",
+                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+                                    )
+                                }
+                                unresolvedConflicts.take(10).forEach { conflict ->
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = MaterialTheme.colorScheme.surface,
+                                        modifier = Modifier.fillMaxWidth()
                                     ) {
-                                        Text("رفض", color = SyncErrorText)
-                                    }
-                                    Button(
-                                        onClick = { scope.launch { cloudManager.approveJoinRequest(req) } },
-                                        modifier = Modifier.testTag("cloud_approve_request_${req.deviceId}")
-                                    ) {
-                                        Text("موافقة")
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = conflict.titleAr.ifBlank { conflict.entityType },
+                                                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold)
+                                                )
+                                                if (conflict.detailsAr.isNotBlank()) {
+                                                    Text(
+                                                        text = conflict.detailsAr,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                }
+                                            }
+                                            Spacer(Modifier.width(8.dp))
+                                            FilledTonalButton(
+                                                onClick = {
+                                                    scope.launch { cloudManager.resolveConflict(conflict.id) }
+                                                },
+                                                modifier = Modifier
+                                                    .heightIn(min = 48.dp)
+                                                    .testTag("cloud_resolve_conflict_${conflict.id}")
+                                            ) {
+                                                Text("تم")
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
-            }
-        }
 
-        // تنبيهات تعارض المزامنة (تظهر فقط إذا وُجد تعارض فعلي)
-        if (unresolvedConflicts.isNotEmpty()) {
-            item {
-                SimpleDarkCard(modifier = Modifier.testTag("cloud_conflicts_card")) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.WarningAmber, contentDescription = "تنبيهات مزامنة", tint = SyncWarningText)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = "تنبيهات تحتاج مراجعة (${unresolvedConflicts.size})",
-                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                            color = SyncWarningText
-                        )
-                    }
-                    unresolvedConflicts.forEach { conflict ->
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = SyncWarningBg,
-                            border = BorderStroke(1.dp, SyncWarningBorder.copy(alpha = 0.5f)),
-                            modifier = Modifier.fillMaxWidth()
+                // Account & Management Actions Card
+                item {
+                    Card(
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(10.dp)
+                            OutlinedButton(
+                                onClick = { showChangePasswordDialog = true },
+                                enabled = !uiState.isSyncing,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("cloud_change_password_btn")
                             ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = conflict.titleAr,
-                                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
-                                        color = SyncWarningText
-                                    )
-                                    Text(
-                                        text = conflict.detailsAr,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = SyncTextPrimary
-                                    )
-                                }
-                                TextButton(onClick = { scope.launch { cloudManager.resolveConflict(conflict.id) } }) {
-                                    Text("تمت المراجعة", color = SyncSuccess)
-                                }
+                                Icon(Icons.Default.Key, contentDescription = null)
+                                Spacer(Modifier.width(8.dp))
+                                Text("تغيير كلمة مرور المزامنة")
+                            }
+
+                            OutlinedButton(
+                                onClick = {
+                                    scope.launch { cloudManager.unlinkThisDevice() }
+                                },
+                                enabled = !uiState.isSyncing,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("cloud_unlink_btn")
+                            ) {
+                                Icon(Icons.Default.LinkOff, contentDescription = null)
+                                Spacer(Modifier.width(8.dp))
+                                Text("فك الربط من هذا الجهاز")
+                            }
+
+                            Button(
+                                onClick = { showDeleteCloudDialog = true },
+                                enabled = !uiState.isSyncing,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme.colorScheme.error,
+                                    contentColor = MaterialTheme.colorScheme.onError
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("cloud_delete_drive_data_btn")
+                            ) {
+                                Icon(Icons.Default.DeleteForever, contentDescription = null)
+                                Spacer(Modifier.width(8.dp))
+                                Text("حذف بيانات المزامنة من Google Drive", fontWeight = FontWeight.Bold)
                             }
                         }
                     }
                 }
             }
-        }
 
-        // قسم خيارات متقدمة مطوي افتراضياً (لا يزحم الشاشة)
-        item {
-            SimpleDarkCard(modifier = Modifier.testTag("cloud_advanced_card")) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
+            // Security & 2FA notice (always visible at bottom)
+            item {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { showAdvancedSection = !showAdvancedSection }
-                        .testTag("cloud_advanced_toggle")
+                        .testTag("cloud_security_notice")
                 ) {
-                    Icon(Icons.Default.Tune, contentDescription = null, tint = SyncTextSecondary)
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "خيارات متقدمة وتشخيص",
-                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
-                        color = SyncTextPrimary,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Icon(
-                        imageVector = if (showAdvancedSection) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                        contentDescription = null,
-                        tint = SyncTextSecondary
-                    )
-                }
-
-                if (showAdvancedSection) {
-                    HorizontalDivider(color = SyncCardBorder)
-                    if (uiState.isLinkedActive) {
-                        OutlinedButton(
-                            onClick = { scope.launch { cloudManager.recomputeAllBalancesAndStock() } },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp)
-                                .testTag("cloud_recompute_button")
-                        ) {
-                            Icon(Icons.Default.Calculate, contentDescription = null)
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("فحص وإعادة حساب الأرصدة والمخزون")
-                        }
-                        OutlinedButton(
-                            onClick = { showSyncLogDialog = true },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp)
-                                .testTag("cloud_sync_log_button")
-                        ) {
-                            Icon(Icons.Default.History, contentDescription = null)
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("سجل عمليات المزامنة")
-                        }
-                    }
-                    OutlinedButton(
-                        onClick = { showDiagnosticsDialog = true },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .testTag("cloud_diagnostics_button")
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Icon(Icons.Default.Info, contentDescription = null)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("معلومات الربط (Package & SHA-1)")
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Shield,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = TWO_FACTOR_NOTICE_AR,
+                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold)
+                            )
+                        }
+                        Text(
+                            text = SYNC_PASSWORD_WARNING_AR,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
             }
         }
     }
 
-    // حوار تعديل اسم الجهاز
-    if (showEditDeviceNameDialog) {
-        var nameInput by remember { mutableStateOf(uiState.currentDeviceName) }
-        AlertDialog(
-            onDismissRequest = { showEditDeviceNameDialog = false },
-            modifier = Modifier.dialogMaxWidth(),
-            title = { Text("تسمية هذا الجهاز", fontWeight = FontWeight.Bold) },
-            text = {
-                OutlinedTextField(
-                    value = nameInput,
-                    onValueChange = { nameInput = it },
-                    label = { Text("اسم الجهاز (مثلاً: كاشير 1 أو موبايل المالك)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        cloudManager.updateDeviceName(nameInput)
-                        showEditDeviceNameDialog = false
-                    },
-                    enabled = nameInput.isNotBlank()
-                ) { Text("حفظ") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showEditDeviceNameDialog = false }) { Text("إلغاء") }
+    if (showChangePasswordDialog) {
+        ChangeSyncPasswordDialog(
+            onDismiss = { showChangePasswordDialog = false },
+            onConfirm = { newPwd ->
+                showChangePasswordDialog = false
+                scope.launch { cloudManager.changeSyncPassword(newPwd) }
             }
         )
     }
 
-    // حوار إيقاف/تفعيل جهاز
-    deviceToToggleActive?.let { dev ->
-        AlertDialog(
-            onDismissRequest = { deviceToToggleActive = null },
-            modifier = Modifier.dialogMaxWidth(),
-            title = {
-                Text(
-                    if (dev.active) "إيقاف الجهاز «${dev.name}»" else "تفعيل الجهاز «${dev.name}»",
-                    fontWeight = FontWeight.Bold
-                )
-            },
-            text = {
-                Text(
-                    if (dev.active) "سيتم إيقاف المزامنة على هذا الجهاز حتى تعيد تفعيله."
-                    else "سيتم السماح لهذا الجهاز باستئناف المزامنة."
-                )
-            },
-            confirmButton = {
-                Button(onClick = {
-                    val target = dev
-                    deviceToToggleActive = null
-                    scope.launch { cloudManager.setDeviceActive(target.deviceId, !target.active) }
-                }) {
-                    Text(if (dev.active) "إيقاف" else "تفعيل")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { deviceToToggleActive = null }) { Text("إلغاء") }
-            }
-        )
-    }
-
-    // حوار سجل المزامنة
-    if (showSyncLogDialog) {
-        val entries = remember(showSyncLogDialog) { cloudManager.logStore.getEntries() }
-        AlertDialog(
-            onDismissRequest = { showSyncLogDialog = false },
-            modifier = Modifier.dialogMaxWidth(),
-            title = { Text("سجل عمليات المزامنة", fontWeight = FontWeight.Bold) },
-            text = {
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier
-                        .heightIn(max = 360.dp)
-                        .verticalScroll(rememberScrollState())
-                ) {
-                    if (entries.isEmpty()) {
-                        Text("لا توجد عمليات مسجّلة بعد.")
-                    } else {
-                        entries.take(30).forEach { entry ->
-                            Text(
-                                text = "• ${formatSimpleTimestamp(entry.timestamp)} — ${entry.operation}: ${entry.result}",
-                                style = MaterialTheme.typography.bodySmall
-                            )
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { showSyncLogDialog = false }) { Text("إغلاق") }
-            }
-        )
-    }
-
-    // حوار معلومات الربط (للدعم الفني فقط)
-    if (showDiagnosticsDialog) {
-        val info = remember(showDiagnosticsDialog) { cloudManager.getDiagnosticsInfo() }
-        AlertDialog(
-            onDismissRequest = { showDiagnosticsDialog = false },
-            modifier = Modifier
-                .dialogMaxWidth()
-                .testTag("cloud_diagnostics_dialog"),
-            title = { Text("معلومات الربط والتشخيص", fontWeight = FontWeight.Bold) },
-            text = {
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier
-                        .heightIn(max = 380.dp)
-                        .verticalScroll(rememberScrollState())
-                ) {
-                    DiagnosticRow("Package Name", info.packageName, context)
-                    DiagnosticRow("SHA-1", info.sha1, context)
-                    DiagnosticRow("Device ID", info.deviceId, context)
-                    DiagnosticRow("Drive Scope", info.driveScope, context)
-                    info.lastErrorArabic?.let {
-                        Text("آخر خطأ: $it", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { showDiagnosticsDialog = false }) { Text("إغلاق") }
+    if (showDeleteCloudDialog) {
+        DeleteCloudDataDialog(
+            onDismiss = { showDeleteCloudDialog = false },
+            onConfirmDelete = {
+                showDeleteCloudDialog = false
+                scope.launch { cloudManager.deleteCloudSyncDataAndUnlink() }
             }
         )
     }
 }
 
 @Composable
-private fun SimpleDarkCard(
-    modifier: Modifier = Modifier,
-    content: @Composable ColumnScope.() -> Unit
+private fun LinkedStatusCard(
+    accountEmail: String,
+    storeName: String,
+    lastSyncLabel: String,
+    pendingCount: Int,
+    isSyncing: Boolean,
+    syncProgress: SyncProgress?,
+    canSyncNow: Boolean,
+    onSyncNow: () -> Unit
 ) {
-    Surface(
-        shape = RoundedCornerShape(18.dp),
-        color = SyncCardDark,
-        border = BorderStroke(1.dp, SyncCardBorder),
-        modifier = modifier.fillMaxWidth()
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("cloud_linked_status_card")
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-            content = content
-        )
-    }
-}
-
-@Composable
-private fun DiagnosticRow(label: String, value: String, context: Context) {
-    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Text(label, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                text = value,
-                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                modifier = Modifier.weight(1f)
-            )
-            IconButton(
-                onClick = {
-                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                    cm?.setPrimaryClip(ClipData.newPlainText(label, value))
-                    Toast.makeText(context, "تم النسخ", Toast.LENGTH_SHORT).show()
-                }
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Icon(Icons.Default.ContentCopy, contentDescription = "نسخ $label", modifier = Modifier.size(18.dp))
+                Icon(
+                    imageVector = Icons.Default.CloudDone,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = storeName.ifBlank { "متجري" },
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                    )
+                    Text(
+                        text = accountEmail,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.testTag("cloud_linked_email_text")
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "آخر مزامنة",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = lastSyncLabel,
+                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                        modifier = Modifier.testTag("cloud_last_sync_text")
+                    )
+                }
+                Column(horizontalAlignment = Alignment.End) {
+                    Text(
+                        text = "عمليات معلّقة",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = pendingCount.toString(),
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                        modifier = Modifier.testTag("cloud_pending_count_text")
+                    )
+                }
+            }
+
+            if (isSyncing) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                syncProgress?.phaseLabelAr?.takeIf { it.isNotBlank() }?.let { phase ->
+                    Text(
+                        text = phase,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            Button(
+                onClick = onSyncNow,
+                enabled = canSyncNow && !isSyncing,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("cloud_sync_now_btn")
+            ) {
+                Icon(Icons.Default.Sync, contentDescription = null)
+                Spacer(Modifier.width(8.dp))
+                Text(if (isSyncing) "جاري المزامنة..." else "مزامنة الآن", fontWeight = FontWeight.Bold)
             }
         }
     }
 }
 
-private fun formatSimpleTimestamp(ms: Long): String {
-    if (ms <= 0L) return "-"
-    return SimpleDateFormat("MM/dd HH:mm", Locale.US).format(Date(ms))
+@Composable
+private fun CreateNewStoreCard(
+    accountEmail: String,
+    storeName: String,
+    onStoreNameChange: (String) -> Unit,
+    password: String,
+    onPasswordChange: (String) -> Unit,
+    confirmPassword: String,
+    onConfirmPasswordChange: (String) -> Unit,
+    showPassword: Boolean,
+    onToggleShowPassword: () -> Unit,
+    isBusy: Boolean,
+    syncProgress: SyncProgress?,
+    onCreate: () -> Unit,
+    onSignOut: () -> Unit
+) {
+    val passwordsMatch = password == confirmPassword && password.length >= SyncCrypto.MIN_SYNC_PASSWORD_LENGTH
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("cloud_create_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = "إنشاء مزامنة المتجر",
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+            )
+            if (accountEmail.isNotBlank()) {
+                Text(
+                    text = "الحساب المرتبط: $accountEmail",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            OutlinedTextField(
+                value = storeName,
+                onValueChange = onStoreNameChange,
+                label = { Text("اسم المتجر") },
+                singleLine = true,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("cloud_create_store_name_input")
+            )
+            OutlinedTextField(
+                value = password,
+                onValueChange = onPasswordChange,
+                label = { Text("كلمة مرور المزامنة (${SyncCrypto.MIN_SYNC_PASSWORD_LENGTH} أحرف فأكثر)") },
+                singleLine = true,
+                visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                trailingIcon = {
+                    IconButton(onClick = onToggleShowPassword) {
+                        Icon(
+                            imageVector = if (showPassword) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                            contentDescription = "إظهار أو إخفاء كلمة المرور"
+                        )
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("cloud_create_password_input")
+            )
+            OutlinedTextField(
+                value = confirmPassword,
+                onValueChange = onConfirmPasswordChange,
+                label = { Text("تأكيد كلمة مرور المزامنة") },
+                singleLine = true,
+                isError = confirmPassword.isNotEmpty() && password != confirmPassword,
+                visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("cloud_create_password_confirm_input")
+            )
+            if (isBusy) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                syncProgress?.phaseLabelAr?.takeIf { it.isNotBlank() }?.let {
+                    Text(it, style = MaterialTheme.typography.labelSmall)
+                }
+            }
+            Button(
+                onClick = onCreate,
+                enabled = passwordsMatch && !isBusy,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("cloud_create_submit_btn")
+            ) {
+                Icon(Icons.Default.CloudUpload, contentDescription = null)
+                Spacer(Modifier.width(8.dp))
+                Text("إنشاء وتفعيل المزامنة", fontWeight = FontWeight.Bold)
+            }
+            TextButton(
+                onClick = onSignOut,
+                enabled = !isBusy,
+                modifier = Modifier.align(Alignment.End)
+            ) {
+                Text("تغيير الحساب")
+            }
+        }
+    }
+}
+
+@Composable
+private fun JoinExistingStoreCard(
+    accountEmail: String,
+    storeName: String,
+    password: String,
+    onPasswordChange: (String) -> Unit,
+    showPassword: Boolean,
+    onToggleShowPassword: () -> Unit,
+    isBusy: Boolean,
+    syncProgress: SyncProgress?,
+    onJoin: () -> Unit,
+    onSignOut: () -> Unit
+) {
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("cloud_join_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = "تم العثور على بيانات المتجر على Google Drive",
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+            )
+            Text(
+                text = "المتجر: ${storeName.ifBlank { "متجري" }} • $accountEmail",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            OutlinedTextField(
+                value = password,
+                onValueChange = onPasswordChange,
+                label = { Text("كلمة مرور المزامنة") },
+                singleLine = true,
+                visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                trailingIcon = {
+                    IconButton(onClick = onToggleShowPassword) {
+                        Icon(
+                            imageVector = if (showPassword) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                            contentDescription = "إظهار أو إخفاء كلمة المرور"
+                        )
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("cloud_join_password_input")
+            )
+            if (isBusy) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                syncProgress?.phaseLabelAr?.takeIf { it.isNotBlank() }?.let {
+                    Text(it, style = MaterialTheme.typography.labelSmall)
+                }
+            }
+            Button(
+                onClick = onJoin,
+                enabled = password.length >= SyncCrypto.MIN_SYNC_PASSWORD_LENGTH && !isBusy,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("cloud_join_submit_btn")
+            ) {
+                Icon(Icons.Default.CloudDownload, contentDescription = null)
+                Spacer(Modifier.width(8.dp))
+                Text("ربط ومزامنة", fontWeight = FontWeight.Bold)
+            }
+            TextButton(
+                onClick = onSignOut,
+                enabled = !isBusy,
+                modifier = Modifier.align(Alignment.End)
+            ) {
+                Text("تغيير الحساب")
+            }
+        }
+    }
+}
+
+@Composable
+private fun InitialSyncChoiceCard(
+    conflict: InitialSyncConflict,
+    isBusy: Boolean,
+    onUseCloud: () -> Unit,
+    onUploadLocal: () -> Unit,
+    onCancel: () -> Unit
+) {
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("cloud_initial_choice_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = "توجد بيانات على هذا الجهاز وعلى السحابة",
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+            )
+            Text(
+                text = "بيانات هذا الجهاز: ${conflict.localSummary.productsCount} منتج، ${conflict.localSummary.salesCount} فاتورة، ${conflict.localSummary.customersCount} عميل.\n" +
+                    "بيانات السحابة (${conflict.storeName}): ${conflict.cloudSummary.productsCount} منتج، ${conflict.cloudSummary.salesCount} فاتورة، ${conflict.cloudSummary.customersCount} عميل.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                text = "سيتم حفظ نسخة احتياطية محلية تلقائياً على هذا الجهاز قبل أي استبدال.",
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = MaterialTheme.colorScheme.primary
+            )
+            if (isBusy) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+            Button(
+                onClick = onUseCloud,
+                enabled = !isBusy,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("cloud_choice_use_cloud_btn")
+            ) {
+                Text("استخدم بيانات السحابة (تُستبدل بيانات هذا الجهاز)", fontWeight = FontWeight.Bold)
+            }
+            OutlinedButton(
+                onClick = onUploadLocal,
+                enabled = !isBusy,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("cloud_choice_upload_local_btn")
+            ) {
+                Text("ارفع بيانات هذا الجهاز (تُستبدل بيانات السحابة)")
+            }
+            TextButton(
+                onClick = onCancel,
+                enabled = !isBusy,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("cloud_choice_cancel_btn")
+            ) {
+                Text("إلغاء")
+            }
+        }
+    }
+}
+
+@Composable
+private fun LegacyStoreResetCard(
+    storeName: String,
+    onStoreNameChange: (String) -> Unit,
+    password: String,
+    onPasswordChange: (String) -> Unit,
+    confirmPassword: String,
+    onConfirmPasswordChange: (String) -> Unit,
+    showPassword: Boolean,
+    onToggleShowPassword: () -> Unit,
+    isBusy: Boolean,
+    onResetAndStartFresh: () -> Unit,
+    onSignOut: () -> Unit
+) {
+    val passwordsMatch = password == confirmPassword && password.length >= SyncCrypto.MIN_SYNC_PASSWORD_LENGTH
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f)),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.5f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("cloud_legacy_store_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = "توجد بيانات مزامنة قديمة على Google Drive",
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+            )
+            Text(
+                text = "سيتم إنشاء نسخة احتياطية محلية تلقائياً أولاً ثم حذف بيانات المزامنة القديمة ورفع بيانات هذا الجهاز بنظام المزامنة الجديد.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            OutlinedTextField(
+                value = storeName,
+                onValueChange = onStoreNameChange,
+                label = { Text("اسم المتجر") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            OutlinedTextField(
+                value = password,
+                onValueChange = onPasswordChange,
+                label = { Text("كلمة مرور المزامنة الجديدة") },
+                singleLine = true,
+                visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                trailingIcon = {
+                    IconButton(onClick = onToggleShowPassword) {
+                        Icon(
+                            imageVector = if (showPassword) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                            contentDescription = "إظهار أو إخفاء كلمة المرور"
+                        )
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("cloud_legacy_password_input")
+            )
+            OutlinedTextField(
+                value = confirmPassword,
+                onValueChange = onConfirmPasswordChange,
+                label = { Text("تأكيد كلمة مرور المزامنة") },
+                singleLine = true,
+                isError = confirmPassword.isNotEmpty() && password != confirmPassword,
+                visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("cloud_legacy_password_confirm_input")
+            )
+            Button(
+                onClick = onResetAndStartFresh,
+                enabled = passwordsMatch && !isBusy,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.error,
+                    contentColor = MaterialTheme.colorScheme.onError
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("cloud_reset_legacy_btn")
+            ) {
+                Text("حذف بيانات المزامنة القديمة والبدء من جديد", fontWeight = FontWeight.Bold)
+            }
+            TextButton(
+                onClick = onSignOut,
+                enabled = !isBusy,
+                modifier = Modifier.align(Alignment.End)
+            ) {
+                Text("إلغاء")
+            }
+        }
+    }
+}
+
+@Composable
+private fun CloudDataDeletedCard(
+    storeName: String,
+    onStoreNameChange: (String) -> Unit,
+    password: String,
+    onPasswordChange: (String) -> Unit,
+    confirmPassword: String,
+    onConfirmPasswordChange: (String) -> Unit,
+    showPassword: Boolean,
+    onToggleShowPassword: () -> Unit,
+    isBusy: Boolean,
+    onReupload: () -> Unit,
+    onUnlink: () -> Unit
+) {
+    val passwordsMatch = password == confirmPassword && password.length >= SyncCrypto.MIN_SYNC_PASSWORD_LENGTH
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f)),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("cloud_data_deleted_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = "تم حذف بيانات المزامنة من Google Drive",
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                color = MaterialTheme.colorScheme.error
+            )
+            Text(
+                text = "توقفت المزامنة التلقائية بأمان وبياناتك المحلية محفوظة على هذا الجهاز. يمكنك إعادة رفع بيانات هذا الجهاز أو فك الربط.",
+                style = MaterialTheme.typography.bodySmall
+            )
+            OutlinedTextField(
+                value = storeName,
+                onValueChange = onStoreNameChange,
+                label = { Text("اسم المتجر") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            OutlinedTextField(
+                value = password,
+                onValueChange = onPasswordChange,
+                label = { Text("كلمة مرور المزامنة (${SyncCrypto.MIN_SYNC_PASSWORD_LENGTH} أحرف فأكثر)") },
+                singleLine = true,
+                visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                trailingIcon = {
+                    IconButton(onClick = onToggleShowPassword) {
+                        Icon(
+                            imageVector = if (showPassword) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                            contentDescription = "إظهار أو إخفاء كلمة المرور"
+                        )
+                    }
+                },
+                modifier = Modifier.fillMaxWidth()
+            )
+            OutlinedTextField(
+                value = confirmPassword,
+                onValueChange = onConfirmPasswordChange,
+                label = { Text("تأكيد كلمة مرور المزامنة") },
+                singleLine = true,
+                isError = confirmPassword.isNotEmpty() && password != confirmPassword,
+                visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth()
+            )
+            Button(
+                onClick = onReupload,
+                enabled = passwordsMatch && !isBusy,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("cloud_reupload_btn")
+            ) {
+                Icon(Icons.Default.CloudUpload, contentDescription = null)
+                Spacer(Modifier.width(8.dp))
+                Text("إعادة الرفع", fontWeight = FontWeight.Bold)
+            }
+            OutlinedButton(
+                onClick = onUnlink,
+                enabled = !isBusy,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("cloud_unlink_after_delete_btn")
+            ) {
+                Text("فك الربط")
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChangeSyncPasswordDialog(
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit
+) {
+    var newPwd by remember { mutableStateOf("") }
+    var confirmPwd by remember { mutableStateOf("") }
+    val valid = newPwd.length >= SyncCrypto.MIN_SYNC_PASSWORD_LENGTH && newPwd == confirmPwd
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            shape = RoundedCornerShape(24.dp),
+            tonalElevation = 6.dp,
+            color = MaterialTheme.colorScheme.surface,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp)
+                .widthIn(max = 460.dp)
+        ) {
+            Column(
+                modifier = Modifier.padding(24.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = "تغيير كلمة مرور المزامنة",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                )
+                Text(
+                    text = "ستُعاد تشفير البيانات السحابية بالكلمة الجديدة. احفظها جيداً لأنها غير قابلة للاستعادة عند نسيانها.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = newPwd,
+                    onValueChange = { newPwd = it },
+                    label = { Text("كلمة المرور الجديدة") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = confirmPwd,
+                    onValueChange = { confirmPwd = it },
+                    label = { Text("تأكيد كلمة المرور") },
+                    singleLine = true,
+                    isError = confirmPwd.isNotEmpty() && newPwd != confirmPwd,
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TextButton(onClick = onDismiss) { Text("إلغاء") }
+                    Spacer(Modifier.width(8.dp))
+                    Button(
+                        onClick = { onConfirm(newPwd) },
+                        enabled = valid
+                    ) {
+                        Text("تغيير")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DeleteCloudDataDialog(
+    onDismiss: () -> Unit,
+    onConfirmDelete: () -> Unit
+) {
+    var confirmWord by remember { mutableStateOf("") }
+    val isMatch = confirmWord.trim() == "حذف"
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            shape = RoundedCornerShape(24.dp),
+            tonalElevation = 6.dp,
+            color = MaterialTheme.colorScheme.surface,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp)
+                .widthIn(max = 460.dp)
+                .testTag("cloud_delete_confirm_dialog")
+        ) {
+            Column(
+                modifier = Modifier.padding(24.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.DeleteForever,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.error
+                    )
+                    Text(
+                        text = "حذف بيانات المزامنة من Google Drive",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                    )
+                }
+                Text(
+                    text = "سيتم حذف ملفات المزامنة من Google Drive فقط وتوقف باقي أجهزتك المرتبطة عن المزامنة. ستبقى بياناتك المحلية محفوظة على هذا الجهاز.\n\nللتأكيد اكتب كلمة «حذف»:",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = confirmWord,
+                    onValueChange = { confirmWord = it },
+                    label = { Text("اكتب: حذف") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("cloud_delete_confirm_input")
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TextButton(onClick = onDismiss) { Text("إلغاء") }
+                    Spacer(Modifier.width(8.dp))
+                    Button(
+                        onClick = onConfirmDelete,
+                        enabled = isMatch,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError
+                        ),
+                        modifier = Modifier.testTag("cloud_delete_confirm_btn")
+                    ) {
+                        Text("حذف نهائياً", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+    }
 }

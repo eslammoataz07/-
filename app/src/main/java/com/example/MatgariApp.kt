@@ -126,19 +126,8 @@ class MatgariApp : Application(), ImageLoaderFactory {
         repository.onAllBiometricsReset = {
             biometricSettings.onBackupRestoreOrWipe()
         }
-        repository.isSecondaryDeviceRestrictedProvider = {
-            cloudSyncManager.isSecondaryDeviceRestricted()
-        }
 
-        val performPostJoinSecurityReset: suspend () -> Unit = {
-            authManager.setAppLockEnabled(true)
-            biometricSettings.resetAllBiometrics()
-            biometricSettings.clearAllPatterns()
-            authManager.clearAllLockouts()
-            authManager.logout()
-        }
-
-        // تهيئة محرك المزامنة الكاملة عبر Google Drive (appDataFolder) بتشفير E2EE
+        // تهيئة محرك المزامنة المتساوية عبر Google Drive (appDataFolder) بتشفير E2EE
         syncEngine = SyncEngine(
             db = database,
             transport = driveSyncTransport,
@@ -146,24 +135,23 @@ class MatgariApp : Application(), ImageLoaderFactory {
             deviceIdProvider = { deviceIdentity.deviceId },
             deviceNameProvider = { deviceIdentity.deviceName },
             appVersionProvider = { BuildConfig.VERSION_NAME },
+            deviceIndexProvider = { deviceIdentity.deviceIndex },
             onDeviceIndexAssigned = { assignedIdx ->
                 deviceIdentity.deviceIndex = assignedIdx
             },
-            logStore = syncLogStore,
-            currentUserIdProvider = { authManager.currentUser.value?.id },
-            onCurrentUserInvalidated = {
-                biometricSettings.resetAllBiometrics()
-                biometricSettings.clearAllPatterns()
-                authManager.logout()
+            registeredAtProvider = { cloudSyncPrefs.registeredAtMillis },
+            onRegisteredAtAssigned = { regAt ->
+                cloudSyncPrefs.registeredAtMillis = regAt
             },
-            onJoinCompletedPostReset = performPostJoinSecurityReset,
-            isAppLockEnabledProvider = { authManager.appLockEnabled.value }
+            logStore = syncLogStore,
+            currentUserIdProvider = {
+                authManager.currentUser.value?.id ?: authManager.pendingPinChangeUser.value?.id
+            },
+            onCurrentUserInvalidated = {
+                authManager.onCurrentUserRemovedFromSync()
+            }
         )
         cloudSyncManager.syncEngine = syncEngine
-        cloudSyncManager.isAppLockEnabledProvider = { authManager.appLockEnabled.value }
-        cloudSyncManager.onSessionResetAfterSync = {
-            performPostJoinSecurityReset()
-        }
 
         // مراقبة تعديلات جميع الجداول المشمولة في المزامنة والشبكة عند ارتباط المتجر
         if (cloudSyncPrefs.linkedStoreId != null) {
@@ -184,9 +172,7 @@ class MatgariApp : Application(), ImageLoaderFactory {
         // مهام التهيئة والنسخ الاحتياطي التلقائي على خيط IO بدون تجميد الواجهة
         applicationScope.launch(Dispatchers.IO) {
             database.syncDao().setDeviceId(deviceIdentity.deviceId)
-            repository.initializeCleanDatabase(
-                skipDefaultAdminSeed = cloudSyncManager.isSecondaryDeviceRestricted()
-            )
+            repository.initializeCleanDatabase()
             authManager.syncInitialSecurityState()
             runCatching {
                 DatabaseBackupUtils.backupDatabaseFile(

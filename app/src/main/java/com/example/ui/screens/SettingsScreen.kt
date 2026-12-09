@@ -81,8 +81,6 @@ fun SettingsScreen(
     val allUsers by viewModel.users.collectAsStateWithLifecycle()
     val appLockEnabled by viewModel.appLockEnabled.collectAsStateWithLifecycle()
     val cloudSyncState by viewModel.cloudSyncManager.state.collectAsStateWithLifecycle()
-    val isCloudLinkedActive = cloudSyncState.isLinkedActive || viewModel.cloudSyncManager.isCloudLinkActive()
-    val isSecondaryDeviceRestricted = cloudSyncState.isSecondaryDevice || viewModel.cloudSyncManager.isSecondaryDeviceRestricted()
     val settingsState by viewModel.storeSettings.collectAsStateWithLifecycle()
     val initial = settingsState ?: StoreSettingsEntity()
     val globalBiometricEnabled by viewModel.biometricSettings.globalBiometricEnabled.collectAsStateWithLifecycle()
@@ -1080,30 +1078,13 @@ fun SettingsScreen(
                                                     }
                                                 } else {
                                                     OutlinedButton(
-                                                        onClick = {
-                                                            if (isCloudLinkedActive) {
-                                                                viewModel.showMessage(com.example.cloud.CloudSyncManager.CANNOT_DISABLE_LOCK_WHILE_LINKED)
-                                                            } else {
-                                                                showDisableAppLockDialog = true
-                                                            }
-                                                        },
-                                                        enabled = !isCloudLinkedActive,
+                                                        onClick = { showDisableAppLockDialog = true },
                                                         colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
                                                         modifier = Modifier.testTag("settings_disable_app_lock_btn")
                                                     ) {
                                                         Text("إيقاف كلمة المرور")
                                                     }
                                                 }
-                                            }
-                                            if (appLockEnabled && isCloudLinkedActive) {
-                                                Text(
-                                                    text = com.example.cloud.CloudSyncManager.CANNOT_DISABLE_LOCK_WHILE_LINKED,
-                                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                                    color = MaterialTheme.colorScheme.error,
-                                                    modifier = Modifier
-                                                        .padding(top = 6.dp)
-                                                        .testTag("settings_cloud_lock_guard_notice")
-                                                )
                                             }
                                         }
 
@@ -1602,18 +1583,8 @@ fun SettingsScreen(
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                                             )
 
-                                            if (isSecondaryDeviceRestricted) {
-                                                Text(
-                                                    text = com.example.cloud.CloudSyncManager.PRIMARY_ONLY_MESSAGE,
-                                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                                                    color = MaterialTheme.colorScheme.error,
-                                                    modifier = Modifier.testTag("settings_wipe_primary_only_notice")
-                                                )
-                                            }
-
                                             Button(
                                                 onClick = { showResetOperationalDialog = true },
-                                                enabled = !isSecondaryDeviceRestricted,
                                                 colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
                                                 modifier = Modifier.fillMaxWidth().testTag("reset_operational_data_button")
                                             ) {

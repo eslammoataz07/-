@@ -78,9 +78,8 @@ class DeviceIdentity(context: Context) {
 }
 
 /**
- * حالة الربط السحابي المحلية الخاصة بالجهاز (storeId، دور الجهاز PRIMARY/SECONDARY، آخر حالة،
- * تفضيلات المزامنة المستقبلية، وآخر خطأ).
- * لا تدخل النسخ الاحتياطي ولا تتأثر باستعادة نسخة احتياطية، وتُمسح مع «مسح المتجر» على الأساسي فقط.
+ * حالة الربط السحابي المحلية الخاصة بالجهاز (storeId، البريد، آخر مزامنة، تفضيلات المزامنة).
+ * لا تدخل النسخ الاحتياطي ولا تتأثر باستعادة نسخة احتياطية.
  */
 class CloudSyncPrefs(context: Context) {
     private val prefs: SharedPreferences = context.applicationContext.getSharedPreferences(
@@ -98,12 +97,6 @@ class CloudSyncPrefs(context: Context) {
         get() = prefs.getString(KEY_STORE_NAME, null)?.takeIf { it.isNotBlank() }
         set(value) {
             prefs.edit().putString(KEY_STORE_NAME, value).apply()
-        }
-
-    var deviceRole: String?
-        get() = prefs.getString(KEY_DEVICE_ROLE, null)?.takeIf { it.isNotBlank() }
-        set(value) {
-            prefs.edit().putString(KEY_DEVICE_ROLE, value).apply()
         }
 
     var lastSyncStatus: String?
@@ -130,12 +123,6 @@ class CloudSyncPrefs(context: Context) {
             prefs.edit().putLong(KEY_LAST_SEEN_UPDATED_AT, value).apply()
         }
 
-    var isDeviceDisabled: Boolean
-        get() = prefs.getBoolean(KEY_DEVICE_DISABLED, false)
-        set(value) {
-            prefs.edit().putBoolean(KEY_DEVICE_DISABLED, value).apply()
-        }
-
     var autoSyncEnabled: Boolean
         get() = prefs.getBoolean(KEY_AUTO_SYNC_ENABLED, false)
         set(value) {
@@ -158,12 +145,6 @@ class CloudSyncPrefs(context: Context) {
         get() = prefs.getString(KEY_LAST_ERROR_ARABIC, null)?.takeIf { it.isNotBlank() }
         set(value) {
             prefs.edit().putString(KEY_LAST_ERROR_ARABIC, value).apply()
-        }
-
-    var experimentalConsentAccepted: Boolean
-        get() = prefs.getBoolean(KEY_EXPERIMENTAL_CONSENT, false)
-        set(value) {
-            prefs.edit().putBoolean(KEY_EXPERIMENTAL_CONSENT, value).apply()
         }
 
     var lastSyncTimestampMillis: Long
@@ -198,6 +179,18 @@ class CloudSyncPrefs(context: Context) {
             }
         }
 
+    var cloudDataDeletedOnDrive: Boolean
+        get() = prefs.getBoolean(KEY_CLOUD_DATA_DELETED, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_CLOUD_DATA_DELETED, value).apply()
+        }
+
+    var registeredAtMillis: Long
+        get() = prefs.getLong(KEY_REGISTERED_AT, 0L)
+        set(value) {
+            prefs.edit().putLong(KEY_REGISTERED_AT, value).apply()
+        }
+
     var linkedAccountEmail: String?
         get() = signedInEmail
         set(value) {
@@ -214,20 +207,19 @@ class CloudSyncPrefs(context: Context) {
         const val PREFS_NAME = "matgari_cloud_link_prefs"
         private const val KEY_STORE_ID = "linked_store_id"
         private const val KEY_STORE_NAME = "linked_store_name"
-        private const val KEY_DEVICE_ROLE = "device_role"
         private const val KEY_LAST_SYNC_STATUS = "last_sync_status"
         private const val KEY_SIGNED_IN_UID = "signed_in_uid"
         private const val KEY_SIGNED_IN_EMAIL = "signed_in_email"
         private const val KEY_LAST_SEEN_UPDATED_AT = "last_seen_updated_at"
-        private const val KEY_DEVICE_DISABLED = "device_disabled"
         private const val KEY_AUTO_SYNC_ENABLED = "auto_sync_enabled"
         private const val KEY_WIFI_ONLY_SYNC = "wifi_only_sync"
         private const val KEY_LAST_ERROR_CODE = "last_error_code"
         private const val KEY_LAST_ERROR_ARABIC = "last_error_arabic"
-        private const val KEY_EXPERIMENTAL_CONSENT = "experimental_consent_accepted"
         private const val KEY_LAST_SYNC_TS = "last_sync_timestamp_ms"
         private const val KEY_CLOCK_SKEW_WARNING = "last_clock_skew_warning"
         private const val KEY_REQUIRES_EXPLICIT_SYNC_CONFIRM = "requires_explicit_sync_confirmation"
         private const val KEY_REQUIRES_EXPLICIT_SYNC_REASON = "requires_explicit_sync_reason"
+        private const val KEY_CLOUD_DATA_DELETED = "cloud_data_deleted_on_drive"
+        private const val KEY_REGISTERED_AT = "peer_registered_at_ms"
     }
 }

@@ -60,8 +60,6 @@ fun BackupScreen(
     var showReconcileDialog by remember { mutableStateOf(false) }
     var reconcileAdminPin by remember { mutableStateOf("") }
     var reconcilePinError by remember { mutableStateOf<String?>(null) }
-    val cloudSyncState by viewModel.cloudSyncManager.state.collectAsStateWithLifecycle()
-    val isSecondaryDeviceRestricted = cloudSyncState.isSecondaryDevice || viewModel.cloudSyncManager.isSecondaryDeviceRestricted()
     val autoBackupManager = viewModel.autoBackupManager
     val liveAutoBackupState by autoBackupManager.state.collectAsStateWithLifecycle()
 
@@ -1011,15 +1009,13 @@ fun BackupScreen(
                                     onClick = {
                                         driveRestoreFilePickerLauncher.launch(arrayOf("*/*"))
                                     },
-                                    enabled = !isSecondaryDeviceRestricted,
                                     colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.primary),
                                     modifier = Modifier.fillMaxWidth().testTag("drive_saf_restore_btn")
                                 ) {
                                     Icon(Icons.Default.Restore, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Text(
-                                        if (isSecondaryDeviceRestricted) "استعادة من Google Drive (متاح على الجهاز الأساسي فقط)"
-                                        else "استعادة من Google Drive",
+                                        "استعادة من Google Drive",
                                         fontWeight = FontWeight.SemiBold
                                     )
                                 }
@@ -1370,7 +1366,6 @@ fun BackupScreen(
                                                                 driveRestoreAdminPin = ""
                                                                 driveRestorePinError = null
                                                             },
-                                                            enabled = !isSecondaryDeviceRestricted,
                                                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                                                             modifier = Modifier.testTag("drive_restore_btn_${item.id}")
                                                         ) {
@@ -1473,28 +1468,10 @@ fun BackupScreen(
                     elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
                 ) {
                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        if (isSecondaryDeviceRestricted) {
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("backup_secondary_primary_only_banner")
-                            ) {
-                                Text(
-                                    text = "استعادة النسخ الاحتياطي ومسح بيانات المتجر: ${com.example.cloud.CloudSyncManager.PRIMARY_ONLY_MESSAGE}",
-                                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
-                                    color = MaterialTheme.colorScheme.onErrorContainer,
-                                    modifier = Modifier.padding(10.dp)
-                                )
-                            }
-                        }
-
                         Button(
                             onClick = {
                                 filePickerLauncher.launch("*/*")
                             },
-                            enabled = !isSecondaryDeviceRestricted,
                             colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary),
                             modifier = Modifier.fillMaxWidth().testTag("pick_backup_file_button")
                         ) {
@@ -1510,7 +1487,6 @@ fun BackupScreen(
                                 restorePinError = null
                                 showRestoreDialog = true
                             },
-                            enabled = !isSecondaryDeviceRestricted,
                             modifier = Modifier.fillMaxWidth().testTag("restore_backup_button")
                         ) {
                             Icon(Icons.Default.ContentPaste, contentDescription = null)
@@ -1524,7 +1500,6 @@ fun BackupScreen(
                                 clearPinError = null
                                 showClearConfirm = true
                             },
-                            enabled = !isSecondaryDeviceRestricted,
                             colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
                             modifier = Modifier.fillMaxWidth().testTag("clear_all_data_button")
                         ) {

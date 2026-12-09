@@ -37,6 +37,7 @@ object SyncCrypto {
     const val IV_BYTES = 12
     const val KEY_BITS = 256
     const val GCM_TAG_BITS = 128
+    const val MIN_SYNC_PASSWORD_LENGTH = 6
 
     private const val VERIFIER_DOMAIN = "matgari-e2ee-drive-sync-verifier-v1"
     private val secureRandom = SecureRandom()
@@ -47,9 +48,9 @@ object SyncCrypto {
 
     fun validateSyncPassword(password: String): Result<String> {
         val trimmed = password.trim()
-        if (trimmed.length < 6) {
+        if (trimmed.length < MIN_SYNC_PASSWORD_LENGTH) {
             return Result.failure(
-                IllegalArgumentException("كلمة مرور المزامنة يجب أن لا تقل عن 6 أحرف أو أرقام")
+                IllegalArgumentException("كلمة مرور المزامنة يجب أن لا تقل عن $MIN_SYNC_PASSWORD_LENGTH أحرف أو أرقام")
             )
         }
         return Result.success(trimmed)

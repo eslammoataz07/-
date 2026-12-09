@@ -6,21 +6,16 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.onNodeWithTag
-import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.runComposeUiTest
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.cloud.*
 import com.example.data.local.AppDatabase
-import com.example.data.model.Permissions
-import com.example.data.model.UserEntity
-import com.example.data.model.UserRole
 import com.example.ui.MainViewModel
 import com.example.ui.screens.CloudSyncSettingsPage
-import com.example.util.SecurityUtils
+import com.example.ui.screens.SHOW_EXPERIMENTAL_SYNC_BANNER
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -100,30 +95,29 @@ class CloudSyncPhase1RobolectricTest {
     }
 
     @Test
-    fun cloudIdentityProvider_fakeSupportsNullEmail_andDriveStoreDependsOnlyOnUid() = runBlocking {
+    fun cloudIdentityProvider_fakeSupportsNullEmail_andEqualPeerCreateAndJoinWorkWithoutApproval() = runBlocking {
         val transport = InMemoryDriveSyncTransport()
         val fakeIdentity = FakeIdentityProvider(configured = true).apply {
             nextSignInIdentity = CloudIdentity(uid = "uid_anon_owner_future", email = null)
         }
         val fakeDriveAuth = FakeDriveAuthProvider()
-        val keyStoreA = newKeyStore("ks_phase1_anon")
-        val devIdentity = DeviceIdentity(app)
-        val engine = SyncEngine(
+        val keyStoreA = newKeyStore("ks_phase1_anon_a")
+        val devIdentityA = DeviceIdentity(app)
+        val engineA = SyncEngine(
             db = testDb,
             transport = transport,
             keyStore = keyStoreA,
-            deviceIdProvider = { devIdentity.deviceId },
-            deviceNameProvider = { "جهاز الأساسي" },
-            isAppLockEnabledProvider = { true }
+            deviceIdProvider = { devIdentityA.deviceId },
+            deviceNameProvider = { "جهاز المالك 1" }
         )
         val manager = CloudSyncManager(
             appContext = app,
             identityProvider = fakeIdentity,
             driveAuthProvider = fakeDriveAuth,
-            deviceIdentity = devIdentity,
+            deviceIdentity = devIdentityA,
             prefs = CloudSyncPrefs(app).apply { clear() },
             keyStore = keyStoreA,
-            syncEngine = engine
+            syncEngine = engineA
         )
 
         val signInRes = manager.signInWithGoogle(app)
@@ -132,66 +126,35 @@ class CloudSyncPhase1RobolectricTest {
         assertNull(signInRes.getOrThrow().email)
         assertTrue(fakeIdentity.isSignedIn)
 
-        val meta = manager.createStoreAsPrimary("متجر بدون بريد", "StrongSync#2026").getOrThrow()
+        val meta = manager.createStoreWithPassword("متجر بدون بريد", "StrongSync#2026").getOrThrow()
         assertEquals("uid_anon_owner_future", meta.storeId)
         assertEquals("متجر بدون بريد", meta.name)
-        assertTrue(manager.state.value.isPrimaryDevice)
+        assertEquals(CloudStoreMeta.CURRENT_PROTOCOL_VERSION, meta.protocolVersion)
+        assertTrue(manager.state.value.isLinkedActive)
         assertEquals(1, manager.state.value.devices.size)
 
-        // طلب انضمام جهاز ثانٍ والموافقة عليه ثم تعطيله
-        val joinReq = JoinRequestEntry(
-            deviceId = "dev_sec_anon",
-            deviceName = "جهاز موظف",
-            appVersion = "1.0",
-            requestedAt = System.currentTimeMillis()
-        )
-        val approved = manager.approveJoinRequest(joinReq).getOrThrow()
-        assertEquals(2, approved.approvedDevices.size)
-        assertEquals(1, approved.findDevice("dev_sec_anon")?.deviceIndex)
-
-        assertTrue(manager.setDeviceActive("dev_sec_anon", false).isSuccess)
-        assertFalse(manager.state.value.devices.first { it.deviceId == "dev_sec_anon" }.active)
-    }
-
-    @Test
-    fun canEnableCloudSync_enforcesAppLock_noDefaultPin_andEditSettingsPermission() {
-        val salt = SecurityUtils.generateSalt()
-        val strongHash = SecurityUtils.hashPin("7391", salt)
-        val defaultHash = SecurityUtils.hashPin("1234", salt)
-
-        val goodAdmin = UserEntity(
-            id = "u1",
-            username = "admin",
-            fullName = "المدير",
-            role = UserRole.ADMIN.name,
-            pinCode = "",
-            pinHash = strongHash,
-            pinSalt = salt,
-            mustChangePin = false,
-            isActive = true,
-            permissions = Permissions.getAllPermissions().joinToString(",")
-        )
-        val defaultPinUser = goodAdmin.copy(id = "u2", username = "cashier", pinHash = defaultHash, mustChangePin = true)
-        val limitedCashier = goodAdmin.copy(id = "u3", role = UserRole.CUSTOM.name, permissions = Permissions.POS_SELL)
-
-        // 1. بدون قفل التطبيق -> مرفوض
-        val res1 = canEnableCloudSync(appLockEnabled = false, users = listOf(goodAdmin), currentUser = goodAdmin)
-        assertFalse(res1.isEligible)
-        assertTrue(res1.missingRequirements.any { it.type == CloudRequirementType.APP_LOCK_ENABLED })
-
-        // 2. مستخدم برمز 1234 -> مرفوض
-        val res2 = canEnableCloudSync(appLockEnabled = true, users = listOf(goodAdmin, defaultPinUser), currentUser = goodAdmin)
-        assertFalse(res2.isEligible)
-        assertTrue(res2.missingRequirements.any { it.type == CloudRequirementType.NO_DEFAULT_OR_PENDING_PIN })
-
-        // 3. مستخدم بلا صلاحية تعديل الإعدادات -> مرفوض
-        val res3 = canEnableCloudSync(appLockEnabled = true, users = listOf(goodAdmin, limitedCashier), currentUser = limitedCashier)
-        assertFalse(res3.isEligible)
-        assertTrue(res3.missingRequirements.any { it.type == CloudRequirementType.CAN_EDIT_SETTINGS })
-
-        // 4. كل الشروط مستوفاة -> مقبول
-        val res4 = canEnableCloudSync(appLockEnabled = true, users = listOf(goodAdmin), currentUser = goodAdmin)
-        assertTrue(res4.isEligible)
+        // جهاز ثانٍ متساوٍ ينضم مباشرة بكلمة مرور المزامنة دون أي موافقة
+        val dbB = Room.inMemoryDatabaseBuilder(app, AppDatabase::class.java)
+            .allowMainThreadQueries()
+            .addCallback(AppDatabase.SYNC_TRIGGERS_CALLBACK)
+            .build()
+        try {
+            val keyStoreB = newKeyStore("ks_phase1_anon_b")
+            val engineB = SyncEngine(
+                db = dbB,
+                transport = transport,
+                keyStore = keyStoreB,
+                deviceIdProvider = { "dev_peer_b" },
+                deviceNameProvider = { "جهاز المالك 2" }
+            )
+            val outcome = engineB.connectToExistingStore("tok", "StrongSync#2026").getOrThrow()
+            assertTrue(outcome is ConnectToStoreResult.Connected)
+            val connected = outcome as ConnectToStoreResult.Connected
+            assertEquals(1, connected.report.deviceIndexAssigned)
+            assertEquals(2, connected.report.storeMeta?.devices?.size)
+        } finally {
+            dbB.close()
+        }
     }
 
     @Test
@@ -208,14 +171,14 @@ class CloudSyncPhase1RobolectricTest {
         val engine = SyncEngine(testDb, transport, ks, { devIdentity.deviceId })
         val manager = CloudSyncManager(app, fakeIdentity, fakeDriveAuth, devIdentity, prefs, ks, engine)
 
-        manager.createStoreAsPrimary("متجر المسح", "WipePass#2026").getOrThrow()
+        manager.createStoreWithPassword("متجر المسح", "WipePass#2026").getOrThrow()
         assertNotNull(prefs.linkedStoreId)
         assertTrue(ks.hasStoredKey())
 
         manager.clearLocalLinkOnStoreWipe()
         assertEquals(originalDeviceId, DeviceIdentity(app).deviceId)
         assertNull(prefs.linkedStoreId)
-        assertNull(prefs.deviceRole)
+        assertFalse(prefs.cloudDataDeletedOnDrive)
         assertFalse(ks.hasStoredKey())
     }
 
@@ -229,8 +192,8 @@ class CloudSyncPhase1RobolectricTest {
         assertEquals("REAUTH_REQUIRED", translateAuthError("REAUTH_REQUIRED").code)
         assertEquals("SYNC_PASSWORD_INVALID", translateAuthError("SYNC_PASSWORD_INVALID").code)
         assertEquals("SYNC_KEY_ROTATED", translateAuthError("SYNC_KEY_ROTATED").code)
-        assertEquals("DEVICE_NOT_APPROVED", translateAuthError("DEVICE_NOT_APPROVED").code)
-        assertEquals("DEVICE_DISABLED", translateAuthError("DEVICE_DISABLED").code)
+        assertEquals("CLOUD_DATA_DELETED", translateAuthError("CLOUD_DATA_DELETED").code)
+        assertEquals("LEGACY_PROTOCOL_STORE", translateAuthError("LEGACY_PROTOCOL_STORE").code)
         assertEquals("DRIVE_RATE_LIMIT", translateAuthError("HTTP 429 RATE_LIMIT").code)
         assertEquals("STORE_ALREADY_EXISTS", translateAuthError("STORE_ALREADY_EXISTS").code)
     }
@@ -249,7 +212,7 @@ class CloudSyncPhase1RobolectricTest {
     }
 
     @Test
-    fun viewModel_blocksDisableAppLockWhenLinked_andBlocksSecondaryDestructiveActions() = runBlocking {
+    fun viewModel_doesNotBlockDisableAppLockOrDestructiveActionsOnLinkedPeer() = runBlocking {
         val transport = InMemoryDriveSyncTransport()
         val fakeIdentity = FakeIdentityProvider(configured = true).apply {
             setIdentityForTest(CloudIdentity("uid_vm_test", "vm@gmail.com"))
@@ -262,40 +225,28 @@ class CloudSyncPhase1RobolectricTest {
         app.cloudSyncManager.syncEngine = engine
 
         val vm = MainViewModel(app)
-        app.cloudSyncManager.createStoreAsPrimary("متجر الاختبار", "VmPass#2026").getOrThrow()
+        app.cloudSyncManager.createStoreWithPassword("متجر الاختبار", "VmPass#2026").getOrThrow()
+        assertTrue(app.cloudSyncManager.isCloudLinkActive())
 
-        var disableSuccess = true
+        // لا يوجد أي حظر لإيقاف القفل أثناء الربط السحابي (خطأ الفشل الوحيد إن وُجد هو رمز PIN غير صحيح)
         var disableError: String? = null
-        vm.disableAppLock("5678") { ok, err ->
-            disableSuccess = ok
+        vm.disableAppLock("5678") { _, err ->
             disableError = err
         }
-        assertFalse(disableSuccess)
-        assertEquals(CloudSyncManager.CANNOT_DISABLE_LOCK_WHILE_LINKED, disableError)
-
-        // إضافة جهاز ثانٍ ثم نقل الدور الأساسي إليه
-        app.cloudSyncManager.approveJoinRequest(
-            JoinRequestEntry("dev_other_primary", "جهاز آخر", "1.0", System.currentTimeMillis())
-        ).getOrThrow()
-        app.cloudSyncManager.transferPrimaryRole("dev_other_primary").getOrThrow()
-        assertTrue(app.cloudSyncManager.isSecondaryDeviceRestricted())
-
-        val resetRes = vm.executeResetOperationalData("5678")
-        assertTrue(resetRes.isFailure)
-        assertEquals(CloudSyncManager.PRIMARY_ONLY_MESSAGE, resetRes.exceptionOrNull()?.message)
-
-        val clearRes = vm.executeClearAllStoreData("5678")
-        assertTrue(clearRes.isFailure)
-        assertEquals(CloudSyncManager.PRIMARY_ONLY_MESSAGE, clearRes.exceptionOrNull()?.message)
+        assertTrue(
+            "يجب ألا يُرفض إيقاف القفل بسبب الربط السحابي: $disableError",
+            disableError == null || !disableError!!.contains("المزامنة")
+        )
     }
 
     @OptIn(ExperimentalTestApi::class)
     @Test
-    fun ui_whenNotLinked_showsSingleOneTapGmailButton_andCollapsibleDiagnostics() = runComposeUiTest {
+    fun ui_whenNotLinked_showsPeriodicNotice_securityNotice_andGmailSignInButtonOnly() = runComposeUiTest {
+        assertFalse(SHOW_EXPERIMENTAL_SYNC_BANNER)
         val fakeIdentity = FakeIdentityProvider(configured = false)
         app.cloudSyncManager.identityProvider = fakeIdentity
         app.cloudSyncManager.driveAuthProvider = FakeDriveAuthProvider()
-        runBlocking { app.cloudSyncManager.refreshCloudStatus() }
+        runBlocking { app.cloudSyncManager.unlinkThisDevice() }
 
         val vm = MainViewModel(app)
 
@@ -308,46 +259,33 @@ class CloudSyncPhase1RobolectricTest {
         }
         waitForIdle()
 
-        onNodeWithTag("cloud_periodic_sync_notice").assertIsDisplayed()
-        onNodeWithTag("cloud_security_warnings_card").assertIsDisplayed()
-        onNodeWithTag("cloud_new_devices_login_notice").assertIsDisplayed()
-        onNodeWithTag("cloud_sync_settings_page")
-            .performScrollToNode(hasTestTag("cloud_account_card"))
-        onNodeWithTag("cloud_account_card").assertIsDisplayed()
-        onNodeWithTag("cloud_sign_in_button")
+        onNodeWithTag("cloud_periodic_notice").assertIsDisplayed()
+        onNodeWithTag("cloud_sign_in_btn")
             .assertIsDisplayed()
-            .assertTextContains("تسجيل الدخول بحساب Google", substring = true)
+            .assertTextContains("تسجيل الدخول بحساب Gmail", substring = true)
 
-        onNodeWithTag("cloud_sync_settings_page")
-            .performScrollToNode(hasTestTag("cloud_advanced_toggle"))
-        onNodeWithTag("cloud_advanced_toggle").performClick()
-        waitForIdle()
-
-        onNodeWithTag("cloud_diagnostics_button").performClick()
-        waitForIdle()
-        onNodeWithTag("cloud_diagnostics_dialog").assertIsDisplayed()
+        onNodeWithTag("cloud_sync_page")
+            .performScrollToNode(hasTestTag("cloud_security_notice"))
+        onNodeWithTag("cloud_security_notice").assertIsDisplayed()
     }
 
     @OptIn(ExperimentalTestApi::class)
     @Test
-    fun ui_whenLinkedWithGmail_showsStatusCard_syncNowButton_andLinkedDevices() = runComposeUiTest {
+    fun ui_whenLinkedWithGmail_showsStatusCard_syncNow_toggles_recompute_andDeleteDialog() = runComposeUiTest {
         val transport = InMemoryDriveSyncTransport()
         val fakeIdentity = FakeIdentityProvider(configured = true).apply {
-            setIdentityForTest(CloudIdentity("uid_ui_primary", "shop.cloud@gmail.com"))
+            setIdentityForTest(CloudIdentity("uid_ui_peer", "shop.cloud@gmail.com"))
         }
-        val ks = newKeyStore("ks_ui_primary")
-        val engine = SyncEngine(testDb, transport, ks, { app.deviceIdentity.deviceId })
+        app.syncKeyStore.clear()
+        val engine = SyncEngine(testDb, transport, app.syncKeyStore, { app.deviceIdentity.deviceId })
         app.cloudSyncManager.identityProvider = fakeIdentity
         app.cloudSyncManager.driveAuthProvider = FakeDriveAuthProvider()
         app.cloudSyncManager.syncEngine = engine
 
         runBlocking {
-            app.cloudSyncManager.finishGmailAutoLink(
-                identity = CloudIdentity("uid_ui_primary", "shop.cloud@gmail.com"),
-                storeName = "متجر القمة"
-            ).getOrThrow()
-            app.cloudSyncManager.approveJoinRequest(
-                JoinRequestEntry("dev_emp_phone", "هاتف الموظف", "1.0", System.currentTimeMillis())
+            app.cloudSyncManager.createStoreWithPassword(
+                storeName = "متجر القمة",
+                syncPassword = "UiSyncPass#2026"
             ).getOrThrow()
         }
 
@@ -361,15 +299,22 @@ class CloudSyncPhase1RobolectricTest {
         }
         waitForIdle()
 
-        onNodeWithTag("cloud_status_card").assertIsDisplayed()
-        onNodeWithTag("cloud_sync_now_button").assertIsDisplayed()
+        onNodeWithTag("cloud_linked_status_card").assertIsDisplayed()
+        onNodeWithTag("cloud_sync_now_btn").assertIsDisplayed()
 
-        onNodeWithTag("cloud_sync_settings_page")
-            .performScrollToNode(hasTestTag("cloud_device_card"))
-        onNodeWithTag("cloud_device_card").assertIsDisplayed()
-        onNodeWithTag("cloud_devices_list").assertIsDisplayed()
-        onNodeWithTag("cloud_toggle_active_dev_emp_phone")
-            .assertExists()
-            .assertTextContains("إيقاف", substring = false)
+        onNodeWithTag("cloud_sync_page")
+            .performScrollToNode(hasTestTag("cloud_recompute_btn"))
+        onNodeWithTag("cloud_auto_sync_switch").assertIsDisplayed()
+        onNodeWithTag("cloud_wifi_only_switch").assertIsDisplayed()
+        onNodeWithTag("cloud_recompute_btn").assertIsDisplayed()
+
+        onNodeWithTag("cloud_sync_page")
+            .performScrollToNode(hasTestTag("cloud_delete_drive_data_btn"))
+        onNodeWithTag("cloud_unlink_btn").assertIsDisplayed()
+        onNodeWithTag("cloud_delete_drive_data_btn").performClick()
+        waitForIdle()
+
+        onNodeWithTag("cloud_delete_confirm_input").assertIsDisplayed()
+        onNodeWithTag("cloud_delete_confirm_btn").assertIsDisplayed()
     }
 }

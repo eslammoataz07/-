@@ -12,7 +12,6 @@ import com.example.util.AutoBackupManager
 import com.example.util.BackupHelper
 import com.example.util.BackupKeyWrapper
 import com.example.util.DriveUploadWorker
-import com.example.util.EntityJsonCodec
 import com.example.util.FakeDriveTransport
 import com.example.util.GoogleDriveManager
 import com.example.util.SecurityUtils
@@ -28,10 +27,10 @@ import java.io.File
 
 /**
  * اختبارات التقوية والأمان (Hardening):
- * - تدفق تعيين PIN محلي لأول مرة على الجهاز الثانوي (AuthManager.setupFirstTimeLocalPin)
+ * - مزامنة المستخدمين وهاش PBKDF2 بين الأجهزة المتساوية + تغيير PIN وتوليد sync_outbox
  * - منع حلقة التغذية الراجعة (isApplyingRemote) + SyncTriggers v2
- * - تدقيق عدم تسرب الحقول الحساسة من SyncLogStore و EntityJsonCodec و FullSyncCodec
- * - إلزام قفل التطبيق (APP_LOCK_REQUIRED) وتعليق المزامنة بعد الاستعادة
+ * - تدقيق عدم تسرب الحقول الحساسة من SyncLogStore
+ * - استمرار عمل المزامنة بدون اشتراط قفل التطبيق + تعليق المزامنة بعد الاستعادة حتى التأكيد
  * - اختبارات GoogleDriveManager للنسخ الاحتياطي المشفّر (drive.appdata، local-first، MD5/SHA-256، تدوير 10 نسخ، 401 reauth)
  */
 @RunWith(RobolectricTestRunner::class)
@@ -83,11 +82,11 @@ class CloudSyncAndDriveHardeningTest {
     }
 
     // -------------------------------------------------------------------------
-    // 1. Secondary first-time local PIN setup (critical fix)
+    // 1. Equal-peer user & PBKDF2 PIN hash sync
     // -------------------------------------------------------------------------
 
     @Test
-    fun secondaryDevice_syncedUserReceivesEncryptedPinHash_logsInImmediately_andChangePinEnqueuesOutbox() = runBlocking {
+    fun equalPeerDevice_syncedUserReceivesEncryptedPinHash_logsInImmediately_andChangePinEnqueuesOutbox() = runBlocking {
         val salt = SecurityUtils.generateSalt()
         val adminHash = SecurityUtils.hashPin("9512", salt)
         dbA.userDao().insertUser(
@@ -105,16 +104,14 @@ class CloudSyncAndDriveHardeningTest {
             )
         )
 
-        val engineA = SyncEngine(dbA, transport, ksA, { "dev_A" }, { "الأساسي" })
-        val engineB = SyncEngine(dbB, transport, ksB, { "dev_B" }, { "الثانوي" })
+        val engineA = SyncEngine(dbA, transport, ksA, { "dev_A" }, { "جهاز 1" })
+        val engineB = SyncEngine(dbB, transport, ksB, { "dev_B" }, { "جهاز 2" })
 
-        engineA.createStoreAsPrimary(token, storeId, "متجر الأمان", syncPassword).getOrThrow()
-        engineB.requestJoinAsSecondary(token, syncPassword).getOrThrow()
-        val req = engineA.listPendingJoinRequests(token).getOrThrow().first()
-        engineA.approveJoinRequest(token, req).getOrThrow()
-        engineB.completeJoinIfApproved(token).getOrThrow()
+        engineA.createNewStore(token, storeId, "متجر الأمان", syncPassword).getOrThrow()
+        val joinOutcome = engineB.connectToExistingStore(token, syncPassword).getOrThrow()
+        assertTrue(joinOutcome is ConnectToStoreResult.Connected)
 
-        // التحقق أن المستخدم على الجهاز الثانوي وصل بالهاش والملح PBKDF2 المشفّرين وبـ pinCode فارغ تماماً
+        // التحقق أن المستخدم على الجهاز الثاني وصل بالهاش والملح PBKDF2 المشفّرين وبـ pinCode فارغ تماماً
         val syncedUser = dbB.userDao().getUserById("usr_owner")!!
         assertEquals("", syncedUser.pinCode)
         assertEquals(adminHash, syncedUser.pinHash)
@@ -124,7 +121,7 @@ class CloudSyncAndDriveHardeningTest {
         val authB = AuthManager.createForTesting(app, dbB)
         authB.setAppLockEnabled(true)
 
-        // الدخول بنفس PIN الأساسي ينجح فوراً على الجهاز الثانوي
+        // الدخول بنفس PIN ينجح فوراً على الجهاز الثاني
         val loginRes = authB.login("usr_owner", "9512")
         assertTrue("يجب نجاح الدخول بنفس PIN المزامن: ${loginRes.exceptionOrNull()}", loginRes.isSuccess)
         assertEquals("usr_owner", authB.currentUser.value?.id)
@@ -135,7 +132,7 @@ class CloudSyncAndDriveHardeningTest {
 
         val outboxCountBeforePin = dbB.syncDao().countPendingOutboxForTable("users")
 
-        // تغيير رمز PIN على الجهاز الثانوي ينجح ويضيف users إلى sync_outbox لمزامنته مع باقي الأجهزة
+        // تغيير رمز PIN على الجهاز الثاني ينجح ويضيف users إلى sync_outbox لمزامنته مع باقي الأجهزة
         val okRes = authB.changePin("usr_owner", "7418")
         assertTrue("يجب نجاح تغيير رمز PIN: ${okRes.exceptionOrNull()}", okRes.isSuccess)
 
@@ -151,7 +148,7 @@ class CloudSyncAndDriveHardeningTest {
     }
 
     // -------------------------------------------------------------------------
-    // 2. SyncTriggers v2 & App Lock / Post-Restore Guards
+    // 2. SyncTriggers v2 & Post-Restore Pause Guard (No App-Lock Gate)
     // -------------------------------------------------------------------------
 
     @Test
@@ -167,18 +164,16 @@ class CloudSyncAndDriveHardeningTest {
     }
 
     @Test
-    fun syncManager_blocksWhenAppLockDisabled_orRequiresExplicitConfirmationAfterRestore() = runBlocking {
+    fun syncManager_allowsSyncWithoutAppLock_andPausesAfterRestoreUntilConfirmed() = runBlocking {
         val fakeIdentity = FakeIdentityProvider(configured = true).apply {
             setIdentityForTest(CloudIdentity(storeId, "owner@store.com"))
         }
         val fakeDriveAuth = FakeDriveAuthProvider()
-        var appLockOn = true
         val engine = SyncEngine(
             db = dbA,
             transport = transport,
             keyStore = ksA,
-            deviceIdProvider = { "dev_A" },
-            isAppLockEnabledProvider = { appLockOn }
+            deviceIdProvider = { "dev_A" }
         )
         val manager = CloudSyncManager(
             appContext = app,
@@ -188,26 +183,20 @@ class CloudSyncAndDriveHardeningTest {
             prefs = CloudSyncPrefs(app).apply { clear() },
             keyStore = ksA,
             syncEngine = engine
-        ).apply {
-            isAppLockEnabledProvider = { appLockOn }
-        }
+        )
 
-        manager.createStoreAsPrimary("متجر", syncPassword).getOrThrow()
+        manager.createStoreWithPassword("متجر", syncPassword).getOrThrow()
 
-        // تعليق المزامنة بعد الاستعادة
+        // تعليق المزامنة بعد الاستعادة حتى التأكيد الصريح
         manager.markRequiresExplicitSyncConfirmation("تمت استعادة نسخة احتياطية")
         val pausedRes = manager.syncNow(manual = true)
         assertTrue(pausedRes.isFailure)
         assertEquals("SYNC_CONFIRMATION_REQUIRED", pausedRes.exceptionOrNull()?.message)
 
+        // بعد التأكيد تنجح المزامنة مباشرة بدون أي اشتراط لقفل التطبيق
         manager.confirmSyncAfterRestoreOrWipe()
-
-        // تعطيل قفل التطبيق يمنع المزامنة
-        appLockOn = false
-        val lockBlocked = manager.syncNow(manual = true)
-        assertTrue(lockBlocked.isFailure)
-        assertEquals("APP_LOCK_REQUIRED", lockBlocked.exceptionOrNull()?.message)
-        assertTrue(manager.state.value.errorMessageAr?.contains("قفل التطبيق") == true)
+        val okSync = manager.syncNow(manual = true)
+        assertTrue("يجب نجاح المزامنة دون اشتراط قفل التطبيق: ${okSync.exceptionOrNull()}", okSync.isSuccess)
     }
 
     // -------------------------------------------------------------------------

@@ -49,7 +49,6 @@ fun UsersScreen(
     val appLockEnabled by viewModel.appLockEnabled.collectAsStateWithLifecycle()
     val cloudSyncState by viewModel.cloudSyncManager.state.collectAsStateWithLifecycle()
     val pendingUserIds = cloudSyncState.pendingRowIdsByTable[com.example.cloud.SyncTableRegistry.TABLE_USERS].orEmpty()
-    val isSecondaryDeviceRestricted = cloudSyncState.isSecondaryDevice || viewModel.cloudSyncManager.isSecondaryDeviceRestricted()
 
     var showUserDialog by remember { mutableStateOf(false) }
     var userToEdit by remember { mutableStateOf<UserEntity?>(null) }
@@ -73,7 +72,7 @@ fun UsersScreen(
             )
         },
         floatingActionButton = {
-            if (!isSecondaryDeviceRestricted && selectedTab == 0 && (currentUser?.role == UserRole.ADMIN.name || currentUser?.hasPermission(Permissions.USERS_MANAGE) == true)) {
+            if (selectedTab == 0 && (currentUser?.role == UserRole.ADMIN.name || currentUser?.hasPermission(Permissions.USERS_MANAGE) == true)) {
                 FloatingActionButton(
                     onClick = {
                         userToEdit = UserEntity(
@@ -116,33 +115,6 @@ fun UsersScreen(
             }
 
             if (selectedTab == 0) {
-                if (isSecondaryDeviceRestricted) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 8.dp)
-                            .testTag("users_secondary_readonly_banner")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                Icons.Default.Lock,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.error
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "إدارة المستخدمين والصلاحيات: ${com.example.cloud.CloudSyncManager.PRIMARY_ONLY_MESSAGE} (وضع القراءة فقط)",
-                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
-                                color = MaterialTheme.colorScheme.onErrorContainer
-                            )
-                        }
-                    }
-                }
                 LazyColumn(
                     contentPadding = PaddingValues(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -205,57 +177,55 @@ fun UsersScreen(
                                     }
                                 }
 
-                                if (!isSecondaryDeviceRestricted) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        // Reset PIN button for admin
-                                        if (currentUser?.role == UserRole.ADMIN.name) {
-                                            IconButton(
-                                                onClick = { showResetPinDialog = user },
-                                                modifier = Modifier.size(36.dp)
-                                            ) {
-                                                Icon(
-                                                    Icons.Default.Password,
-                                                    contentDescription = "إعادة تعيين PIN",
-                                                    tint = MaterialTheme.colorScheme.secondary,
-                                                    modifier = Modifier.size(20.dp)
-                                                )
-                                            }
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    // Reset PIN button for admin
+                                    if (currentUser?.role == UserRole.ADMIN.name) {
+                                        IconButton(
+                                            onClick = { showResetPinDialog = user },
+                                            modifier = Modifier.size(36.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Default.Password,
+                                                contentDescription = "إعادة تعيين PIN",
+                                                tint = MaterialTheme.colorScheme.secondary,
+                                                modifier = Modifier.size(20.dp)
+                                            )
                                         }
+                                    }
 
-                                        // Edit button (non-admin cannot edit ADMIN accounts)
-                                        val canEditTarget = currentUser?.role == UserRole.ADMIN.name ||
-                                                (currentUser?.hasPermission(Permissions.USERS_MANAGE) == true && user.role != UserRole.ADMIN.name)
-                                        if (canEditTarget) {
-                                            IconButton(
-                                                onClick = {
-                                                    userToEdit = user
-                                                    isNewUser = false
-                                                    showUserDialog = true
-                                                },
-                                                modifier = Modifier.size(36.dp).testTag("edit_user_btn_${user.username}")
-                                            ) {
-                                                Icon(
-                                                    Icons.Default.Edit,
-                                                    contentDescription = "تعديل",
-                                                    tint = MaterialTheme.colorScheme.primary,
-                                                    modifier = Modifier.size(20.dp)
-                                                )
-                                            }
+                                    // Edit button (non-admin cannot edit ADMIN accounts)
+                                    val canEditTarget = currentUser?.role == UserRole.ADMIN.name ||
+                                            (currentUser?.hasPermission(Permissions.USERS_MANAGE) == true && user.role != UserRole.ADMIN.name)
+                                    if (canEditTarget) {
+                                        IconButton(
+                                            onClick = {
+                                                userToEdit = user
+                                                isNewUser = false
+                                                showUserDialog = true
+                                            },
+                                            modifier = Modifier.size(36.dp).testTag("edit_user_btn_${user.username}")
+                                        ) {
+                                            Icon(
+                                                Icons.Default.Edit,
+                                                contentDescription = "تعديل",
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(20.dp)
+                                            )
                                         }
+                                    }
 
-                                        // Delete/Deactivate button
-                                        if (currentUser?.role == UserRole.ADMIN.name && user.id != currentUser?.id) {
-                                            IconButton(
-                                                onClick = { userToDelete = user },
-                                                modifier = Modifier.size(36.dp)
-                                            ) {
-                                                Icon(
-                                                    Icons.Default.Delete,
-                                                    contentDescription = "حذف أو تعطيل",
-                                                    tint = MaterialTheme.colorScheme.error,
-                                                    modifier = Modifier.size(20.dp)
-                                                )
-                                            }
+                                    // Delete/Deactivate button
+                                    if (currentUser?.role == UserRole.ADMIN.name && user.id != currentUser?.id) {
+                                        IconButton(
+                                            onClick = { userToDelete = user },
+                                            modifier = Modifier.size(36.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Default.Delete,
+                                                contentDescription = "حذف أو تعطيل",
+                                                tint = MaterialTheme.colorScheme.error,
+                                                modifier = Modifier.size(20.dp)
+                                            )
                                         }
                                     }
                                 }

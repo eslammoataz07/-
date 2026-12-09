@@ -3,62 +3,71 @@ package com.example.cloud
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
-import com.example.data.model.Permissions
-import com.example.data.model.UserEntity
-import com.example.util.SecurityUtils
 import java.security.MessageDigest
 
 /**
- * دور الجهاز داخل المتجر السحابي الواحد على Google Drive: أساسي (PRIMARY) أو ثانوي (SECONDARY).
- */
-enum class CloudDeviceRole(val labelAr: String) {
-    PRIMARY("أساسي"),
-    SECONDARY("ثانوي");
-
-    companion object {
-        fun fromString(value: String?): CloudDeviceRole? =
-            entries.find { it.name.equals(value, ignoreCase = true) }
-    }
-}
-
-/**
- * سجل جهاز معتمد داخل `store_meta.json` على Google Drive (يكتبه الجهاز الأساسي فقط).
+ * سجل جهاز مرتبط بالمتجر داخل `store_meta.json` على Google Drive.
+ * جميع الأجهزة متساوية تماماً (Peer-to-Peer) بلا جهاز أساسي أو ثانوي.
  */
 data class CloudDevice(
     val deviceId: String,
     val name: String,
-    val role: CloudDeviceRole,
     val deviceIndex: Int = 0,
-    val active: Boolean = true,
     val appVersion: String = "1.0",
-    val createdAt: Long = System.currentTimeMillis(),
+    val registeredAt: Long = System.currentTimeMillis(),
     val lastSeenAt: Long = System.currentTimeMillis()
 )
 
 /**
- * طلب انضمام جهاز جديد (`join_request_<deviceId>.json`) بانتظار موافقة مدير الجهاز الأساسي.
+ * ملخص مبسّط لحجم البيانات (محلياً أو على السحابة) لعرضه فقط عند وجود بيانات على الطرفين.
  */
-data class JoinRequestEntry(
-    val deviceId: String,
-    val deviceName: String,
-    val appVersion: String,
-    val requestedAt: Long
+data class StoreDataSummary(
+    val productsCount: Int = 0,
+    val salesCount: Int = 0,
+    val customersCount: Int = 0,
+    val purchasesCount: Int = 0,
+    val totalRecords: Int = 0
 )
 
 /**
- * ملف `store_meta.json` على Google Drive (`appDataFolder`) — يكتبه الجهاز الأساسي فقط.
- * يحتوي على الملح ومُتحقق كلمة مرور المزامنة فقط (لا يحتوي أبداً على كلمة المرور أو المفتاح).
+ * اختيار المستخدم الوحيد عند الربط الأول إذا وُجدت بيانات فعلية على هذا الجهاز وعلى السحابة معاً.
+ */
+enum class InitialSyncChoice {
+    USE_CLOUD,
+    UPLOAD_LOCAL,
+    CANCEL
+}
+
+/**
+ * تفاصيل تعارض البيانات الأولي عند الربط بين جهاز به بيانات وسحابة بها بيانات.
+ */
+data class InitialSyncConflict(
+    val storeName: String,
+    val localSummary: StoreDataSummary,
+    val cloudSummary: StoreDataSummary
+)
+
+/**
+ * نتيجة فحص مجلد المزامنة على Google Drive (`appDataFolder`).
+ */
+sealed class RemoteStoreInspection {
+    data object NoStore : RemoteStoreInspection()
+    data class LegacyStore(val meta: CloudStoreMeta) : RemoteStoreInspection()
+    data class ActiveStore(val meta: CloudStoreMeta) : RemoteStoreInspection()
+}
+
+/**
+ * ملف `store_meta.json` على Google Drive (`appDataFolder`).
+ * يحتوي على الملح ومُتحقق كلمة مرور المزامنة وقائمة الأجهزة المتساوية (لا يحتوي أبداً على كلمة المرور أو المفتاح).
  */
 data class CloudStoreMeta(
     val storeId: String,
     val name: String,
     val createdAt: Long,
+    val protocolVersion: Int = CURRENT_PROTOCOL_VERSION,
     val schemaVersion: Int = CURRENT_SYNC_SCHEMA_VERSION,
-    val primaryDeviceId: String,
-    val primaryDeviceName: String,
-    val requiresAppLock: Boolean = true,
-    val bootstrapCompleted: Boolean = false,
-    val approvedDevices: List<CloudDevice> = emptyList(),
+    val bootstrapCompleted: Boolean = true,
+    val devices: List<CloudDevice> = emptyList(),
     val encryptionSaltB64: String = "",
     val encryptionVerifierB64: String = "",
     val keyVersion: Int = 1,
@@ -66,113 +75,43 @@ data class CloudStoreMeta(
     val latestSnapshotTime: Long = 0L,
     val latestSnapshotHlc: String? = null
 ) {
-    fun findDevice(deviceId: String): CloudDevice? =
-        approvedDevices.firstOrNull { it.deviceId == deviceId }
+    val isLegacyProtocol: Boolean
+        get() = protocolVersion < CURRENT_PROTOCOL_VERSION
 
-    fun isDeviceApprovedAndActive(deviceId: String): Boolean {
-        val dev = findDevice(deviceId) ?: return false
-        return dev.active
-    }
+    fun findDevice(deviceId: String): CloudDevice? =
+        devices.firstOrNull { it.deviceId == deviceId }
 
     /**
-     * اختيار أصغر `deviceIndex` غير مستخدم ضمن النطاق 1..35 لجهاز ثانوي جديد (الأساسي = 0).
+     * اختيار أصغر `deviceIndex` غير مستخدم ضمن النطاق 0..35 لجهاز جديد.
      */
-    fun nextFreeDeviceIndex(): Int {
-        val used = approvedDevices.map { it.deviceIndex }.toSet()
-        for (idx in 1..35) {
+    fun nextFreeDeviceIndex(extraOccupied: Set<Int> = emptySet()): Int {
+        val used = devices.map { it.deviceIndex }.toSet() + extraOccupied
+        for (idx in 0..35) {
             if (idx !in used) return idx
         }
-        throw IllegalStateException("تم بلوغ الحد الأقصى لعدد الأجهزة في المتجر (35 جهازاً ثانوياً)")
+        throw IllegalStateException("تم بلوغ الحد الأقصى لعدد الأجهزة في المتجر (36 جهازاً)")
     }
 
     companion object {
-        const val CURRENT_SYNC_SCHEMA_VERSION = 2
+        const val CURRENT_PROTOCOL_VERSION = 3
+        const val CURRENT_SYNC_SCHEMA_VERSION = 3
     }
 }
 
 /**
  * حالة ملف الجهاز `device_<deviceId>.json` (مشفّر داخل Drive appDataFolder).
+ * كل جهاز يكتب ملفه وحده فقط، ويتضمن `deviceIndex` و `registeredAt` لحسم أي تصادم فهرس حتمياً.
  */
 data class RemoteDeviceState(
     val deviceId: String,
     val deviceName: String,
+    val deviceIndex: Int = 0,
+    val registeredAt: Long = 0L,
     val lastAppliedSeqByDevice: Map<String, Long> = emptyMap(),
     val lastUploadedSeq: Long = 0L,
     val lastSeenAt: Long = System.currentTimeMillis(),
     val keyVersion: Int = 1
 )
-
-enum class CloudRequirementType {
-    APP_LOCK_ENABLED,
-    NO_DEFAULT_OR_PENDING_PIN,
-    CAN_EDIT_SETTINGS
-}
-
-data class CloudSyncRequirement(
-    val type: CloudRequirementType,
-    val titleAr: String,
-    val descriptionAr: String,
-    val satisfied: Boolean,
-    val actionLabelAr: String? = null
-)
-
-data class CloudSyncEligibility(
-    val isEligible: Boolean,
-    val requirements: List<CloudSyncRequirement>
-) {
-    val missingRequirements: List<CloudSyncRequirement>
-        get() = requirements.filter { !it.satisfied }
-}
-
-/**
- * دالة نقية لفحص شروط تفعيل الربط السحابي محلياً قبل أي اتصال بـ Google Drive:
- * 1) حماية التطبيق (قفل المستخدمين بـ PIN أو بصمة) مفعّلة.
- * 2) لا يوجد أي مستخدم نشط ما زال بكلمة المرور الافتراضية (1234) أو مطلوب منه تغيير PIN (mustChangePin).
- * 3) المستخدم الحالي يملك صلاحية تعديل الإعدادات (canEditSettings / SETTINGS_EDIT).
- */
-fun canEnableCloudSync(
-    appLockEnabled: Boolean,
-    users: List<UserEntity>,
-    currentUser: UserEntity?
-): CloudSyncEligibility {
-    val activeUsers = users.filter { it.isActive }
-    val hasDefaultOrPendingPin = activeUsers.isEmpty() || activeUsers.any { user ->
-        user.mustChangePin ||
-            user.pinCode == "1234" ||
-            (user.pinHash.isNotBlank() && SecurityUtils.verifyPin("1234", user.pinSalt, user.pinHash)) ||
-            (appLockEnabled && (user.pinHash.isBlank() || user.pinSalt.isBlank()))
-    }
-    val hasEditSettingsPermission = currentUser?.hasPermission(Permissions.SETTINGS_EDIT) == true
-
-    val requirements = listOf(
-        CloudSyncRequirement(
-            type = CloudRequirementType.APP_LOCK_ENABLED,
-            titleAr = "تفعيل حماية التطبيق (قفل المستخدمين)",
-            descriptionAr = "يجب تفعيل قفل التطبيق برمز PIN أو البصمة قبل ربط المتجر بالمزامنة.",
-            satisfied = appLockEnabled,
-            actionLabelAr = if (appLockEnabled) null else "تفعيل حماية التطبيق"
-        ),
-        CloudSyncRequirement(
-            type = CloudRequirementType.NO_DEFAULT_OR_PENDING_PIN,
-            titleAr = "تغيير كلمات المرور الافتراضية",
-            descriptionAr = "لا يجوز وجود مستخدم نشط برمز PIN افتراضي (1234) أو بحاجة لتغيير الرمز.",
-            satisfied = !hasDefaultOrPendingPin,
-            actionLabelAr = if (!hasDefaultOrPendingPin) null else "مراجعة المستخدمين"
-        ),
-        CloudSyncRequirement(
-            type = CloudRequirementType.CAN_EDIT_SETTINGS,
-            titleAr = "صلاحية تعديل إعدادات المتجر",
-            descriptionAr = "يجب أن يكون المستخدم الحالي مديراً أو يملك صلاحية تعديل الإعدادات.",
-            satisfied = hasEditSettingsPermission,
-            actionLabelAr = null
-        )
-    )
-
-    return CloudSyncEligibility(
-        isEligible = requirements.all { it.satisfied },
-        requirements = requirements
-    )
-}
 
 data class CloudAuthErrorTranslation(
     val code: String,
@@ -242,7 +181,7 @@ fun translateAuthError(errorCodeOrMessage: String?): CloudAuthErrorTranslation {
             upper.contains("NO GOOGLE ACCOUNT") ||
             upper.contains("NO CREDENTIALS AVAILABLE") -> CloudAuthErrorTranslation(
             code = "NO_GOOGLE_ACCOUNT",
-            messageAr = "لا يوجد حساب Google مسجّل على هذا الجهاز أو لم تتوفر بيانات اعتماد صالحة. أضف حساب Google مخصصاً للمتجر من إعدادات الجهاز ثم أعد المحاولة."
+            messageAr = "لا يوجد حساب Google مسجّل على هذا الجهاز أو لم تتوفر بيانات اعتماد صالحة. أضف حساب Google من إعدادات الجهاز ثم أعد المحاولة."
         )
 
         upper.contains("GOOGLE_SIGNIN_NOT_CONFIGURED") ||
@@ -260,18 +199,18 @@ fun translateAuthError(errorCodeOrMessage: String?): CloudAuthErrorTranslation {
 
         upper.contains("SYNC_KEY_ROTATED") -> CloudAuthErrorTranslation(
             code = "SYNC_KEY_ROTATED",
-            messageAr = "تم تغيير كلمة مرور المزامنة على الجهاز الأساسي. أدخل كلمة مرور المزامنة الجديدة للمتابعة."
+            messageAr = "تم تغيير كلمة مرور المزامنة من جهاز آخر. أدخل كلمة مرور المزامنة الجديدة للمتابعة."
         )
 
-        upper.contains("DEVICE_NOT_APPROVED") ||
-            upper.contains("PENDING_APPROVAL") -> CloudAuthErrorTranslation(
-            code = "DEVICE_NOT_APPROVED",
-            messageAr = "هذا الجهاز بانتظار موافقة مدير الجهاز الأساسي قبل السماح بمزامنة بيانات المتجر."
+        upper.contains("CLOUD_DATA_DELETED") ||
+            upper.contains("STORE_DELETED_FROM_DRIVE") -> CloudAuthErrorTranslation(
+            code = "CLOUD_DATA_DELETED",
+            messageAr = "تم حذف بيانات المزامنة من Google Drive"
         )
 
-        upper.contains("DEVICE_DISABLED") -> CloudAuthErrorTranslation(
-            code = "DEVICE_DISABLED",
-            messageAr = "تم تعطيل هذا الجهاز من قِبل الجهاز الأساسي. تم إيقاف المزامنة على هذا الجهاز."
+        upper.contains("LEGACY_PROTOCOL_STORE") -> CloudAuthErrorTranslation(
+            code = "LEGACY_PROTOCOL_STORE",
+            messageAr = "تم العثور على بيانات مزامنة قديمة على Google Drive غير متوافقة مع الإصدار الحالي. يمكنك حذف بيانات المزامنة القديمة والبدء من جديد."
         )
 
         upper.contains("429") ||
@@ -288,11 +227,6 @@ fun translateAuthError(errorCodeOrMessage: String?): CloudAuthErrorTranslation {
             messageAr = "تم تجاهل ملف مزامنة غير مكتمل أو تالف على Drive وستتم إعادة المحاولة في الدورة القادمة."
         )
 
-        upper.contains("APP_LOCK_REQUIRED") -> CloudAuthErrorTranslation(
-            code = "APP_LOCK_REQUIRED",
-            messageAr = "لا يمكن تشغيل المزامنة السحابية إلا بعد تفعيل قفل التطبيق (حماية المستخدمين برمز PIN)."
-        )
-
         upper.contains("SYNC_CONFIRMATION_REQUIRED") -> CloudAuthErrorTranslation(
             code = "SYNC_CONFIRMATION_REQUIRED",
             messageAr = "تم إيقاف المزامنة مؤقتاً بعد استعادة نسخة احتياطية أو مسح البيانات. أكّد المتابعة يدوياً قبل استئناف الرفع إلى Drive."
@@ -303,19 +237,9 @@ fun translateAuthError(errorCodeOrMessage: String?): CloudAuthErrorTranslation {
             messageAr = "المزامنة متوقفة مؤقتاً أثناء استعادة النسخة الاحتياطية."
         )
 
-        upper.contains("USERS_PIN_REQUIRED") -> CloudAuthErrorTranslation(
-            code = "USERS_PIN_REQUIRED",
-            messageAr = "لا يمكن تفعيل المزامنة السحابية قبل تعيين رمز PIN قوي لكل مستخدم نشط في المتجر."
-        )
-
         upper.contains("NO_USERS_IN_CLOUD_SNAPSHOT") -> CloudAuthErrorTranslation(
             code = "NO_USERS_IN_CLOUD_SNAPSHOT",
             messageAr = "تعذر العثور على مستخدمين نشطين في بيانات المتجر السحابية. لم يتم تعديل بياناتك المحلية — حاول مجدداً."
-        )
-
-        upper.contains("STORE_ALREADY_EXISTS") -> CloudAuthErrorTranslation(
-            code = "STORE_ALREADY_EXISTS",
-            messageAr = "يوجد متجر سحابي مرتبط بهذا الحساب على Google Drive بالفعل. يمكنك إرسال طلب انضمام كجهاز ثانوي."
         )
 
         raw.isBlank() -> CloudAuthErrorTranslation(

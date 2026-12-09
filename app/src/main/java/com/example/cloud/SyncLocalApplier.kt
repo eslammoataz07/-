@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
 import org.json.JSONObject
+import kotlin.math.abs
 
 data class ApplyBatchResult(
     val appliedCount: Int = 0,
@@ -18,8 +19,7 @@ data class ApplyBatchResult(
 )
 
 /**
- * مقطع سجل قادم من ملف Google Drive باسم `log_<deviceId>_<seq>.msync` مع سطوره المفكّكة،
- * بحيث يعتمد [SyncLocalApplier] في تحديد مصدر السطر على اسم الملف نفسه لا على حقل `deviceId` داخل السطر.
+ * مقطع سجل قادم من ملف Google Drive باسم `log_<deviceId>_<seq>.msync` مع سطوره المفكّكة.
  */
 data class SourcedSyncSegment(
     val fileName: String,
@@ -28,9 +28,10 @@ data class SourcedSyncSegment(
 
 /**
  * طبقة القراءة والتطبيق المحلية الكاملة لقاعدة بيانات Room لجميع الجداول (9 أساسية + 20 تشغيلية + أحداث الحالة).
- * - تفعّل `isApplyingRemote` في الذاكرة و `sync_state['applyingRemote'] = '1'` داخل Room لمنع حلقات التغذية الراجعة.
- * - تطبّق الدفعات الكبيرة (مثل 20,000 عملية) على دفعات (500 سجل/معاملة) مع `yield()` على Dispatchers.IO دون تجميد الواجهة.
- * - تحفظ جميع الأعمدة المشتقة والمحلية والحساسة (المخزون، الأرصدة، الصور، بيانات PIN) وتستدعي [LedgerRecomputer] لإعادة الحساب.
+ * جميع الأجهزة متساوية تماماً (Peer-to-Peer): أي جهاز يقرأ ويكتب جميع الجداول المتزامنة بنفس القواعد:
+ * - الجداول الأساسية: LWW عبر HLC/updatedAt مع Tombstones.
+ * - الجداول التشغيلية والأحداث: Append-Only بـ UUID مع إدراج مُتكرر آمن (Idempotent).
+ * - الأرصدة والمخزون لا تُزامن كأرقام خام بل يُعيد [LedgerRecomputer] حسابها محلياً.
  */
 class SyncLocalApplier(
     private val db: AppDatabase,
@@ -41,13 +42,114 @@ class SyncLocalApplier(
         private set
 
     // =========================================================================
+    // 0. Inspect whether local DB or cloud snapshot+deltas contain business data
+    // =========================================================================
+
+    suspend fun inspectLocalBusinessData(): Pair<Boolean, StoreDataSummary> = withContext(Dispatchers.IO) {
+        val sqliteDb = db.openHelper.readableDatabase
+        fun countTable(table: String): Int {
+            sqliteDb.query("SELECT COUNT(*) FROM `$table`").use { c ->
+                return if (c.moveToFirst()) c.getInt(0) else 0
+            }
+        }
+
+        val products = countTable(SyncTableRegistry.TABLE_PRODUCTS)
+        val categories = countTable(SyncTableRegistry.TABLE_CATEGORIES)
+        val customers = countTable(SyncTableRegistry.TABLE_CUSTOMERS)
+        val suppliers = countTable(SyncTableRegistry.TABLE_SUPPLIERS)
+        val sales = countTable(SyncTableRegistry.TABLE_SALES)
+        val purchases = countTable(SyncTableRegistry.TABLE_PURCHASES)
+        val returns = countTable(SyncTableRegistry.TABLE_RETURNS)
+        val expenses = countTable(SyncTableRegistry.TABLE_EXPENSES)
+        val incomes = countTable(SyncTableRegistry.TABLE_INCOMES)
+        val orders = countTable(SyncTableRegistry.TABLE_ORDERS)
+        val notes = countTable(SyncTableRegistry.TABLE_NOTES)
+        val invCounts = countTable(SyncTableRegistry.TABLE_INVENTORY_COUNTS)
+        val stockMoves = countTable(SyncTableRegistry.TABLE_STOCK_MOVEMENTS)
+        val finTx = countTable(SyncTableRegistry.TABLE_FINANCIAL_TRANSACTIONS)
+        val accounts = countTable(SyncTableRegistry.TABLE_ACCOUNTS)
+        val users = countTable(SyncTableRegistry.TABLE_USERS)
+
+        var hasNonZeroAccountBalance = false
+        sqliteDb.query("SELECT balance FROM `${SyncTableRegistry.TABLE_ACCOUNTS}`").use { c ->
+            while (c.moveToNext()) {
+                if (abs(c.getDouble(0)) > 0.001) {
+                    hasNonZeroAccountBalance = true
+                    break
+                }
+            }
+        }
+
+        val totalRecords = products + categories + customers + suppliers + sales + purchases +
+            returns + expenses + incomes + orders + notes + invCounts + stockMoves + finTx +
+            (accounts - 1).coerceAtLeast(0) + (users - 1).coerceAtLeast(0)
+
+        val hasData = totalRecords > 0 || hasNonZeroAccountBalance
+        hasData to StoreDataSummary(
+            productsCount = products,
+            salesCount = sales,
+            customersCount = customers,
+            purchasesCount = purchases,
+            totalRecords = totalRecords
+        )
+    }
+
+    fun inspectCloudBusinessData(
+        snapshotLines: List<SyncLogLine>,
+        deltaSegments: List<SourcedSyncSegment>
+    ): Pair<Boolean, StoreDataSummary> {
+        val activeIdsByTable = mutableMapOf<String, MutableSet<String>>()
+        fun process(line: SyncLogLine) {
+            val set = activeIdsByTable.getOrPut(line.table) { mutableSetOf() }
+            if (line.op == "DELETE") {
+                set.remove(line.id)
+            } else {
+                set.add(line.id)
+            }
+        }
+        snapshotLines.forEach(::process)
+        deltaSegments.forEach { seg -> seg.lines.forEach(::process) }
+
+        fun count(table: String): Int = activeIdsByTable[table]?.size ?: 0
+
+        val products = count(SyncTableRegistry.TABLE_PRODUCTS)
+        val categories = count(SyncTableRegistry.TABLE_CATEGORIES)
+        val customers = count(SyncTableRegistry.TABLE_CUSTOMERS)
+        val suppliers = count(SyncTableRegistry.TABLE_SUPPLIERS)
+        val sales = count(SyncTableRegistry.TABLE_SALES)
+        val purchases = count(SyncTableRegistry.TABLE_PURCHASES)
+        val returns = count(SyncTableRegistry.TABLE_RETURNS)
+        val expenses = count(SyncTableRegistry.TABLE_EXPENSES)
+        val incomes = count(SyncTableRegistry.TABLE_INCOMES)
+        val orders = count(SyncTableRegistry.TABLE_ORDERS)
+        val notes = count(SyncTableRegistry.TABLE_NOTES)
+        val invCounts = count(SyncTableRegistry.TABLE_INVENTORY_COUNTS)
+        val stockMoves = count(SyncTableRegistry.TABLE_STOCK_MOVEMENTS)
+        val finTx = count(SyncTableRegistry.TABLE_FINANCIAL_TRANSACTIONS)
+        val accounts = count(SyncTableRegistry.TABLE_ACCOUNTS)
+        val users = count(SyncTableRegistry.TABLE_USERS)
+
+        val totalRecords = products + categories + customers + suppliers + sales + purchases +
+            returns + expenses + incomes + orders + notes + invCounts + stockMoves + finTx +
+            (accounts - 1).coerceAtLeast(0) + (users - 1).coerceAtLeast(0)
+
+        val hasData = totalRecords > 0
+        return hasData to StoreDataSummary(
+            productsCount = products,
+            salesCount = sales,
+            customersCount = customers,
+            purchasesCount = purchases,
+            totalRecords = totalRecords
+        )
+    }
+
+    // =========================================================================
     // 1. Read local row by (tableName, entityId) -> JSON payload (stripped of derived/sensitive fields)
     // =========================================================================
 
     suspend fun readRowForUpload(
         tableName: String,
-        entityId: String,
-        isPrimary: Boolean = true
+        entityId: String
     ): JSONObject? = withContext(Dispatchers.IO) {
         val spec = SyncTableRegistry.BY_TABLE_NAME[tableName] ?: return@withContext null
         val excluded = spec.excludedColumns
@@ -66,13 +168,7 @@ class SyncLocalApplier(
             SyncTableRegistry.TABLE_ACCOUNTS ->
                 db.accountDao().getAccountById(entityId)?.let { EntityJsonCodec.encodeAccount(it, excluded) }
             SyncTableRegistry.TABLE_USERS ->
-                db.userDao().getUserById(entityId)?.let { user ->
-                    if (!isPrimary && (user.pinHash.isBlank() || user.pinSalt.isBlank())) {
-                        null
-                    } else {
-                        FullSyncCodec.encodeUserForSync(user, credentialsOnly = !isPrimary)
-                    }
-                }
+                db.userDao().getUserById(entityId)?.let { FullSyncCodec.encodeUserForSync(it) }
             SyncTableRegistry.TABLE_STORE_SETTINGS ->
                 db.storeSettingsDao().getSettings()?.let { EntityJsonCodec.encodeStoreSettings(it, excluded) }
             SyncTableRegistry.TABLE_NOTES ->
@@ -297,7 +393,6 @@ class SyncLocalApplier(
 
     suspend fun applyLinesChunked(
         lines: List<SyncLogLine>,
-        primaryDeviceId: String,
         isSnapshot: Boolean = false,
         sourceFileName: String? = null,
         chunkSize: Int = DEFAULT_CHUNK_SIZE,
@@ -305,11 +400,11 @@ class SyncLocalApplier(
     ): ApplyBatchResult = withContext(Dispatchers.IO) {
         if (lines.isEmpty()) return@withContext ApplyBatchResult()
 
-        // Fail-closed: non-snapshot segments MUST come from a valid `log_<deviceId>_<seq>.msync` file.
-        val fileSourceDeviceId: String? = if (isSnapshot) {
+        // If a segment filename is provided on an incremental segment, ensure every line matches it.
+        val fileSourceDeviceId: String? = if (isSnapshot || sourceFileName == null) {
             null
         } else {
-            sourceFileName?.let { DriveProtocolCodec.parseLogSegmentName(it)?.deviceId }
+            DriveProtocolCodec.parseLogSegmentName(sourceFileName)?.deviceId
                 ?.takeIf { it.isNotBlank() }
                 ?: return@withContext ApplyBatchResult(appliedCount = 0, skippedCount = lines.size)
         }
@@ -329,7 +424,6 @@ class SyncLocalApplier(
                         for (line in chunk) {
                             val outcome = applySingleLine(
                                 line = line,
-                                primaryDeviceId = primaryDeviceId,
                                 isSnapshot = isSnapshot,
                                 fileSourceDeviceId = fileSourceDeviceId,
                                 affected = affected
@@ -357,50 +451,22 @@ class SyncLocalApplier(
     }
 
     /**
-     * مسح كامل بيانات المتجر المحلية قبل تطبيق اللقطة الأولية على جهاز ثانوي منضم جديد.
-     */
-    suspend fun wipeLocalBusinessDataForFreshJoin() = withContext(Dispatchers.IO) {
-        isApplyingRemote = true
-        try {
-            db.withTransaction {
-                db.syncDao().setApplyingRemote(true)
-                try {
-                    val sqliteDb = db.openHelper.writableDatabase
-                    for (spec in SyncTableRegistry.ALL_TABLES.reversed()) {
-                        sqliteDb.execSQL("DELETE FROM `${spec.tableName}`")
-                    }
-                    db.syncDao().deleteAllTombstones()
-                    db.syncDao().deleteAllOutbox()
-                    db.syncDao().deleteAllEvents()
-                    db.syncDao().deleteAllConflicts()
-                } finally {
-                    db.syncDao().setApplyingRemote(false)
-                }
-            }
-        } finally {
-            isApplyingRemote = false
-        }
-    }
-
-    /**
-     * الاستبدال الذري الكامل لبيانات الجهاز الثانوي عند الانضمام:
-     * تُستدعى فقط بعد نجاح تنزيل وفك تشفير اللقطة وجميع المقاطع اللاحقة في الذاكرة بالكامل.
+     * الاستبدال الذري الكامل للبيانات المحلية ببيانات السحابة عند الربط الأول (أو اختيار «استخدم بيانات السحابة»):
      * داخل معاملة Room واحدة:
-     * 1) مسح بيانات المتجر المحلية بما فيها المدير الافتراضي.
+     * 1) مسح بيانات المتجر المحلية (بما فيها المدير الافتراضي لتفادي أي تكرار في `admin_user`).
      * 2) تطبيق اللقطة والمقاطع اللاحقة.
-     * 3) التحقق من وجود مستخدم نشط واحد على الأقل عند اشتراط ذلك (وإلا Rollback كامل فلا يُترك الجهاز بصفر مستخدمين).
-     * 4) إعادة حساب الأرصدة والمخزون وتصفير الـ outbox وتسلسل المقاطع.
+     * 3) إعادة حساب الأرصدة والمخزون وتصفير الـ outbox وتسلسل المقاطع.
+     * 4) لا يُسجّل خروجاً قسرياً — يضع `currentUserInvalidated = true` فقط إذا لم يعد المستخدم الحالي موجوداً أو نشطاً.
      */
-    suspend fun replaceAllDataAtomicallyForJoin(
+    suspend fun replaceAllDataAtomicallyFromCloud(
         snapshotLines: List<SyncLogLine>,
         deltaSegments: List<SourcedSyncSegment>,
-        primaryDeviceId: String,
-        requireAtLeastOneActiveUser: Boolean,
         recomputeInTx: suspend () -> Unit
     ): ApplyBatchResult = withContext(Dispatchers.IO) {
         var totalApplied = 0
         var totalSkipped = 0
         val affected = AffectedEntities()
+        var currentUserRemovedOrInactive = false
 
         isApplyingRemote = true
         try {
@@ -419,7 +485,6 @@ class SyncLocalApplier(
                     for (line in snapshotLines) {
                         val outcome = applySingleLine(
                             line = line,
-                            primaryDeviceId = primaryDeviceId,
                             isSnapshot = true,
                             fileSourceDeviceId = null,
                             affected = affected
@@ -430,14 +495,9 @@ class SyncLocalApplier(
                         val segDeviceId = DriveProtocolCodec.parseLogSegmentName(segment.fileName)
                             ?.deviceId
                             ?.takeIf { it.isNotBlank() }
-                        if (segDeviceId == null) {
-                            totalSkipped += segment.lines.size
-                            continue
-                        }
                         for (line in segment.lines) {
                             val outcome = applySingleLine(
                                 line = line,
-                                primaryDeviceId = primaryDeviceId,
                                 isSnapshot = false,
                                 fileSourceDeviceId = segDeviceId,
                                 affected = affected
@@ -446,16 +506,15 @@ class SyncLocalApplier(
                         }
                     }
 
-                    if (requireAtLeastOneActiveUser) {
-                        val activeUsers = db.userDao().getAllUsersList().filter { it.isActive }
-                        if (activeUsers.isEmpty()) {
-                            throw IllegalStateException("NO_USERS_IN_CLOUD_SNAPSHOT")
-                        }
-                    }
-
                     recomputeInTx()
                     db.syncDao().deleteAllOutbox()
                     db.syncDao().putStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ, 0L)
+
+                    val activeId = currentUserIdProvider()
+                    if (activeId != null) {
+                        val currentStillActive = db.userDao().getUserById(activeId)?.isActive == true
+                        currentUserRemovedOrInactive = !currentStillActive
+                    }
                 } finally {
                     db.syncDao().setApplyingRemote(false)
                 }
@@ -468,7 +527,7 @@ class SyncLocalApplier(
             appliedCount = totalApplied,
             skippedCount = totalSkipped,
             affected = affected,
-            currentUserInvalidated = true
+            currentUserInvalidated = currentUserRemovedOrInactive
         )
     }
 
@@ -479,7 +538,6 @@ class SyncLocalApplier(
 
     private suspend fun applySingleLine(
         line: SyncLogLine,
-        primaryDeviceId: String,
         isSnapshot: Boolean,
         fileSourceDeviceId: String?,
         affected: AffectedEntities
@@ -487,27 +545,9 @@ class SyncLocalApplier(
         val spec = SyncTableRegistry.BY_TABLE_NAME[line.table] ?: return SingleLineOutcome(false)
         val excluded = spec.excludedColumns
 
-        // Security rule (anti-spoofing):
-        // 1) For incremental log segments (`!isSnapshot`), authority (primary vs secondary) is determined
-        //    EXCLUSIVELY from the Drive segment filename `log_<deviceId>_<seq>.msync` (`fileSourceDeviceId`),
-        //    NEVER from `line.deviceId` inside the JSON payload.
-        // 2) Any line whose embedded `line.deviceId` is blank or differs from `fileSourceDeviceId` is REJECTED.
-        val isFromNonPrimary = if (isSnapshot) {
-            false
-        } else {
-            if (fileSourceDeviceId.isNullOrBlank()) {
-                return SingleLineOutcome(false)
-            }
+        // Segment integrity check: if a segment filename was provided, reject lines whose deviceId disagrees with it.
+        if (!isSnapshot && fileSourceDeviceId != null) {
             if (line.deviceId.isBlank() || line.deviceId != fileSourceDeviceId) {
-                return SingleLineOutcome(false)
-            }
-            primaryDeviceId.isBlank() || fileSourceDeviceId != primaryDeviceId
-        }
-
-        // Security rule: primaryWriteOnly tables reject non-primary writes EXCEPT
-        // `users` UPSERT (which is strictly filtered to PBKDF2 PIN credential updates on existing users).
-        if (spec.primaryWriteOnly && isFromNonPrimary) {
-            if (line.table != SyncTableRegistry.TABLE_USERS || line.op == "DELETE") {
                 return SingleLineOutcome(false)
             }
         }
@@ -602,13 +642,11 @@ class SyncLocalApplier(
                 if (!shouldApplyMaster(existing?.updatedAt, existing?.deviceId, line, isSnapshot)) {
                     return SingleLineOutcome(false)
                 }
-                val isFromPrimaryOrSnapshot = !isFromNonPrimary
                 val decoded = EntityJsonCodec.decodeUserForEncryptedSync(
                     obj = payload,
                     existing = existing,
-                    isFromPrimaryOrSnapshot = isFromPrimaryOrSnapshot,
                     overrideDeviceId = line.deviceId
-                ) ?: return SingleLineOutcome(false)
+                )
                 val finalUser = decoded.copy(
                     updatedAt = maxOf(line.updatedAt, payload.optLong("updatedAt", 0L)),
                     deviceId = line.deviceId
@@ -616,8 +654,6 @@ class SyncLocalApplier(
                 db.userDao().insertUser(finalUser)
                 db.syncDao().deleteTombstonesByIds(line.table, listOf(line.id))
                 val activeId = currentUserIdProvider()
-                // Remote PIN change does NOT terminate an active session on another device;
-                // only deactivation (isActive = false) or deletion terminates the active session immediately.
                 val invalidated = activeId != null && activeId == finalUser.id && !finalUser.isActive
                 SingleLineOutcome(true, invalidated)
             }
@@ -647,8 +683,7 @@ class SyncLocalApplier(
 
             // --- 20 Operational Append-Only Tables (Idempotent Insert-or-Ignore by UUID) ---
             SyncTableRegistry.TABLE_SALES -> {
-                val existing = db.saleDao().getSaleById(line.id)
-                if (existing != null) return SingleLineOutcome(false)
+                if (db.saleDao().getSaleById(line.id) != null) return SingleLineOutcome(false)
                 val decoded = FullSyncCodec.decodeSale(payload)
                 db.saleDao().insertSale(decoded)
                 affected.saleIds.add(decoded.id)
@@ -855,7 +890,6 @@ class SyncLocalApplier(
                 arrayOf<Any?>(table, id, line.updatedAt, line.deviceId)
             )
             if (table == SyncTableRegistry.TABLE_PRODUCTS) {
-                // Check if any existing sale references this deleted product so LedgerRecomputer logs a conflict
                 sqliteDb.query("SELECT DISTINCT saleId FROM sale_items WHERE productId = ?", arrayOf(id)).use { c ->
                     while (c.moveToNext()) affected.saleIds.add(c.getString(0))
                 }

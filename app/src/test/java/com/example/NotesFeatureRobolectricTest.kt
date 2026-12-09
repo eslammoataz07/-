@@ -376,7 +376,9 @@ class NotesFeatureRobolectricTest {
 
         val app = context as MatgariApp
         runBlocking {
-            app.database.noteDao().deleteAll()
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                app.database.clearAllTables()
+            }
             app.repository.initializeCleanDatabase()
         }
 

@@ -442,25 +442,18 @@ object EntityJsonCodec {
     }
 
     /**
-     * ترميز مستخدم للمزامنة المشفّرة (AES-256-GCM) فقط:
-     * - يضمّن `pinHash`, `pinSalt`, `mustChangePin` (PBKDF2) ولا يضمّن أبداً `pinCode` النصي أو بيانات البصمة/النقش/القفل.
-     * - عند `credentialsOnly = true` (تغيير PIN من جهاز ثانوي): يضمّن حقول الاعتماد فقط ولا يضمّن الدور أو الصلاحيات أو الحالة.
+     * ترميز مستخدم للمزامنة المشفّرة (AES-256-GCM) بين الأجهزة المتساوية:
+     * يضمّن حقول المستخدم + `pinHash`, `pinSalt`, `mustChangePin` (PBKDF2)، ولا يضمّن أبداً
+     * `pinCode` النصي أو عدّادات القفل أو البصمة أو النقش أو أسئلة الاسترداد.
      */
-    fun encodeUserForEncryptedSync(
-        u: UserEntity,
-        credentialsOnly: Boolean = false
-    ): JSONObject = JSONObject().apply {
+    fun encodeUserForEncryptedSync(u: UserEntity): JSONObject = JSONObject().apply {
         put("id", u.id)
-        if (!credentialsOnly) {
-            put("username", u.username)
-            put("fullName", u.fullName)
-            put("role", u.role)
-            put("permissions", u.permissions)
-            put("isActive", u.isActive)
-            put("createdAt", u.createdAt)
-        } else {
-            put("credentialsOnly", true)
-        }
+        put("username", u.username)
+        put("fullName", u.fullName)
+        put("role", u.role)
+        put("permissions", u.permissions)
+        put("isActive", u.isActive)
+        put("createdAt", u.createdAt)
         put("pinHash", u.pinHash)
         put("pinSalt", u.pinSalt)
         put("mustChangePin", u.mustChangePin)
@@ -469,44 +462,22 @@ object EntityJsonCodec {
     }
 
     /**
-     * فك ترميز مستخدم قادم من المزامنة المشفّرة:
-     * - من الجهاز الأساسي أو من لقطة (`isFromPrimaryOrSnapshot = true`): يطبّق كل حقول المستخدم + `pinHash`/`pinSalt`/`mustChangePin`
-     *   (ويُبقي `pinCode = ""` دائماً).
-     * - من جهاز ثانوي (`isFromPrimaryOrSnapshot = false`):
-     *   - يرفض إنشاء مستخدم جديد (`existing == null` -> يعيد `null`).
-     *   - يُحدّث فقط `pinHash`, `pinSalt`, `mustChangePin` (شرط وجود هاش وملح غير فارغين) ويُحافظ بالكامل
-     *     على `username`, `fullName`, `role`, `permissions`, `isActive` المحلية.
+     * فك ترميز مستخدم قادم من المزامنة المشفّرة بين الأجهزة المتساوية:
+     * يطبّق كل حقول المستخدم + `pinHash`/`pinSalt`/`mustChangePin` (ويُبقي `pinCode = ""` دائماً).
      */
     fun decodeUserForEncryptedSync(
         obj: JSONObject,
         existing: UserEntity? = null,
-        isFromPrimaryOrSnapshot: Boolean,
         overrideDeviceId: String? = null
-    ): UserEntity? {
+    ): UserEntity {
         val now = System.currentTimeMillis()
         val incomingHash = obj.optString("pinHash", "")
         val incomingSalt = obj.optString("pinSalt", "")
-        val hasIncomingCredentials = obj.has("pinHash") && obj.has("pinSalt") &&
-            incomingHash.isNotBlank() && incomingSalt.isNotBlank()
 
         val resolvedDeviceId = when {
             overrideDeviceId != null -> overrideDeviceId
             obj.has("deviceId") -> obj.optNullableString("deviceId")
             else -> existing?.deviceId
-        }
-
-        if (!isFromPrimaryOrSnapshot) {
-            // Secondary device can NEVER create a user and NEVER alter profile/role/permissions/isActive.
-            if (existing == null) return null
-            if (!hasIncomingCredentials) return null
-            return existing.copy(
-                pinCode = "",
-                pinHash = incomingHash,
-                pinSalt = incomingSalt,
-                mustChangePin = obj.optBoolean("mustChangePin", existing.mustChangePin),
-                updatedAt = obj.optLong("updatedAt", existing.updatedAt),
-                deviceId = resolvedDeviceId
-            )
         }
 
         val createdAt = obj.optLong("createdAt", existing?.createdAt ?: now)

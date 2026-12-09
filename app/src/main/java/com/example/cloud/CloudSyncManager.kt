@@ -14,6 +14,7 @@ import com.example.MainActivity
 import com.example.R
 import com.example.data.model.SyncConflictEntity
 import com.example.data.model.UserEntity
+import com.example.util.DatabaseBackupUtils
 import com.example.util.IntegrityDiscrepancy
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -34,21 +35,20 @@ data class CloudSyncUiState(
     val isConfigured: Boolean = false,
     val currentIdentity: CloudIdentity? = null,
     val storeMeta: CloudStoreMeta? = null,
+    val remoteInspection: RemoteStoreInspection? = null,
     val devices: List<CloudDevice> = emptyList(),
-    val pendingJoinRequests: List<JoinRequestEntry> = emptyList(),
     val currentDeviceId: String = "",
     val currentDeviceName: String = "",
     val currentDeviceIndex: Int = 0,
-    val currentDeviceRole: CloudDeviceRole? = null,
     val isCurrentDeviceRegistered: Boolean = false,
-    val isPendingApproval: Boolean = false,
-    val isDeviceDisabled: Boolean = false,
     val needsDriveAuthorization: Boolean = false,
     val pendingDriveAuthIntent: PendingIntent? = null,
     val needsSyncPasswordRotation: Boolean = false,
+    val isCloudDataDeleted: Boolean = false,
+    val pendingInitialChoice: InitialSyncConflict? = null,
+    val lastSafetyBackupPath: String? = null,
     val autoSyncEnabled: Boolean = false,
-    val wifiOnlySync: Boolean = true,
-    val experimentalConsentAccepted: Boolean = true,
+    val wifiOnlySync: Boolean = false,
     val pendingChangesCount: Int = 0,
     val unresolvedConflictsCount: Int = 0,
     val consistencyDiscrepancies: List<IntegrityDiscrepancy> = emptyList(),
@@ -56,8 +56,6 @@ data class CloudSyncUiState(
     val lastSyncTimestampMillis: Long = 0L,
     val isLoading: Boolean = false,
     val isSyncing: Boolean = false,
-    val isJoiningStore: Boolean = false,
-    val lastJoinFailed: Boolean = false,
     val syncProgress: SyncProgress? = null,
     val isOnline: Boolean = true,
     val isWifiConnected: Boolean = true,
@@ -74,27 +72,21 @@ data class CloudSyncUiState(
         get() = currentIdentity != null
 
     val isLinkedActive: Boolean
-        get() = storeMeta != null && isCurrentDeviceRegistered && !isDeviceDisabled && !isPendingApproval
+        get() = isCurrentDeviceRegistered && !isCloudDataDeleted
 
-    val isSecondaryDevice: Boolean
-        get() = isLinkedActive && currentDeviceRole == CloudDeviceRole.SECONDARY
-
-    val isPrimaryDevice: Boolean
-        get() = isLinkedActive && currentDeviceRole == CloudDeviceRole.PRIMARY
-
-    val isBootstrapCompleted: Boolean
-        get() = storeMeta?.bootstrapCompleted == true
+    val isLegacyStoreDetected: Boolean
+        get() = remoteInspection is RemoteStoreInspection.LegacyStore
 
     val canSyncNow: Boolean
         get() = isLinkedActive &&
-            isBootstrapCompleted &&
             !requiresExplicitSyncConfirmation &&
             !needsSyncPasswordRotation
 }
 
 /**
- * منسّق حالة «المزامنة السحابية عبر Google Drive» لنموذج «متجر واحد = حساب Gmail واحد مشترك»
- * بتشفير طرف-لطرف (AES-256-GCM + PBKDF2 310k) ونطاق `drive.appdata` فقط (Google Drive مباشر فقط).
+ * منسّق حالة «المزامنة عبر Google Drive» لشخص واحد بين أجهزته (أجهزة متساوية تماماً):
+ * - تشفير طرف-لطرف (AES-256-GCM + PBKDF2 310k) بكلمة مرور مزامنة يختارها المالك وتُحفظ مغلّفة في Android Keystore.
+ * - بدون جهاز أساسي أو ثانوي، بدون طلبات انضمام أو موافقات، وبدون اشتراط قفل التطبيق.
  */
 class CloudSyncManager(
     private val appContext: Context,
@@ -107,14 +99,16 @@ class CloudSyncManager(
     val logStore: SyncLogStore = SyncLogStore(appContext),
     var clock: () -> Long = { System.currentTimeMillis() },
     private val debounceDelayMs: Long = AUTO_SYNC_DEBOUNCE_MS,
-    private val foregroundCooldownMs: Long = FOREGROUND_SYNC_COOLDOWN_MS
+    private val foregroundCooldownMs: Long = FOREGROUND_SYNC_COOLDOWN_MS,
+    var safetyBackupCreator: (suspend () -> String?)? = null
 ) {
-    var onSessionResetAfterSync: (suspend (reasonAr: String) -> Unit)? = null
-    var isAppLockEnabledProvider: (() -> Boolean)? = null
-
     private var debounceSyncJob: Job? = null
     private var foregroundPollingJob: Job? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    /** كلمة مرور المزامنة المؤقتة في الذاكرة فقط أثناء عرض شاشة الاختيار الأولي (لا تُحفظ على القرص أبداً). */
+    @Volatile
+    private var pendingChoicePasswordInMemory: String? = null
 
     @Volatile
     private var lastForegroundTriggerMs: Long = 0L
@@ -128,8 +122,7 @@ class CloudSyncManager(
     private fun buildInitialState(): CloudSyncUiState {
         val configured = identityProvider.isConfigured()
         val identity = identityProvider.currentIdentity
-        val savedRole = CloudDeviceRole.fromString(prefs.deviceRole)
-        val hasSavedLink = !prefs.linkedStoreId.isNullOrBlank() && savedRole != null
+        val hasSavedLink = !prefs.linkedStoreId.isNullOrBlank()
         val lastTs = prefs.lastSyncTimestampMillis
         return CloudSyncUiState(
             isConfigured = configured,
@@ -137,12 +130,10 @@ class CloudSyncManager(
             currentDeviceId = deviceIdentity.deviceId,
             currentDeviceName = deviceIdentity.deviceName,
             currentDeviceIndex = deviceIdentity.deviceIndex,
-            currentDeviceRole = savedRole,
             isCurrentDeviceRegistered = hasSavedLink,
-            isDeviceDisabled = prefs.isDeviceDisabled,
+            isCloudDataDeleted = prefs.cloudDataDeletedOnDrive,
             autoSyncEnabled = prefs.autoSyncEnabled,
             wifiOnlySync = prefs.wifiOnlySync,
-            experimentalConsentAccepted = true,
             lastSyncTimestampMillis = lastTs,
             lastSyncLabelAr = formatSyncTimeLabel(lastTs, prefs.lastSyncStatus),
             clockSkewWarningAr = prefs.lastClockSkewWarning,
@@ -153,25 +144,11 @@ class CloudSyncManager(
         )
     }
 
-    private fun isAppLockSatisfied(): Boolean {
-        val provider = isAppLockEnabledProvider ?: return true
-        return provider()
-    }
-
     fun isCloudLinkActive(): Boolean {
         val s = _state.value
+        if (s.isCloudDataDeleted || prefs.cloudDataDeletedOnDrive) return false
         if (s.isLinkedActive) return true
-        return !prefs.linkedStoreId.isNullOrBlank() &&
-            !prefs.deviceRole.isNullOrBlank() &&
-            !prefs.isDeviceDisabled
-    }
-
-    fun isSecondaryDeviceRestricted(): Boolean {
-        val s = _state.value
-        if (s.isSecondaryDevice) return true
-        return !prefs.linkedStoreId.isNullOrBlank() &&
-            CloudDeviceRole.fromString(prefs.deviceRole) == CloudDeviceRole.SECONDARY &&
-            !prefs.isDeviceDisabled
+        return !prefs.linkedStoreId.isNullOrBlank()
     }
 
     fun pauseSyncForRestore() {
@@ -239,6 +216,7 @@ class CloudSyncManager(
     fun clearLocalLinkOnStoreWipe() {
         debounceSyncJob?.cancel()
         stopForegroundSync()
+        pendingChoicePasswordInMemory = null
         keyStore.clear()
         driveAuthProvider.clearAccessToken()
         prefs.clearAll()
@@ -247,32 +225,55 @@ class CloudSyncManager(
         _state.update {
             buildInitialState().copy(
                 storeMeta = null,
+                remoteInspection = null,
                 devices = emptyList(),
-                pendingJoinRequests = emptyList(),
                 isCurrentDeviceRegistered = false,
-                currentDeviceRole = null,
+                isCloudDataDeleted = false,
+                pendingInitialChoice = null,
                 infoMessageAr = "تم فصل الربط السحابي محلياً بعد مسح بيانات المتجر."
             )
         }
     }
 
+    private suspend fun createDefaultSafetyBackup(): String? {
+        safetyBackupCreator?.let { return it.invoke() }
+        val db = syncEngine?.db ?: return null
+        val file = DatabaseBackupUtils.backupDatabaseFile(
+            context = appContext,
+            tag = "pre_sync_overwrite",
+            database = db
+        )
+        return file?.absolutePath
+    }
+
     // =========================================================================
-    // Sign-In & Drive Authorization (`drive.appdata` ONLY)
+    // 1. Sign-In & Drive Authorization (`drive.appdata` ONLY)
     // =========================================================================
 
     suspend fun signInWithGoogle(activityContext: Context): Result<CloudIdentity> {
-        _state.update { it.copy(isLoading = true, errorCode = null, errorMessageAr = null) }
+        _state.update { it.copy(isLoading = true, errorCode = null, errorMessageAr = null, infoMessageAr = null) }
         val signInRes = identityProvider.signIn(activityContext)
         if (signInRes.isFailure) {
             val err = signInRes.exceptionOrNull()
             recordFailure(err)
             return Result.failure(err ?: IllegalStateException("SIGN_IN_FAILED"))
         }
-        val identity = signInRes.getOrThrow()
-        prefs.linkedAccountEmail = identity.email
-        _state.update { it.copy(currentIdentity = identity, isLoading = false) }
+        return finishSignInAndInspectDrive(signInRes.getOrThrow())
+    }
 
-        // Authorize Google Drive (appDataFolder ONLY)
+    suspend fun handleGoogleSignInIntentResult(result: Result<CloudIdentity>): Result<CloudIdentity> {
+        if (result.isFailure) {
+            val err = result.exceptionOrNull()
+            recordFailure(err)
+            return Result.failure(err ?: IllegalStateException("SIGN_IN_FAILED"))
+        }
+        return finishSignInAndInspectDrive(result.getOrThrow())
+    }
+
+    private suspend fun finishSignInAndInspectDrive(identity: CloudIdentity): Result<CloudIdentity> {
+        prefs.linkedAccountEmail = identity.email
+        _state.update { it.copy(currentIdentity = identity, isLoading = true) }
+
         when (val auth = driveAuthProvider.authorizeDriveAppData(allowInteractiveResolution = true)) {
             is DriveAuthResult.Authorized -> {
                 _state.update { it.copy(needsDriveAuthorization = false, pendingDriveAuthIntent = null) }
@@ -281,6 +282,7 @@ class CloudSyncManager(
             is DriveAuthResult.NeedsUserResolution -> {
                 _state.update {
                     it.copy(
+                        isLoading = false,
                         needsDriveAuthorization = true,
                         pendingDriveAuthIntent = auth.pendingIntent,
                         infoMessageAr = auth.messageAr
@@ -288,152 +290,23 @@ class CloudSyncManager(
                 }
             }
             is DriveAuthResult.ReauthRequired -> {
-                _state.update { it.copy(needsDriveAuthorization = true, errorCode = "REAUTH_REQUIRED", errorMessageAr = auth.reason) }
+                _state.update {
+                    it.copy(
+                        isLoading = false,
+                        needsDriveAuthorization = true,
+                        errorCode = "REAUTH_REQUIRED",
+                        errorMessageAr = auth.reason
+                    )
+                }
             }
             is DriveAuthResult.Error -> {
-                _state.update { it.copy(errorCode = auth.code, errorMessageAr = auth.messageAr) }
+                _state.update { it.copy(isLoading = false, errorCode = auth.code, errorMessageAr = auth.messageAr) }
             }
         }
         return Result.success(identity)
     }
 
-    /**
-     * ربط فوري ومزامنة بضغطة واحدة عبر حساب Gmail فقط (للجهاز الأول أو أي جهاز إضافي):
-     * - بعد اختيار حساب Gmail، ينشئ المتجر أو ينضم إليه تلقائياً بدون كلمة مرور إضافية أو موافقة يدوية.
-     */
-    suspend fun connectWithGmailOnly(
-        activityContext: Context,
-        storeName: String,
-        actor: UserEntity? = null
-    ): Result<SyncCycleReport> {
-        _state.update { it.copy(isLoading = true, errorCode = null, errorMessageAr = null) }
-        val signInRes = identityProvider.signIn(activityContext)
-        if (signInRes.isFailure) {
-            val err = signInRes.exceptionOrNull()
-            recordFailure(err)
-            return Result.failure(err ?: IllegalStateException("SIGN_IN_FAILED"))
-        }
-        return finishGmailAutoLink(signInRes.getOrThrow(), storeName, actor)
-    }
-
-    /**
-     * معالجة نتيجة شاشة اختيار حساب Gmail (GoogleSignIn Intent) وإكمال الربط والمزامنة تلقائياً.
-     */
-    suspend fun handleGmailSignInIntentCompleted(
-        result: Result<CloudIdentity>,
-        storeName: String,
-        actor: UserEntity? = null
-    ): Result<SyncCycleReport> {
-        if (result.isFailure) {
-            val err = result.exceptionOrNull()
-            recordFailure(err)
-            return Result.failure(err ?: IllegalStateException("SIGN_IN_FAILED"))
-        }
-        return finishGmailAutoLink(result.getOrThrow(), storeName, actor)
-    }
-
-    suspend fun finishGmailAutoLink(
-        identity: CloudIdentity,
-        storeName: String,
-        actor: UserEntity? = null
-    ): Result<SyncCycleReport> {
-        val engine = syncEngine ?: return Result.failure(IllegalStateException("SYNC_ENGINE_NOT_READY"))
-        prefs.linkedAccountEmail = identity.email
-        val joining = !isCloudLinkActive()
-        _state.update {
-            it.copy(
-                currentIdentity = identity,
-                isLoading = false,
-                isSyncing = true,
-                isJoiningStore = joining,
-                lastJoinFailed = false,
-                syncProgress = if (joining) {
-                    SyncProgress(phaseLabelAr = "جاري تحميل بيانات المتجر والمستخدمين...", completedSteps = 0, totalSteps = 4)
-                } else {
-                    it.syncProgress
-                },
-                errorCode = null,
-                errorMessageAr = null
-            )
-        }
-
-        val token = obtainAccessToken(allowInteractive = true)
-        if (token == null) {
-            _state.update { it.copy(isSyncing = false, isLoading = false, isJoiningStore = false) }
-            return Result.failure(IllegalStateException("REAUTH_REQUIRED"))
-        }
-
-        val res = engine.autoConnectWithGmail(
-            accessToken = token,
-            storeId = identity.uid,
-            storeName = storeName,
-            actor = actor,
-            onProgress = { p -> _state.update { it.copy(syncProgress = p) } }
-        )
-        return if (res.isSuccess) {
-            val report = res.getOrThrow()
-            val meta = report.storeMeta
-            val myEntry = meta?.findDevice(deviceIdentity.deviceId)
-            val myRole = myEntry?.role ?: CloudDeviceRole.PRIMARY
-            val myIndex = myEntry?.deviceIndex ?: 0
-            val now = clock()
-            deviceIdentity.deviceIndex = myIndex
-            prefs.linkedStoreId = identity.uid
-            prefs.linkedStoreName = meta?.name ?: storeName
-            prefs.linkedAccountEmail = identity.email
-            prefs.deviceRole = myRole.name
-            prefs.isDeviceDisabled = false
-            prefs.autoSyncEnabled = true
-            prefs.lastSyncTimestampMillis = now
-            prefs.lastSyncStatus = if (myRole == CloudDeviceRole.PRIMARY) {
-                "تم ربط الحساب ورفع بيانات المتجر بنجاح"
-            } else {
-                "تم ربط الجهاز ومزامنة بيانات المتجر بنجاح"
-            }
-            prefs.lastErrorCode = null
-            prefs.lastErrorArabic = null
-            updatePeriodicSyncSchedule()
-            _state.update {
-                it.copy(
-                    currentIdentity = identity,
-                    storeMeta = meta,
-                    devices = meta?.approvedDevices ?: emptyList(),
-                    pendingJoinRequests = emptyList(),
-                    currentDeviceRole = myRole,
-                    currentDeviceIndex = myIndex,
-                    isCurrentDeviceRegistered = true,
-                    isPendingApproval = false,
-                    isDeviceDisabled = false,
-                    needsDriveAuthorization = false,
-                    pendingDriveAuthIntent = null,
-                    needsSyncPasswordRotation = false,
-                    autoSyncEnabled = true,
-                    isLoading = false,
-                    isSyncing = false,
-                    isJoiningStore = false,
-                    lastJoinFailed = false,
-                    syncProgress = null,
-                    lastSyncTimestampMillis = now,
-                    lastSyncLabelAr = formatSyncTimeLabel(now, prefs.lastSyncStatus),
-                    infoMessageAr = if (myRole == CloudDeviceRole.PRIMARY) {
-                        "تم ربط حساب Gmail بنجاح. سجّل بنفس الحساب على أي جهاز آخر للمزامنة التلقائية."
-                    } else {
-                        "تم ربط هذا الجهاز ومزامنة كافة بيانات المتجر بنجاح."
-                    }
-                )
-            }
-            refreshLocalSyncStats()
-            if (report.currentUserInvalidated) {
-                onSessionResetAfterSync?.invoke("تمت مزامنة مستخدمي المتجر. سجّل الدخول بحسابك ورقمك السري.")
-            }
-            Result.success(report)
-        } else {
-            recordFailure(res.exceptionOrNull(), isJoinFailure = joining)
-            Result.failure(res.exceptionOrNull() ?: IllegalStateException("SYNC_FAILED"))
-        }
-    }
-
-    suspend fun onDriveAuthorizationCompleted(result: DriveAuthResult, storeName: String = "متجري") {
+    suspend fun onDriveAuthorizationCompleted(result: DriveAuthResult) {
         when (result) {
             is DriveAuthResult.Authorized -> {
                 _state.update {
@@ -444,12 +317,7 @@ class CloudSyncManager(
                         errorMessageAr = null
                     )
                 }
-                val id = identityProvider.currentIdentity
-                if (id != null && !isCloudLinkActive()) {
-                    finishGmailAutoLink(id, storeName)
-                } else {
-                    refreshCloudStatus()
-                }
+                refreshCloudStatus()
             }
             is DriveAuthResult.ReauthRequired -> {
                 _state.update { it.copy(needsDriveAuthorization = true, errorCode = "REAUTH_REQUIRED", errorMessageAr = result.reason) }
@@ -463,34 +331,11 @@ class CloudSyncManager(
         }
     }
 
-    suspend fun signOutAndUnlink(): Result<Unit> {
-        debounceSyncJob?.cancel()
-        stopForegroundSync()
-        identityProvider.signOut()
-        driveAuthProvider.clearAccessToken()
-        keyStore.clear()
-        prefs.clearAll()
-        deviceIdentity.deviceIndex = 0
-        updatePeriodicSyncSchedule()
-        _state.update {
-            buildInitialState().copy(
-                currentIdentity = null,
-                storeMeta = null,
-                devices = emptyList(),
-                pendingJoinRequests = emptyList(),
-                isCurrentDeviceRegistered = false,
-                currentDeviceRole = null,
-                infoMessageAr = "تم تسجيل الخروج وفصل الجهاز عن مزامنة Google Drive."
-            )
-        }
-        return Result.success(Unit)
-    }
-
     // =========================================================================
-    // Primary Setup & Secondary Join Approval Workflow
+    // 2. First Device Create OR Peer Join (with Single Initial Data Choice)
     // =========================================================================
 
-    suspend fun createStoreAsPrimary(
+    suspend fun createStoreWithPassword(
         storeName: String,
         syncPassword: String,
         actor: UserEntity? = null
@@ -501,8 +346,8 @@ class CloudSyncManager(
         val token = obtainAccessToken(allowInteractive = true)
             ?: return Result.failure(IllegalStateException("REAUTH_REQUIRED"))
 
-        _state.update { it.copy(isSyncing = true, errorCode = null, errorMessageAr = null) }
-        val res = engine.createStoreAsPrimary(
+        _state.update { it.copy(isSyncing = true, errorCode = null, errorMessageAr = null, infoMessageAr = null) }
+        val res = engine.createNewStore(
             accessToken = token,
             storeId = identity.uid,
             storeName = storeName,
@@ -512,219 +357,283 @@ class CloudSyncManager(
         )
         return if (res.isSuccess) {
             val meta = res.getOrThrow()
-            prefs.linkedStoreId = identity.uid
-            prefs.linkedAccountEmail = identity.email
-            prefs.deviceRole = CloudDeviceRole.PRIMARY.name
-            prefs.isDeviceDisabled = false
-            prefs.autoSyncEnabled = true
-            prefs.lastSyncTimestampMillis = clock()
-            prefs.lastSyncStatus = "تم الربط والرفع الأولي بنجاح"
-            deviceIdentity.deviceIndex = 0
-            updatePeriodicSyncSchedule()
-            _state.update {
-                it.copy(
-                    storeMeta = meta,
-                    devices = meta.approvedDevices,
-                    currentDeviceRole = CloudDeviceRole.PRIMARY,
-                    currentDeviceIndex = 0,
-                    isCurrentDeviceRegistered = true,
-                    isPendingApproval = false,
-                    isDeviceDisabled = false,
-                    autoSyncEnabled = true,
-                    isSyncing = false,
-                    syncProgress = null,
-                    lastSyncTimestampMillis = prefs.lastSyncTimestampMillis,
-                    lastSyncLabelAr = formatSyncTimeLabel(prefs.lastSyncTimestampMillis, prefs.lastSyncStatus),
-                    infoMessageAr = "تم تفعيل المزامنة السحابية المشفّرة على Google Drive بنجاح."
-                )
-            }
-            refreshLocalSyncStats()
+            markLinkedLocally(identity, meta, "تم تفعيل المزامنة ورفع بيانات المتجر بنجاح")
             Result.success(meta)
         } else {
-            recordFailure(res.exceptionOrNull())
-            Result.failure(res.exceptionOrNull() ?: IllegalStateException("UNKNOWN"))
+            val err = res.exceptionOrNull()
+            if (err?.message.orEmpty().contains("LEGACY_PROTOCOL_STORE")) {
+                refreshCloudStatus()
+            }
+            recordFailure(err)
+            Result.failure(err ?: IllegalStateException("UNKNOWN"))
         }
     }
 
-    suspend fun requestJoinAsSecondary(syncPassword: String): Result<CloudStoreMeta> {
+    suspend fun joinStoreWithPassword(
+        syncPassword: String,
+        actor: UserEntity? = null
+    ): Result<ConnectToStoreResult> {
         val engine = syncEngine ?: return Result.failure(IllegalStateException("SYNC_ENGINE_NOT_READY"))
         val identity = identityProvider.currentIdentity
             ?: return Result.failure(IllegalStateException("NOT_SIGNED_IN"))
         val token = obtainAccessToken(allowInteractive = true)
             ?: return Result.failure(IllegalStateException("REAUTH_REQUIRED"))
 
-        _state.update { it.copy(isLoading = true, errorCode = null, errorMessageAr = null) }
-        val res = engine.requestJoinAsSecondary(token, syncPassword)
-        return if (res.isSuccess) {
-            val meta = res.getOrThrow()
-            val alreadyApproved = meta.isDeviceApprovedAndActive(deviceIdentity.deviceId)
-            prefs.linkedStoreId = identity.uid
-            prefs.linkedAccountEmail = identity.email
-            prefs.deviceRole = CloudDeviceRole.SECONDARY.name
-            _state.update {
-                it.copy(
-                    storeMeta = meta,
-                    devices = meta.approvedDevices,
-                    currentDeviceRole = CloudDeviceRole.SECONDARY,
-                    isPendingApproval = !alreadyApproved,
-                    isLoading = false,
-                    infoMessageAr = if (alreadyApproved) {
-                        "الجهاز معتمد بالفعل — يمكنك استكمال سحب بيانات المتجر."
-                    } else {
-                        "تم إرسال طلب الانضمام بنجاح. افتح شاشة المزامنة على الجهاز الأساسي ووافق على الطلب."
-                    }
-                )
-            }
-            if (alreadyApproved) {
-                completeSecondaryJoinIfApproved()
-            }
-            Result.success(meta)
-        } else {
-            recordFailure(res.exceptionOrNull())
-            Result.failure(res.exceptionOrNull() ?: IllegalStateException("UNKNOWN"))
-        }
-    }
-
-    suspend fun completeSecondaryJoinIfApproved(): Result<SyncCycleReport> {
-        val engine = syncEngine ?: return Result.failure(IllegalStateException("SYNC_ENGINE_NOT_READY"))
-        val token = obtainAccessToken(allowInteractive = true)
-            ?: return Result.failure(IllegalStateException("REAUTH_REQUIRED"))
-
         _state.update {
             it.copy(
                 isSyncing = true,
-                isJoiningStore = true,
-                lastJoinFailed = false,
-                syncProgress = SyncProgress(phaseLabelAr = "جاري تحميل بيانات المتجر والمستخدمين...", completedSteps = 0, totalSteps = 4),
                 errorCode = null,
-                errorMessageAr = null
+                errorMessageAr = null,
+                infoMessageAr = null,
+                pendingInitialChoice = null
             )
         }
-        val res = engine.completeJoinIfApproved(
+        val res = engine.connectToExistingStore(
             accessToken = token,
+            syncPassword = syncPassword,
+            initialChoice = null,
+            createSafetyBackup = { createDefaultSafetyBackup() },
+            actor = actor,
+            onProgress = { p -> _state.update { it.copy(syncProgress = p) } }
+        )
+        return handleConnectOutcome(identity, syncPassword, res)
+    }
+
+    suspend fun resolveInitialSyncChoice(
+        choice: InitialSyncChoice,
+        actor: UserEntity? = null
+    ): Result<ConnectToStoreResult> {
+        if (choice == InitialSyncChoice.CANCEL) {
+            pendingChoicePasswordInMemory = null
+            _state.update {
+                it.copy(
+                    pendingInitialChoice = null,
+                    isSyncing = false,
+                    syncProgress = null,
+                    infoMessageAr = "تم الإلغاء دون تعديل أي بيانات محلية أو سحابية."
+                )
+            }
+            return Result.success(ConnectToStoreResult.Cancelled)
+        }
+
+        val engine = syncEngine ?: return Result.failure(IllegalStateException("SYNC_ENGINE_NOT_READY"))
+        val identity = identityProvider.currentIdentity
+            ?: return Result.failure(IllegalStateException("NOT_SIGNED_IN"))
+        val password = pendingChoicePasswordInMemory
+            ?: return Result.failure(IllegalStateException("SYNC_PASSWORD_INVALID"))
+        val token = obtainAccessToken(allowInteractive = true)
+            ?: return Result.failure(IllegalStateException("REAUTH_REQUIRED"))
+
+        _state.update { it.copy(isSyncing = true, errorCode = null, errorMessageAr = null) }
+        val res = engine.connectToExistingStore(
+            accessToken = token,
+            syncPassword = password,
+            initialChoice = choice,
+            createSafetyBackup = { createDefaultSafetyBackup() },
+            actor = actor,
+            onProgress = { p -> _state.update { it.copy(syncProgress = p) } }
+        )
+        return handleConnectOutcome(identity, password, res)
+    }
+
+    private suspend fun handleConnectOutcome(
+        identity: CloudIdentity,
+        syncPassword: String,
+        res: Result<ConnectToStoreResult>
+    ): Result<ConnectToStoreResult> {
+        if (res.isFailure) {
+            recordFailure(res.exceptionOrNull())
+            return res
+        }
+        return when (val outcome = res.getOrThrow()) {
+            is ConnectToStoreResult.NeedsInitialChoice -> {
+                pendingChoicePasswordInMemory = syncPassword
+                _state.update {
+                    it.copy(
+                        isSyncing = false,
+                        isLoading = false,
+                        syncProgress = null,
+                        pendingInitialChoice = outcome.conflict
+                    )
+                }
+                Result.success(outcome)
+            }
+            is ConnectToStoreResult.Cancelled -> {
+                pendingChoicePasswordInMemory = null
+                _state.update {
+                    it.copy(isSyncing = false, isLoading = false, syncProgress = null, pendingInitialChoice = null)
+                }
+                Result.success(outcome)
+            }
+            is ConnectToStoreResult.Connected -> {
+                pendingChoicePasswordInMemory = null
+                val meta = outcome.report.storeMeta
+                val backupNote = outcome.safetyBackupPath?.let { "\nتم حفظ نسخة احتياطية محلية في:\n$it" }.orEmpty()
+                val msg = "تم ربط الجهاز ومزامنة البيانات بنجاح.$backupNote"
+                if (meta != null) {
+                    markLinkedLocally(identity, meta, msg, safetyBackupPath = outcome.safetyBackupPath)
+                }
+                Result.success(outcome)
+            }
+        }
+    }
+
+    suspend fun resetLegacyStoreAndStartFresh(
+        storeName: String,
+        syncPassword: String,
+        actor: UserEntity? = null
+    ): Result<LegacyResetOutcome> {
+        val engine = syncEngine ?: return Result.failure(IllegalStateException("SYNC_ENGINE_NOT_READY"))
+        val identity = identityProvider.currentIdentity
+            ?: return Result.failure(IllegalStateException("NOT_SIGNED_IN"))
+        val token = obtainAccessToken(allowInteractive = true)
+            ?: return Result.failure(IllegalStateException("REAUTH_REQUIRED"))
+
+        _state.update { it.copy(isSyncing = true, errorCode = null, errorMessageAr = null, infoMessageAr = null) }
+        val res = engine.resetLegacyStoreAndCreateFresh(
+            accessToken = token,
+            storeId = identity.uid,
+            storeName = storeName,
+            syncPassword = syncPassword,
+            createSafetyBackup = { createDefaultSafetyBackup() },
+            actor = actor,
             onProgress = { p -> _state.update { it.copy(syncProgress = p) } }
         )
         return if (res.isSuccess) {
-            val report = res.getOrThrow()
-            val meta = report.storeMeta
-            val myDev = meta?.findDevice(deviceIdentity.deviceId)
-            val idx = myDev?.deviceIndex ?: deviceIdentity.deviceIndex
-            deviceIdentity.deviceIndex = idx
-            prefs.deviceRole = CloudDeviceRole.SECONDARY.name
-            prefs.isDeviceDisabled = false
-            prefs.autoSyncEnabled = true
-            prefs.lastSyncTimestampMillis = clock()
-            prefs.lastSyncStatus = "تم الانضمام وسحب البيانات بنجاح"
-            updatePeriodicSyncSchedule()
-            _state.update {
-                it.copy(
-                    storeMeta = meta,
-                    devices = meta?.approvedDevices ?: emptyList(),
-                    currentDeviceRole = CloudDeviceRole.SECONDARY,
-                    currentDeviceIndex = idx,
-                    isCurrentDeviceRegistered = true,
-                    isPendingApproval = false,
-                    isDeviceDisabled = false,
-                    autoSyncEnabled = true,
-                    isSyncing = false,
-                    isJoiningStore = false,
-                    lastJoinFailed = false,
-                    syncProgress = null,
-                    lastSyncTimestampMillis = prefs.lastSyncTimestampMillis,
-                    lastSyncLabelAr = formatSyncTimeLabel(prefs.lastSyncTimestampMillis, prefs.lastSyncStatus),
-                    infoMessageAr = "تم انضمام الجهاز الثانوي وسحب كافة بيانات المتجر ومستخدميه بنجاح."
-                )
-            }
-            refreshLocalSyncStats()
-            if (report.currentUserInvalidated) {
-                onSessionResetAfterSync?.invoke("تمت مزامنة مستخدمي المتجر. سجّل الدخول بحسابك ورقمك السري.")
-            }
-            Result.success(report)
-        } else {
-            recordFailure(res.exceptionOrNull(), isJoinFailure = true)
-            Result.failure(res.exceptionOrNull() ?: IllegalStateException("UNKNOWN"))
-        }
-    }
-
-    suspend fun approveJoinRequest(request: JoinRequestEntry): Result<CloudStoreMeta> {
-        val engine = syncEngine ?: return Result.failure(IllegalStateException("SYNC_ENGINE_NOT_READY"))
-        val token = obtainAccessToken(allowInteractive = true)
-            ?: return Result.failure(IllegalStateException("REAUTH_REQUIRED"))
-        val res = engine.approveJoinRequest(token, request)
-        return if (res.isSuccess) {
-            val updated = res.getOrThrow()
-            val remaining = engine.listPendingJoinRequests(token).getOrDefault(emptyList())
-            _state.update {
-                it.copy(
-                    storeMeta = updated,
-                    devices = updated.approvedDevices,
-                    pendingJoinRequests = remaining,
-                    infoMessageAr = "تمت الموافقة على انضمام الجهاز «${request.deviceName}»."
-                )
-            }
-            Result.success(updated)
+            val outcome = res.getOrThrow()
+            val backupNote = outcome.safetyBackupPath?.let { "\nتم حفظ نسخة احتياطية محلية في:\n$it" }.orEmpty()
+            markLinkedLocally(
+                identity = identity,
+                meta = outcome.storeMeta,
+                infoMsg = "تم حذف بيانات المزامنة القديمة والبدء من جديد بنجاح.$backupNote",
+                safetyBackupPath = outcome.safetyBackupPath
+            )
+            Result.success(outcome)
         } else {
             recordFailure(res.exceptionOrNull())
             Result.failure(res.exceptionOrNull() ?: IllegalStateException("UNKNOWN"))
         }
     }
 
-    suspend fun rejectJoinRequest(deviceId: String): Result<Unit> {
-        val engine = syncEngine ?: return Result.failure(IllegalStateException("SYNC_ENGINE_NOT_READY"))
-        val token = obtainAccessToken(allowInteractive = true)
-            ?: return Result.failure(IllegalStateException("REAUTH_REQUIRED"))
-        val res = engine.rejectJoinRequest(token, deviceId)
-        if (res.isSuccess) {
-            val remaining = engine.listPendingJoinRequests(token).getOrDefault(emptyList())
-            _state.update { it.copy(pendingJoinRequests = remaining, infoMessageAr = "تم رفض طلب الانضمام.") }
-        } else {
-            recordFailure(res.exceptionOrNull())
+    private suspend fun markLinkedLocally(
+        identity: CloudIdentity,
+        meta: CloudStoreMeta,
+        infoMsg: String,
+        safetyBackupPath: String? = null
+    ) {
+        val now = clock()
+        prefs.linkedStoreId = identity.uid
+        prefs.linkedStoreName = meta.name
+        prefs.linkedAccountEmail = identity.email
+        prefs.cloudDataDeletedOnDrive = false
+        prefs.autoSyncEnabled = true
+        prefs.lastSyncTimestampMillis = now
+        prefs.lastSyncStatus = "مزامنة مفعّلة"
+        prefs.lastErrorCode = null
+        prefs.lastErrorArabic = null
+        updatePeriodicSyncSchedule()
+        _state.update {
+            it.copy(
+                currentIdentity = identity,
+                storeMeta = meta,
+                remoteInspection = RemoteStoreInspection.ActiveStore(meta),
+                devices = meta.devices,
+                currentDeviceIndex = deviceIdentity.deviceIndex,
+                isCurrentDeviceRegistered = true,
+                isCloudDataDeleted = false,
+                pendingInitialChoice = null,
+                lastSafetyBackupPath = safetyBackupPath ?: it.lastSafetyBackupPath,
+                needsDriveAuthorization = false,
+                pendingDriveAuthIntent = null,
+                needsSyncPasswordRotation = false,
+                autoSyncEnabled = true,
+                isLoading = false,
+                isSyncing = false,
+                syncProgress = null,
+                lastSyncTimestampMillis = now,
+                lastSyncLabelAr = formatSyncTimeLabel(now, prefs.lastSyncStatus),
+                errorCode = null,
+                errorMessageAr = null,
+                infoMessageAr = infoMsg
+            )
         }
-        return res
+        refreshLocalSyncStats()
     }
 
-    suspend fun setDeviceActive(deviceId: String, active: Boolean): Result<CloudStoreMeta> {
-        val engine = syncEngine ?: return Result.failure(IllegalStateException("SYNC_ENGINE_NOT_READY"))
-        val token = obtainAccessToken(allowInteractive = true)
-            ?: return Result.failure(IllegalStateException("REAUTH_REQUIRED"))
-        val res = engine.setDeviceActive(token, deviceId, active)
-        if (res.isSuccess) {
-            val updated = res.getOrThrow()
-            _state.update {
-                it.copy(
-                    storeMeta = updated,
-                    devices = updated.approvedDevices,
-                    infoMessageAr = if (active) "تم تفعيل الجهاز." else "تم تعطيل الجهاز وإيقاف مزامنته."
-                )
-            }
-        } else {
-            recordFailure(res.exceptionOrNull())
+    // =========================================================================
+    // 3. Unlink This Device (keeps local data) & Delete Cloud Sync Data
+    // =========================================================================
+
+    /**
+     * فك الربط من هذا الجهاز فقط: يوقف المزامنة ويمسح إعدادات الربط ومفتاح المزامنة المحلي
+     * دون حذف أي بيانات محلية من قاعدة بيانات المتجر ودون حذف بيانات Google Drive.
+     */
+    suspend fun unlinkThisDevice(): Result<Unit> {
+        debounceSyncJob?.cancel()
+        stopForegroundSync()
+        pendingChoicePasswordInMemory = null
+        identityProvider.signOut()
+        driveAuthProvider.clearAccessToken()
+        keyStore.clear()
+        prefs.clearAll()
+        deviceIdentity.deviceIndex = 0
+        updatePeriodicSyncSchedule()
+        _state.update {
+            buildInitialState().copy(
+                currentIdentity = null,
+                storeMeta = null,
+                remoteInspection = null,
+                devices = emptyList(),
+                isCurrentDeviceRegistered = false,
+                isCloudDataDeleted = false,
+                pendingInitialChoice = null,
+                infoMessageAr = "تم فك الربط من هذا الجهاز. بياناتك المحلية محفوظة كما هي."
+            )
         }
-        return res
+        return Result.success(Unit)
     }
 
-    suspend fun transferPrimaryRole(newPrimaryDeviceId: String): Result<CloudStoreMeta> {
+    /** توافق مع الاستدعاءات القائمة */
+    suspend fun signOutAndUnlink(): Result<Unit> = unlinkThisDevice()
+
+    /**
+     * حذف بيانات المزامنة من Google Drive فقط ثم فك ربط هذا الجهاز (البيانات المحلية تبقى كما هي).
+     * تتوقف باقي الأجهزة المرتبطة تلقائياً برسالة «تم حذف بيانات المزامنة من Google Drive».
+     */
+    suspend fun deleteCloudSyncDataAndUnlink(): Result<Int> {
         val engine = syncEngine ?: return Result.failure(IllegalStateException("SYNC_ENGINE_NOT_READY"))
         val token = obtainAccessToken(allowInteractive = true)
             ?: return Result.failure(IllegalStateException("REAUTH_REQUIRED"))
-        val res = engine.transferPrimaryRole(token, newPrimaryDeviceId)
-        if (res.isSuccess) {
-            val updated = res.getOrThrow()
-            val myRole = updated.findDevice(deviceIdentity.deviceId)?.role ?: CloudDeviceRole.SECONDARY
-            prefs.deviceRole = myRole.name
-            _state.update {
-                it.copy(
-                    storeMeta = updated,
-                    devices = updated.approvedDevices,
-                    currentDeviceRole = myRole,
-                    infoMessageAr = "تم نقل الدور الأساسي إلى «${updated.primaryDeviceName}»."
-                )
-            }
-        } else {
-            recordFailure(res.exceptionOrNull())
+        _state.update { it.copy(isSyncing = true, errorCode = null, errorMessageAr = null) }
+        val delRes = engine.deleteAllCloudSyncData(token)
+        if (delRes.isFailure) {
+            recordFailure(delRes.exceptionOrNull())
+            return delRes
         }
-        return res
+        val deletedCount = delRes.getOrThrow()
+        unlinkThisDevice()
+        _state.update {
+            it.copy(
+                infoMessageAr = "تم حذف بيانات المزامنة من Google Drive ($deletedCount ملف). بياناتك المحلية محفوظة على هذا الجهاز."
+            )
+        }
+        return Result.success(deletedCount)
     }
+
+    /**
+     * إعادة رفع بيانات هذا الجهاز إلى Google Drive بعد اكتشاف حذف بيانات المزامنة من السحابة.
+     */
+    suspend fun reuploadAfterCloudDeleted(
+        storeName: String,
+        syncPassword: String,
+        actor: UserEntity? = null
+    ): Result<CloudStoreMeta> {
+        return createStoreWithPassword(storeName, syncPassword, actor)
+    }
+
+    // =========================================================================
+    // 4. Sync Password Change & Rotation (Any Equal Peer)
+    // =========================================================================
 
     suspend fun changeSyncPassword(newPassword: String): Result<CloudStoreMeta> {
         val engine = syncEngine ?: return Result.failure(IllegalStateException("SYNC_ENGINE_NOT_READY"))
@@ -739,7 +648,7 @@ class CloudSyncManager(
                     storeMeta = updated,
                     isSyncing = false,
                     needsSyncPasswordRotation = false,
-                    infoMessageAr = "تم تغيير كلمة مرور المزامنة وإعادة تشفير اللقطة (الإصدار ${updated.keyVersion}). سيُطلب من الأجهزة الأخرى إدخال الكلمة الجديدة."
+                    infoMessageAr = "تم تغيير كلمة مرور المزامنة وإعادة تشفير البيانات (الإصدار ${updated.keyVersion}). أدخل الكلمة الجديدة على باقي أجهزتك."
                 )
             }
             Result.success(updated)
@@ -771,18 +680,18 @@ class CloudSyncManager(
     }
 
     // =========================================================================
-    // Sync Execution, Consistency Check, Conflicts & Scheduling
+    // 5. Sync Execution, Cloud-Deletion Handling, Consistency & Conflicts
     // =========================================================================
 
     suspend fun syncNow(manual: Boolean = true, allowInteractiveAuth: Boolean = manual): Result<SyncCycleReport> {
         val engine = syncEngine ?: return Result.failure(IllegalStateException("SYNC_ENGINE_NOT_READY"))
-        if (!isAppLockSatisfied()) {
-            val err = IllegalStateException("APP_LOCK_REQUIRED")
+        if (prefs.requiresExplicitSyncConfirmation) {
+            val err = IllegalStateException("SYNC_CONFIRMATION_REQUIRED")
             recordFailure(err)
             return Result.failure(err)
         }
-        if (prefs.requiresExplicitSyncConfirmation) {
-            val err = IllegalStateException("SYNC_CONFIRMATION_REQUIRED")
+        if (prefs.cloudDataDeletedOnDrive) {
+            val err = IllegalStateException("CLOUD_DATA_DELETED")
             recordFailure(err)
             return Result.failure(err)
         }
@@ -809,25 +718,20 @@ class CloudSyncManager(
             val report = res.getOrThrow()
             val now = clock()
             val meta = report.storeMeta
-            val myRole = meta?.findDevice(deviceIdentity.deviceId)?.role ?: _state.value.currentDeviceRole
-            if (myRole != null) prefs.deviceRole = myRole.name
+            prefs.cloudDataDeletedOnDrive = false
             prefs.lastSyncTimestampMillis = now
             prefs.lastSyncStatus = "مزامنة ناجحة (رفع ${report.pushedRecords} / سحب ${report.pulledRecords})"
             prefs.lastErrorCode = null
             prefs.lastErrorArabic = null
             prefs.lastClockSkewWarning = report.clockSkewWarningAr
 
-            val pendingRequests = if (myRole == CloudDeviceRole.PRIMARY) {
-                engine.listPendingJoinRequests(token).getOrDefault(emptyList())
-            } else emptyList()
-
             _state.update {
                 it.copy(
                     storeMeta = meta ?: it.storeMeta,
-                    devices = meta?.approvedDevices ?: it.devices,
-                    pendingJoinRequests = pendingRequests,
-                    currentDeviceRole = myRole,
+                    remoteInspection = meta?.let { m -> RemoteStoreInspection.ActiveStore(m) } ?: it.remoteInspection,
+                    devices = meta?.devices ?: it.devices,
                     currentDeviceIndex = deviceIdentity.deviceIndex,
+                    isCloudDataDeleted = false,
                     isSyncing = false,
                     syncProgress = null,
                     needsSyncPasswordRotation = false,
@@ -844,11 +748,8 @@ class CloudSyncManager(
         } else {
             val err = res.exceptionOrNull()
             val msg = err?.message.orEmpty().uppercase()
-            if (msg.contains("DEVICE_DISABLED")) {
-                prefs.isDeviceDisabled = true
-                prefs.autoSyncEnabled = false
-                updatePeriodicSyncSchedule()
-                _state.update { it.copy(isDeviceDisabled = true, autoSyncEnabled = false) }
+            if (msg.contains("CLOUD_DATA_DELETED") || msg.contains("STORE_DELETED_FROM_DRIVE")) {
+                handleCloudDataDeletedOnDrive()
             } else if (msg.contains("SYNC_KEY_ROTATED")) {
                 _state.update { it.copy(needsSyncPasswordRotation = true) }
             } else if (msg.contains("401") || msg.contains("REAUTH")) {
@@ -860,45 +761,94 @@ class CloudSyncManager(
         }
     }
 
-    /** توافق مع الاستدعاءات القائمة مثل CloudMasterSyncWorker و UI. */
+    private fun handleCloudDataDeletedOnDrive() {
+        debounceSyncJob?.cancel()
+        stopForegroundSync()
+        prefs.cloudDataDeletedOnDrive = true
+        prefs.autoSyncEnabled = false
+        updatePeriodicSyncSchedule()
+        _state.update {
+            it.copy(
+                isCloudDataDeleted = true,
+                autoSyncEnabled = false,
+                storeMeta = null,
+                remoteInspection = RemoteStoreInspection.NoStore,
+                errorCode = "CLOUD_DATA_DELETED",
+                errorMessageAr = "تم حذف بيانات المزامنة من Google Drive"
+            )
+        }
+        logStore.append("all", "cloud_data_deleted", "تم حذف بيانات المزامنة من Google Drive — تم إيقاف المزامنة التلقائية بأمان")
+    }
+
     suspend fun syncMasterDataNow(manual: Boolean = true): Result<SyncCycleReport> =
         syncNow(manual = manual, allowInteractiveAuth = manual)
 
-    suspend fun refreshCloudStatus(): Result<CloudStoreMeta?> {
-        val engine = syncEngine ?: return Result.success(null)
-        val token = obtainAccessToken(allowInteractive = false) ?: return Result.success(null)
-        val metaRes = engine.fetchStoreMeta(token)
-        if (metaRes.isSuccess) {
-            val meta = metaRes.getOrNull()
-            val myId = deviceIdentity.deviceId
-            val myEntry = meta?.findDevice(myId)
-            val isPrimary = meta?.primaryDeviceId == myId
-            val pendingRequests = if (isPrimary) {
-                engine.listPendingJoinRequests(token).getOrDefault(emptyList())
-            } else emptyList()
-            if (myEntry != null) {
-                deviceIdentity.deviceIndex = myEntry.deviceIndex
-                prefs.deviceRole = myEntry.role.name
-                prefs.isDeviceDisabled = !myEntry.active
-            }
-            _state.update {
-                it.copy(
-                    isConfigured = identityProvider.isConfigured(),
-                    currentIdentity = identityProvider.currentIdentity,
-                    storeMeta = meta,
-                    devices = meta?.approvedDevices ?: emptyList(),
-                    pendingJoinRequests = pendingRequests,
-                    currentDeviceIndex = deviceIdentity.deviceIndex,
-                    currentDeviceRole = myEntry?.role ?: it.currentDeviceRole,
-                    isCurrentDeviceRegistered = myEntry != null,
-                    isPendingApproval = meta != null && myEntry == null && it.isPendingApproval,
-                    isDeviceDisabled = myEntry != null && !myEntry.active,
-                    needsSyncPasswordRotation = meta != null && keyStore.hasStoredKey() && keyStore.getKeyVersion() != meta.keyVersion
-                )
+    suspend fun refreshCloudStatus(): Result<RemoteStoreInspection> {
+        val engine = syncEngine ?: return Result.success(RemoteStoreInspection.NoStore)
+        val token = obtainAccessToken(allowInteractive = false)
+            ?: return Result.success(RemoteStoreInspection.NoStore)
+        _state.update { it.copy(isLoading = true) }
+        val inspRes = engine.inspectRemoteStore(token)
+        if (inspRes.isSuccess) {
+            val insp = inspRes.getOrThrow()
+            val wasLinked = !prefs.linkedStoreId.isNullOrBlank()
+            when (insp) {
+                is RemoteStoreInspection.NoStore -> {
+                    if (wasLinked) {
+                        handleCloudDataDeletedOnDrive()
+                    }
+                    _state.update {
+                        it.copy(
+                            isLoading = false,
+                            isConfigured = identityProvider.isConfigured(),
+                            currentIdentity = identityProvider.currentIdentity,
+                            remoteInspection = insp,
+                            storeMeta = null,
+                            devices = emptyList()
+                        )
+                    }
+                }
+                is RemoteStoreInspection.LegacyStore -> {
+                    _state.update {
+                        it.copy(
+                            isLoading = false,
+                            isConfigured = identityProvider.isConfigured(),
+                            currentIdentity = identityProvider.currentIdentity,
+                            remoteInspection = insp,
+                            storeMeta = insp.meta,
+                            devices = insp.meta.devices,
+                            isCurrentDeviceRegistered = false
+                        )
+                    }
+                }
+                is RemoteStoreInspection.ActiveStore -> {
+                    val meta = insp.meta
+                    val myEntry = meta.findDevice(deviceIdentity.deviceId)
+                    if (myEntry != null) {
+                        deviceIdentity.deviceIndex = myEntry.deviceIndex
+                    }
+                    val registered = myEntry != null && keyStore.hasStoredKey()
+                    _state.update {
+                        it.copy(
+                            isLoading = false,
+                            isConfigured = identityProvider.isConfigured(),
+                            currentIdentity = identityProvider.currentIdentity,
+                            remoteInspection = insp,
+                            storeMeta = meta,
+                            devices = meta.devices,
+                            currentDeviceIndex = deviceIdentity.deviceIndex,
+                            isCurrentDeviceRegistered = registered,
+                            isCloudDataDeleted = false,
+                            needsSyncPasswordRotation = registered && keyStore.getKeyVersion() != meta.keyVersion
+                        )
+                    }
+                }
             }
             refreshLocalSyncStats()
+        } else {
+            recordFailure(inspRes.exceptionOrNull())
         }
-        return metaRes
+        return inspRes
     }
 
     suspend fun refreshLocalSyncStats() {
@@ -969,7 +919,6 @@ class CloudSyncManager(
     }
 
     fun onLocalMasterTableChanged(scope: CoroutineScope) {
-        // منع حلقة التغذية الراجعة أثناء تطبيق البيانات السحابية
         if (syncEngine?.isApplyingRemote == true) return
         if (!isCloudLinkActive() || !prefs.autoSyncEnabled || prefs.requiresExplicitSyncConfirmation) return
 
@@ -1125,7 +1074,7 @@ class CloudSyncManager(
         }
     }
 
-    private fun recordFailure(err: Throwable?, isJoinFailure: Boolean = false) {
+    private fun recordFailure(err: Throwable?) {
         val translated = translateAuthThrowable(err)
         prefs.lastErrorCode = translated.code
         prefs.lastErrorArabic = translated.messageAr
@@ -1133,8 +1082,6 @@ class CloudSyncManager(
             it.copy(
                 isLoading = false,
                 isSyncing = false,
-                isJoiningStore = false,
-                lastJoinFailed = isJoinFailure || it.lastJoinFailed,
                 syncProgress = null,
                 errorCode = translated.code,
                 errorMessageAr = translated.messageAr
@@ -1154,9 +1101,6 @@ class CloudSyncManager(
         const val AUTO_SYNC_DEBOUNCE_MS = 15_000L
         const val FOREGROUND_SYNC_COOLDOWN_MS = 30_000L
         const val FOREGROUND_POLL_INTERVAL_MS = 3L * 60L * 1000L
-        const val PRIMARY_ONLY_MESSAGE = "هذه العملية مسموحة من الجهاز الأساسي فقط."
-        const val CANNOT_DISABLE_LOCK_WHILE_LINKED =
-            "لا يمكن إيقاف حماية التطبيق (قفل المستخدمين) أثناء ارتباط المتجر بالمزامنة السحابية. افصل المزامنة أولاً."
         private const val SYNC_NOTIFICATION_CHANNEL_ID = "matgari_drive_sync_alerts"
         private const val SYNC_REAUTH_NOTIFICATION_ID = 4011
     }
