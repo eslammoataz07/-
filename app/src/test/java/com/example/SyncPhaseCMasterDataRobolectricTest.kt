@@ -168,9 +168,10 @@ class SyncPhaseCMasterDataRobolectricTest {
         assertEquals(4000.0, dbB.accountDao().getAccountById("acc_1")!!.balance, 0.001)
 
         val userB = dbB.userDao().getUserById("user_admin")!!
-        assertEquals("", userB.pinHash)
-        assertEquals("", userB.pinSalt)
-        assertTrue("المستخدم القادم من المزامنة يحتاج تعيين PIN محلي لأول مرة", userB.mustChangePin)
+        assertEquals("", userB.pinCode)
+        assertEquals(pinHash, userB.pinHash)
+        assertEquals(salt, userB.pinSalt)
+        assertFalse("المستخدم القادم من المزامنة بالهاش المشفّر يدخل بنفس رقمه السري مباشرة", userB.mustChangePin)
 
         val settingsB = dbB.storeSettingsDao().getSettings()!!
         assertEquals("متجر البيانات الأساسية", settingsB.storeName)

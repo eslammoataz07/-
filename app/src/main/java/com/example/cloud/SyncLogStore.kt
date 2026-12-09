@@ -124,7 +124,7 @@ class SyncLogStore(
         const val MAX_ENTRIES = 100
 
         private val SENSITIVE_KV_REGEX = Regex(
-            pattern = """(?i)(pinHash|pinSalt|pinCode|password|passwd|secret|token|authorization|bearer|recoveryAnswer|patternHash)\s*[:=]\s*[^\s,;}"']+"""
+            pattern = """(?i)(pinHash|pinSalt|pinCode|password|passwd|secret|token|authorization|bearer|recoveryAnswer|recoveryHash|recoverySalt|recoveryQuestion|biometricKey|patternHash)\s*[:=]\s*[^\s,;}"']+"""
         )
         private val BEARER_REGEX = Regex("""(?i)Bearer\s+[A-Za-z0-9\-._~+/]+=*""")
 

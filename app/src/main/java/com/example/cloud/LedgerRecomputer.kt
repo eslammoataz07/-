@@ -190,20 +190,27 @@ class LedgerRecomputer(private val db: AppDatabase) {
         db.withTransaction {
             if (setApplyingRemoteFlag) db.syncDao().setApplyingRemote(true)
             try {
-                val sqliteDb = db.openHelper.writableDatabase
-                val all = AffectedEntities()
-                sqliteDb.query("SELECT id FROM products").use { c -> while (c.moveToNext()) all.productIds.add(c.getString(0)) }
-                sqliteDb.query("SELECT id FROM customers").use { c -> while (c.moveToNext()) all.customerIds.add(c.getString(0)) }
-                sqliteDb.query("SELECT id FROM suppliers").use { c -> while (c.moveToNext()) all.supplierIds.add(c.getString(0)) }
-                sqliteDb.query("SELECT id FROM accounts").use { c -> while (c.moveToNext()) all.accountIds.add(c.getString(0)) }
-                sqliteDb.query("SELECT id FROM sales").use { c -> while (c.moveToNext()) all.saleIds.add(c.getString(0)) }
-                sqliteDb.query("SELECT id FROM purchases").use { c -> while (c.moveToNext()) all.purchaseIds.add(c.getString(0)) }
-                sqliteDb.query("SELECT id FROM orders").use { c -> while (c.moveToNext()) all.orderIds.add(c.getString(0)) }
-                recomputeInternal(all)
+                recomputeAllInCurrentTransaction()
             } finally {
                 if (setApplyingRemoteFlag) db.syncDao().setApplyingRemote(false)
             }
         }
+    }
+
+    /**
+     * يُستدعى داخل معاملة Room قائمة بالفعل (مثل الانضمام الذري للجهاز الثانوي) دون فتح معاملة أو خيط جديد.
+     */
+    internal suspend fun recomputeAllInCurrentTransaction(): RecomputationReport {
+        val sqliteDb = db.openHelper.writableDatabase
+        val all = AffectedEntities()
+        sqliteDb.query("SELECT id FROM products").use { c -> while (c.moveToNext()) all.productIds.add(c.getString(0)) }
+        sqliteDb.query("SELECT id FROM customers").use { c -> while (c.moveToNext()) all.customerIds.add(c.getString(0)) }
+        sqliteDb.query("SELECT id FROM suppliers").use { c -> while (c.moveToNext()) all.supplierIds.add(c.getString(0)) }
+        sqliteDb.query("SELECT id FROM accounts").use { c -> while (c.moveToNext()) all.accountIds.add(c.getString(0)) }
+        sqliteDb.query("SELECT id FROM sales").use { c -> while (c.moveToNext()) all.saleIds.add(c.getString(0)) }
+        sqliteDb.query("SELECT id FROM purchases").use { c -> while (c.moveToNext()) all.purchaseIds.add(c.getString(0)) }
+        sqliteDb.query("SELECT id FROM orders").use { c -> while (c.moveToNext()) all.orderIds.add(c.getString(0)) }
+        return recomputeInternal(all)
     }
 
     suspend fun verifyConsistency(): List<IntegrityDiscrepancy> = IntegrityChecker(db).checkAll()

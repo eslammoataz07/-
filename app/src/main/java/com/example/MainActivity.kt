@@ -188,6 +188,7 @@ fun MatgariRootApp(
                     val isLocked by viewModel.isLocked.collectAsStateWithLifecycle()
                     val appLockEnabled by viewModel.appLockEnabled.collectAsStateWithLifecycle()
                     val passwordResetNotice by viewModel.passwordResetNotice.collectAsStateWithLifecycle()
+                    val cloudSyncState by viewModel.cloudSyncManager.state.collectAsStateWithLifecycle()
                     val pendingPinChangeUser by viewModel.pendingPinChangeUser.collectAsStateWithLifecycle()
                     val settings by viewModel.storeSettings.collectAsStateWithLifecycle()
                     val users by viewModel.users.collectAsStateWithLifecycle()
@@ -274,7 +275,40 @@ fun MatgariRootApp(
                             currentUser?.mustChangePin == true
                     )
 
-                    if (isSessionBlocked) {
+                    if (cloudSyncState.isJoiningStore) {
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .testTag("join_sync_loading_screen"),
+                            color = MaterialTheme.colorScheme.surface
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(24.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                                ) {
+                                    CircularProgressIndicator()
+                                    Text(
+                                        text = "جاري تحميل بيانات المتجر والمستخدمين",
+                                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    cloudSyncState.syncProgress?.phaseLabelAr?.takeIf { it.isNotBlank() }?.let { phase ->
+                                        Text(
+                                            text = phase,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } else if (isSessionBlocked) {
                         if (showHelpAboutBeforeLogin && pendingPinChangeUser == null) {
                             AboutScreen(onBack = { showHelpAboutBeforeLogin = false })
                         } else {

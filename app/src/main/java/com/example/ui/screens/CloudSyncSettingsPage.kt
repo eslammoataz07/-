@@ -76,7 +76,16 @@ fun CloudSyncSettingsPage(
     val uiState by cloudManager.state.collectAsStateWithLifecycle()
     val unresolvedConflicts by cloudManager.unresolvedConflictsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
     val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
+    val appLockEnabled by viewModel.appLockEnabled.collectAsStateWithLifecycle()
+    val allUsers by viewModel.users.collectAsStateWithLifecycle()
+    val activeUsers = remember(allUsers) { allUsers.filter { it.isActive } }
+    val eligibility = remember(appLockEnabled, activeUsers, currentUser) {
+        canEnableCloudSync(appLockEnabled, activeUsers, currentUser)
+    }
 
+    var syncPasswordInput by remember { mutableStateOf("") }
+    var syncPasswordConfirmInput by remember { mutableStateOf("") }
+    var joinSyncPasswordInput by remember { mutableStateOf("") }
     var showAdvancedSection by remember { mutableStateOf(false) }
     var showDiagnosticsDialog by remember { mutableStateOf(false) }
     var showSyncLogDialog by remember { mutableStateOf(false) }
@@ -147,7 +156,7 @@ fun CloudSyncSettingsPage(
         }
     }
 
-    val startOneTapGmailLink: () -> Unit = {
+    val startGoogleSignIn: () -> Unit = {
         requestNotificationPermissionIfNeeded()
         val idProvider = cloudManager.identityProvider
         if (idProvider is GoogleIdentityProvider && !idProvider.isConfigured()) {
@@ -164,13 +173,9 @@ fun CloudSyncSettingsPage(
             }
         } else {
             scope.launch {
-                val res = cloudManager.connectWithGmailOnly(
-                    activityContext = context,
-                    storeName = currentStoreName,
-                    actor = currentUser
-                )
+                val res = cloudManager.signInWithGoogle(context)
                 if (res.isSuccess) {
-                    (context.applicationContext as? MatgariApp)?.ensureCloudMasterSyncHooksRegistered()
+                    cloudManager.refreshCloudStatus()
                 }
             }
         }
@@ -270,7 +275,33 @@ fun CloudSyncSettingsPage(
             }
         }
 
-        // رسالة خطأ مختصرة (فقط عند حدوث خطأ)
+        // رسالة حالة تحميل واضحة أثناء انضمام الجهاز الثانوي وسحب المستخدمين والبيانات
+        if (uiState.isJoiningStore) {
+            item {
+                SimpleDarkCard(modifier = Modifier.testTag("cloud_joining_banner")) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.5.dp)
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "جاري تحميل بيانات المتجر والمستخدمين",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                color = SyncTextPrimary
+                            )
+                            uiState.syncProgress?.phaseLabelAr?.takeIf { it.isNotBlank() }?.let { phase ->
+                                Text(
+                                    text = phase,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = SyncTextSecondary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // رسالة خطأ مختصرة مع زر إعادة المحاولة عند فشل السحب الأولي للانضمام
         uiState.errorMessageAr?.let { err ->
             item {
                 Surface(
@@ -281,22 +312,44 @@ fun CloudSyncSettingsPage(
                         .fillMaxWidth()
                         .testTag("cloud_error_banner")
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier.padding(12.dp),
-                        verticalAlignment = Alignment.Top
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.ErrorOutline,
-                            contentDescription = "خطأ في المزامنة",
-                            tint = SyncErrorText
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Column(modifier = Modifier.weight(1f)) {
+                        Row(verticalAlignment = Alignment.Top) {
+                            Icon(
+                                imageVector = Icons.Default.ErrorOutline,
+                                contentDescription = "خطأ في المزامنة",
+                                tint = SyncErrorText
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
                             Text(
                                 text = err,
                                 style = MaterialTheme.typography.bodySmall,
-                                color = SyncTextPrimary
+                                color = SyncTextPrimary,
+                                modifier = Modifier.weight(1f)
                             )
+                        }
+                        if (uiState.lastJoinFailed && !uiState.isLinkedActive) {
+                            Button(
+                                onClick = {
+                                    scope.launch {
+                                        val res = cloudManager.completeSecondaryJoinIfApproved()
+                                        if (res.isSuccess) {
+                                            (context.applicationContext as? MatgariApp)?.ensureCloudMasterSyncHooksRegistered()
+                                        }
+                                    }
+                                },
+                                enabled = !uiState.isLoading && !uiState.isSyncing,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("cloud_retry_join_button")
+                            ) {
+                                Icon(Icons.Default.Refresh, contentDescription = null)
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("إعادة المحاولة", fontWeight = FontWeight.Bold)
+                            }
                         }
                     }
                 }
@@ -405,7 +458,100 @@ fun CloudSyncSettingsPage(
             }
         }
 
-        // الحالة 1: غير مربوط بعد -> بطاقة واحدة بسيطة وزر واحد «ربط بحساب Gmail»
+        // تنبيهات الأمان الثابتة (الحساب المشترك + 2FA + كلمة مرور المزامنة + دخول الأجهزة الجديدة)
+        item {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = SyncWarningBg,
+                border = BorderStroke(1.dp, SyncWarningBorder.copy(alpha = 0.7f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("cloud_security_warnings_card")
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Default.Shield,
+                            contentDescription = "تنبيهات الأمان",
+                            tint = SyncWarningText,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "إرشادات أمان المزامنة السحابية",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                            color = SyncWarningText
+                        )
+                    }
+                    Text(
+                        text = "• يُنصح بتخصيص حساب Gmail مشترك للمتجر فقط وتفعيل التحقق بخطوتين (2FA) عليه.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SyncTextPrimary
+                    )
+                    Text(
+                        text = "• جميع البيانات تُشفّر طرفياً (AES-256-GCM) بكلمة مرور المزامنة ولا يمكن استردادها إذا نُسيت.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SyncTextPrimary
+                    )
+                    Text(
+                        text = "• الأجهزة الجديدة تدخل بمستخدمي المتجر وأرقامهم السرية.",
+                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
+                        color = SyncWarningText,
+                        modifier = Modifier.testTag("cloud_new_devices_login_notice")
+                    )
+                }
+            }
+        }
+
+        // قائمة متطلبات التفعيل (قفل التطبيق + أرقام PIN لكل مستخدم نشط)
+        if (!uiState.isLinkedActive && !eligibility.isEligible) {
+            item {
+                SimpleDarkCard(modifier = Modifier.testTag("cloud_eligibility_card")) {
+                    Text(
+                        text = "متطلبات تفعيل المزامنة الآمنة",
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                        color = SyncWarningText
+                    )
+                    eligibility.requirements.filter { !it.satisfied }.forEach { req ->
+                        Text(
+                            text = "• ${req.titleAr}: ${req.descriptionAr}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = SyncTextPrimary
+                        )
+                    }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        if (!appLockEnabled) {
+                            OutlinedButton(
+                                onClick = onNavigateToSecurity,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("cloud_open_security_button")
+                            ) {
+                                Text("إعدادات الأمان")
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = onNavigateToUsers,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("cloud_open_users_button")
+                        ) {
+                            Text("إدارة المستخدمين")
+                        }
+                    }
+                }
+            }
+        }
+
+        // الحالة 1: غير مربوط بعد -> تسجيل دخول Google ثم إعداد الأساسي أو طلب الانضمام كجهاز ثانوي
         if (!uiState.isLinkedActive) {
             item {
                 SimpleDarkCard(modifier = Modifier.testTag("cloud_account_card")) {
@@ -419,21 +565,38 @@ fun CloudSyncSettingsPage(
                         Spacer(modifier = Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "ربط الأجهزة بحساب Gmail",
+                                text = "ربط الأجهزة بحساب Gmail المشترك",
                                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                                 color = SyncTextPrimary
                             )
                             Text(
-                                text = "سجّل بنفس حساب Gmail على كل أجهزة المتجر لتتزامن الأصناف والفواتير والحسابات تلقائياً.",
+                                text = uiState.currentIdentity?.email
+                                    ?: "سجّل بحساب Gmail الخاص بالمتجر على Google Drive بتشفير طرف-لطرف.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = SyncTextSecondary
                             )
                         }
                     }
 
-                    if (uiState.needsDriveAuthorization && uiState.currentIdentity != null) {
+                    if (!uiState.isSignedIn) {
                         Button(
-                            onClick = startOneTapGmailLink,
+                            onClick = startGoogleSignIn,
+                            enabled = !uiState.isLoading && !uiState.isSyncing,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 52.dp)
+                                .testTag("cloud_sign_in_button")
+                        ) {
+                            Icon(Icons.Default.AccountCircle, contentDescription = null)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "تسجيل الدخول بحساب Google",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+                            )
+                        }
+                    } else if (uiState.needsDriveAuthorization) {
+                        Button(
+                            onClick = startGoogleSignIn,
                             enabled = !uiState.isLoading && !uiState.isSyncing,
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -444,29 +607,135 @@ fun CloudSyncSettingsPage(
                             Spacer(modifier = Modifier.width(8.dp))
                             Text("إكمال صلاحية Google Drive", fontWeight = FontWeight.Bold)
                         }
-                    } else {
+                    } else if (uiState.isPendingApproval) {
+                        Text(
+                            text = "تم إرسال طلب انضمام هذا الجهاز بانتظار موافقة مدير الجهاز الأساسي.",
+                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
+                            color = SyncWarningText,
+                            modifier = Modifier.testTag("cloud_pending_approval_text")
+                        )
                         Button(
-                            onClick = startOneTapGmailLink,
+                            onClick = {
+                                scope.launch {
+                                    val res = cloudManager.completeSecondaryJoinIfApproved()
+                                    if (res.isSuccess) {
+                                        (context.applicationContext as? MatgariApp)?.ensureCloudMasterSyncHooksRegistered()
+                                    }
+                                }
+                            },
                             enabled = !uiState.isLoading && !uiState.isSyncing,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(min = 52.dp)
-                                .testTag("cloud_sign_in_button")
+                                .heightIn(min = 50.dp)
+                                .testTag("cloud_complete_join_button")
                         ) {
-                            Icon(Icons.Default.AccountCircle, contentDescription = null)
+                            Icon(Icons.Default.CloudDownload, contentDescription = null)
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "ربط بحساب Gmail والبدء الآن",
-                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
-                            )
+                            Text("التحقق من الموافقة واستكمال الانضمام", fontWeight = FontWeight.Bold)
+                        }
+                    } else if (uiState.storeMeta == null) {
+                        // لا يوجد متجر بعد على هذا الحساب -> إنشاء المتجر كجهاز أساسي
+                        Text(
+                            text = "إعداد هذا الجهاز كجهاز أساسي للمتجر",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                            color = SyncTextPrimary
+                        )
+                        OutlinedTextField(
+                            value = syncPasswordInput,
+                            onValueChange = { syncPasswordInput = it },
+                            label = { Text("كلمة مرور المزامنة (8 أحرف على الأقل)") },
+                            singleLine = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("cloud_primary_sync_password_input")
+                        )
+                        OutlinedTextField(
+                            value = syncPasswordConfirmInput,
+                            onValueChange = { syncPasswordConfirmInput = it },
+                            label = { Text("تأكيد كلمة مرور المزامنة") },
+                            singleLine = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("cloud_primary_sync_password_confirm_input")
+                        )
+                        Button(
+                            onClick = {
+                                scope.launch {
+                                    val res = cloudManager.createStoreAsPrimary(
+                                        storeName = currentStoreName,
+                                        syncPassword = syncPasswordInput,
+                                        actor = currentUser
+                                    )
+                                    if (res.isSuccess) {
+                                        syncPasswordInput = ""
+                                        syncPasswordConfirmInput = ""
+                                        (context.applicationContext as? MatgariApp)?.ensureCloudMasterSyncHooksRegistered()
+                                    }
+                                }
+                            },
+                            enabled = eligibility.isEligible &&
+                                SyncCrypto.validateSyncPassword(syncPasswordInput).isSuccess &&
+                                syncPasswordInput.trim() == syncPasswordConfirmInput.trim() &&
+                                !uiState.isLoading && !uiState.isSyncing,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 50.dp)
+                                .testTag("cloud_create_store_button")
+                        ) {
+                            Icon(Icons.Default.CloudUpload, contentDescription = null)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("إنشاء المتجر السحابي (جهاز أساسي)", fontWeight = FontWeight.Bold)
+                        }
+                    } else {
+                        // المتجر موجود بالفعل على حساب Gmail -> طلب الانضمام كجهاز ثانوي
+                        Text(
+                            text = "تم العثور على المتجر «${uiState.storeMeta?.name ?: currentStoreName}» — انضمام كجهاز ثانوي",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                            color = SyncTextPrimary
+                        )
+                        OutlinedTextField(
+                            value = joinSyncPasswordInput,
+                            onValueChange = { joinSyncPasswordInput = it },
+                            label = { Text("أدخل كلمة مرور المزامنة") },
+                            singleLine = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("cloud_join_sync_password_input")
+                        )
+                        Button(
+                            onClick = {
+                                scope.launch {
+                                    val res = cloudManager.requestJoinAsSecondary(joinSyncPasswordInput)
+                                    if (res.isSuccess) {
+                                        joinSyncPasswordInput = ""
+                                        if (cloudManager.isCloudLinkActive()) {
+                                            (context.applicationContext as? MatgariApp)?.ensureCloudMasterSyncHooksRegistered()
+                                        }
+                                    }
+                                }
+                            },
+                            enabled = SyncCrypto.validateSyncPassword(joinSyncPasswordInput).isSuccess &&
+                                !uiState.isLoading && !uiState.isSyncing,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 50.dp)
+                                .testTag("cloud_request_join_button")
+                        ) {
+                            Icon(Icons.Default.PhonelinkSetup, contentDescription = null)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("إرسال طلب انضمام لهذا الجهاز", fontWeight = FontWeight.Bold)
                         }
                     }
 
-                    Text(
-                        text = "أول جهاز يرفع بيانات المتجر تلقائياً، وأي جهاز آخر يسجّل بنفس Gmail يسحب البيانات ويتزامن فوراً بدون خطوات إضافية.",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = SyncTextSecondary
-                    )
+                    if (uiState.isSignedIn) {
+                        TextButton(
+                            onClick = { scope.launch { cloudManager.signOutAndUnlink() } },
+                            enabled = !uiState.isLoading && !uiState.isSyncing,
+                            modifier = Modifier.testTag("cloud_sign_out_unlinked_button")
+                        ) {
+                            Text("تغيير حساب Google / تسجيل الخروج", color = SyncTextSecondary)
+                        }
+                    }
                 }
             }
         }
@@ -691,6 +960,61 @@ fun CloudSyncSettingsPage(
                         Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = null)
                         Spacer(modifier = Modifier.width(8.dp))
                         Text("فصل حساب Gmail عن هذا الجهاز", fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+
+            // طلبات انضمام الأجهزة الجديدة (على الجهاز الأساسي فقط)
+            if (uiState.isPrimaryDevice && uiState.pendingJoinRequests.isNotEmpty()) {
+                item {
+                    SimpleDarkCard(modifier = Modifier.testTag("cloud_pending_requests_card")) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Default.PersonAddAlt1, contentDescription = "طلبات انضمام", tint = SyncWarningText)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "طلبات انضمام أجهزة جديدة (${uiState.pendingJoinRequests.size})",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                color = SyncWarningText
+                            )
+                        }
+                        uiState.pendingJoinRequests.forEach { req ->
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = SyncCardInner,
+                                border = BorderStroke(1.dp, SyncWarningBorder.copy(alpha = 0.5f)),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(12.dp)
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = req.deviceName,
+                                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
+                                            color = SyncTextPrimary
+                                        )
+                                        Text(
+                                            text = "الإصدار: ${req.appVersion}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = SyncTextSecondary
+                                        )
+                                    }
+                                    TextButton(
+                                        onClick = { scope.launch { cloudManager.rejectJoinRequest(req.deviceId) } },
+                                        modifier = Modifier.testTag("cloud_reject_request_${req.deviceId}")
+                                    ) {
+                                        Text("رفض", color = SyncErrorText)
+                                    }
+                                    Button(
+                                        onClick = { scope.launch { cloudManager.approveJoinRequest(req) } },
+                                        modifier = Modifier.testTag("cloud_approve_request_${req.deviceId}")
+                                    ) {
+                                        Text("موافقة")
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

@@ -37,7 +37,8 @@ class SyncLocalApplier(
 
     suspend fun readRowForUpload(
         tableName: String,
-        entityId: String
+        entityId: String,
+        isPrimary: Boolean = true
     ): JSONObject? = withContext(Dispatchers.IO) {
         val spec = SyncTableRegistry.BY_TABLE_NAME[tableName] ?: return@withContext null
         val excluded = spec.excludedColumns
@@ -56,7 +57,13 @@ class SyncLocalApplier(
             SyncTableRegistry.TABLE_ACCOUNTS ->
                 db.accountDao().getAccountById(entityId)?.let { EntityJsonCodec.encodeAccount(it, excluded) }
             SyncTableRegistry.TABLE_USERS ->
-                db.userDao().getUserById(entityId)?.let { FullSyncCodec.encodeUserForSync(it) }
+                db.userDao().getUserById(entityId)?.let { user ->
+                    if (!isPrimary && (user.pinHash.isBlank() || user.pinSalt.isBlank())) {
+                        null
+                    } else {
+                        FullSyncCodec.encodeUserForSync(user, credentialsOnly = !isPrimary)
+                    }
+                }
             SyncTableRegistry.TABLE_STORE_SETTINGS ->
                 db.storeSettingsDao().getSettings()?.let { EntityJsonCodec.encodeStoreSettings(it, excluded) }
             SyncTableRegistry.TABLE_NOTES ->
@@ -350,6 +357,75 @@ class SyncLocalApplier(
         }
     }
 
+    /**
+     * الاستبدال الذري الكامل لبيانات الجهاز الثانوي عند الانضمام:
+     * تُستدعى فقط بعد نجاح تنزيل وفك تشفير اللقطة وجميع المقاطع اللاحقة في الذاكرة بالكامل.
+     * داخل معاملة Room واحدة:
+     * 1) مسح بيانات المتجر المحلية بما فيها المدير الافتراضي.
+     * 2) تطبيق اللقطة والمقاطع اللاحقة.
+     * 3) التحقق من وجود مستخدم نشط واحد على الأقل عند اشتراط ذلك (وإلا Rollback كامل فلا يُترك الجهاز بصفر مستخدمين).
+     * 4) إعادة حساب الأرصدة والمخزون وتصفير الـ outbox وتسلسل المقاطع.
+     */
+    suspend fun replaceAllDataAtomicallyForJoin(
+        snapshotLines: List<SyncLogLine>,
+        deltaLines: List<SyncLogLine>,
+        primaryDeviceId: String,
+        requireAtLeastOneActiveUser: Boolean,
+        recomputeInTx: suspend () -> Unit
+    ): ApplyBatchResult = withContext(Dispatchers.IO) {
+        var totalApplied = 0
+        var totalSkipped = 0
+        val affected = AffectedEntities()
+
+        isApplyingRemote = true
+        try {
+            db.withTransaction {
+                db.syncDao().setApplyingRemote(true)
+                try {
+                    val sqliteDb = db.openHelper.writableDatabase
+                    for (spec in SyncTableRegistry.ALL_TABLES.reversed()) {
+                        sqliteDb.execSQL("DELETE FROM `${spec.tableName}`")
+                    }
+                    db.syncDao().deleteAllTombstones()
+                    db.syncDao().deleteAllOutbox()
+                    db.syncDao().deleteAllEvents()
+                    db.syncDao().deleteAllConflicts()
+
+                    for (line in snapshotLines) {
+                        val outcome = applySingleLine(line, primaryDeviceId, isSnapshot = true, affected = affected)
+                        if (outcome.applied) totalApplied++ else totalSkipped++
+                    }
+                    for (line in deltaLines) {
+                        val outcome = applySingleLine(line, primaryDeviceId, isSnapshot = false, affected = affected)
+                        if (outcome.applied) totalApplied++ else totalSkipped++
+                    }
+
+                    if (requireAtLeastOneActiveUser) {
+                        val activeUsers = db.userDao().getAllUsersList().filter { it.isActive }
+                        if (activeUsers.isEmpty()) {
+                            throw IllegalStateException("NO_USERS_IN_CLOUD_SNAPSHOT")
+                        }
+                    }
+
+                    recomputeInTx()
+                    db.syncDao().deleteAllOutbox()
+                    db.syncDao().putStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ, 0L)
+                } finally {
+                    db.syncDao().setApplyingRemote(false)
+                }
+            }
+        } finally {
+            isApplyingRemote = false
+        }
+
+        ApplyBatchResult(
+            appliedCount = totalApplied,
+            skippedCount = totalSkipped,
+            affected = affected,
+            currentUserInvalidated = true
+        )
+    }
+
     private data class SingleLineOutcome(
         val applied: Boolean,
         val currentUserInvalidated: Boolean = false
@@ -364,9 +440,17 @@ class SyncLocalApplier(
         val spec = SyncTableRegistry.BY_TABLE_NAME[line.table] ?: return SingleLineOutcome(false)
         val excluded = spec.excludedColumns
 
-        // Security rule: `users` table is primary-write-only!
-        if (spec.primaryWriteOnly && !isSnapshot && line.deviceId.isNotBlank() && primaryDeviceId.isNotBlank() && line.deviceId != primaryDeviceId) {
-            return SingleLineOutcome(false)
+        val isFromNonPrimary = !isSnapshot &&
+            line.deviceId.isNotBlank() &&
+            primaryDeviceId.isNotBlank() &&
+            line.deviceId != primaryDeviceId
+
+        // Security rule: primaryWriteOnly tables reject non-primary writes EXCEPT
+        // `users` UPSERT (which is strictly filtered to PBKDF2 PIN credential updates on existing users).
+        if (spec.primaryWriteOnly && isFromNonPrimary) {
+            if (line.table != SyncTableRegistry.TABLE_USERS || line.op == "DELETE") {
+                return SingleLineOutcome(false)
+            }
         }
 
         // Logical delete (master tables)
@@ -459,12 +543,23 @@ class SyncLocalApplier(
                 if (!shouldApplyMaster(existing?.updatedAt, existing?.deviceId, line, isSnapshot)) {
                     return SingleLineOutcome(false)
                 }
-                val decoded = EntityJsonCodec.decodeUserForSync(payload, existing)
-                    .copy(updatedAt = maxOf(line.updatedAt, payload.optLong("updatedAt", 0L)), deviceId = line.deviceId)
-                db.userDao().insertUser(decoded)
+                val isFromPrimaryOrSnapshot = !isFromNonPrimary
+                val decoded = EntityJsonCodec.decodeUserForEncryptedSync(
+                    obj = payload,
+                    existing = existing,
+                    isFromPrimaryOrSnapshot = isFromPrimaryOrSnapshot,
+                    overrideDeviceId = line.deviceId
+                ) ?: return SingleLineOutcome(false)
+                val finalUser = decoded.copy(
+                    updatedAt = maxOf(line.updatedAt, payload.optLong("updatedAt", 0L)),
+                    deviceId = line.deviceId
+                )
+                db.userDao().insertUser(finalUser)
                 db.syncDao().deleteTombstonesByIds(line.table, listOf(line.id))
                 val activeId = currentUserIdProvider()
-                val invalidated = activeId != null && activeId == decoded.id && (!decoded.isActive || decoded.mustChangePin)
+                // Remote PIN change does NOT terminate an active session on another device;
+                // only deactivation (isActive = false) or deletion terminates the active session immediately.
+                val invalidated = activeId != null && activeId == finalUser.id && !finalUser.isActive
                 SingleLineOutcome(true, invalidated)
             }
 

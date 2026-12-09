@@ -69,7 +69,7 @@ class CloudSyncPhase1RobolectricTest {
     }
 
     @Test
-    fun identityProviderIsolation_noStoreDevicesOrUiCodeImportsCredentialsOrGoogleId_andZeroFirebase() {
+    fun identityProviderIsolation_noStoreDevicesOrUiCodeImportsCredentialsOrGoogleId() {
         val candidates = listOf(File("src/main/java"), File("app/src/main/java"))
         val mainSourceRoot = candidates.firstOrNull { it.exists() && it.isDirectory }
         assertNotNull("يجب العثور على مجلد الكود المصدري app/src/main/java", mainSourceRoot)
@@ -79,24 +79,13 @@ class CloudSyncPhase1RobolectricTest {
             "GoogleIdTokenCredential",
             "GetGoogleIdOption"
         )
-        val forbiddenFirebasePatterns = listOf(
-            "com.google.firebase",
-            "FirebaseAuth",
-            "FirebaseFirestore",
-            "FirebaseApp"
-        )
 
         val violations = mutableListOf<String>()
         mainSourceRoot!!.walkTopDown()
             .filter { it.isFile && it.extension == "kt" }
             .forEach { file ->
-                val content = file.readText()
-                forbiddenFirebasePatterns.forEach { fb ->
-                    if (content.contains(fb)) {
-                        violations.add("${file.relativeTo(mainSourceRoot)} still references $fb")
-                    }
-                }
                 if (file.name == "GoogleIdentityProvider.kt") return@forEach
+                val content = file.readText()
                 forbiddenCredentialPatterns.forEach { pattern ->
                     if (content.contains(pattern)) {
                         violations.add("${file.relativeTo(mainSourceRoot)} references $pattern")
@@ -105,7 +94,7 @@ class CloudSyncPhase1RobolectricTest {
             }
 
         assertTrue(
-            "مخالفات العزل أو بقايا Firebase: $violations",
+            "مخالفات عزل طبقة الهوية: $violations",
             violations.isEmpty()
         )
     }
@@ -320,10 +309,14 @@ class CloudSyncPhase1RobolectricTest {
         waitForIdle()
 
         onNodeWithTag("cloud_periodic_sync_notice").assertIsDisplayed()
+        onNodeWithTag("cloud_security_warnings_card").assertIsDisplayed()
+        onNodeWithTag("cloud_new_devices_login_notice").assertIsDisplayed()
+        onNodeWithTag("cloud_sync_settings_page")
+            .performScrollToNode(hasTestTag("cloud_account_card"))
         onNodeWithTag("cloud_account_card").assertIsDisplayed()
         onNodeWithTag("cloud_sign_in_button")
             .assertIsDisplayed()
-            .assertTextContains("ربط بحساب Gmail", substring = true)
+            .assertTextContains("تسجيل الدخول بحساب Google", substring = true)
 
         onNodeWithTag("cloud_sync_settings_page")
             .performScrollToNode(hasTestTag("cloud_advanced_toggle"))

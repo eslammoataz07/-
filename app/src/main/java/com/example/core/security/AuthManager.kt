@@ -28,12 +28,19 @@ data class RecoveryQuestionsConfig(
 class AuthManager private constructor(
     private val context: Context,
     private val db: AppDatabase,
-    val biometricSettings: BiometricSettingsManager = BiometricSettingsManager.getInstance(context)
+    val biometricSettings: BiometricSettingsManager = BiometricSettingsManager.getInstance(context),
+    prefsSuffix: String = ""
 ) {
     private val prefs: SharedPreferences =
-        context.getSharedPreferences("matgari_auth_lockout", Context.MODE_PRIVATE)
+        context.getSharedPreferences(
+            if (prefsSuffix.isBlank()) "matgari_auth_lockout" else "matgari_auth_lockout_$prefsSuffix",
+            Context.MODE_PRIVATE
+        )
     private val securityPrefs: SharedPreferences =
-        context.getSharedPreferences(SECURITY_PREFS_NAME, Context.MODE_PRIVATE)
+        context.getSharedPreferences(
+            if (prefsSuffix.isBlank()) SECURITY_PREFS_NAME else "${SECURITY_PREFS_NAME}_$prefsSuffix",
+            Context.MODE_PRIVATE
+        )
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     private val _appLockEnabled = MutableStateFlow(
@@ -355,6 +362,14 @@ class AuthManager private constructor(
     fun isRecoveryLockedOut(): Boolean = recoveryLockout.isLockedOut()
     fun getRemainingRecoveryLockoutSeconds(): Long = recoveryLockout.getRemainingLockoutSeconds()
 
+    /** يصفّر جميع عدّادات القفل المؤقت محلياً (يُستدعى بعد انضمام الجهاز الثانوي للمتجر). */
+    fun clearAllLockouts() {
+        loginLockout.recordSuccess()
+        delegationLockout.recordSuccess()
+        reauthLockout.recordSuccess()
+        recoveryLockout.recordSuccess()
+    }
+
     // ----------------------------------------------------
     // Recovery Questions & Optional App Lock Operations
     // ----------------------------------------------------
@@ -576,7 +591,8 @@ class AuthManager private constructor(
             pinCode = "",
             pinSalt = salt,
             pinHash = hash,
-            mustChangePin = false
+            mustChangePin = false,
+            updatedAt = maxOf(currentTimeProvider(), targetAdmin.updatedAt + 1L)
         )
         db.userDao().updateUser(updatedAdmin)
 
@@ -798,7 +814,8 @@ class AuthManager private constructor(
             pinCode = "",
             pinSalt = newSalt,
             pinHash = newHash,
-            mustChangePin = false
+            mustChangePin = false,
+            updatedAt = maxOf(currentTimeProvider(), user.updatedAt + 1L)
         )
         db.userDao().updateUser(updatedUser)
 
@@ -894,14 +911,8 @@ class AuthManager private constructor(
             setAppLockEnabledInternal(true)
         }
 
-        if (requiresFirstTimeLocalPinSetup(user)) {
-            setAppLockEnabledInternal(true)
-            biometricSettings.disableForUser(user.id)
-            _currentUser.value = null
-            _isLocked.value = true
-            _pendingPinChangeUser.value = user
-            _selectedLoginUserId.value = user.id
-            return Result.failure(IllegalStateException("يجب تعيين رمز PIN محلي لأول مرة قبل الدخول"))
+        if (user.pinHash.isBlank() || user.pinSalt.isBlank()) {
+            return Result.failure(IllegalStateException("اطلب من المدير تعيين رقمك"))
         }
 
         val normalizedPin = pin.trim()
@@ -1757,7 +1768,8 @@ class AuthManager private constructor(
             pinCode = "", // Never store plaintext pin
             pinSalt = newSalt,
             pinHash = newHash,
-            mustChangePin = false
+            mustChangePin = false,
+            updatedAt = maxOf(currentTimeProvider(), user.updatedAt + 1L)
         )
         db.userDao().updateUser(updatedUser)
 
@@ -1817,8 +1829,18 @@ class AuthManager private constructor(
             }
         }
 
-        internal fun createForTesting(context: Context, db: AppDatabase): AuthManager =
-            AuthManager(context.applicationContext, db)
+        internal fun createForTesting(
+            context: Context,
+            db: AppDatabase,
+            prefsSuffix: String = "",
+            timeProvider: () -> Long = { System.currentTimeMillis() }
+        ): AuthManager = AuthManager(
+            context = context.applicationContext,
+            db = db,
+            prefsSuffix = prefsSuffix
+        ).apply {
+            currentTimeProvider = timeProvider
+        }
 
         fun createInstanceForTesting(
             context: Context,

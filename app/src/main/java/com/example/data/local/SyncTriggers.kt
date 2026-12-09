@@ -17,7 +17,7 @@ import com.example.data.model.SyncStateEntity
  */
 object SyncTriggers {
 
-    const val TRIGGERS_VERSION = "2"
+    const val TRIGGERS_VERSION = "3"
 
     private const val NOW_MS_EXPR =
         "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)"
@@ -79,9 +79,10 @@ object SyncTriggers {
         TrackedTableSpec(
             tableName = "users",
             trackedUpdateColumns = listOf(
-                "username", "fullName", "role", "permissions", "isActive", "createdAt"
+                "username", "fullName", "role", "permissions", "isActive",
+                "pinHash", "pinSalt", "mustChangePin", "createdAt"
             ),
-            hasAggregatedColumns = true // excludes pinCode, pinHash, pinSalt, mustChangePin
+            hasAggregatedColumns = true // excludes plaintext pinCode
         ),
         TrackedTableSpec(
             tableName = "store_settings",

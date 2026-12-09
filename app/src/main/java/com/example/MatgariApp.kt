@@ -126,6 +126,17 @@ class MatgariApp : Application(), ImageLoaderFactory {
         repository.onAllBiometricsReset = {
             biometricSettings.onBackupRestoreOrWipe()
         }
+        repository.isSecondaryDeviceRestrictedProvider = {
+            cloudSyncManager.isSecondaryDeviceRestricted()
+        }
+
+        val performPostJoinSecurityReset: suspend () -> Unit = {
+            authManager.setAppLockEnabled(true)
+            biometricSettings.resetAllBiometrics()
+            biometricSettings.clearAllPatterns()
+            authManager.clearAllLockouts()
+            authManager.logout()
+        }
 
         // تهيئة محرك المزامنة الكاملة عبر Google Drive (appDataFolder) بتشفير E2EE
         syncEngine = SyncEngine(
@@ -141,22 +152,17 @@ class MatgariApp : Application(), ImageLoaderFactory {
             logStore = syncLogStore,
             currentUserIdProvider = { authManager.currentUser.value?.id },
             onCurrentUserInvalidated = {
-                if (authManager.appLockEnabled.value) {
-                    biometricSettings.resetAllBiometrics()
-                    biometricSettings.clearAllPatterns()
-                    authManager.logout()
-                }
-            },
-            isAppLockEnabledProvider = { true }
-        )
-        cloudSyncManager.syncEngine = syncEngine
-        cloudSyncManager.isAppLockEnabledProvider = { true }
-        cloudSyncManager.onSessionResetAfterSync = {
-            if (authManager.appLockEnabled.value) {
                 biometricSettings.resetAllBiometrics()
                 biometricSettings.clearAllPatterns()
                 authManager.logout()
-            }
+            },
+            onJoinCompletedPostReset = performPostJoinSecurityReset,
+            isAppLockEnabledProvider = { authManager.appLockEnabled.value }
+        )
+        cloudSyncManager.syncEngine = syncEngine
+        cloudSyncManager.isAppLockEnabledProvider = { authManager.appLockEnabled.value }
+        cloudSyncManager.onSessionResetAfterSync = {
+            performPostJoinSecurityReset()
         }
 
         // مراقبة تعديلات جميع الجداول المشمولة في المزامنة والشبكة عند ارتباط المتجر
@@ -178,7 +184,9 @@ class MatgariApp : Application(), ImageLoaderFactory {
         // مهام التهيئة والنسخ الاحتياطي التلقائي على خيط IO بدون تجميد الواجهة
         applicationScope.launch(Dispatchers.IO) {
             database.syncDao().setDeviceId(deviceIdentity.deviceId)
-            repository.initializeCleanDatabase()
+            repository.initializeCleanDatabase(
+                skipDefaultAdminSeed = cloudSyncManager.isSecondaryDeviceRestricted()
+            )
             authManager.syncInitialSecurityState()
             runCatching {
                 DatabaseBackupUtils.backupDatabaseFile(

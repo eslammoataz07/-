@@ -40,7 +40,7 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 /**
- * تنفيذ [CloudIdentityProvider] عبر Credential Manager (`GetGoogleIdOption`) فقط بدون أي اعتماد على Firebase.
+ * تنفيذ [CloudIdentityProvider] عبر Credential Manager (`GetGoogleIdOption`) مباشرةً بدون أي خدمات وسيطة إضافية.
  * - يستخرج `sub` من Google ID Token JWT لاشتقاق `storeId` حتمي مشترك بين كل أجهزة نفس الحساب.
  * - يقرأ `serverClientId` من `BuildConfig.GOOGLE_WEB_CLIENT_ID` أو `strings.xml` ولا يُضمّن أي Client Secret أبداً.
  */

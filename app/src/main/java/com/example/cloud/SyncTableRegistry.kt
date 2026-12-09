@@ -134,7 +134,7 @@ object SyncTableRegistry {
             labelAr = "المستخدمون والصلاحيات",
             kind = SyncTableKind.MASTER,
             primaryWriteOnly = true,
-            excludedColumns = EntityJsonCodec.USER_SENSITIVE_FIELDS
+            excludedColumns = EntityJsonCodec.USER_SYNC_EXCLUDED_FIELDS
         ),
         SyncTableSpec(
             tableName = TABLE_STORE_SETTINGS,
@@ -277,6 +277,16 @@ object SyncTableRegistry {
     val ALL_TABLE_NAMES: List<String> = ALL_TABLES.map { it.tableName }
 
     val BY_TABLE_NAME: Map<String, SyncTableSpec> = ALL_TABLES.associateBy { it.tableName }
+
+    /**
+     * الجداول الداخلية المحلية لنظام المزامنة التي لا تُرفع بحد ذاتها كبيانات متجر (مُستثناة بشكل موثّق في اختبار اكتمال المخطط).
+     */
+    val DOCUMENTED_LOCAL_ONLY_TABLES: Set<String> = setOf(
+        "sync_tombstones",
+        "sync_state",
+        "sync_outbox",
+        "sync_conflicts"
+    )
 
     fun pushCursorKey(tableName: String): String = "push_cursor_$tableName"
 

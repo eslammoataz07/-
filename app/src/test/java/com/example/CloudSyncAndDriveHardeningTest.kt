@@ -87,7 +87,7 @@ class CloudSyncAndDriveHardeningTest {
     // -------------------------------------------------------------------------
 
     @Test
-    fun secondaryDevice_syncedUserWithBlankPin_canSetFirstTimeLocalPin_rejects1234_andDoesNotDirtyOutbox() = runBlocking {
+    fun secondaryDevice_syncedUserReceivesEncryptedPinHash_logsInImmediately_andChangePinEnqueuesOutbox() = runBlocking {
         val salt = SecurityUtils.generateSalt()
         val adminHash = SecurityUtils.hashPin("9512", salt)
         dbA.userDao().insertUser(
@@ -114,41 +114,39 @@ class CloudSyncAndDriveHardeningTest {
         engineA.approveJoinRequest(token, req).getOrThrow()
         engineB.completeJoinIfApproved(token).getOrThrow()
 
-        // التحقق أن المستخدم على الجهاز الثانوي وصل بدون pinHash و pinSalt وبحالة mustChangePin = true
+        // التحقق أن المستخدم على الجهاز الثانوي وصل بالهاش والملح PBKDF2 المشفّرين وبـ pinCode فارغ تماماً
         val syncedUser = dbB.userDao().getUserById("usr_owner")!!
-        assertEquals("", syncedUser.pinHash)
-        assertEquals("", syncedUser.pinSalt)
-        assertTrue(syncedUser.mustChangePin)
+        assertEquals("", syncedUser.pinCode)
+        assertEquals(adminHash, syncedUser.pinHash)
+        assertEquals(salt, syncedUser.pinSalt)
+        assertFalse(syncedUser.mustChangePin)
 
         val authB = AuthManager.createForTesting(app, dbB)
-        assertTrue(authB.requiresFirstTimeLocalPinSetup(syncedUser))
+        authB.setAppLockEnabled(true)
 
-        // رمز 1234 الافتراضي مرفوض
-        val weakRes = authB.setupFirstTimeLocalPin("usr_owner", "1234", "1234")
+        // الدخول بنفس PIN الأساسي ينجح فوراً على الجهاز الثانوي
+        val loginRes = authB.login("usr_owner", "9512")
+        assertTrue("يجب نجاح الدخول بنفس PIN المزامن: ${loginRes.exceptionOrNull()}", loginRes.isSuccess)
+        assertEquals("usr_owner", authB.currentUser.value?.id)
+
+        // رمز 1234 الافتراضي مرفوض في changePin
+        val weakRes = authB.changePin("usr_owner", "1234")
         assertTrue("يجب رفض الرمز الافتراضي 1234", weakRes.isFailure)
-
-        // عدم تطابق التأكيد مرفوض
-        val mismatchRes = authB.setupFirstTimeLocalPin("usr_owner", "7418", "7419")
-        assertTrue("يجب رفض عدم تطابق التأكيد", mismatchRes.isFailure)
 
         val outboxCountBeforePin = dbB.syncDao().countPendingOutboxForTable("users")
 
-        // تعيين رمز PIN محلي قوي ينجح ويسجّل الدخول تلقائياً ولا يُضيف users إلى sync_outbox
-        val okRes = authB.setupFirstTimeLocalPin("usr_owner", "7418", "7418")
-        assertTrue("يجب نجاح تعيين رمز PIN لأول مرة: ${okRes.exceptionOrNull()}", okRes.isSuccess)
+        // تغيير رمز PIN على الجهاز الثانوي ينجح ويضيف users إلى sync_outbox لمزامنته مع باقي الأجهزة
+        val okRes = authB.changePin("usr_owner", "7418")
+        assertTrue("يجب نجاح تغيير رمز PIN: ${okRes.exceptionOrNull()}", okRes.isSuccess)
 
         val updatedUser = dbB.userDao().getUserById("usr_owner")!!
         assertFalse(updatedUser.mustChangePin)
-        assertTrue(updatedUser.pinHash.isNotBlank())
-        assertTrue(updatedUser.pinSalt.isNotBlank())
         assertTrue(SecurityUtils.verifyPin("7418", updatedUser.pinSalt, updatedUser.pinHash))
-        assertEquals("usr_owner", authB.currentUser.value?.id)
 
         val outboxCountAfterPin = dbB.syncDao().countPendingOutboxForTable("users")
-        assertEquals(
-            "تغيير pinHash/pinSalt/mustChangePin محلياً يجب ألا يُولّد رفعاً لجدول users في sync_outbox",
-            outboxCountBeforePin,
-            outboxCountAfterPin
+        assertTrue(
+            "تغيير pinHash/pinSalt يجب أن يُولّد قيد مزامنة لجدول users في sync_outbox",
+            outboxCountAfterPin > outboxCountBeforePin
         )
     }
 

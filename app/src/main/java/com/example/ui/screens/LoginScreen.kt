@@ -165,8 +165,15 @@ fun LoginScreen(
         }
     }
 
+    val selectedUserMissingPin = selectedUser != null &&
+        (selectedUser!!.pinHash.isBlank() || selectedUser!!.pinSalt.isBlank())
+
     fun submitPin() {
         val user = selectedUser ?: return
+        if (user.pinHash.isBlank() || user.pinSalt.isBlank()) {
+            errorMessage = "اطلب من المدير تعيين رقمك"
+            return
+        }
         if (pinInput.isBlank()) {
             errorMessage = "الرجاء إدخال رمز PIN"
             return
@@ -468,11 +475,29 @@ fun LoginScreen(
                         }
                     }
 
+                    if (selectedUserMissingPin) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth(0.85f)
+                                .padding(bottom = 8.dp)
+                                .testTag("login_no_pin_contact_admin_msg")
+                        ) {
+                            Text(
+                                text = "اطلب من المدير تعيين رقمك",
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                            )
+                        }
+                    }
+
                     Spacer(modifier = Modifier.height(10.dp))
 
                     Button(
                         onClick = { submitPin() },
-                        enabled = pinInput.length >= 4 && lockoutSeconds <= 0 && !isSubmitting,
+                        enabled = !selectedUserMissingPin && pinInput.length >= 4 && lockoutSeconds <= 0 && !isSubmitting,
                         modifier = Modifier
                             .fillMaxWidth(0.85f)
                             .height(50.dp)
@@ -598,26 +623,8 @@ fun LoginScreen(
         )
     }
 
-    // First-time local PIN setup dialog for synced users on secondary devices (pinHash & pinSalt blank + mustChangePin)
-    val firstTimeSetupUser = selectedUser?.takeIf { viewModel.authManager.requiresFirstTimeLocalPinSetup(it) }
-    var dismissedFirstTimeForUserId by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(selectedUser?.id) {
-        if (dismissedFirstTimeForUserId != selectedUser?.id) {
-            dismissedFirstTimeForUserId = null
-        }
-    }
-    if (firstTimeSetupUser != null && dismissedFirstTimeForUserId != firstTimeSetupUser.id && mustChangePinUser == null) {
-        FirstTimeLocalPinSetupDialog(
-            user = firstTimeSetupUser,
-            authManager = viewModel.authManager,
-            onDismiss = { dismissedFirstTimeForUserId = firstTimeSetupUser.id },
-            onSuccess = {
-                pinInput = ""
-                errorMessage = null
-                onLoginSuccess()
-            }
-        )
-    }
+    // Note: Users whose PIN has not been set by the store manager (blank pinHash/pinSalt)
+    // see the 'اطلب من المدير تعيين رقمك' notice instead of setting an unauthenticated local PIN.
 
     // Mandatory Change PIN Dialog (mustChangePin / first login with 1234)
     if (renderMustChangeDialog && mustChangePinUser != null) {

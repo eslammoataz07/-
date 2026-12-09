@@ -56,6 +56,8 @@ data class CloudSyncUiState(
     val lastSyncTimestampMillis: Long = 0L,
     val isLoading: Boolean = false,
     val isSyncing: Boolean = false,
+    val isJoiningStore: Boolean = false,
+    val lastJoinFailed: Boolean = false,
     val syncProgress: SyncProgress? = null,
     val isOnline: Boolean = true,
     val isWifiConnected: Boolean = true,
@@ -92,7 +94,7 @@ data class CloudSyncUiState(
 
 /**
  * منسّق حالة «المزامنة السحابية عبر Google Drive» لنموذج «متجر واحد = حساب Gmail واحد مشترك»
- * بتشفير طرف-لطرف (AES-256-GCM + PBKDF2 310k) ونطاق `drive.appdata` فقط (بدون أي Firebase).
+ * بتشفير طرف-لطرف (AES-256-GCM + PBKDF2 310k) ونطاق `drive.appdata` فقط (Google Drive مباشر فقط).
  */
 class CloudSyncManager(
     private val appContext: Context,
@@ -337,11 +339,19 @@ class CloudSyncManager(
     ): Result<SyncCycleReport> {
         val engine = syncEngine ?: return Result.failure(IllegalStateException("SYNC_ENGINE_NOT_READY"))
         prefs.linkedAccountEmail = identity.email
+        val joining = !isCloudLinkActive()
         _state.update {
             it.copy(
                 currentIdentity = identity,
                 isLoading = false,
                 isSyncing = true,
+                isJoiningStore = joining,
+                lastJoinFailed = false,
+                syncProgress = if (joining) {
+                    SyncProgress(phaseLabelAr = "جاري تحميل بيانات المتجر والمستخدمين...", completedSteps = 0, totalSteps = 4)
+                } else {
+                    it.syncProgress
+                },
                 errorCode = null,
                 errorMessageAr = null
             )
@@ -349,7 +359,7 @@ class CloudSyncManager(
 
         val token = obtainAccessToken(allowInteractive = true)
         if (token == null) {
-            _state.update { it.copy(isSyncing = false, isLoading = false) }
+            _state.update { it.copy(isSyncing = false, isLoading = false, isJoiningStore = false) }
             return Result.failure(IllegalStateException("REAUTH_REQUIRED"))
         }
 
@@ -400,6 +410,8 @@ class CloudSyncManager(
                     autoSyncEnabled = true,
                     isLoading = false,
                     isSyncing = false,
+                    isJoiningStore = false,
+                    lastJoinFailed = false,
                     syncProgress = null,
                     lastSyncTimestampMillis = now,
                     lastSyncLabelAr = formatSyncTimeLabel(now, prefs.lastSyncStatus),
@@ -412,11 +424,11 @@ class CloudSyncManager(
             }
             refreshLocalSyncStats()
             if (report.currentUserInvalidated) {
-                onSessionResetAfterSync?.invoke("تمت مزامنة الحسابات من المتجر.")
+                onSessionResetAfterSync?.invoke("تمت مزامنة مستخدمي المتجر. سجّل الدخول بحسابك ورقمك السري.")
             }
             Result.success(report)
         } else {
-            recordFailure(res.exceptionOrNull())
+            recordFailure(res.exceptionOrNull(), isJoinFailure = joining)
             Result.failure(res.exceptionOrNull() ?: IllegalStateException("SYNC_FAILED"))
         }
     }
@@ -578,7 +590,16 @@ class CloudSyncManager(
         val token = obtainAccessToken(allowInteractive = true)
             ?: return Result.failure(IllegalStateException("REAUTH_REQUIRED"))
 
-        _state.update { it.copy(isSyncing = true, errorCode = null, errorMessageAr = null) }
+        _state.update {
+            it.copy(
+                isSyncing = true,
+                isJoiningStore = true,
+                lastJoinFailed = false,
+                syncProgress = SyncProgress(phaseLabelAr = "جاري تحميل بيانات المتجر والمستخدمين...", completedSteps = 0, totalSteps = 4),
+                errorCode = null,
+                errorMessageAr = null
+            )
+        }
         val res = engine.completeJoinIfApproved(
             accessToken = token,
             onProgress = { p -> _state.update { it.copy(syncProgress = p) } }
@@ -606,19 +627,21 @@ class CloudSyncManager(
                     isDeviceDisabled = false,
                     autoSyncEnabled = true,
                     isSyncing = false,
+                    isJoiningStore = false,
+                    lastJoinFailed = false,
                     syncProgress = null,
                     lastSyncTimestampMillis = prefs.lastSyncTimestampMillis,
                     lastSyncLabelAr = formatSyncTimeLabel(prefs.lastSyncTimestampMillis, prefs.lastSyncStatus),
-                    infoMessageAr = "تم انضمام الجهاز الثانوي وسحب كافة بيانات المتجر بنجاح."
+                    infoMessageAr = "تم انضمام الجهاز الثانوي وسحب كافة بيانات المتجر ومستخدميه بنجاح."
                 )
             }
             refreshLocalSyncStats()
             if (report.currentUserInvalidated) {
-                onSessionResetAfterSync?.invoke("يرجى تعيين رمز PIN محلي وتسجيل الدخول.")
+                onSessionResetAfterSync?.invoke("تمت مزامنة مستخدمي المتجر. سجّل الدخول بحسابك ورقمك السري.")
             }
             Result.success(report)
         } else {
-            recordFailure(res.exceptionOrNull())
+            recordFailure(res.exceptionOrNull(), isJoinFailure = true)
             Result.failure(res.exceptionOrNull() ?: IllegalStateException("UNKNOWN"))
         }
     }
@@ -1102,7 +1125,7 @@ class CloudSyncManager(
         }
     }
 
-    private fun recordFailure(err: Throwable?) {
+    private fun recordFailure(err: Throwable?, isJoinFailure: Boolean = false) {
         val translated = translateAuthThrowable(err)
         prefs.lastErrorCode = translated.code
         prefs.lastErrorArabic = translated.messageAr
@@ -1110,6 +1133,8 @@ class CloudSyncManager(
             it.copy(
                 isLoading = false,
                 isSyncing = false,
+                isJoiningStore = false,
+                lastJoinFailed = isJoinFailure || it.lastJoinFailed,
                 syncProgress = null,
                 errorCode = translated.code,
                 errorMessageAr = translated.messageAr

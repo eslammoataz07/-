@@ -372,9 +372,13 @@ object EntityJsonCodec {
     }
 
     // -------------------------------------------------------------------------
-    // 7. Users (Zero credentials uploaded to cloud!)
+    // 7. Users
+    // - BackupHelper (includeCredentials = false) NEVER exports any PIN fields.
+    // - Encrypted Drive sync (AES-256-GCM) syncs ONLY PBKDF2 pinHash, pinSalt,
+    //   and mustChangePin; NEVER plaintext pinCode, lockouts, biometrics, or patternHash.
     // -------------------------------------------------------------------------
 
+    /** الحقول المحظور تصديرها في النسخ الاحتياطية (JSON/ملف) — تبقى النسخ خالية تماماً من بيانات الدخول. */
     val USER_SENSITIVE_FIELDS: Set<String> = setOf(
         "pinCode",
         "pinHash",
@@ -385,7 +389,25 @@ object EntityJsonCodec {
         "lastLoginAt",
         "recoveryQuestion",
         "recoveryAnswer",
+        "recoveryHash",
+        "recoverySalt",
         "biometricEnabled",
+        "biometricKey",
+        "patternHash"
+    )
+
+    /** الحقول المحظور مزامنتها على جدول `users` حتى داخل القناة المشفّرة (محلية للجهاز فقط). */
+    val USER_SYNC_EXCLUDED_FIELDS: Set<String> = setOf(
+        "pinCode",
+        "failedAttempts",
+        "lockedUntil",
+        "lastLoginAt",
+        "recoveryQuestion",
+        "recoveryAnswer",
+        "recoveryHash",
+        "recoverySalt",
+        "biometricEnabled",
+        "biometricKey",
         "patternHash"
     )
 
@@ -394,7 +416,7 @@ object EntityJsonCodec {
         includeCredentials: Boolean = false,
         excludedFields: Set<String> = emptySet()
     ): JSONObject {
-        // المزامنة السحابية والنسخ الاحتياطي لا يرفعان أبداً بيانات PIN أو الاسترداد أو البصمة
+        // النسخ الاحتياطية (includeCredentials = false) لا تُصدّر أبداً بيانات PIN أو الاسترداد أو البصمة
         val effectiveExcluded = if (includeCredentials) {
             excludedFields
         } else {
@@ -419,6 +441,111 @@ object EntityJsonCodec {
         }
     }
 
+    /**
+     * ترميز مستخدم للمزامنة المشفّرة (AES-256-GCM) فقط:
+     * - يضمّن `pinHash`, `pinSalt`, `mustChangePin` (PBKDF2) ولا يضمّن أبداً `pinCode` النصي أو بيانات البصمة/النقش/القفل.
+     * - عند `credentialsOnly = true` (تغيير PIN من جهاز ثانوي): يضمّن حقول الاعتماد فقط ولا يضمّن الدور أو الصلاحيات أو الحالة.
+     */
+    fun encodeUserForEncryptedSync(
+        u: UserEntity,
+        credentialsOnly: Boolean = false
+    ): JSONObject = JSONObject().apply {
+        put("id", u.id)
+        if (!credentialsOnly) {
+            put("username", u.username)
+            put("fullName", u.fullName)
+            put("role", u.role)
+            put("permissions", u.permissions)
+            put("isActive", u.isActive)
+            put("createdAt", u.createdAt)
+        } else {
+            put("credentialsOnly", true)
+        }
+        put("pinHash", u.pinHash)
+        put("pinSalt", u.pinSalt)
+        put("mustChangePin", u.mustChangePin)
+        put("updatedAt", u.updatedAt)
+        put("deviceId", u.deviceId ?: JSONObject.NULL)
+    }
+
+    /**
+     * فك ترميز مستخدم قادم من المزامنة المشفّرة:
+     * - من الجهاز الأساسي أو من لقطة (`isFromPrimaryOrSnapshot = true`): يطبّق كل حقول المستخدم + `pinHash`/`pinSalt`/`mustChangePin`
+     *   (ويُبقي `pinCode = ""` دائماً).
+     * - من جهاز ثانوي (`isFromPrimaryOrSnapshot = false`):
+     *   - يرفض إنشاء مستخدم جديد (`existing == null` -> يعيد `null`).
+     *   - يُحدّث فقط `pinHash`, `pinSalt`, `mustChangePin` (شرط وجود هاش وملح غير فارغين) ويُحافظ بالكامل
+     *     على `username`, `fullName`, `role`, `permissions`, `isActive` المحلية.
+     */
+    fun decodeUserForEncryptedSync(
+        obj: JSONObject,
+        existing: UserEntity? = null,
+        isFromPrimaryOrSnapshot: Boolean,
+        overrideDeviceId: String? = null
+    ): UserEntity? {
+        val now = System.currentTimeMillis()
+        val incomingHash = obj.optString("pinHash", "")
+        val incomingSalt = obj.optString("pinSalt", "")
+        val hasIncomingCredentials = obj.has("pinHash") && obj.has("pinSalt") &&
+            incomingHash.isNotBlank() && incomingSalt.isNotBlank()
+
+        val resolvedDeviceId = when {
+            overrideDeviceId != null -> overrideDeviceId
+            obj.has("deviceId") -> obj.optNullableString("deviceId")
+            else -> existing?.deviceId
+        }
+
+        if (!isFromPrimaryOrSnapshot) {
+            // Secondary device can NEVER create a user and NEVER alter profile/role/permissions/isActive.
+            if (existing == null) return null
+            if (!hasIncomingCredentials) return null
+            return existing.copy(
+                pinCode = "",
+                pinHash = incomingHash,
+                pinSalt = incomingSalt,
+                mustChangePin = obj.optBoolean("mustChangePin", existing.mustChangePin),
+                updatedAt = obj.optLong("updatedAt", existing.updatedAt),
+                deviceId = resolvedDeviceId
+            )
+        }
+
+        val createdAt = obj.optLong("createdAt", existing?.createdAt ?: now)
+        val resolvedHash = if (obj.has("pinHash") && obj.has("pinSalt")) {
+            incomingHash
+        } else {
+            existing?.pinHash ?: ""
+        }
+        val resolvedSalt = if (obj.has("pinHash") && obj.has("pinSalt")) {
+            incomingSalt
+        } else {
+            existing?.pinSalt ?: ""
+        }
+        val resolvedMustChange = if (obj.has("mustChangePin")) {
+            obj.optBoolean("mustChangePin", false)
+        } else {
+            existing?.mustChangePin ?: false
+        }
+
+        return UserEntity(
+            id = obj.getString("id"),
+            username = obj.optString("username", existing?.username ?: ""),
+            pinCode = "", // Never accept plaintext PIN from sync
+            pinHash = resolvedHash,
+            pinSalt = resolvedSalt,
+            mustChangePin = resolvedMustChange,
+            fullName = obj.optString("fullName", existing?.fullName ?: ""),
+            role = obj.optString("role", existing?.role ?: UserRole.CUSTOM.name),
+            permissions = obj.optString("permissions", existing?.permissions ?: ""),
+            isActive = obj.optBoolean("isActive", existing?.isActive ?: true),
+            createdAt = createdAt,
+            updatedAt = obj.optLong("updatedAt", existing?.updatedAt ?: createdAt),
+            deviceId = resolvedDeviceId
+        )
+    }
+
+    /**
+     * فك ترميز مستخدم للنسخ الاحتياطي ([BackupHelper]): يحافظ على بيانات PIN المحلية دون استبدالها من النسخة.
+     */
     fun decodeUserForSync(
         obj: JSONObject,
         existing: UserEntity? = null,
@@ -429,7 +556,6 @@ object EntityJsonCodec {
         val createdAt = obj.optLong("createdAt", existing?.createdAt ?: now)
         val effectiveExcluded = excludedFields + USER_SENSITIVE_FIELDS
 
-        // الحفاظ على PIN المحلي للمستخدم الموجود، وإلزام تعيين PIN جديد على الجهاز للمستخدم الجديد القادم من السحابة
         val pinCode = existing?.pinCode ?: ""
         val pinHash = existing?.pinHash ?: ""
         val pinSalt = existing?.pinSalt ?: ""

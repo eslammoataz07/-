@@ -9,15 +9,21 @@ import org.json.JSONObject
  * يضمن:
  * - عدم تصدير أي أرصدة مشتقة (`currentStock`, `balance`, `runningBalance`, `remainingStockAfter`)
  * - عدم تصدير الحقول المتغيرة على الفواتير (`status`, `returnedAmount`, `refundedCash`, `debtOffsetAmount`, `creditIssued`, `paidAmount`, `remainingAmount`)
- * - عدم تصدير أي بيانات سرية أو محلية (`pinCode`, `pinHash`, `pinSalt`, `mustChangePin`, `imageUri`, `receiptUri`, `activeUserId`, `printedCount`, `lastPrintedAt`)
+ * - يُسمح بمزامنة `pinHash`, `pinSalt`, `mustChangePin` حصراً على جدول `users` داخل المظروف المشفّر AES-256-GCM، ويُمنع تماماً تصدير `pinCode` النصي أو عدّادات القفل أو البصمة أو النقش أو الاسترداد أو التوكنات أو أي بيانات حساسة على أي جدول آخر.
  * - تنقيح `audit_logs` من أي نص قد يحتوي على رموز سرية.
  */
 object FullSyncCodec {
 
-    private val FORBIDDEN_SENSITIVE_KEYS = setOf(
-        "pinCode", "pinHash", "pinSalt", "mustChangePin",
-        "recoveryAnswer", "recoveryHash", "recoverySalt",
-        "biometricKey", "accessToken", "refreshToken", "patternHash", "syncPassword"
+    private val ALWAYS_FORBIDDEN_KEYS = setOf(
+        "pinCode",
+        "failedAttempts", "lockedUntil", "lastLoginAt",
+        "recoveryQuestion", "recoveryAnswer", "recoveryHash", "recoverySalt",
+        "biometricEnabled", "biometricKey",
+        "accessToken", "refreshToken", "patternHash", "syncPassword"
+    )
+
+    private val USERS_ONLY_CREDENTIAL_KEYS = setOf(
+        "pinHash", "pinSalt", "mustChangePin"
     )
 
     private fun JSONObject.optNullableString(key: String): String? {
@@ -44,12 +50,19 @@ object FullSyncCodec {
 
     /**
      * التحقق الأمني من خلو أي حمولة JSON قبل الرفع من أي حقل سري محظور.
+     * - الحقول `pinHash`, `pinSalt`, `mustChangePin` مسموح بها حصراً على جدول `users` داخل المظروف المشفّر AES-256-GCM.
+     * - `pinCode` النصي، عدّادات القفل، البصمة، النقش، أسئلة الاسترداد، التوكنات، وكلمة مرور المزامنة محظورة في كل الجداول بلا استثناء.
      */
     fun assertNoSensitiveKeys(obj: JSONObject, tableName: String) {
+        val isUsersTable = tableName == SyncTableRegistry.TABLE_USERS
         val keys = obj.keys()
         while (keys.hasNext()) {
             val k = keys.next()
-            if (k in FORBIDDEN_SENSITIVE_KEYS || k.startsWith("recovery", ignoreCase = true) || k.startsWith("biometric", ignoreCase = true)) {
+            val forbiddenInAll = k in ALWAYS_FORBIDDEN_KEYS ||
+                k.startsWith("recovery", ignoreCase = true) ||
+                k.startsWith("biometric", ignoreCase = true)
+            val forbiddenInThisTable = !isUsersTable && k in USERS_ONLY_CREDENTIAL_KEYS
+            if (forbiddenInAll || forbiddenInThisTable) {
                 throw SecurityException("Forbidden sensitive key '$k' detected in sync payload for table '$tableName'")
             }
         }
@@ -715,10 +728,12 @@ object FullSyncCodec {
     )
 
     /**
-     * مساعد موحّد لترميز كيانات المستخدم بأمان للمزامنة (بدون pinCode/pinHash/pinSalt/mustChangePin).
+     * مساعد موحّد لترميز كيانات المستخدم للمزامنة المشفّرة (AES-256-GCM):
+     * - يضمّن `pinHash`, `pinSalt`, `mustChangePin` فقط (بدون `pinCode` النصي أو بيانات القفل/البصمة/النقش).
+     * - عند `credentialsOnly = true` (تحديث PIN من جهاز ثانوي): يضمّن حقول الاعتماد فقط.
      */
-    fun encodeUserForSync(user: UserEntity): JSONObject {
-        val json = EntityJsonCodec.encodeUser(user, includeCredentials = false)
+    fun encodeUserForSync(user: UserEntity, credentialsOnly: Boolean = false): JSONObject {
+        val json = EntityJsonCodec.encodeUserForEncryptedSync(user, credentialsOnly = credentialsOnly)
         assertNoSensitiveKeys(json, SyncTableRegistry.TABLE_USERS)
         return json
     }

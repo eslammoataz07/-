@@ -53,6 +53,7 @@ class SyncEngine(
     private val logStore: SyncLogStore? = null,
     private val currentUserIdProvider: () -> String? = { null },
     private val onCurrentUserInvalidated: (suspend () -> Unit)? = null,
+    private val onJoinCompletedPostReset: (suspend () -> Unit)? = null,
     private val isAppLockEnabledProvider: () -> Boolean = { true },
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val retryBaseDelayMs: Long = DEFAULT_RETRY_BASE_DELAY_MS,
@@ -83,6 +84,32 @@ class SyncEngine(
         if (!isAppLockEnabledProvider()) throw IllegalStateException("APP_LOCK_REQUIRED")
     }
 
+    /**
+     * يضمن قبل رفع اللقطة الأولية من الجهاز الأساسي أن جميع المستخدمين النشطين لديهم
+     * `pinHash` و `pinSalt` مشتقّان بـ PBKDF2 (مع ترقية تلقائية محلية لأي `pinCode` نصي قديم إن وُجد).
+     */
+    private suspend fun ensureActiveUsersHaveHashedPins() {
+        val activeUsers = db.userDao().getAllUsersList().filter { it.isActive }
+        for (user in activeUsers) {
+            if ((user.pinHash.isBlank() || user.pinSalt.isBlank()) && user.pinCode.isNotBlank()) {
+                val salt = com.example.util.SecurityUtils.generateSalt()
+                val hash = com.example.util.SecurityUtils.hashPin(user.pinCode, salt)
+                db.userDao().insertUser(
+                    user.copy(
+                        pinCode = "",
+                        pinHash = hash,
+                        pinSalt = salt,
+                        updatedAt = clock()
+                    )
+                )
+            }
+        }
+        val refreshed = db.userDao().getAllUsersList().filter { it.isActive }
+        if (refreshed.any { it.pinHash.isBlank() || it.pinSalt.isBlank() }) {
+            throw IllegalStateException("USERS_PIN_REQUIRED")
+        }
+    }
+
     // =========================================================================
     // 1. Primary Store Setup (إنشاء المتجر كجهاز أساسي + E2EE + لقطة أولية)
     // =========================================================================
@@ -99,6 +126,7 @@ class SyncEngine(
             runCatching {
                 requireGuardsSatisfied()
                 val validPass = SyncCrypto.validateSyncPassword(syncPassword).getOrThrow()
+                ensureActiveUsersHaveHashedPins()
 
                 // Check if store_meta.json already exists on Drive
                 val existingMetaFile = findFileByExactName(accessToken, DriveProtocolCodec.STORE_META_FILE_NAME)
@@ -230,6 +258,7 @@ class SyncEngine(
                 val existingMetaFile = findFileByExactName(accessToken, DriveProtocolCodec.STORE_META_FILE_NAME)
                 if (existingMetaFile == null) {
                     // أول جهاز على حساب Gmail -> إنشاء المتجر تلقائياً ورفع اللقطة الأولية
+                    ensureActiveUsersHaveHashedPins()
                     onProgress?.invoke(SyncProgress(phaseLabelAr = "تجهيز بيانات المتجر للرفع الأولي...", completedSteps = 1, totalSteps = 4))
                     recomputer.ensureOpeningMovementsForPrimary(actor)
 
@@ -373,34 +402,55 @@ class SyncEngine(
                 onDeviceIndexAssigned(myDeviceEntry.deviceIndex)
                 db.syncDao().setDeviceId(myDeviceId)
 
-                onProgress?.invoke(SyncProgress(phaseLabelAr = "تنزيل بيانات المتجر من Google Drive...", completedSteps = 2, totalSteps = 4))
+                onProgress?.invoke(SyncProgress(phaseLabelAr = "جاري تحميل بيانات المتجر والمستخدمين...", completedSteps = 2, totalSteps = 4))
                 val isFirstFreshPull = existingDevice == null || existingDevice.role == CloudDeviceRole.SECONDARY
-                if (isFirstFreshPull) {
-                    applier.wipeLocalBusinessDataForFreshJoin()
-                }
-
-                var pulledRecords = 0
                 val snapId = meta.latestSnapshotFileId
-                if (!snapId.isNullOrBlank()) {
+                val snapshotLines: List<SyncLogLine> = if (!snapId.isNullOrBlank()) {
                     val snapBytes = retryWithBackoff { transport.downloadFile(accessToken, snapId) }
                     val decrypted = SyncCrypto.decryptEnvelope(derivedKey, snapBytes, expectedKeyVersion = meta.keyVersion)
-                    val rawLines = String(decrypted.plaintext, Charsets.UTF_8)
+                    String(decrypted.plaintext, Charsets.UTF_8)
                         .lineSequence()
                         .mapNotNull { SyncLogLine.fromJsonLine(it) }
                         .toList()
-                    val applyRes = applier.applyLinesChunked(
-                        lines = rawLines,
-                        primaryDeviceId = meta.primaryDeviceId,
-                        isSnapshot = true
-                    )
-                    pulledRecords += applyRes.appliedCount
-                    meta.latestSnapshotHlc?.let { hlc.restore(it) }
+                } else {
+                    emptyList()
+                }
+                val deltaBatch = downloadPendingSegmentsForJoin(accessToken, meta, derivedKey)
+                meta.latestSnapshotHlc?.let { hlc.restore(it) }
+                for (line in deltaBatch.lines) {
+                    HlcTimestamp.parse(line.hlc)?.let { hlc.receive(it) }
                 }
 
-                onProgress?.invoke(SyncProgress(phaseLabelAr = "مزامنة أحدث العمليات وإعادة حساب الأرصدة...", completedSteps = 3, totalSteps = 4))
-                val pullRes = pullNewSegmentsInternal(accessToken, meta, derivedKey)
-                pulledRecords += pullRes.pulledRecords
-                recomputer.recomputeAll()
+                onProgress?.invoke(SyncProgress(phaseLabelAr = "تطبيق بيانات المتجر والمستخدمين وإعادة حساب الأرصدة...", completedSteps = 3, totalSteps = 4))
+                val pulledRecords: Int
+                if (isFirstFreshPull) {
+                    val requireActiveUser = snapshotLines.any { it.table == SyncTableRegistry.TABLE_USERS } ||
+                        deltaBatch.lines.any { it.table == SyncTableRegistry.TABLE_USERS } ||
+                        db.userDao().getAllUsersList().any { it.isActive }
+                    val applyRes = applier.replaceAllDataAtomicallyForJoin(
+                        snapshotLines = snapshotLines,
+                        deltaLines = deltaBatch.lines,
+                        primaryDeviceId = meta.primaryDeviceId,
+                        requireAtLeastOneActiveUser = requireActiveUser
+                    ) {
+                        recomputer.recomputeAllInCurrentTransaction()
+                    }
+                    pulledRecords = applyRes.appliedCount
+                } else {
+                    var count = 0
+                    if (snapshotLines.isNotEmpty()) {
+                        count += applier.applyLinesChunked(snapshotLines, meta.primaryDeviceId, isSnapshot = true).appliedCount
+                    }
+                    if (deltaBatch.lines.isNotEmpty()) {
+                        count += applier.applyLinesChunked(deltaBatch.lines, meta.primaryDeviceId, isSnapshot = false).appliedCount
+                    }
+                    recomputer.recomputeAll()
+                    pulledRecords = count
+                }
+                for ((devId, seq) in deltaBatch.maxSeqByDevice) {
+                    setAppliedSeqForDevice(devId, seq)
+                }
+                db.syncDao().putState(SyncStateEntity(SyncStateEntity.KEY_HLC_LAST, hlc.current().encode()))
 
                 val myState = RemoteDeviceState(
                     deviceId = myDeviceId,
@@ -419,14 +469,14 @@ class SyncEngine(
 
                 onProgress?.invoke(SyncProgress(phaseLabelAr = "تم ربط الجهاز ومزامنة البيانات بنجاح", completedSteps = 4, totalSteps = 4))
                 if (isFirstFreshPull) {
-                    onCurrentUserInvalidated?.invoke()
+                    (onJoinCompletedPostReset ?: onCurrentUserInvalidated)?.invoke()
                 }
                 logStore?.append("all", "gmail_auto_join", "تم ربط الجهاز تلقائياً بحساب Gmail وسحب $pulledRecords سجل (فهرس #${myDeviceEntry.deviceIndex})")
                 SyncCycleReport(
                     pulledRecords = pulledRecords,
-                    segmentsDownloaded = pullRes.segmentsDownloaded + if (!snapId.isNullOrBlank()) 1 else 0,
-                    corruptFilesSkipped = pullRes.corruptFilesSkipped,
-                    clockSkewWarningAr = pullRes.clockSkewWarningAr,
+                    segmentsDownloaded = deltaBatch.segmentsDownloaded + if (!snapId.isNullOrBlank()) 1 else 0,
+                    corruptFilesSkipped = 0,
+                    clockSkewWarningAr = deltaBatch.clockSkewWarningAr,
                     currentUserInvalidated = isFirstFreshPull,
                     storeMeta = meta
                 )
@@ -523,37 +573,52 @@ class SyncEngine(
                     throw SecurityException("SYNC_KEY_ROTATED")
                 }
 
-                onDeviceIndexAssigned(myEntry.deviceIndex)
-                db.syncDao().setDeviceId(myDeviceId)
+                onProgress?.invoke(SyncProgress(phaseLabelAr = "جاري تحميل بيانات المتجر والمستخدمين...", completedSteps = 1, totalSteps = 4))
 
-                onProgress?.invoke(SyncProgress(phaseLabelAr = "مسح البيانات المؤقتة وتنزيل اللقطة المشفرة...", completedSteps = 1, totalSteps = 4))
-                applier.wipeLocalBusinessDataForFreshJoin()
-
-                var pulledRecords = 0
+                // 1) Download & decrypt snapshot + all post-snapshot segments into memory FIRST.
+                //    Local DB stays 100% untouched if network/decryption fails!
                 val snapId = meta.latestSnapshotFileId
-                if (!snapId.isNullOrBlank()) {
+                val snapshotLines: List<SyncLogLine> = if (!snapId.isNullOrBlank()) {
                     val snapBytes = retryWithBackoff { transport.downloadFile(accessToken, snapId) }
                     val decrypted = SyncCrypto.decryptEnvelope(keyBytes, snapBytes, expectedKeyVersion = meta.keyVersion)
-                    val rawLines = String(decrypted.plaintext, Charsets.UTF_8)
+                    String(decrypted.plaintext, Charsets.UTF_8)
                         .lineSequence()
                         .mapNotNull { SyncLogLine.fromJsonLine(it) }
                         .toList()
-                    onProgress?.invoke(SyncProgress(phaseLabelAr = "تطبيق بيانات المتجر (${rawLines.size} سجل)...", completedSteps = 2, totalSteps = 4))
-                    val applyRes = applier.applyLinesChunked(
-                        lines = rawLines,
-                        primaryDeviceId = meta.primaryDeviceId,
-                        isSnapshot = true
-                    )
-                    pulledRecords += applyRes.appliedCount
-                    meta.latestSnapshotHlc?.let { hlc.restore(it) }
+                } else {
+                    emptyList()
                 }
 
-                // Pull any segments uploaded after snapshot
-                onProgress?.invoke(SyncProgress(phaseLabelAr = "سحب التعديلات اللاحقة وإعادة حساب الأرصدة...", completedSteps = 3, totalSteps = 4))
-                val pullRes = pullNewSegmentsInternal(accessToken, meta, keyBytes)
-                pulledRecords += pullRes.pulledRecords
+                onProgress?.invoke(SyncProgress(phaseLabelAr = "جاري تحميل التعديلات اللاحقة...", completedSteps = 2, totalSteps = 4))
+                val deltaBatch = downloadPendingSegmentsForJoin(accessToken, meta, keyBytes)
 
-                recomputer.recomputeAll()
+                // 2) Atomically wipe local data (including local default admin), apply snapshot + deltas,
+                //    verify active users exist, and recompute balances/stock inside ONE Room transaction.
+                onProgress?.invoke(SyncProgress(phaseLabelAr = "تطبيق بيانات المتجر والمستخدمين وإعادة حساب الأرصدة...", completedSteps = 3, totalSteps = 4))
+                val requireActiveUser = snapshotLines.any { it.table == SyncTableRegistry.TABLE_USERS } ||
+                    deltaBatch.lines.any { it.table == SyncTableRegistry.TABLE_USERS } ||
+                    db.userDao().getAllUsersList().any { it.isActive }
+                val applyRes = applier.replaceAllDataAtomicallyForJoin(
+                    snapshotLines = snapshotLines,
+                    deltaLines = deltaBatch.lines,
+                    primaryDeviceId = meta.primaryDeviceId,
+                    requireAtLeastOneActiveUser = requireActiveUser
+                ) {
+                    recomputer.recomputeAllInCurrentTransaction()
+                }
+                val pulledRecords = applyRes.appliedCount
+
+                // 3) Persist device index, HLC, applied segment cursors, and Drive state AFTER atomic DB commit
+                onDeviceIndexAssigned(myEntry.deviceIndex)
+                db.syncDao().setDeviceId(myDeviceId)
+                meta.latestSnapshotHlc?.let { hlc.restore(it) }
+                for (line in deltaBatch.lines) {
+                    HlcTimestamp.parse(line.hlc)?.let { hlc.receive(it) }
+                }
+                for ((devId, seq) in deltaBatch.maxSeqByDevice) {
+                    setAppliedSeqForDevice(devId, seq)
+                }
+                db.syncDao().putState(SyncStateEntity(SyncStateEntity.KEY_HLC_LAST, hlc.current().encode()))
 
                 val myState = RemoteDeviceState(
                     deviceId = myDeviceId,
@@ -565,20 +630,19 @@ class SyncEngine(
                 )
                 val existingStateFile = findFileByExactName(accessToken, DriveProtocolCodec.deviceStateFileName(myDeviceId))
                 uploadDeviceState(accessToken, keyBytes, meta.keyVersion, myState, existingStateFile?.id)
-                db.syncDao().deleteAllOutbox()
-                db.syncDao().putStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ, 0L)
 
                 val startToken = retryWithBackoff { transport.getStartPageToken(accessToken) }
                 db.syncDao().putState(SyncStateEntity(SyncStateEntity.KEY_DRIVE_START_PAGE_TOKEN, startToken))
 
                 onProgress?.invoke(SyncProgress(phaseLabelAr = "اكتمل انضمام الجهاز الثانوي بنجاح", completedSteps = 4, totalSteps = 4))
-                onCurrentUserInvalidated?.invoke()
+                (onJoinCompletedPostReset ?: onCurrentUserInvalidated)?.invoke()
                 logStore?.append("all", "join_completed", "اكتمل سحب اللقطة والبيانات ($pulledRecords سجل، deviceIndex=${myEntry.deviceIndex})")
 
                 SyncCycleReport(
                     pulledRecords = pulledRecords,
-                    segmentsDownloaded = pullRes.segmentsDownloaded,
-                    corruptFilesSkipped = pullRes.corruptFilesSkipped,
+                    segmentsDownloaded = deltaBatch.segmentsDownloaded,
+                    corruptFilesSkipped = 0,
+                    clockSkewWarningAr = deltaBatch.clockSkewWarningAr,
                     currentUserInvalidated = true,
                     storeMeta = meta
                 )
@@ -1010,6 +1074,66 @@ class SyncEngine(
         val currentUserInvalidated: Boolean
     )
 
+    private data class DownloadedJoinDelta(
+        val lines: List<SyncLogLine>,
+        val maxSeqByDevice: Map<String, Long>,
+        val segmentsDownloaded: Int,
+        val clockSkewWarningAr: String?
+    )
+
+    /**
+     * يُنزّل ويفك تشفير كل المقاطع اللاحقة للّقطة في الذاكرة دون تعديل قاعدة البيانات المحلية.
+     * عند فشل التنزيل أو فك التشفير لأي مقطع، يُلقي الاستثناء مباشرةً بحيث تبقى قاعدة البيانات المحلية سليمة.
+     */
+    private suspend fun downloadPendingSegmentsForJoin(
+        accessToken: String,
+        meta: CloudStoreMeta,
+        keyBytes: ByteArray
+    ): DownloadedJoinDelta {
+        val myDeviceId = deviceIdProvider()
+        val approvedIds = meta.approvedDevices.filter { it.active }.map { it.deviceId }.toSet()
+        val allLogFiles = listAllFilesWithPrefix(accessToken, DriveProtocolCodec.LOG_SEGMENT_PREFIX)
+        val candidates = allLogFiles
+            .mapNotNull { file ->
+                val parsed = DriveProtocolCodec.parseLogSegmentName(file.name) ?: return@mapNotNull null
+                if (parsed.deviceId == myDeviceId) return@mapNotNull null
+                if (parsed.deviceId !in approvedIds) return@mapNotNull null
+                Triple(file, parsed.deviceId, parsed.seq)
+            }
+            .sortedWith(compareBy<Triple<DriveSyncFile, String, Long>>({ it.second }, { it.third }))
+
+        val allLines = ArrayList<SyncLogLine>()
+        val maxSeqByDevice = LinkedHashMap<String, Long>()
+        var downloadedCount = 0
+
+        for ((file, remoteDevId, seq) in candidates) {
+            val rawBytes = retryWithBackoff { transport.downloadFile(accessToken, file.id) }
+            val decrypted = try {
+                SyncCrypto.decryptEnvelope(keyBytes, rawBytes, expectedKeyVersion = meta.keyVersion)
+            } catch (e: WrongKeyVersionException) {
+                if (e.envelopeKeyVersion < meta.keyVersion) {
+                    maxSeqByDevice[remoteDevId] = maxOf(maxSeqByDevice[remoteDevId] ?: 0L, seq)
+                    continue
+                }
+                throw e
+            }
+            val parsedLines = String(decrypted.plaintext, Charsets.UTF_8)
+                .lineSequence()
+                .mapNotNull { SyncLogLine.fromJsonLine(it) }
+                .toList()
+            allLines.addAll(parsedLines)
+            maxSeqByDevice[remoteDevId] = maxOf(maxSeqByDevice[remoteDevId] ?: 0L, seq)
+            downloadedCount++
+        }
+
+        return DownloadedJoinDelta(
+            lines = allLines,
+            maxSeqByDevice = maxSeqByDevice,
+            segmentsDownloaded = downloadedCount,
+            clockSkewWarningAr = null
+        )
+    }
+
     private suspend fun pullNewSegmentsInternal(
         accessToken: String,
         meta: CloudStoreMeta,
@@ -1157,8 +1281,10 @@ class SyncEngine(
             val lines = ArrayList<SyncLogLine>(dedup.size)
             for (item in dedup.values) {
                 val spec = SyncTableRegistry.BY_TABLE_NAME[item.tableName] ?: continue
-                // Secondary device NEVER uploads primaryWriteOnly tables (e.g. users)!
-                if (spec.primaryWriteOnly && !isPrimary) continue
+                // Secondary device NEVER uploads primaryWriteOnly tables EXCEPT `users` UPSERT (credentialsOnly PIN changes).
+                if (spec.primaryWriteOnly && !isPrimary) {
+                    if (item.tableName != SyncTableRegistry.TABLE_USERS || item.opType == "DELETE") continue
+                }
 
                 val tickHlc = hlc.tick().encode()
                 if (item.opType == "DELETE") {
@@ -1174,7 +1300,7 @@ class SyncEngine(
                         )
                     )
                 } else {
-                    val payload = applier.readRowForUpload(item.tableName, item.entityId) ?: continue
+                    val payload = applier.readRowForUpload(item.tableName, item.entityId, isPrimary = isPrimary) ?: continue
                     val ts = payload.optLong("updatedAt", item.createdAt).takeIf { it > 0L } ?: item.createdAt
                     lines.add(
                         SyncLogLine(

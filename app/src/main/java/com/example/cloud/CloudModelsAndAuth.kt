@@ -136,11 +136,11 @@ fun canEnableCloudSync(
     currentUser: UserEntity?
 ): CloudSyncEligibility {
     val activeUsers = users.filter { it.isActive }
-    val hasDefaultOrPendingPin = activeUsers.any { user ->
+    val hasDefaultOrPendingPin = activeUsers.isEmpty() || activeUsers.any { user ->
         user.mustChangePin ||
             user.pinCode == "1234" ||
             (user.pinHash.isNotBlank() && SecurityUtils.verifyPin("1234", user.pinSalt, user.pinHash)) ||
-            (appLockEnabled && user.pinHash.isBlank() && user.pinCode.isBlank())
+            (appLockEnabled && (user.pinHash.isBlank() || user.pinSalt.isBlank()))
     }
     val hasEditSettingsPermission = currentUser?.hasPermission(Permissions.SETTINGS_EDIT) == true
 
@@ -301,6 +301,16 @@ fun translateAuthError(errorCodeOrMessage: String?): CloudAuthErrorTranslation {
         upper.contains("SYNC_PAUSED_FOR_RESTORE") -> CloudAuthErrorTranslation(
             code = "SYNC_PAUSED_FOR_RESTORE",
             messageAr = "المزامنة متوقفة مؤقتاً أثناء استعادة النسخة الاحتياطية."
+        )
+
+        upper.contains("USERS_PIN_REQUIRED") -> CloudAuthErrorTranslation(
+            code = "USERS_PIN_REQUIRED",
+            messageAr = "لا يمكن تفعيل المزامنة السحابية قبل تعيين رمز PIN قوي لكل مستخدم نشط في المتجر."
+        )
+
+        upper.contains("NO_USERS_IN_CLOUD_SNAPSHOT") -> CloudAuthErrorTranslation(
+            code = "NO_USERS_IN_CLOUD_SNAPSHOT",
+            messageAr = "تعذر العثور على مستخدمين نشطين في بيانات المتجر السحابية. لم يتم تعديل بياناتك المحلية — حاول مجدداً."
         )
 
         upper.contains("STORE_ALREADY_EXISTS") -> CloudAuthErrorTranslation(

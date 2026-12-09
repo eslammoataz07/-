@@ -699,18 +699,37 @@ class DriveFullSyncMultiDeviceTest {
         assertEquals(1, SyncTableRegistry.EVENT_TABLES.size)
         assertEquals(30, SyncTableRegistry.ALL_TABLES.size)
 
-        // التحقق أن FullSyncCodec.assertNoSensitiveKeys يرفض الحقول الحساسة
-        val dirtyJson = org.json.JSONObject().apply {
+        // التحقق أن FullSyncCodec.assertNoSensitiveKeys يسمح بـ pinHash على users فقط ويرفضه في أي جدول آخر
+        val userCredJson = org.json.JSONObject().apply {
             put("id", "u1")
-            put("pinHash", "leaked")
+            put("pinHash", "pbkdf2_hash")
+            put("pinSalt", "pbkdf2_salt")
+            put("mustChangePin", false)
         }
-        var caught = false
+        FullSyncCodec.assertNoSensitiveKeys(userCredJson, SyncTableRegistry.TABLE_USERS)
+
+        var caughtOnNonUser = false
         try {
-            FullSyncCodec.assertNoSensitiveKeys(dirtyJson, "users")
+            FullSyncCodec.assertNoSensitiveKeys(userCredJson, SyncTableRegistry.TABLE_PRODUCTS)
         } catch (_: SecurityException) {
-            caught = true
+            caughtOnNonUser = true
         }
-        assertTrue("يجب رمي SecurityException عند وجود pinHash في حمولة المزامنة", caught)
+        assertTrue("يجب رمي SecurityException عند وجود pinHash في جدول غير users", caughtOnNonUser)
+
+        // pinCode النصي وبيانات البصمة والقفل والنقش محظورة دائماً حتى على جدول users
+        for (forbiddenKey in listOf("pinCode", "failedAttempts", "lockedUntil", "biometricKey", "patternHash", "recoveryHash")) {
+            val dirty = org.json.JSONObject().apply {
+                put("id", "u1")
+                put(forbiddenKey, "leaked")
+            }
+            var caughtForbidden = false
+            try {
+                FullSyncCodec.assertNoSensitiveKeys(dirty, SyncTableRegistry.TABLE_USERS)
+            } catch (_: SecurityException) {
+                caughtForbidden = true
+            }
+            assertTrue("يجب رمي SecurityException عند وجود $forbiddenKey حتى في جدول users", caughtForbidden)
+        }
 
         // التحقق من encodeSale لا يُخرج الحقول المشتقة
         val sale = SaleEntity(
