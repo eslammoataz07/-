@@ -465,7 +465,8 @@ class UserCredentialSyncAndSchemaGuardTest {
         devA.engine.applier.applyLinesChunked(
             lines = listOf(forgedNewUserLine, forgedDeleteLine, forgedEscalateLine),
             primaryDeviceId = "dev_A4",
-            isSnapshot = false
+            isSnapshot = false,
+            sourceFileName = DriveProtocolCodec.logSegmentFileName("dev_B4", 1L)
         )
         assertNull("لا يجوز للثانوي إنشاء مستخدم جديد عبر المزامنة", devA.db.userDao().getUserById("u_hacker"))
         assertNotNull("لا يجوز للثانوي حذف مستخدم عبر المزامنة", devA.db.userDao().getUserById("u_admin"))
@@ -608,5 +609,197 @@ class UserCredentialSyncAndSchemaGuardTest {
         assertEquals("يجب الحفاظ على pinHash المحلي عند الاستعادة", admin.pinHash, restoredUser.pinHash)
         assertEquals("يجب الحفاظ على pinSalt المحلي عند الاستعادة", admin.pinSalt, restoredUser.pinSalt)
         assertTrue(devA.auth.login("u_admin", "7418").isSuccess)
+    }
+
+    // =========================================================================
+    // Section 6.8: Anti-Spoofing Attack Test — Secondary Forging Primary deviceId in Segment
+    // =========================================================================
+
+    @Test
+    fun scenario8_secondarySpoofingPrimaryDeviceIdInSegment_rejectedOnAllDevices() = runBlocking {
+        val devA = createDevice("dev_A8", "الأساسي")
+        val devB = createDevice("dev_B8", "ثانوي مخترَق")
+        val devC = createDevice("dev_C8", "ثانوي سليم")
+        val devD = createDevice("dev_D8", "ثانوي ينضم لاحقاً")
+
+        devA.auth.setAppLockEnabled(true)
+        val admin = insertHashedUser(devA.db, "u_admin", "owner", "المدير", UserRole.ADMIN, "7418")
+        val cashier = insertHashedUser(devA.db, "u_cashier", "cashier1", "كاشير 1", UserRole.SALES, "8529")
+        devA.engine.createStoreAsPrimary(token, storeId, "متجر مكافحة التزوير", syncPassword, admin).getOrThrow()
+
+        // انضمام devB و devC قبل الهجوم
+        joinSecondary(devA, devB)
+        joinSecondary(devA, devC)
+
+        // 1) تحقق مباشر على SyncLocalApplier:
+        //    - سطر يدّعي deviceId = dev_A8 داخل ملف log_dev_B8_00000001.msync يجب رفضه فوراً (حتى لإنشاء أدمن أو تغيير دور أو حتى جدول عادي)
+        //    - استدعاء applyLinesChunked بدون sourceFileName صالح على مقطع غير لقطة يجب رفضه بالكامل (fail-closed)
+        nowMs += 5_000L
+        val spoofedCreateAdmin = SyncLogLine(
+            table = SyncTableRegistry.TABLE_USERS,
+            id = "u_spoofed_admin",
+            op = "UPSERT",
+            hlc = String.format("%013d-0001-dev_A8", nowMs),
+            deviceId = "dev_A8", // تزوير معرّف الجهاز الأساسي داخل السطر!
+            updatedAt = nowMs,
+            payload = JSONObject().apply {
+                put("id", "u_spoofed_admin")
+                put("username", "evil_admin")
+                put("fullName", "أدمن مزوّر")
+                put("role", UserRole.ADMIN.name)
+                put("permissions", Permissions.getAllPermissions().joinToString(","))
+                put("isActive", true)
+                put("pinHash", admin.pinHash)
+                put("pinSalt", admin.pinSalt)
+                put("mustChangePin", false)
+                put("updatedAt", nowMs)
+            }
+        )
+        val spoofedEscalateCashier = SyncLogLine(
+            table = SyncTableRegistry.TABLE_USERS,
+            id = "u_cashier",
+            op = "UPSERT",
+            hlc = String.format("%013d-0002-dev_A8", nowMs),
+            deviceId = "dev_A8", // تزوير معرّف الجهاز الأساسي لترقية الدور!
+            updatedAt = nowMs,
+            payload = JSONObject().apply {
+                put("id", "u_cashier")
+                put("username", cashier.username)
+                put("fullName", "كاشير مترقي بالتزوير")
+                put("role", UserRole.ADMIN.name)
+                put("permissions", Permissions.getAllPermissions().joinToString(","))
+                put("isActive", true)
+                put("pinHash", cashier.pinHash)
+                put("pinSalt", cashier.pinSalt)
+                put("mustChangePin", false)
+                put("updatedAt", nowMs)
+            }
+        )
+        val spoofedDeleteAdmin = SyncLogLine(
+            table = SyncTableRegistry.TABLE_USERS,
+            id = "u_admin",
+            op = "DELETE",
+            hlc = String.format("%013d-0003-dev_A8", nowMs),
+            deviceId = "dev_A8",
+            updatedAt = nowMs,
+            payload = null
+        )
+        val spoofedCategory = SyncLogLine(
+            table = SyncTableRegistry.TABLE_CATEGORIES,
+            id = "cat_spoofed",
+            op = "UPSERT",
+            hlc = String.format("%013d-0004-dev_A8", nowMs),
+            deviceId = "dev_A8", // حتى جدول مسموح للثانوي يجب رفضه عند اختلاف deviceId السطر عن اسم الملف!
+            updatedAt = nowMs,
+            payload = JSONObject().apply {
+                put("id", "cat_spoofed")
+                put("name", "قسم مزوّر")
+                put("updatedAt", nowMs)
+            }
+        )
+        val spoofedLines = listOf(spoofedCreateAdmin, spoofedEscalateCashier, spoofedDeleteAdmin, spoofedCategory)
+
+        val missingFileRes = devA.engine.applier.applyLinesChunked(
+            lines = spoofedLines,
+            primaryDeviceId = "dev_A8",
+            isSnapshot = false,
+            sourceFileName = null
+        )
+        assertEquals("يجب رفض كل السطور عند غياب اسم ملف المقطع", 0, missingFileRes.appliedCount)
+        assertEquals(spoofedLines.size, missingFileRes.skippedCount)
+
+        val directRes = devA.engine.applier.applyLinesChunked(
+            lines = spoofedLines,
+            primaryDeviceId = "dev_A8",
+            isSnapshot = false,
+            sourceFileName = DriveProtocolCodec.logSegmentFileName("dev_B8", 1L)
+        )
+        assertEquals("يجب رفض كل السطور التي يختلف deviceId بداخلها عن اسم ملف المقطع", 0, directRes.appliedCount)
+        assertEquals(spoofedLines.size, directRes.skippedCount)
+        assertNull(devA.db.userDao().getUserById("u_spoofed_admin"))
+        assertEquals(UserRole.SALES.name, devA.db.userDao().getUserById("u_cashier")!!.role)
+        assertNotNull(devA.db.userDao().getUserById("u_admin"))
+        assertNull(devA.db.categoryDao().getCategoryById("cat_spoofed"))
+
+        // 2) هجوم حقيقي كامل عبر Google Drive:
+        //    الثانوي المخترق devB يرفع ملف log_dev_B8_00000001.msync مشفّراً بمفتاح المتجر الحقيقي
+        //    يحتوي السطور المزوّرة بـ deviceId = dev_A8 + سطراً شرعياً واحداً بـ deviceId = dev_B8
+        val honestCategoryLine = SyncLogLine(
+            table = SyncTableRegistry.TABLE_CATEGORIES,
+            id = "cat_honest_from_b",
+            op = "UPSERT",
+            hlc = String.format("%013d-0005-dev_B8", nowMs),
+            deviceId = "dev_B8",
+            updatedAt = nowMs,
+            payload = JSONObject().apply {
+                put("id", "cat_honest_from_b")
+                put("name", "قسم شرعي من الثانوي")
+                put("updatedAt", nowMs)
+            }
+        )
+        val devBKey = devB.keyStore.loadKey()!!
+        val segment1Plain = (spoofedLines + honestCategoryLine)
+            .joinToString("\n") { it.toJsonLine() }
+            .toByteArray(Charsets.UTF_8)
+        val segment1Enc = SyncCrypto.encryptEnvelope(
+            keyBytes = devBKey,
+            plaintext = segment1Plain,
+            keyVersion = 1,
+            deviceId = "dev_B8",
+            seq = 1L,
+            payloadType = "SEGMENT"
+        )
+        transport.uploadFile(
+            accessToken = token,
+            name = DriveProtocolCodec.logSegmentFileName("dev_B8", 1L),
+            mimeType = DriveProtocolCodec.MIME_MSYNC,
+            bytes = segment1Enc
+        )
+
+        // وأيضاً محاولة ثانية يزوّر فيها devB حتى ترويسة الغلاف المشفّر (header.deviceId = dev_A8) داخل log_dev_B8_00000002.msync
+        val segment2Enc = SyncCrypto.encryptEnvelope(
+            keyBytes = devBKey,
+            plaintext = spoofedCreateAdmin.toJsonLine().toByteArray(Charsets.UTF_8),
+            keyVersion = 1,
+            deviceId = "dev_A8",
+            seq = 2L,
+            payloadType = "SEGMENT"
+        )
+        transport.uploadFile(
+            accessToken = token,
+            name = DriveProtocolCodec.logSegmentFileName("dev_B8", 2L),
+            mimeType = DriveProtocolCodec.MIME_MSYNC,
+            bytes = segment2Enc
+        )
+
+        // 3) التحقق من رفض التزوير على الجهاز الأساسي (devA)
+        devA.engine.syncNow(token).getOrThrow()
+        assertNull("يجب رفض إنشاء أدمن مزوّر على الأساسي", devA.db.userDao().getUserById("u_spoofed_admin"))
+        val cashierOnA = devA.db.userDao().getUserById("u_cashier")!!
+        assertEquals("يجب بقاء دور الكاشير دون تصعيد على الأساسي", UserRole.SALES.name, cashierOnA.role)
+        assertEquals("كاشير 1", cashierOnA.fullName)
+        assertNotNull("يجب عدم حذف المدير الأساسي", devA.db.userDao().getUserById("u_admin"))
+        assertNull("يجب رفض السطر المزوّر حتى على جدول categories", devA.db.categoryDao().getCategoryById("cat_spoofed"))
+        assertNotNull("السطر الشرعي المطابق لاسم الملف يستمر بالعمل طبيعياً", devA.db.categoryDao().getCategoryById("cat_honest_from_b"))
+
+        // 4) التحقق من رفض التزوير على جهاز ثانوي سليم قائم (devC)
+        devC.engine.syncNow(token).getOrThrow()
+        assertNull("يجب رفض إنشاء أدمن مزوّر على الثانوي القائم", devC.db.userDao().getUserById("u_spoofed_admin"))
+        val cashierOnC = devC.db.userDao().getUserById("u_cashier")!!
+        assertEquals("يجب بقاء دور الكاشير دون تصعيد على الثانوي القائم", UserRole.SALES.name, cashierOnC.role)
+        assertEquals("كاشير 1", cashierOnC.fullName)
+        assertNotNull(devC.db.userDao().getUserById("u_admin"))
+        assertNull(devC.db.categoryDao().getCategoryById("cat_spoofed"))
+        assertNotNull(devC.db.categoryDao().getCategoryById("cat_honest_from_b"))
+
+        // 5) التحقق من رفض التزوير حتى على جهاز ثانوي جديد ينضم بعد رفع المقاطع المزوّرة (devD via replaceAllDataAtomicallyForJoin)
+        joinSecondary(devA, devD)
+        assertNull("يجب رفض إنشاء أدمن مزوّر أثناء الانضمام الأولي للثانوي الجديد", devD.db.userDao().getUserById("u_spoofed_admin"))
+        val cashierOnD = devD.db.userDao().getUserById("u_cashier")!!
+        assertEquals("يجب بقاء دور الكاشير دون تصعيد على الثانوي الجديد", UserRole.SALES.name, cashierOnD.role)
+        assertEquals("كاشير 1", cashierOnD.fullName)
+        assertNotNull(devD.db.userDao().getUserById("u_admin"))
+        assertNull(devD.db.categoryDao().getCategoryById("cat_spoofed"))
+        assertNotNull(devD.db.categoryDao().getCategoryById("cat_honest_from_b"))
     }
 }

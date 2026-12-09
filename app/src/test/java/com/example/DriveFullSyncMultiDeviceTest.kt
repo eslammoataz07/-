@@ -837,6 +837,7 @@ class DriveFullSyncMultiDeviceTest {
         val applyReport = devTarget.engine.applier.applyLinesChunked(
             lines = decodedLines,
             primaryDeviceId = "dev_perf_src",
+            sourceFileName = DriveProtocolCodec.logSegmentFileName("dev_perf_src", 1L),
             chunkSize = 500
         )
         val elapsedMs = System.currentTimeMillis() - startMs

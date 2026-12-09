@@ -417,19 +417,24 @@ class SyncEngine(
                 }
                 val deltaBatch = downloadPendingSegmentsForJoin(accessToken, meta, derivedKey)
                 meta.latestSnapshotHlc?.let { hlc.restore(it) }
-                for (line in deltaBatch.lines) {
-                    HlcTimestamp.parse(line.hlc)?.let { hlc.receive(it) }
+                for (seg in deltaBatch.segments) {
+                    val segDevId = DriveProtocolCodec.parseLogSegmentName(seg.fileName)?.deviceId
+                    for (line in seg.lines) {
+                        if (segDevId != null && line.deviceId == segDevId) {
+                            HlcTimestamp.parse(line.hlc)?.let { hlc.receive(it) }
+                        }
+                    }
                 }
 
                 onProgress?.invoke(SyncProgress(phaseLabelAr = "تطبيق بيانات المتجر والمستخدمين وإعادة حساب الأرصدة...", completedSteps = 3, totalSteps = 4))
                 val pulledRecords: Int
                 if (isFirstFreshPull) {
                     val requireActiveUser = snapshotLines.any { it.table == SyncTableRegistry.TABLE_USERS } ||
-                        deltaBatch.lines.any { it.table == SyncTableRegistry.TABLE_USERS } ||
+                        deltaBatch.segments.any { seg -> seg.lines.any { it.table == SyncTableRegistry.TABLE_USERS } } ||
                         db.userDao().getAllUsersList().any { it.isActive }
                     val applyRes = applier.replaceAllDataAtomicallyForJoin(
                         snapshotLines = snapshotLines,
-                        deltaLines = deltaBatch.lines,
+                        deltaSegments = deltaBatch.segments,
                         primaryDeviceId = meta.primaryDeviceId,
                         requireAtLeastOneActiveUser = requireActiveUser
                     ) {
@@ -441,8 +446,15 @@ class SyncEngine(
                     if (snapshotLines.isNotEmpty()) {
                         count += applier.applyLinesChunked(snapshotLines, meta.primaryDeviceId, isSnapshot = true).appliedCount
                     }
-                    if (deltaBatch.lines.isNotEmpty()) {
-                        count += applier.applyLinesChunked(deltaBatch.lines, meta.primaryDeviceId, isSnapshot = false).appliedCount
+                    for (seg in deltaBatch.segments) {
+                        if (seg.lines.isNotEmpty()) {
+                            count += applier.applyLinesChunked(
+                                lines = seg.lines,
+                                primaryDeviceId = meta.primaryDeviceId,
+                                isSnapshot = false,
+                                sourceFileName = seg.fileName
+                            ).appliedCount
+                        }
                     }
                     recomputer.recomputeAll()
                     pulledRecords = count
@@ -596,11 +608,11 @@ class SyncEngine(
                 //    verify active users exist, and recompute balances/stock inside ONE Room transaction.
                 onProgress?.invoke(SyncProgress(phaseLabelAr = "تطبيق بيانات المتجر والمستخدمين وإعادة حساب الأرصدة...", completedSteps = 3, totalSteps = 4))
                 val requireActiveUser = snapshotLines.any { it.table == SyncTableRegistry.TABLE_USERS } ||
-                    deltaBatch.lines.any { it.table == SyncTableRegistry.TABLE_USERS } ||
+                    deltaBatch.segments.any { seg -> seg.lines.any { it.table == SyncTableRegistry.TABLE_USERS } } ||
                     db.userDao().getAllUsersList().any { it.isActive }
                 val applyRes = applier.replaceAllDataAtomicallyForJoin(
                     snapshotLines = snapshotLines,
-                    deltaLines = deltaBatch.lines,
+                    deltaSegments = deltaBatch.segments,
                     primaryDeviceId = meta.primaryDeviceId,
                     requireAtLeastOneActiveUser = requireActiveUser
                 ) {
@@ -612,8 +624,13 @@ class SyncEngine(
                 onDeviceIndexAssigned(myEntry.deviceIndex)
                 db.syncDao().setDeviceId(myDeviceId)
                 meta.latestSnapshotHlc?.let { hlc.restore(it) }
-                for (line in deltaBatch.lines) {
-                    HlcTimestamp.parse(line.hlc)?.let { hlc.receive(it) }
+                for (seg in deltaBatch.segments) {
+                    val segDevId = DriveProtocolCodec.parseLogSegmentName(seg.fileName)?.deviceId
+                    for (line in seg.lines) {
+                        if (segDevId != null && line.deviceId == segDevId) {
+                            HlcTimestamp.parse(line.hlc)?.let { hlc.receive(it) }
+                        }
+                    }
                 }
                 for ((devId, seq) in deltaBatch.maxSeqByDevice) {
                     setAppliedSeqForDevice(devId, seq)
@@ -1075,7 +1092,7 @@ class SyncEngine(
     )
 
     private data class DownloadedJoinDelta(
-        val lines: List<SyncLogLine>,
+        val segments: List<SourcedSyncSegment>,
         val maxSeqByDevice: Map<String, Long>,
         val segmentsDownloaded: Int,
         val clockSkewWarningAr: String?
@@ -1102,7 +1119,7 @@ class SyncEngine(
             }
             .sortedWith(compareBy<Triple<DriveSyncFile, String, Long>>({ it.second }, { it.third }))
 
-        val allLines = ArrayList<SyncLogLine>()
+        val segments = ArrayList<SourcedSyncSegment>()
         val maxSeqByDevice = LinkedHashMap<String, Long>()
         var downloadedCount = 0
 
@@ -1117,17 +1134,23 @@ class SyncEngine(
                 }
                 throw e
             }
+            // Reject segments whose authenticated envelope header deviceId differs from the filename's deviceId
+            if (decrypted.header.deviceId != remoteDevId) {
+                logStore?.append("all", "spoofed_segment_rejected", "تم رفض مقطع مزوّر (${file.name}): عدم تطابق deviceId في ترويسة التشفير")
+                maxSeqByDevice[remoteDevId] = maxOf(maxSeqByDevice[remoteDevId] ?: 0L, seq)
+                continue
+            }
             val parsedLines = String(decrypted.plaintext, Charsets.UTF_8)
                 .lineSequence()
                 .mapNotNull { SyncLogLine.fromJsonLine(it) }
                 .toList()
-            allLines.addAll(parsedLines)
+            segments.add(SourcedSyncSegment(fileName = file.name, lines = parsedLines))
             maxSeqByDevice[remoteDevId] = maxOf(maxSeqByDevice[remoteDevId] ?: 0L, seq)
             downloadedCount++
         }
 
         return DownloadedJoinDelta(
-            lines = allLines,
+            segments = segments,
             maxSeqByDevice = maxSeqByDevice,
             segmentsDownloaded = downloadedCount,
             clockSkewWarningAr = null
@@ -1191,13 +1214,22 @@ class SyncEngine(
                 continue
             }
 
+            // Reject segments whose authenticated envelope header deviceId differs from the filename's deviceId
+            if (decrypted.header.deviceId != remoteDevId) {
+                corruptCount++
+                logStore?.append("all", "spoofed_segment_rejected", "تم رفض مقطع مزوّر (${file.name}): عدم تطابق deviceId في ترويسة التشفير")
+                setAppliedSeqForDevice(remoteDevId, seq)
+                continue
+            }
+
             val lines = String(decrypted.plaintext, Charsets.UTF_8)
                 .lineSequence()
                 .mapNotNull { SyncLogLine.fromJsonLine(it) }
                 .toList()
 
-            // Advance HLC & detect clock skew
+            // Advance HLC & detect clock skew (only from lines whose deviceId matches the segment filename)
             for (line in lines) {
+                if (line.deviceId != remoteDevId) continue
                 val remoteHlc = HlcTimestamp.parse(line.hlc)
                 if (remoteHlc != null) {
                     val rec = hlc.receive(remoteHlc)
@@ -1223,7 +1255,8 @@ class SyncEngine(
             val applyRes = applier.applyLinesChunked(
                 lines = lines,
                 primaryDeviceId = meta.primaryDeviceId,
-                isSnapshot = false
+                isSnapshot = false,
+                sourceFileName = file.name
             )
             totalPulled += applyRes.appliedCount
             if (applyRes.currentUserInvalidated) userInvalidated = true

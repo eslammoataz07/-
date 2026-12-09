@@ -18,6 +18,15 @@ data class ApplyBatchResult(
 )
 
 /**
+ * مقطع سجل قادم من ملف Google Drive باسم `log_<deviceId>_<seq>.msync` مع سطوره المفكّكة،
+ * بحيث يعتمد [SyncLocalApplier] في تحديد مصدر السطر على اسم الملف نفسه لا على حقل `deviceId` داخل السطر.
+ */
+data class SourcedSyncSegment(
+    val fileName: String,
+    val lines: List<SyncLogLine>
+)
+
+/**
  * طبقة القراءة والتطبيق المحلية الكاملة لقاعدة بيانات Room لجميع الجداول (9 أساسية + 20 تشغيلية + أحداث الحالة).
  * - تفعّل `isApplyingRemote` في الذاكرة و `sync_state['applyingRemote'] = '1'` داخل Room لمنع حلقات التغذية الراجعة.
  * - تطبّق الدفعات الكبيرة (مثل 20,000 عملية) على دفعات (500 سجل/معاملة) مع `yield()` على Dispatchers.IO دون تجميد الواجهة.
@@ -290,10 +299,20 @@ class SyncLocalApplier(
         lines: List<SyncLogLine>,
         primaryDeviceId: String,
         isSnapshot: Boolean = false,
+        sourceFileName: String? = null,
         chunkSize: Int = DEFAULT_CHUNK_SIZE,
         onChunkProgress: ((appliedSoFar: Int, total: Int) -> Unit)? = null
     ): ApplyBatchResult = withContext(Dispatchers.IO) {
         if (lines.isEmpty()) return@withContext ApplyBatchResult()
+
+        // Fail-closed: non-snapshot segments MUST come from a valid `log_<deviceId>_<seq>.msync` file.
+        val fileSourceDeviceId: String? = if (isSnapshot) {
+            null
+        } else {
+            sourceFileName?.let { DriveProtocolCodec.parseLogSegmentName(it)?.deviceId }
+                ?.takeIf { it.isNotBlank() }
+                ?: return@withContext ApplyBatchResult(appliedCount = 0, skippedCount = lines.size)
+        }
 
         var totalApplied = 0
         var totalSkipped = 0
@@ -308,7 +327,13 @@ class SyncLocalApplier(
                     db.syncDao().setApplyingRemote(true)
                     try {
                         for (line in chunk) {
-                            val outcome = applySingleLine(line, primaryDeviceId, isSnapshot, affected)
+                            val outcome = applySingleLine(
+                                line = line,
+                                primaryDeviceId = primaryDeviceId,
+                                isSnapshot = isSnapshot,
+                                fileSourceDeviceId = fileSourceDeviceId,
+                                affected = affected
+                            )
                             if (outcome.applied) totalApplied++ else totalSkipped++
                             if (outcome.currentUserInvalidated) userInvalidated = true
                         }
@@ -368,7 +393,7 @@ class SyncLocalApplier(
      */
     suspend fun replaceAllDataAtomicallyForJoin(
         snapshotLines: List<SyncLogLine>,
-        deltaLines: List<SyncLogLine>,
+        deltaSegments: List<SourcedSyncSegment>,
         primaryDeviceId: String,
         requireAtLeastOneActiveUser: Boolean,
         recomputeInTx: suspend () -> Unit
@@ -392,12 +417,33 @@ class SyncLocalApplier(
                     db.syncDao().deleteAllConflicts()
 
                     for (line in snapshotLines) {
-                        val outcome = applySingleLine(line, primaryDeviceId, isSnapshot = true, affected = affected)
+                        val outcome = applySingleLine(
+                            line = line,
+                            primaryDeviceId = primaryDeviceId,
+                            isSnapshot = true,
+                            fileSourceDeviceId = null,
+                            affected = affected
+                        )
                         if (outcome.applied) totalApplied++ else totalSkipped++
                     }
-                    for (line in deltaLines) {
-                        val outcome = applySingleLine(line, primaryDeviceId, isSnapshot = false, affected = affected)
-                        if (outcome.applied) totalApplied++ else totalSkipped++
+                    for (segment in deltaSegments) {
+                        val segDeviceId = DriveProtocolCodec.parseLogSegmentName(segment.fileName)
+                            ?.deviceId
+                            ?.takeIf { it.isNotBlank() }
+                        if (segDeviceId == null) {
+                            totalSkipped += segment.lines.size
+                            continue
+                        }
+                        for (line in segment.lines) {
+                            val outcome = applySingleLine(
+                                line = line,
+                                primaryDeviceId = primaryDeviceId,
+                                isSnapshot = false,
+                                fileSourceDeviceId = segDeviceId,
+                                affected = affected
+                            )
+                            if (outcome.applied) totalApplied++ else totalSkipped++
+                        }
                     }
 
                     if (requireAtLeastOneActiveUser) {
@@ -435,15 +481,28 @@ class SyncLocalApplier(
         line: SyncLogLine,
         primaryDeviceId: String,
         isSnapshot: Boolean,
+        fileSourceDeviceId: String?,
         affected: AffectedEntities
     ): SingleLineOutcome {
         val spec = SyncTableRegistry.BY_TABLE_NAME[line.table] ?: return SingleLineOutcome(false)
         val excluded = spec.excludedColumns
 
-        val isFromNonPrimary = !isSnapshot &&
-            line.deviceId.isNotBlank() &&
-            primaryDeviceId.isNotBlank() &&
-            line.deviceId != primaryDeviceId
+        // Security rule (anti-spoofing):
+        // 1) For incremental log segments (`!isSnapshot`), authority (primary vs secondary) is determined
+        //    EXCLUSIVELY from the Drive segment filename `log_<deviceId>_<seq>.msync` (`fileSourceDeviceId`),
+        //    NEVER from `line.deviceId` inside the JSON payload.
+        // 2) Any line whose embedded `line.deviceId` is blank or differs from `fileSourceDeviceId` is REJECTED.
+        val isFromNonPrimary = if (isSnapshot) {
+            false
+        } else {
+            if (fileSourceDeviceId.isNullOrBlank()) {
+                return SingleLineOutcome(false)
+            }
+            if (line.deviceId.isBlank() || line.deviceId != fileSourceDeviceId) {
+                return SingleLineOutcome(false)
+            }
+            primaryDeviceId.isBlank() || fileSourceDeviceId != primaryDeviceId
+        }
 
         // Security rule: primaryWriteOnly tables reject non-primary writes EXCEPT
         // `users` UPSERT (which is strictly filtered to PBKDF2 PIN credential updates on existing users).
