@@ -163,10 +163,10 @@ class SyncPhaseBPrepRobolectricTest {
         helper.writableDatabase.close()
         helper.close()
 
-        // Now open with Room v18 using MIGRATION_16_17 + MIGRATION_17_18 — Room validates exact v18 schema!
+        // Now open with Room v19 using MIGRATION_16_17 + MIGRATION_17_18 + MIGRATION_18_19 — Room validates exact v19 schema!
         val roomDb = Room.databaseBuilder(context, AppDatabase::class.java, dbName)
             .allowMainThreadQueries()
-            .addMigrations(AppDatabase.MIGRATION_16_17, AppDatabase.MIGRATION_17_18)
+            .addMigrations(AppDatabase.MIGRATION_16_17, AppDatabase.MIGRATION_17_18, AppDatabase.MIGRATION_18_19)
             .addCallback(AppDatabase.SYNC_TRIGGERS_CALLBACK)
             .build()
 

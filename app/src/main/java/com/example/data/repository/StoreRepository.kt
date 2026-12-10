@@ -20,12 +20,17 @@ class StoreRepository(
     private val deviceIndexProvider: () -> Int = { 0 }
 ) {
 
-    private fun currentDeviceIndex(): Int = deviceIndexProvider().coerceIn(
+    private val ordersDelegate = StoreOrdersDelegate(db, this)
+    private val salesReturnsDelegate = StoreSalesReturnsDelegate(db, this)
+    private val financeLedgerDelegate = StoreFinanceLedgerDelegate(db, this)
+    private val notesDelegate = StoreNotesDelegate(db)
+
+    internal fun currentDeviceIndex(): Int = deviceIndexProvider().coerceIn(
         InvoiceNumbering.MIN_DEVICE_INDEX,
         InvoiceNumbering.MAX_DEVICE_INDEX
     )
 
-    private suspend fun allocateNextFreeSaleNumber(deviceIdx: Int): Long {
+    internal suspend fun allocateNextFreeSaleNumber(deviceIdx: Int): Long {
         val maxInRange = db.saleDao().getMaxInvoiceNumberInRange(
             InvoiceNumbering.rangeStart(deviceIdx),
             InvoiceNumbering.normalRangeEnd(deviceIdx)
@@ -41,7 +46,7 @@ class StoreRepository(
         return candidate
     }
 
-    private suspend fun allocateNextFreeReturnNumber(deviceIdx: Int): Long {
+    internal suspend fun allocateNextFreeReturnNumber(deviceIdx: Int): Long {
         val maxInRange = db.returnDao().getMaxReturnNumberInRange(
             InvoiceNumbering.rangeStart(deviceIdx),
             InvoiceNumbering.normalRangeEnd(deviceIdx)
@@ -111,6 +116,8 @@ class StoreRepository(
     val totalExpensesCount: Flow<Int> = db.expenseDao().getTotalExpensesCountFlow()
     val totalIncomesCount: Flow<Int> = db.incomeDao().getTotalIncomesCountFlow()
     val totalTransactionsCount: Flow<Int> = db.accountDao().getTotalTransactionsCountFlow()
+    val totalAuditLogsCount: Flow<Int> = db.auditLogDao().getTotalLogsCount()
+    val totalOrdersCount: Flow<Int> = db.orderDao().getTotalOrdersCount()
 
     fun getSalesBetween(startTime: Long, endTime: Long): Flow<List<SaleEntity>> =
         db.saleDao().getSalesBetween(startTime, endTime)
@@ -196,6 +203,117 @@ class StoreRepository(
     fun getActivityTransactionsMatchingCount(typeFilter: String, query: String): Flow<Int> =
         db.accountDao().getActivityTransactionsMatchingCount(typeFilter, query)
 
+    fun getMovementsForProductPaged(productId: String, limit: Int): Flow<List<StockMovementEntity>> =
+        db.stockMovementDao().getMovementsForProductPaged(productId, limit)
+    fun getMovementsCountForProduct(productId: String): Flow<Int> =
+        db.stockMovementDao().getMovementsCountForProduct(productId)
+
+    fun getAuditLogsPaged(limit: Int): Flow<List<AuditLogEntity>> =
+        db.auditLogDao().getLogsPaged(limit)
+
+    fun getOrdersPaged(statusFilter: String, query: String, limit: Int): Flow<List<OrderEntity>> =
+        db.orderDao().getOrdersPaged(statusFilter, query, limit, InvoiceNumbering.parse(query))
+    fun getOrdersMatchingCount(statusFilter: String, query: String): Flow<Int> =
+        db.orderDao().getOrdersMatchingCount(statusFilter, query, InvoiceNumbering.parse(query))
+
+    fun getShipmentsForOrderIds(orderIds: List<String>): Flow<List<ShipmentEntity>> =
+        if (orderIds.isEmpty()) kotlinx.coroutines.flow.flowOf(emptyList())
+        else db.shipmentDao().getShipmentsForOrderIds(orderIds)
+
+    // SQL Period Aggregates & Paged Limit/Offset Queries
+    fun getSalesPeriodAggregate(startTime: Long, endTime: Long) =
+        db.saleDao().getSalesPeriodAggregate(startTime, endTime)
+    suspend fun getSalesPeriodAggregateSync(startTime: Long, endTime: Long) =
+        db.saleDao().getSalesPeriodAggregateSync(startTime, endTime)
+
+    fun getSaleItemsCogsAggregate(startTime: Long, endTime: Long) =
+        db.saleDao().getSaleItemsCogsAggregate(startTime, endTime)
+    suspend fun getSaleItemsCogsAggregateSync(startTime: Long, endTime: Long) =
+        db.saleDao().getSaleItemsCogsAggregateSync(startTime, endTime)
+
+    fun getDailySalesAggregates(startTime: Long, endTime: Long, tzOffsetMillis: Long) =
+        db.saleDao().getDailySalesAggregates(startTime, endTime, tzOffsetMillis)
+    suspend fun getDailySalesAggregatesSync(startTime: Long, endTime: Long, tzOffsetMillis: Long) =
+        db.saleDao().getDailySalesAggregatesSync(startTime, endTime, tzOffsetMillis)
+
+    fun getCategorySalesAggregates(startTime: Long, endTime: Long) =
+        db.saleDao().getCategorySalesAggregates(startTime, endTime)
+    suspend fun getCategorySalesAggregatesSync(startTime: Long, endTime: Long) =
+        db.saleDao().getCategorySalesAggregatesSync(startTime, endTime)
+
+    fun getTopSellingItemsBetween(startTime: Long, endTime: Long, limit: Int = 5) =
+        db.saleDao().getTopSellingItemsBetween(startTime, endTime, limit)
+    suspend fun getTopSellingItemsBetweenSync(startTime: Long, endTime: Long, limit: Int = 5) =
+        db.saleDao().getTopSellingItemsBetweenSync(startTime, endTime, limit)
+
+    fun getActiveSalesBetweenPaged(startTime: Long, endTime: Long, limit: Int, offset: Int = 0) =
+        db.saleDao().getActiveSalesBetweenPaged(startTime, endTime, limit, offset)
+    suspend fun getActiveSalesBetweenPagedSync(startTime: Long, endTime: Long, limit: Int, offset: Int = 0) =
+        db.saleDao().getActiveSalesBetweenPagedSync(startTime, endTime, limit, offset)
+
+    fun getSaleItemsForProductBetweenPaged(
+        productId: String,
+        productName: String,
+        startTime: Long,
+        endTime: Long,
+        limit: Int,
+        offset: Int = 0
+    ) = db.saleDao().getSaleItemsForProductBetweenPaged(productId, productName, startTime, endTime, limit, offset)
+
+    fun getReturnsPeriodSummary(startTime: Long, endTime: Long) =
+        db.returnDao().getReturnsPeriodSummary(startTime, endTime)
+    suspend fun getReturnsPeriodSummarySync(startTime: Long, endTime: Long) =
+        db.returnDao().getReturnsPeriodSummarySync(startTime, endTime)
+
+    fun getReturnItemsPeriodAggregate(startTime: Long, endTime: Long) =
+        db.returnDao().getReturnItemsPeriodAggregate(startTime, endTime)
+    suspend fun getReturnItemsPeriodAggregateSync(startTime: Long, endTime: Long) =
+        db.returnDao().getReturnItemsPeriodAggregateSync(startTime, endTime)
+
+    fun getExpensesPeriodSummary(startTime: Long, endTime: Long) =
+        db.expenseDao().getExpensesPeriodSummary(startTime, endTime)
+    suspend fun getExpensesPeriodSummarySync(startTime: Long, endTime: Long) =
+        db.expenseDao().getExpensesPeriodSummarySync(startTime, endTime)
+
+    fun getExpensesByCategoryBetween(startTime: Long, endTime: Long) =
+        db.expenseDao().getExpensesByCategoryBetween(startTime, endTime)
+    suspend fun getExpensesByCategoryBetweenSync(startTime: Long, endTime: Long) =
+        db.expenseDao().getExpensesByCategoryBetweenSync(startTime, endTime)
+
+    fun getExpensesByCategoryBetweenPaged(category: String, startTime: Long, endTime: Long, limit: Int, offset: Int = 0) =
+        db.expenseDao().getExpensesByCategoryBetweenPaged(category, startTime, endTime, limit, offset)
+
+    fun getIncomesPeriodSummary(startTime: Long, endTime: Long) =
+        db.incomeDao().getIncomesPeriodSummary(startTime, endTime)
+    suspend fun getIncomesPeriodSummarySync(startTime: Long, endTime: Long) =
+        db.incomeDao().getIncomesPeriodSummarySync(startTime, endTime)
+
+    fun getPeriodTotalsByType(startTime: Long, endTime: Long) =
+        db.accountDao().getPeriodTotalsByType(startTime, endTime)
+    suspend fun getPeriodTotalsByTypeSync(startTime: Long, endTime: Long) =
+        db.accountDao().getPeriodTotalsByTypeSync(startTime, endTime)
+
+    fun getPeriodTotalsByAccount(startTime: Long, endTime: Long) =
+        db.accountDao().getPeriodTotalsByAccount(startTime, endTime)
+    suspend fun getPeriodTotalsByAccountSync(startTime: Long, endTime: Long) =
+        db.accountDao().getPeriodTotalsByAccountSync(startTime, endTime)
+
+    fun getPeriodTotalsByDay(startTime: Long, endTime: Long, tzOffsetMillis: Long) =
+        db.accountDao().getPeriodTotalsByDay(startTime, endTime, tzOffsetMillis)
+    suspend fun getPeriodTotalsByDaySync(startTime: Long, endTime: Long, tzOffsetMillis: Long) =
+        db.accountDao().getPeriodTotalsByDaySync(startTime, endTime, tzOffsetMillis)
+
+    fun getRecentPersonalTransactionsBetween(startTime: Long, endTime: Long, limit: Int = 10) =
+        db.accountDao().getRecentPersonalTransactionsBetween(startTime, endTime, limit)
+
+    fun getTransactionsForAccountPaged(accountId: String, limit: Int, offset: Int = 0) =
+        db.accountDao().getTransactionsForAccountPaged(accountId, limit, offset)
+    suspend fun getTransactionsForAccountPagedSync(accountId: String, limit: Int, offset: Int = 0) =
+        db.accountDao().getTransactionsForAccountPagedSync(accountId, limit, offset)
+
+    suspend fun getActivityTransactionsPagedOffsetSync(typeFilter: String, query: String, limit: Int, offset: Int) =
+        db.accountDao().getActivityTransactionsPagedOffsetSync(typeFilter, query, limit, offset)
+
     fun searchProducts(query: String): Flow<List<ProductEntity>> = db.productDao().searchProducts(query)
     fun searchCustomers(query: String): Flow<List<CustomerEntity>> = db.customerDao().searchCustomers(query)
     fun searchSuppliers(query: String): Flow<List<SupplierEntity>> = db.supplierDao().searchSuppliers(query)
@@ -237,7 +355,7 @@ class StoreRepository(
         }
     }
 
-    private fun requireAuthorizedActor(actor: UserEntity?, permission: String, actionName: String): UserEntity {
+    internal fun requireAuthorizedActor(actor: UserEntity?, permission: String, actionName: String): UserEntity {
         val validActor = actor ?: throw SecurityException("يجب تسجيل الدخول أولاً لتنفيذ عملية: $actionName")
         requirePermission(validActor, permission, actionName)
         return validActor
@@ -690,7 +808,7 @@ class StoreRepository(
     }
 
     // Customer & Supplier Ledger Operations
-    private suspend fun postCustomerEntry(
+    internal suspend fun postCustomerEntry(
         customerId: String,
         type: String,
         debit: Double = 0.0,
@@ -723,7 +841,7 @@ class StoreRepository(
         return entry
     }
 
-    private suspend fun postSupplierEntry(
+    internal suspend fun postSupplierEntry(
         supplierId: String,
         type: String,
         debit: Double = 0.0,
@@ -887,770 +1005,37 @@ class StoreRepository(
     fun getSupplierLedger(supplierId: String) = db.supplierLedgerDao().getLedgerForSupplier(supplierId)
     suspend fun getSupplierLedgerSync(supplierId: String) = db.supplierLedgerDao().getLedgerForSupplierSync(supplierId)
 
-    // Void Sale (إلغاء فاتورة البيع مع عكس المخزون والأموال)
-    suspend fun voidSale(saleId: String, reason: String, currentUser: UserEntity?): String = db.withTransaction {
-        requireAuthorizedActor(currentUser, Permissions.SALES_VOID, "إلغاء فاتورة بيع")
-        val sale = db.saleDao().getSaleById(saleId) ?: return@withTransaction ""
-        if (sale.status == SaleStatus.VOIDED.name) return@withTransaction ""
-        if (sale.status != SaleStatus.COMPLETED.name || sale.returnedAmount > 0.0) {
-            throw IllegalStateException("لا يمكن إلغاء فاتورة تم عمل مرتجع لها جزئياً أو كلياً")
-        }
+    // Sales, Purchases, Returns & Void Operations (delegated to StoreSalesReturnsDelegate)
+    suspend fun voidSale(saleId: String, reason: String, currentUser: UserEntity?): String =
+        salesReturnsDelegate.voidSale(saleId, reason, currentUser)
 
-        val saleLedgerEntry = if (!sale.customerId.isNullOrBlank()) {
-            db.customerLedgerDao().getLedgerForCustomerSync(sale.customerId)
-                .firstOrNull { it.type == CustomerLedgerType.SALE.name && it.refId == sale.id }
-        } else null
+    suspend fun voidPurchase(purchaseId: String, reason: String, currentUser: UserEntity?) =
+        salesReturnsDelegate.voidPurchase(purchaseId, reason, currentUser)
 
-        val hasSnapshot = sale.paidAtSale > 0.0 || sale.creditAtSale > 0.0
-        val originalCreditAtSale = when {
-            saleLedgerEntry != null -> round2(saleLedgerEntry.debit)
-            hasSnapshot -> round2(sale.creditAtSale)
-            else -> round2(sale.remainingAmount)
-        }
-        val originalPaidAtSale = when {
-            hasSnapshot -> round2(sale.paidAtSale)
-            saleLedgerEntry != null -> round2(maxOf(0.0, sale.finalAmount - originalCreditAtSale))
-            else -> round2(sale.paidAmount)
-        }
+    suspend fun deleteExpenseSafe(expense: ExpenseEntity, currentUser: UserEntity?) =
+        salesReturnsDelegate.deleteExpenseSafe(expense, currentUser)
 
-        if (originalPaidAtSale > 0.0 && sale.accountId.isNullOrBlank()) {
-            throw IllegalArgumentException("لا يمكن إلغاء فاتورة مدفوعة بدون تحديد الخزينة أو الحساب المرتبط بها")
-        }
+    suspend fun deleteIncomeSafe(income: IncomeEntity, currentUser: UserEntity?) =
+        salesReturnsDelegate.deleteIncomeSafe(income, currentUser)
 
-        val items = db.saleDao().getItemsForSaleSync(saleId)
-        // 1. Restore product stock
-        for (item in items) {
-            if (item.itemType == ItemType.PRODUCT.name) {
-                db.productDao().adjustStock(item.productId, item.quantity)
-                val updated = db.productDao().getProductById(item.productId)
-                db.stockMovementDao().insertMovement(
-                    StockMovementEntity(
-                        productId = item.productId,
-                        productName = item.productName,
-                        type = StockMovementType.ADJUSTMENT_INCREASE.name,
-                        quantityChange = item.quantity,
-                        remainingStockAfter = updated?.currentStock ?: 0.0,
-                        referenceId = sale.id,
-                        referenceNumber = "VOID-INV-${sale.invoiceNumber}",
-                        notes = "إلغاء فاتورة بيع #${sale.invoiceNumber} - $reason",
-                        userId = currentUser?.id ?: ""
-                    )
-                )
-            }
-        }
-
-        // 1b. Restore consumed materials for services and custom jobs
-        val consumedMats = db.saleItemMaterialDao().getMaterialsForSale(saleId)
-        for (mat in consumedMats) {
-            db.productDao().adjustStock(mat.materialId, mat.quantityConsumed)
-            val updatedMat = db.productDao().getProductById(mat.materialId)
-            db.stockMovementDao().insertMovement(
-                StockMovementEntity(
-                    productId = mat.materialId,
-                    productName = mat.materialName,
-                    type = StockMovementType.ADJUSTMENT_INCREASE.name,
-                    quantityChange = mat.quantityConsumed,
-                    remainingStockAfter = updatedMat?.currentStock ?: 0.0,
-                    referenceId = sale.id,
-                    referenceNumber = "VOID-INV-${sale.invoiceNumber}",
-                    notes = "إلغاء فاتورة بيع #${sale.invoiceNumber} - استرجاع خامات مستهلكة ($reason)",
-                    userId = currentUser?.id ?: ""
-                )
-            )
-        }
-
-        // 2. Reverse account cash (only what was paid at the time of sale)
-        if (originalPaidAtSale > 0.0 && !sale.accountId.isNullOrBlank()) {
-            db.accountDao().adjustAccountBalance(sale.accountId, -originalPaidAtSale)
-            db.accountDao().insertTransaction(
-                FinancialTransactionEntity(
-                    accountId = sale.accountId,
-                    type = TransactionType.ADJUSTMENT.name,
-                    amount = -originalPaidAtSale,
-                    referenceId = sale.id,
-                    referenceNumber = "VOID-INV-${sale.invoiceNumber}",
-                    category = "إلغاء مبيعات",
-                    notes = "عكس تحصيل إلغاء فاتورة بيع #${sale.invoiceNumber}",
-                    userId = currentUser?.id ?: ""
-                )
-            )
-        }
-
-        // 3. Reverse customer debt via ledger (original debt at sale; subsequent payments remain as credit)
-        if (originalCreditAtSale > 0.0 && !sale.customerId.isNullOrBlank()) {
-            postCustomerEntry(
-                customerId = sale.customerId,
-                type = CustomerLedgerType.VOID.name,
-                debit = 0.0,
-                credit = originalCreditAtSale,
-                refId = sale.id,
-                refNumber = "VOID-INV-${sale.invoiceNumber}",
-                userId = currentUser?.id ?: "",
-                notes = "عكس مديونية إلغاء فاتورة #${sale.invoiceNumber}"
-            )
-        }
-
-        // 4. Mark sale as VOIDED
-        db.saleDao().updateSale(sale.copy(status = SaleStatus.VOIDED.name, notes = "${sale.notes} [ملغاة: $reason]"))
-
-        val paidAfterSale = round2(maxOf(0.0, sale.paidAmount - originalPaidAtSale))
-        val resultMessage = if (paidAfterSale > 0.0) {
-            "تم الإلغاء، وما سدده العميل بعد البيع ($paidAfterSale) أصبح رصيداً دائناً له"
-        } else {
-            "تم إلغاء الفاتورة وعكس المخزون والحسابات بنجاح"
-        }
-
-        // 5. Audit log
-        db.auditLogDao().insertLog(
-            AuditLogEntity(
-                userId = currentUser?.id ?: "",
-                userName = currentUser?.fullName ?: "النظام",
-                action = "إلغاء فاتورة بيع",
-                details = "إلغاء فاتورة #${sale.invoiceNumber} بقيمة ${sale.finalAmount} ج.م - السبب: $reason" +
-                        if (paidAfterSale > 0.0) " - $resultMessage" else ""
-            )
-        )
-
-        return@withTransaction resultMessage
-    }
-
-    // Void Purchase (إلغاء فاتورة الشراء مع عكس المخزون والأموال)
-    suspend fun voidPurchase(purchaseId: String, reason: String, currentUser: UserEntity?) = db.withTransaction {
-        requireAuthorizedActor(currentUser, Permissions.PURCHASES_MANAGE, "إلغاء فاتورة شراء")
-        val purchase = db.purchaseDao().getPurchaseById(purchaseId) ?: return@withTransaction
-        if (purchase.status == "VOIDED") return@withTransaction
-
-        val items = db.purchaseDao().getItemsForPurchaseSync(purchaseId)
-
-        // Check stock availability before deducting if negative stock is not allowed
-        val storeSettings = db.storeSettingsDao().getSettings()
-        val allowNegativeStock = storeSettings?.allowNegativeStock ?: false
-        if (!allowNegativeStock) {
-            val requiredByProductId = linkedMapOf<String, Double>()
-            for (item in items) {
-                requiredByProductId[item.productId] = (requiredByProductId[item.productId] ?: 0.0) + item.quantity
-            }
-            for ((prodId, totalQty) in requiredByProductId) {
-                val prod = db.productDao().getProductById(prodId)
-                if (prod != null && prod.currentStock + 1e-9 < totalQty) {
-                    throw IllegalStateException("لا يمكن إلغاء فاتورة الشراء لأن الرصيد الحالي في المخزن (${prod.currentStock}) غير كافٍ لخصم الكمية (${round2(totalQty)}) للصنف ${prod.name}")
-                }
-            }
-        }
-
-        // 1. Deduct stock that was brought in and reverse weighted average cost
-        for (item in items) {
-            val existingProd = db.productDao().getProductById(item.productId)
-            val currentStock = existingProd?.currentStock ?: 0.0
-            val currentCost = existingProd?.buyPrice ?: 0.0
-            val remainingStock = currentStock - item.quantity
-            val newCost = if (remainingStock > 0.0) {
-                maxOf(0.0, round2((currentStock * currentCost - item.quantity * item.unitBuyPrice) / remainingStock))
-            } else {
-                currentCost
-            }
-            db.productDao().adjustStock(item.productId, -item.quantity)
-            val updated = db.productDao().getProductById(item.productId)
-            if (updated != null && updated.buyPrice != newCost) {
-                db.productDao().updateProduct(updated.copy(buyPrice = newCost))
-            }
-            db.stockMovementDao().insertMovement(
-                StockMovementEntity(
-                    productId = item.productId,
-                    productName = item.productName,
-                    type = StockMovementType.ADJUSTMENT_DECREASE.name,
-                    quantityChange = -item.quantity,
-                    remainingStockAfter = updated?.currentStock ?: 0.0,
-                    referenceId = purchase.id,
-                    referenceNumber = "VOID-PO-${purchase.invoiceNumber}",
-                    notes = "إلغاء فاتورة شراء #${purchase.invoiceNumber} - $reason",
-                    userId = currentUser?.id ?: ""
-                )
-            )
-        }
-
-        // 2. Reverse account payment from PURCHASE_PAYMENT transaction (or paidAmount fallback)
-        val purchasePaymentTx = db.accountDao().getTransactionByReference(
-            type = TransactionType.PURCHASE_PAYMENT.name,
-            referenceId = purchase.id
-        )
-        val paidToReverse = round2(purchasePaymentTx?.amount ?: purchase.paidAmount)
-        val targetAccountId = purchasePaymentTx?.accountId?.takeIf { it.isNotBlank() } ?: purchase.accountId
-        if (paidToReverse > 0.0 && !targetAccountId.isNullOrBlank()) {
-            db.accountDao().adjustAccountBalance(targetAccountId, paidToReverse)
-            db.accountDao().insertTransaction(
-                FinancialTransactionEntity(
-                    accountId = targetAccountId,
-                    type = TransactionType.ADJUSTMENT.name,
-                    amount = paidToReverse,
-                    referenceId = purchase.id,
-                    referenceNumber = "VOID-PO-${purchase.invoiceNumber}",
-                    category = "إلغاء مشتريات",
-                    notes = "استرداد سداد إلغاء فاتورة شراء #${purchase.invoiceNumber}",
-                    userId = currentUser?.id ?: ""
-                )
-            )
-        }
-
-        // 3. Reverse supplier debt via supplier ledger
-        if (!purchase.supplierId.isNullOrBlank()) {
-            val supplierLedger = db.supplierLedgerDao().getLedgerForSupplierSync(purchase.supplierId)
-            val purchaseLedgerEntry = supplierLedger.firstOrNull {
-                it.type == SupplierLedgerType.PURCHASE.name && it.refId == purchase.id
-            }
-            val debtToReverse = round2(purchaseLedgerEntry?.debit ?: purchase.remainingAmount)
-            if (debtToReverse > 0.0) {
-                postSupplierEntry(
-                    supplierId = purchase.supplierId,
-                    type = SupplierLedgerType.VOID.name,
-                    debit = 0.0,
-                    credit = debtToReverse,
-                    refId = purchase.id,
-                    refNumber = "VOID-PO-${purchase.invoiceNumber}",
-                    userId = currentUser?.id ?: "",
-                    notes = "عكس مديونية إلغاء فاتورة شراء #${purchase.invoiceNumber} - $reason"
-                )
-            }
-        }
-
-        // 4. Mark purchase as VOIDED
-        db.purchaseDao().updatePurchase(purchase.copy(status = "VOIDED", notes = "${purchase.notes} [ملغاة: $reason]"))
-
-        // 5. Audit log
-        db.auditLogDao().insertLog(
-            AuditLogEntity(
-                userId = currentUser?.id ?: "",
-                userName = currentUser?.fullName ?: "النظام",
-                action = "إلغاء فاتورة شراء",
-                details = "إلغاء فاتورة شراء #${purchase.invoiceNumber} بقيمة ${purchase.finalAmount} ج.م - السبب: $reason"
-            )
-        )
-    }
-
-    suspend fun deleteExpenseSafe(expense: ExpenseEntity, currentUser: UserEntity?) = db.withTransaction {
-        requireAuthorizedActor(currentUser, Permissions.EXPENSES_MANAGE, "حذف مصروف")
-        db.expenseDao().deleteExpense(expense)
-        // Reverse account deduction
-        db.accountDao().adjustAccountBalance(expense.accountId, expense.amount)
-        db.accountDao().insertTransaction(
-            FinancialTransactionEntity(
-                accountId = expense.accountId,
-                type = TransactionType.ADJUSTMENT.name,
-                amount = expense.amount,
-                category = "حذف مصروف",
-                notes = "عكس مصروف محذوف: ${expense.category} - ${expense.amount} ج.م",
-                userId = currentUser?.id ?: ""
-            )
-        )
-        db.auditLogDao().insertLog(
-            AuditLogEntity(
-                userId = currentUser?.id ?: "",
-                userName = currentUser?.fullName ?: "النظام",
-                action = "حذف مصروف",
-                details = "${expense.category}: ${expense.amount} ج.م"
-            )
-        )
-    }
-
-    suspend fun deleteIncomeSafe(income: IncomeEntity, currentUser: UserEntity?) = db.withTransaction {
-        requireAuthorizedActor(currentUser, Permissions.EXPENSES_MANAGE, "حذف إيراد")
-        db.incomeDao().deleteIncome(income)
-        // Reverse account addition
-        db.accountDao().adjustAccountBalance(income.accountId, -income.amount)
-        db.accountDao().insertTransaction(
-            FinancialTransactionEntity(
-                accountId = income.accountId,
-                type = TransactionType.ADJUSTMENT.name,
-                amount = -income.amount,
-                category = "حذف إيراد",
-                notes = "عكس إيراد محذوف: ${income.source} - ${income.amount} ج.م",
-                userId = currentUser?.id ?: ""
-            )
-        )
-        db.auditLogDao().insertLog(
-            AuditLogEntity(
-                userId = currentUser?.id ?: "",
-                userName = currentUser?.fullName ?: "النظام",
-                action = "حذف إيراد",
-                details = "${income.source}: ${income.amount} ج.م"
-            )
-        )
-    }
-
-    // Transactional Sales (POS Checkout)
     suspend fun createSale(
         sale: SaleEntity,
         items: List<SaleItemEntity>,
         materialsPerItem: Map<String, List<CustomJobMaterialInput>> = emptyMap(),
         currentUser: UserEntity?
-    ): SaleEntity = db.withTransaction {
-        val actor = requireAuthorizedActor(currentUser, Permissions.POS_SELL, "إجراء عملية بيع")
-        if (sale.discountAmount > 0.0 || items.any { it.discount > 0.0 }) {
-            requirePermission(actor, Permissions.POS_DISCOUNT, "تطبيق خصم على الفاتورة")
-        }
+    ): SaleEntity = salesReturnsDelegate.createSale(sale, items, materialsPerItem, currentUser)
 
-        // Validation: Items & Financial math
-        if (items.isEmpty()) {
-            throw IllegalArgumentException("لا يمكن حفظ فاتورة بيع بدون أصناف")
-        }
-        for (item in items) {
-            if (item.quantity <= 0.0) {
-                throw IllegalArgumentException("كمية الصنف (${item.productName}) يجب أن تكون أكبر من الصفر")
-            }
-            if (item.unitPrice < 0.0) {
-                throw IllegalArgumentException("سعر الوحدة للصنف (${item.productName}) لا يمكن أن يكون سالباً")
-            }
-        }
-        val itemsGrossSum = round2(items.sumOf { round2(it.quantity * it.unitPrice) })
-        val expectedPreTax = round2(itemsGrossSum - sale.discountAmount)
-        val actualPreTax = round2(sale.finalAmount - sale.taxAmount)
-        if (kotlin.math.abs(expectedPreTax - actualPreTax) > 0.01) {
-            throw IllegalArgumentException("إجمالي الأصناف بعد الخصم ($expectedPreTax) لا يطابق الإجمالي قبل الضريبة ($actualPreTax)")
-        }
-
-        val roundedPaid = round2(sale.paidAmount)
-        val roundedRemaining = round2(sale.remainingAmount)
-        val roundedFinal = round2(sale.finalAmount)
-        if (roundedPaid < 0.0 || roundedRemaining < 0.0) {
-            throw IllegalArgumentException("المبالغ المدفوعة أو المتبقية لا يمكن أن تكون سالبة")
-        }
-        if (round2(roundedPaid + roundedRemaining) != roundedFinal) {
-            throw IllegalArgumentException("مجموع المدفوع ($roundedPaid) والمتبقي ($roundedRemaining) لا يطابق الإجمالي ($roundedFinal)")
-        }
-        if (roundedPaid > roundedFinal) {
-            throw IllegalArgumentException("المبلغ المدفوع ($roundedPaid) أكبر من إجمالي الفاتورة ($roundedFinal)")
-        }
-        if (roundedPaid > 0 && sale.accountId.isNullOrBlank()) {
-            throw IllegalArgumentException("يجب تحديد الخزينة أو الحساب عند استلام دفعة نقدية")
-        }
-
-        // Check Store Settings: Allow Negative Stock (aggregating per item & raw material across the cart)
-        validateStockAvailabilityIfRequired(
-            lines = items.map { StockCheckLine(it.id, it.productId, it.itemType, it.quantity) },
-            materialsPerItem = materialsPerItem
-        )
-
-        // Check minAllowedPrice with POS_BELOW_MIN_PRICE permission
-        for (item in items) {
-            val prod = db.productDao().getProductById(item.productId)
-            if (prod != null && prod.minAllowedPrice > 0.0 && item.unitPrice < prod.minAllowedPrice) {
-                requirePermission(actor, Permissions.POS_BELOW_MIN_PRICE, "البيع بأقل من الحد الأدنى للسعر (${prod.minAllowedPrice}) للمنتج ${prod.name}")
-            }
-        }
-
-        // Check Credit Limit if deferred payment
-        val effectiveCustomerId = if (!sale.customerId.isNullOrBlank()) {
-            sale.customerId
-        } else if (sale.customerName.isNotBlank() && 
-            sale.customerName != "عميل نقدي" && 
-            sale.customerName != "عميل نقدي (عام)" && 
-            sale.customerName != "عميل نقدي (افتراضي)"
-        ) {
-            val matches = db.customerDao().getAllCustomersList().filter {
-                it.name.trim().equals(sale.customerName.trim(), ignoreCase = true)
-            }
-            if (matches.size == 1) matches.first().id else null
-        } else {
-            null
-        }
-
-        if (roundedRemaining > 0) {
-            if (effectiveCustomerId.isNullOrBlank()) {
-                throw IllegalStateException("البيع بالآجل يتطلب تحديد عميل مسجل")
-            }
-            val customer = db.customerDao().getCustomerById(effectiveCustomerId)
-            val isUserAdmin = currentUser?.role == UserRole.ADMIN.name
-            if (customer != null && customer.creditLimit > 0.0 && (customer.balance + roundedRemaining) > customer.creditLimit && !isUserAdmin) {
-                throw IllegalStateException("تجاوز الحد الائتماني للعميل (${customer.creditLimit} ج.م)")
-            }
-        }
-
-        val deviceIdx = currentDeviceIndex()
-        val nextInvoiceNumber = allocateNextFreeSaleNumber(deviceIdx)
-        val finalSale = sale.copy(
-            invoiceNumber = nextInvoiceNumber,
-            customerId = effectiveCustomerId,
-            paidAmount = roundedPaid,
-            remainingAmount = roundedRemaining,
-            paidAtSale = roundedPaid,
-            creditAtSale = roundedRemaining,
-            finalAmount = roundedFinal,
-            userId = currentUser?.id ?: "",
-            userName = currentUser?.fullName ?: "مسؤول المبيعات"
-        )
-        val insertedSaleRow = db.saleDao().insertSaleIgnore(finalSale)
-        if (insertedSaleRow == -1L) {
-            throw IllegalStateException("تعذر حفظ الفاتورة بسبب تضارب رقم الفاتورة، يرجى المحاولة مرة أخرى")
-        }
-
-        val updatedItems = mutableListOf<SaleItemEntity>()
-        val materialsToInsert = mutableListOf<SaleItemMaterialEntity>()
-
-        for (item in items) {
-            when (item.itemType) {
-                ItemType.PRODUCT.name -> {
-                    // Regular Product: deduct product stock
-                    db.productDao().adjustStock(item.productId, -item.quantity)
-                    val updatedProd = db.productDao().getProductById(item.productId)
-                    val remStock = updatedProd?.currentStock ?: 0.0
-                    db.stockMovementDao().insertMovement(
-                        StockMovementEntity(
-                            productId = item.productId,
-                            productName = item.productName,
-                            type = StockMovementType.SALE.name,
-                            quantityChange = -item.quantity,
-                            remainingStockAfter = remStock,
-                            referenceId = finalSale.id,
-                            referenceNumber = "INV-$nextInvoiceNumber",
-                            notes = "فاتورة بيع رقم $nextInvoiceNumber",
-                            userId = currentUser?.id ?: ""
-                        )
-                    )
-                    updatedItems.add(item)
-                }
-                ItemType.SERVICE.name -> {
-                    // Service: does NOT deduct service stock
-                    // Deduct recipe materials OR custom materials if present
-                    val specified = materialsPerItem[item.id]
-                    var totalMaterialCost = 0.0
-                    if (!specified.isNullOrEmpty()) {
-                        for (mat in specified) {
-                            val consumed = mat.quantity
-                            db.productDao().adjustStock(mat.materialId, -consumed)
-                            val updatedMat = db.productDao().getProductById(mat.materialId)
-                            val remStock = updatedMat?.currentStock ?: 0.0
-                            db.stockMovementDao().insertMovement(
-                                StockMovementEntity(
-                                    productId = mat.materialId,
-                                    productName = mat.materialName,
-                                    type = StockMovementType.SALE.name,
-                                    quantityChange = -consumed,
-                                    remainingStockAfter = remStock,
-                                    referenceId = finalSale.id,
-                                    referenceNumber = "INV-$nextInvoiceNumber",
-                                    notes = "استهلاك خامات لتنفيذ خدمة: ${item.productName} (فاتورة #$nextInvoiceNumber)",
-                                    userId = currentUser?.id ?: ""
-                                )
-                            )
-                            val unitCost = if (mat.unitCost > 0) mat.unitCost else (updatedMat?.buyPrice ?: 0.0)
-                            val cost = consumed * unitCost
-                            totalMaterialCost += cost
-                            materialsToInsert.add(
-                                SaleItemMaterialEntity(
-                                    saleId = finalSale.id,
-                                    saleItemId = item.id,
-                                    materialId = mat.materialId,
-                                    materialName = mat.materialName,
-                                    quantityConsumed = consumed,
-                                    unitCost = unitCost,
-                                    totalCost = cost,
-                                    unit = mat.unit
-                                )
-                            )
-                        }
-                    } else {
-                        val recipe = db.serviceRecipeItemDao().getRecipeForServiceSync(item.productId)
-                        for (r in recipe) {
-                            val consumed = r.quantityPerUnit * item.quantity
-                            db.productDao().adjustStock(r.materialId, -consumed)
-                            val updatedMat = db.productDao().getProductById(r.materialId)
-                            val remStock = updatedMat?.currentStock ?: 0.0
-                            db.stockMovementDao().insertMovement(
-                                StockMovementEntity(
-                                    productId = r.materialId,
-                                    productName = r.materialName,
-                                    type = StockMovementType.SALE.name,
-                                    quantityChange = -consumed,
-                                    remainingStockAfter = remStock,
-                                    referenceId = finalSale.id,
-                                    referenceNumber = "INV-$nextInvoiceNumber",
-                                    notes = "استهلاك مواد تنفيذ: ${r.materialName} لخدمة ${item.productName} (فاتورة #$nextInvoiceNumber)",
-                                    userId = currentUser?.id ?: ""
-                                )
-                            )
-                            val unitCost = updatedMat?.buyPrice ?: 0.0
-                            val cost = consumed * unitCost
-                            totalMaterialCost += cost
-                            materialsToInsert.add(
-                                SaleItemMaterialEntity(
-                                    saleId = finalSale.id,
-                                    saleItemId = item.id,
-                                    materialId = r.materialId,
-                                    materialName = r.materialName,
-                                    quantityConsumed = consumed,
-                                    unitCost = unitCost,
-                                    totalCost = cost,
-                                    unit = r.unit
-                                )
-                            )
-                        }
-                    }
-                    val unitBuyCost = if (item.quantity > 0) totalMaterialCost / item.quantity else 0.0
-                    updatedItems.add(item.copy(buyCost = unitBuyCost))
-                }
-                "CUSTOM_JOB" -> {
-                    // Custom Job: does NOT deduct product catalog stock
-                    val specified = materialsPerItem[item.id] ?: emptyList()
-                    var totalMaterialCost = 0.0
-                    for (mat in specified) {
-                        val consumed = mat.quantity
-                        db.productDao().adjustStock(mat.materialId, -consumed)
-                        val updatedMat = db.productDao().getProductById(mat.materialId)
-                        val remStock = updatedMat?.currentStock ?: 0.0
-                        db.stockMovementDao().insertMovement(
-                            StockMovementEntity(
-                                productId = mat.materialId,
-                                productName = mat.materialName,
-                                type = StockMovementType.SALE.name,
-                                quantityChange = -consumed,
-                                remainingStockAfter = remStock,
-                                referenceId = finalSale.id,
-                                referenceNumber = "INV-$nextInvoiceNumber",
-                                notes = "استهلاك خامات لشغل مخصص: ${item.productName} (فاتورة #$nextInvoiceNumber)",
-                                userId = currentUser?.id ?: ""
-                            )
-                        )
-                        val unitCost = if (mat.unitCost > 0) mat.unitCost else (updatedMat?.buyPrice ?: 0.0)
-                        val cost = consumed * unitCost
-                        totalMaterialCost += cost
-                        materialsToInsert.add(
-                            SaleItemMaterialEntity(
-                                saleId = finalSale.id,
-                                saleItemId = item.id,
-                                materialId = mat.materialId,
-                                materialName = mat.materialName,
-                                quantityConsumed = consumed,
-                                unitCost = unitCost,
-                                totalCost = cost,
-                                unit = mat.unit
-                            )
-                        )
-                    }
-                    val unitBuyCost = if (item.quantity > 0) totalMaterialCost / item.quantity else 0.0
-                    updatedItems.add(item.copy(buyCost = unitBuyCost))
-                }
-                ItemType.MATERIAL.name -> {
-                    // Direct Material sale: deduct material stock, record movement, and update buyCost from material buyPrice
-                    db.productDao().adjustStock(item.productId, -item.quantity)
-                    val updatedMat = db.productDao().getProductById(item.productId)
-                    val remStock = updatedMat?.currentStock ?: 0.0
-                    db.stockMovementDao().insertMovement(
-                        StockMovementEntity(
-                            productId = item.productId,
-                            productName = item.productName,
-                            type = StockMovementType.SALE.name,
-                            quantityChange = -item.quantity,
-                            remainingStockAfter = remStock,
-                            referenceId = finalSale.id,
-                            referenceNumber = "INV-$nextInvoiceNumber",
-                            notes = "فاتورة بيع رقم $nextInvoiceNumber",
-                            userId = currentUser?.id ?: ""
-                        )
-                    )
-                    val matBuyCost = updatedMat?.buyPrice ?: item.buyCost
-                    updatedItems.add(item.copy(buyCost = matBuyCost))
-                }
-                else -> {
-                    throw IllegalStateException("نوع الصنف غير معروف ولا يمكن خصم مخزونه: ${item.itemType}")
-                }
-            }
-        }
-
-        db.saleDao().insertSaleItems(updatedItems)
-        if (materialsToInsert.isNotEmpty()) {
-            db.saleItemMaterialDao().insertMaterials(materialsToInsert)
-        }
-
-        // Handle Payment into Account
-        if (finalSale.paidAmount > 0 && !finalSale.accountId.isNullOrBlank()) {
-            db.accountDao().adjustAccountBalance(finalSale.accountId, finalSale.paidAmount)
-            db.accountDao().insertTransaction(
-                FinancialTransactionEntity(
-                    accountId = finalSale.accountId,
-                    type = TransactionType.SALE_PAYMENT.name,
-                    amount = finalSale.paidAmount,
-                    referenceId = finalSale.id,
-                    referenceNumber = "INV-$nextInvoiceNumber",
-                    category = "مبيعات",
-                    notes = "تحصيل فاتورة بيع رقم $nextInvoiceNumber للعميل ${finalSale.customerName}",
-                    userId = currentUser?.id ?: ""
-                )
-            )
-        }
-
-        // If unpaid balance, post Customer Debt into Customer Ledger
-        if (finalSale.remainingAmount > 0 && !effectiveCustomerId.isNullOrBlank()) {
-            postCustomerEntry(
-                customerId = effectiveCustomerId,
-                type = CustomerLedgerType.SALE.name,
-                debit = finalSale.remainingAmount,
-                credit = 0.0,
-                refId = finalSale.id,
-                refNumber = "INV-$nextInvoiceNumber",
-                userId = currentUser?.id ?: "",
-                notes = "فاتورة بيع آجل #$nextInvoiceNumber"
-            )
-        }
-
-        // Audit Log
-        val debtNote = if (finalSale.remainingAmount > 0) " (مدفوع: ${finalSale.paidAmount} ج.م - متبقي آجل: ${finalSale.remainingAmount} ج.م)" else " (مسددة بالكامل)"
-        db.auditLogDao().insertLog(
-            AuditLogEntity(
-                userId = currentUser?.id ?: "",
-                userName = currentUser?.fullName ?: "النظام",
-                action = if (finalSale.remainingAmount > 0) "فاتورة بيع (آجل)" else "فاتورة بيع (نقدي)",
-                details = "فاتورة رقم #$nextInvoiceNumber بمبلغ ${finalSale.finalAmount} ج.م للعميل ${finalSale.customerName}$debtNote"
-            )
-        )
-
-        return@withTransaction finalSale
-    }
-
-    // Transactional Purchases
     suspend fun createPurchase(
         purchase: PurchaseEntity,
         items: List<PurchaseItemEntity>,
         currentUser: UserEntity?
-    ): PurchaseEntity = db.withTransaction {
-        requireAuthorizedActor(currentUser, Permissions.PURCHASES_MANAGE, "إنشاء فاتورة شراء")
-        if (items.isEmpty()) {
-            throw IllegalArgumentException("لا يمكن حفظ فاتورة شراء بدون أصناف")
-        }
-        for (item in items) {
-            if (item.quantity <= 0.0) {
-                throw IllegalArgumentException("كمية الصنف (${item.productName}) في فاتورة الشراء يجب أن تكون أكبر من الصفر")
-            }
-            if (item.unitBuyPrice < 0.0) {
-                throw IllegalArgumentException("سعر الشراء للصنف (${item.productName}) لا يمكن أن يكون سالباً")
-            }
-        }
+    ): PurchaseEntity = salesReturnsDelegate.createPurchase(purchase, items, currentUser)
 
-        val roundedPaid = round2(purchase.paidAmount)
-        val roundedRemaining = round2(purchase.remainingAmount)
-        val roundedFinal = round2(purchase.finalAmount)
-        if (roundedPaid < 0.0 || roundedRemaining < 0.0) {
-            throw IllegalArgumentException("المبالغ المدفوعة أو المتبقية في فاتورة الشراء لا يمكن أن تكون سالبة")
-        }
-        if (round2(roundedPaid + roundedRemaining) != roundedFinal) {
-            throw IllegalArgumentException("مجموع المدفوع ($roundedPaid) والمتبقي ($roundedRemaining) لا يطابق إجمالي فاتورة الشراء ($roundedFinal)")
-        }
-        if (roundedPaid > roundedFinal) {
-            throw IllegalArgumentException("المبلغ المدفوع ($roundedPaid) أكبر من إجمالي فاتورة الشراء ($roundedFinal)")
-        }
-        if (roundedPaid > 0.0) {
-            if (purchase.accountId.isNullOrBlank()) {
-                throw IllegalArgumentException("يجب تحديد الخزينة أو الحساب عند سداد دفعة في فاتورة الشراء")
-            }
-            db.accountDao().getAccountById(purchase.accountId)
-                ?: throw IllegalArgumentException("الخزينة أو الحساب المحدد غير موجود")
-        }
-        if (roundedRemaining > 0.0) {
-            if (purchase.supplierId.isNullOrBlank()) {
-                throw IllegalArgumentException("الشراء بالآجل يتطلب تحديد مورد مسجل")
-            }
-            db.supplierDao().getSupplierById(purchase.supplierId)
-                ?: throw IllegalArgumentException("المورد المحدد غير موجود")
-        }
-
-        val deviceIdx = currentDeviceIndex()
-        val maxPurchInRange = db.purchaseDao().getMaxInvoiceNumberInRange(
-            InvoiceNumbering.rangeStart(deviceIdx),
-            InvoiceNumbering.normalRangeEnd(deviceIdx)
-        )
-        val nextNumber = InvoiceNumbering.nextNumber(deviceIdx, maxPurchInRange, 5000L)
-        val finalPurchase = purchase.copy(
-            invoiceNumber = nextNumber,
-            paidAmount = roundedPaid,
-            remainingAmount = roundedRemaining,
-            finalAmount = roundedFinal,
-            userId = currentUser?.id ?: "",
-            userName = currentUser?.fullName ?: "مسؤول المشتريات"
-        )
-        db.purchaseDao().insertPurchase(finalPurchase)
-        db.purchaseDao().insertPurchaseItems(items)
-
-        // Increase inventory and record stock movements
-        for (item in items) {
-            val existingProd = db.productDao().getProductById(item.productId)
-            val oldStock = existingProd?.currentStock ?: 0.0
-            val oldCost = existingProd?.buyPrice ?: 0.0
-            db.productDao().adjustStock(item.productId, item.quantity)
-            val updatedProd = db.productDao().getProductById(item.productId)
-            if (updatedProd != null) {
-                // Correct Weighted average cost: if oldStock <= 0, do not distort cost
-                val newAvgCost = if (oldStock > 0.0 && (oldStock + item.quantity) > 0.0) {
-                    round2(((oldStock * oldCost) + (item.quantity * item.unitBuyPrice)) / (oldStock + item.quantity))
-                } else {
-                    item.unitBuyPrice
-                }
-                db.productDao().updateProduct(updatedProd.copy(buyPrice = newAvgCost))
-            }
-            val remStock = (updatedProd?.currentStock ?: 0.0)
-            db.stockMovementDao().insertMovement(
-                StockMovementEntity(
-                    productId = item.productId,
-                    productName = item.productName,
-                    type = StockMovementType.PURCHASE.name,
-                    quantityChange = item.quantity,
-                    remainingStockAfter = remStock,
-                    referenceId = finalPurchase.id,
-                    referenceNumber = "PO-$nextNumber",
-                    notes = "فاتورة شراء رقم $nextNumber من ${finalPurchase.supplierName}",
-                    userId = currentUser?.id ?: ""
-                )
-            )
-        }
-
-        // Deduct payment from Account
-        if (finalPurchase.paidAmount > 0 && !finalPurchase.accountId.isNullOrBlank()) {
-            db.accountDao().adjustAccountBalance(finalPurchase.accountId, -finalPurchase.paidAmount)
-            db.accountDao().insertTransaction(
-                FinancialTransactionEntity(
-                    accountId = finalPurchase.accountId,
-                    type = TransactionType.PURCHASE_PAYMENT.name,
-                    amount = finalPurchase.paidAmount,
-                    referenceId = finalPurchase.id,
-                    referenceNumber = "PO-$nextNumber",
-                    category = "مشتريات",
-                    notes = "سداد فاتورة شراء رقم $nextNumber للمورد ${finalPurchase.supplierName}",
-                    userId = currentUser?.id ?: ""
-                )
-            )
-        }
-
-        // If remaining balance, post into Supplier Ledger (we owe them)
-        if (finalPurchase.remainingAmount > 0 && !finalPurchase.supplierId.isNullOrBlank()) {
-            postSupplierEntry(
-                supplierId = finalPurchase.supplierId,
-                type = SupplierLedgerType.PURCHASE.name,
-                debit = finalPurchase.remainingAmount,
-                credit = 0.0,
-                refId = finalPurchase.id,
-                refNumber = "PO-$nextNumber",
-                userId = currentUser?.id ?: "",
-                notes = "فاتورة شراء آجل #$nextNumber"
-            )
-        }
-
-        // Audit Log
-        db.auditLogDao().insertLog(
-            AuditLogEntity(
-                userId = currentUser?.id ?: "",
-                userName = currentUser?.fullName ?: "النظام",
-                action = "إنشاء فاتورة شراء",
-                details = "فاتورة شراء رقم #$nextNumber بقيمة ${finalPurchase.finalAmount} ج.م من ${finalPurchase.supplierName}"
-            )
-        )
-
-        return@withTransaction finalPurchase
-    }
-
-    // Sale Return
     suspend fun getReturnedItemsForSale(saleId: String): List<ReturnItemEntity> =
-        db.returnDao().getReturnedItemsForInvoice(saleId)
+        salesReturnsDelegate.getReturnedItemsForSale(saleId)
 
     suspend fun getReturnsForSale(saleId: String): List<ReturnEntity> =
-        db.returnDao().getReturnsForInvoice(saleId)
+        salesReturnsDelegate.getReturnsForSale(saleId)
 
     suspend fun createSaleReturn(
         saleId: String,
@@ -1658,514 +1043,57 @@ class StoreRepository(
         reason: String,
         refundAccountId: String?,
         currentUser: UserEntity?,
-        refundMode: String = "AUTO", // "AUTO", "CASH", "DEBT_OFFSET", "CUSTOMER_CREDIT"
+        refundMode: String = "AUTO",
         restoreConsumedMaterials: Boolean = false
-    ) = db.withTransaction {
-        requireAuthorizedActor(currentUser, Permissions.SALES_RETURN, "إجراء مرتجع مبيعات")
-        val sale = db.saleDao().getSaleById(saleId) ?: throw IllegalArgumentException("الفاتورة غير موجودة")
-        if (sale.status == SaleStatus.RETURNED.name) {
-            throw IllegalStateException("الفاتورة تم إرجاعها بالكامل مسبقاً، ولا يمكن عمل مرتجع لها مرة أخرى")
-        }
-        if (sale.status == SaleStatus.VOIDED.name) {
-            throw IllegalStateException("الفاتورة ملغاة ولا يمكن عمل مرتجع لها")
-        }
+    ) = salesReturnsDelegate.createSaleReturn(
+        saleId = saleId,
+        itemsToReturn = itemsToReturn,
+        reason = reason,
+        refundAccountId = refundAccountId,
+        currentUser = currentUser,
+        refundMode = refundMode,
+        restoreConsumedMaterials = restoreConsumedMaterials
+    )
 
-        val saleItems = db.saleDao().getItemsForSaleSync(saleId)
-        val sumItemsSubtotal = saleItems.sumOf { it.subtotal }
-
-        // First aggregate requested quantities per saleItem.id to prevent duplicate lines exceeding returnable qty
-        val requestedQtyBySaleItemId = linkedMapOf<String, Double>()
-        for (item in itemsToReturn) {
-            val saleItem = saleItems.find { it.id == item.saleItemId || (item.saleItemId.isBlank() && it.productId == item.productId) }
-                ?: throw IllegalArgumentException("الصنف ${item.productName} غير موجود بهذه الفاتورة")
-            if (item.quantity <= 0.0001) {
-                throw IllegalStateException("الكمية المرتجعة يجب أن تكون أكبر من الصفر للصنف ${saleItem.productName}")
-            }
-            requestedQtyBySaleItemId[saleItem.id] = (requestedQtyBySaleItemId[saleItem.id] ?: 0.0) + item.quantity
-        }
-        for ((sItemId, totalRequestedQty) in requestedQtyBySaleItemId) {
-            val saleItem = saleItems.first { it.id == sItemId }
-            val alreadyReturned = db.returnDao().getTotalReturnedQtyForSaleItem(saleItem.id)
-            val returnableQty = round2(saleItem.quantity - alreadyReturned)
-            if (totalRequestedQty <= 0.0001) {
-                throw IllegalStateException("الكمية المرتجعة يجب أن تكون أكبر من الصفر للصنف ${saleItem.productName}")
-            }
-            if (totalRequestedQty > returnableQty + 0.0001) {
-                throw IllegalStateException("الكمية المرتجعة (${round2(totalRequestedQty)}) تتجاوز المتاح للإرجاع ($returnableQty) للصنف ${saleItem.productName}")
-            }
-        }
-
-        // Process each return item and calculate exact proportional refund
-        val deviceIdx = currentDeviceIndex()
-        val nextReturnNo = allocateNextFreeReturnNumber(deviceIdx)
-        val processedItems = mutableListOf<ReturnItemEntity>()
-
-        for (item in itemsToReturn) {
-            val saleItem = saleItems.find { it.id == item.saleItemId || (item.saleItemId.isBlank() && it.productId == item.productId) }
-                ?: throw IllegalArgumentException("الصنف ${item.productName} غير موجود بهذه الفاتورة")
-
-            val itemRatio = if (saleItem.quantity > 0) (item.quantity / saleItem.quantity) else 0.0
-            val itemSubtotalPortion = saleItem.subtotal * itemRatio
-            val refund = round2(itemSubtotalPortion * (if (sumItemsSubtotal > 0) (sale.finalAmount / sumItemsSubtotal) else 1.0))
-            val taxPortion = if (sale.finalAmount > 0) round2(refund * sale.taxAmount / sale.finalAmount) else 0.0
-            val netUnitPrice = if (item.quantity > 0) round2((refund - taxPortion) / item.quantity) else 0.0
-
-            processedItems.add(
-                item.copy(
-                    saleItemId = saleItem.id,
-                    itemType = saleItem.itemType,
-                    unitCost = saleItem.buyCost,
-                    unitPrice = saleItem.unitPrice,
-                    subtotal = refund,
-                    netUnitPrice = netUnitPrice,
-                    taxPortion = taxPortion
-                )
-            )
-        }
-
-        val totalRefund = round2(processedItems.sumOf { it.subtotal })
-
-        val defaultAcc = db.accountDao().getAllAccounts().first().firstOrNull { it.isDefault }
-            ?: db.accountDao().getAllAccounts().first().firstOrNull()
-        val effectiveAccountId = refundAccountId ?: sale.accountId ?: defaultAcc?.id
-
-        val customer = if (!sale.customerId.isNullOrBlank()) {
-            db.customerDao().getCustomerById(sale.customerId)
-        } else null
-
-        // (a) First step: Deduct from remaining debt of THIS sale only
-        val thisSaleRemaining = round2(maxOf(0.0, sale.remainingAmount - sale.debtOffsetAmount))
-        val thisDebtDeducted = minOf(thisSaleRemaining, totalRefund)
-        val remainingRefund = round2(totalRefund - thisDebtDeducted)
-
-        var cashToCustomer = 0.0
-        var creditAdded = 0.0
-        var priorDebtDeducted = 0.0
-
-        if (remainingRefund > 0) {
-            when (refundMode) {
-                "CUSTOMER_CREDIT" -> {
-                    if (customer == null || sale.customerId.isNullOrBlank()) {
-                        throw IllegalStateException("لا يمكن إصدار رصيد دائن لعميل نقدي غير مسجل")
-                    }
-                    creditAdded = remainingRefund
-                }
-                "DEBT_OFFSET" -> {
-                    if (customer == null || sale.customerId.isNullOrBlank()) {
-                        throw IllegalStateException("لا يمكن خصم مديونية لعميل نقدي")
-                    }
-                    priorDebtDeducted = remainingRefund
-                }
-                else -> { // CASH or AUTO
-                    cashToCustomer = remainingRefund
-                }
-            }
-        }
-
-        val totalDebtDeducted = round2(thisDebtDeducted + priorDebtDeducted)
-
-        // Post ledger entries
-        if (thisDebtDeducted > 0 && customer != null) {
-            postCustomerEntry(
-                customerId = customer.id,
-                type = CustomerLedgerType.RETURN_DEBT_OFFSET.name,
-                debit = 0.0,
-                credit = thisDebtDeducted,
-                refId = sale.id,
-                refNumber = "RET-$nextReturnNo",
-                userId = currentUser?.id ?: "",
-                notes = "خصم متبقي فاتورة #${sale.invoiceNumber} بسبب مرتجع"
-            )
-        }
-
-        if (priorDebtDeducted > 0 && customer != null) {
-            postCustomerEntry(
-                customerId = customer.id,
-                type = CustomerLedgerType.RETURN_DEBT_OFFSET.name,
-                debit = 0.0,
-                credit = priorDebtDeducted,
-                refId = sale.id,
-                refNumber = "RET-$nextReturnNo",
-                userId = currentUser?.id ?: "",
-                notes = "خصم من مديونية سابقة لمرتجع فاتورة #${sale.invoiceNumber}"
-            )
-        }
-
-        if (creditAdded > 0 && customer != null) {
-            postCustomerEntry(
-                customerId = customer.id,
-                type = CustomerLedgerType.RETURN_CREDIT.name,
-                debit = 0.0,
-                credit = creditAdded,
-                refId = sale.id,
-                refNumber = "RET-$nextReturnNo",
-                userId = currentUser?.id ?: "",
-                notes = "رصيد دائن لمرتجع فاتورة #${sale.invoiceNumber}"
-            )
-        }
-
-        if (cashToCustomer > 0 && effectiveAccountId != null) {
-            db.accountDao().adjustAccountBalance(effectiveAccountId, -cashToCustomer)
-            db.accountDao().insertTransaction(
-                FinancialTransactionEntity(
-                    accountId = effectiveAccountId,
-                    type = TransactionType.SALE_RETURN_REFUND.name,
-                    amount = cashToCustomer,
-                    referenceId = sale.id,
-                    referenceNumber = "RET-$nextReturnNo",
-                    category = "مرتجعات مبيعات",
-                    notes = "رد نقدي لمرتجع فاتورة #${sale.invoiceNumber} للعميل ${sale.customerName} - $reason",
-                    userId = currentUser?.id ?: ""
-                )
-            )
-        }
-
-        val refundMethodArabic = when {
-            cashToCustomer > 0 && totalDebtDeducted > 0 -> "خصم من المديونية (${totalDebtDeducted} ج.م) + رد نقدي (${cashToCustomer} ج.م)"
-            totalDebtDeducted > 0 -> "خصم من مديونية الفاتورة"
-            creditAdded > 0 -> "إضافة رصيد دائن للعميل"
-            else -> "رد نقدي للعميل من الخزينة"
-        }
-
-        val returnEntity = ReturnEntity(
-            returnNumber = nextReturnNo,
-            type = ReturnType.SALE_RETURN.name,
-            originalInvoiceId = saleId,
-            originalInvoiceNumber = sale.invoiceNumber,
-            entityId = sale.customerId,
-            entityName = sale.customerName,
-            totalAmount = totalRefund,
-            cashRefunded = cashToCustomer,
-            debtOffset = totalDebtDeducted,
-            creditIssued = creditAdded,
-            refundMethod = refundMethodArabic,
-            accountId = if (cashToCustomer > 0) effectiveAccountId else null,
-            reason = reason,
-            userId = currentUser?.id ?: "",
-            userName = currentUser?.fullName ?: "النظام"
-        )
-        val insertedReturnRow = db.returnDao().insertReturnIgnore(returnEntity)
-        if (insertedReturnRow == -1L) {
-            throw IllegalStateException("تعذر حفظ المرتجع بسبب تضارب رقم المرتجع، يرجى المحاولة مرة أخرى")
-        }
-
-        val itemsWithReturnId = processedItems.map { it.copy(returnId = returnEntity.id) }
-        db.returnDao().insertReturnItems(itemsWithReturnId)
-
-        // Restore stock to inventory: PRODUCT items only
-        for (item in itemsWithReturnId) {
-            if (item.itemType == ItemType.PRODUCT.name) {
-                db.productDao().adjustStock(item.productId, item.quantity)
-                val updated = db.productDao().getProductById(item.productId)
-                db.stockMovementDao().insertMovement(
-                    StockMovementEntity(
-                        productId = item.productId,
-                        productName = item.productName,
-                        type = StockMovementType.SALE_RETURN.name,
-                        quantityChange = item.quantity,
-                        remainingStockAfter = updated?.currentStock ?: 0.0,
-                        referenceId = returnEntity.id,
-                        referenceNumber = "RET-$nextReturnNo",
-                        notes = "مرتجع مبيعات فاتورة #${sale.invoiceNumber} - السبب: $reason",
-                        userId = currentUser?.id ?: ""
-                    )
-                )
-            }
-        }
-
-        // Optional restore consumed materials
-        if (restoreConsumedMaterials) {
-            for (item in itemsWithReturnId) {
-                if (item.itemType == ItemType.SERVICE.name || item.itemType == "CUSTOM_JOB") {
-                    val originalSaleItem = saleItems.find { it.id == item.saleItemId }
-                    if (originalSaleItem != null && originalSaleItem.quantity > 0) {
-                        val ratio = item.quantity / originalSaleItem.quantity
-                        val materials = db.saleItemMaterialDao().getMaterialsForSale(saleId)
-                            .filter { it.saleItemId == originalSaleItem.id }
-                        for (mat in materials) {
-                            val restoreQty = round2(mat.quantityConsumed * ratio)
-                            if (restoreQty > 0) {
-                                db.productDao().adjustStock(mat.materialId, restoreQty)
-                                val updatedMat = db.productDao().getProductById(mat.materialId)
-                                db.stockMovementDao().insertMovement(
-                                    StockMovementEntity(
-                                        productId = mat.materialId,
-                                        productName = mat.materialName,
-                                        type = StockMovementType.SALE_RETURN.name,
-                                        quantityChange = restoreQty,
-                                        remainingStockAfter = updatedMat?.currentStock ?: 0.0,
-                                        referenceId = returnEntity.id,
-                                        referenceNumber = "RET-$nextReturnNo",
-                                        notes = "استرجاع خامات مستهلكة لمرتجع ${item.productName}",
-                                        userId = currentUser?.id ?: ""
-                                    )
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Update sale tracking fields while preserving original finalAmount, paidAmount, remainingAmount
-        val updatedReturnedAmount = round2(sale.returnedAmount + totalRefund)
-        val updatedRefundedCash = round2(sale.refundedCash + cashToCustomer)
-        val updatedDebtOffset = round2(sale.debtOffsetAmount + totalDebtDeducted)
-        val updatedCreditIssued = round2(sale.creditIssued + creditAdded)
-
-        // Check if fully returned across all items
-        val allReturnedItems = db.returnDao().getReturnedItemsForInvoice(saleId)
-        val isFullyReturned = saleItems.all { sItem ->
-            val totalRet = allReturnedItems.filter { it.saleItemId == sItem.id || (it.saleItemId.isBlank() && it.productId == sItem.productId) }.sumOf { it.quantity }
-            totalRet >= sItem.quantity - 0.0001
-        }
-
-        val newStatus = if (isFullyReturned) SaleStatus.RETURNED.name else SaleStatus.PARTIALLY_RETURNED.name
-        db.saleDao().updateSale(
-            sale.copy(
-                returnedAmount = updatedReturnedAmount,
-                refundedCash = updatedRefundedCash,
-                debtOffsetAmount = updatedDebtOffset,
-                creditIssued = updatedCreditIssued,
-                status = newStatus
-            )
-        )
-
-        db.auditLogDao().insertLog(
-            AuditLogEntity(
-                userId = currentUser?.id ?: "",
-                userName = currentUser?.fullName ?: "النظام",
-                action = if (isFullyReturned) "مرتجع كلي لفاتورة" else "مرتجع جزئي لفاتورة",
-                details = "مرتجع فاتورة #${sale.invoiceNumber} بقيمة $totalRefund ج.م - طريقة الرد: $refundMethodArabic - الحالة: ${if (isFullyReturned) "مرتجع كلي" else "مرتجع جزئي"}"
-            )
-        )
-    }
-
+    // Finance, Ledger, Transfers, Expenses & Incomes (delegated to StoreFinanceLedgerDelegate)
     suspend fun payoutCustomerCredit(
         customerId: String,
         amount: Double,
         accountId: String,
         notes: String,
         currentUser: UserEntity?
-    ) = db.withTransaction {
-        requireAuthorizedActor(currentUser, Permissions.CUSTOMERS_COLLECT, "صرف رصيد للعميل")
-        require(amount > 0) { "مبلغ الصرف يجب أن يكون أكبر من الصفر" }
-        val customer = db.customerDao().getCustomerById(customerId)
-            ?: throw IllegalArgumentException("العميل غير موجود")
-        val availableCredit = if (customer.balance < 0) -customer.balance else 0.0
-        require(amount <= availableCredit + 0.001) { "المبلغ يتجاوز الرصيد الدائن المتاح ($availableCredit ج.م)" }
-
-        postCustomerEntry(
-            customerId = customerId,
-            type = CustomerLedgerType.CREDIT_PAYOUT.name,
-            debit = amount,
-            credit = 0.0,
-            userId = currentUser?.id ?: "",
-            notes = "صرف رصيد دائن نقداً: $notes"
-        )
-
-        db.accountDao().adjustAccountBalance(accountId, -amount)
-        db.accountDao().insertTransaction(
-            FinancialTransactionEntity(
-                accountId = accountId,
-                type = TransactionType.CUSTOMER_CREDIT_PAYOUT.name,
-                amount = amount,
-                referenceId = customerId,
-                referenceNumber = "PAYOUT-CREDIT",
-                category = "صرف رصيد دائن",
-                notes = "صرف رصيد دائن للعميل ${customer.name}: $notes",
-                userId = currentUser?.id ?: ""
-            )
-        )
-
-        db.auditLogDao().insertLog(
-            AuditLogEntity(
-                userId = currentUser?.id ?: "",
-                userName = currentUser?.fullName ?: "النظام",
-                action = "صرف رصيد دائن لعميل",
-                details = "صرف $amount ج.م نقداً للعميل ${customer.name}"
-            )
-        )
-    }
+    ) = financeLedgerDelegate.payoutCustomerCredit(customerId, amount, accountId, notes, currentUser)
 
     suspend fun adjustCustomerBalance(
         customerId: String,
         newBalance: Double,
         reason: String,
         currentUser: UserEntity?
-    ) = db.withTransaction {
-        requireAuthorizedActor(currentUser, Permissions.CUSTOMERS_ADJUST_BALANCE, "تعديل رصيد العميل")
-        require(reason.isNotBlank()) { "سبب التسوية إجباري" }
-        val customer = db.customerDao().getCustomerById(customerId)
-            ?: throw IllegalArgumentException("العميل غير موجود")
-        val oldBalance = customer.balance
-        val diff = round2(newBalance - oldBalance)
-        if (diff != 0.0) {
-            val debit = if (diff > 0) diff else 0.0
-            val credit = if (diff < 0) -diff else 0.0
-            postCustomerEntry(
-                customerId = customerId,
-                type = CustomerLedgerType.ADJUSTMENT.name,
-                debit = debit,
-                credit = credit,
-                userId = currentUser?.id ?: "",
-                notes = "تسوية رصيد: $reason"
-            )
-        }
-        db.auditLogDao().insertLog(
-            AuditLogEntity(
-                userId = currentUser?.id ?: "",
-                userName = currentUser?.fullName ?: "النظام",
-                action = "تسوية رصيد عميل",
-                details = "تعديل رصيد العميل ${customer.name} من $oldBalance إلى $newBalance ج.م - السبب: $reason"
-            )
-        )
-    }
+    ) = financeLedgerDelegate.adjustCustomerBalance(customerId, newBalance, reason, currentUser)
 
-    // Customer Debt Payment (FIFO distribution across open invoices)
     suspend fun recordCustomerPayment(
         customerId: String,
         amount: Double,
         accountId: String,
         notes: String,
         currentUser: UserEntity?
-    ) = db.withTransaction {
-        requireAuthorizedActor(currentUser, Permissions.CUSTOMERS_COLLECT, "تحصيل دفعة من العميل")
-        require(amount > 0) { "مبلغ التحصيل يجب أن يكون أكبر من الصفر" }
-        val customer = db.customerDao().getCustomerById(customerId)
-            ?: throw IllegalArgumentException("العميل غير موجود")
+    ) = financeLedgerDelegate.recordCustomerPayment(customerId, amount, accountId, notes, currentUser)
 
-        // 1. Distribute payment FIFO across open invoices for this customer
-        var remainingToDistribute = amount
-        val openInvoices = db.saleDao().getOpenInvoicesForCustomer(customerId)
-
-        for (sale in openInvoices) {
-            if (remainingToDistribute <= 0.0001) break
-            val unpaidInvoiceRemaining = round2(maxOf(0.0, sale.remainingAmount - sale.debtOffsetAmount))
-            if (unpaidInvoiceRemaining > 0) {
-                val payForThis = minOf(unpaidInvoiceRemaining, remainingToDistribute)
-                val newPaid = round2(sale.paidAmount + payForThis)
-                val newRemaining = round2(maxOf(0.0, sale.remainingAmount - payForThis))
-                db.saleDao().updateSale(sale.copy(paidAmount = newPaid, remainingAmount = newRemaining))
-                remainingToDistribute = round2(remainingToDistribute - payForThis)
-            }
-        }
-
-        // 2. Post payment entry to ledger (excess over debt naturally creates store credit)
-        postCustomerEntry(
-            customerId = customerId,
-            type = CustomerLedgerType.PAYMENT.name,
-            debit = 0.0,
-            credit = amount,
-            userId = currentUser?.id ?: "",
-            notes = "سداد دفعة من العميل: $notes"
-        )
-
-        // 3. Receive cash into treasury account
-        db.accountDao().adjustAccountBalance(accountId, amount)
-        db.accountDao().insertTransaction(
-            FinancialTransactionEntity(
-                accountId = accountId,
-                type = TransactionType.CUSTOMER_PAYMENT.name,
-                amount = amount,
-                referenceId = customerId,
-                referenceNumber = "PAY-CUST",
-                category = "تحصيل مديونية",
-                notes = "تحصيل دفعة من العميل ${customer.name}: $notes",
-                userId = currentUser?.id ?: ""
-            )
-        )
-
-        db.auditLogDao().insertLog(
-            AuditLogEntity(
-                userId = currentUser?.id ?: "",
-                userName = currentUser?.fullName ?: "النظام",
-                action = "تحصيل من عميل",
-                details = "تحصيل $amount ج.م من ${customer.name}"
-            )
-        )
-    }
-
-    // Supplier Debt Payment
     suspend fun recordSupplierPayment(
         supplierId: String,
         amount: Double,
         accountId: String,
         notes: String,
         currentUser: UserEntity?
-    ) = db.withTransaction {
-        requireAuthorizedActor(currentUser, Permissions.SUPPLIERS_MANAGE, "سداد دفعة لمورد")
-        require(amount > 0) { "مبلغ السداد يجب أن يكون أكبر من الصفر" }
-        val supplier = db.supplierDao().getSupplierById(supplierId) ?: return@withTransaction
-        postSupplierEntry(
-            supplierId = supplierId,
-            type = SupplierLedgerType.PAYMENT.name,
-            debit = 0.0,
-            credit = amount,
-            userId = currentUser?.id ?: "",
-            notes = "سداد دفعة للمورد: $notes"
-        )
-        db.accountDao().adjustAccountBalance(accountId, -amount)
-        db.accountDao().insertTransaction(
-            FinancialTransactionEntity(
-                accountId = accountId,
-                type = TransactionType.SUPPLIER_PAYMENT.name,
-                amount = amount,
-                referenceId = supplierId,
-                referenceNumber = "PAY-SUPP",
-                category = "سداد مورد",
-                notes = "سداد دفعة للمورد ${supplier.name}: $notes",
-                userId = currentUser?.id ?: ""
-            )
-        )
-        db.auditLogDao().insertLog(
-            AuditLogEntity(
-                userId = currentUser?.id ?: "",
-                userName = currentUser?.fullName ?: "النظام",
-                action = "سداد دفعة لمورد",
-                details = "سداد $amount ج.م للمورد ${supplier.name}"
-            )
-        )
-    }
+    ) = financeLedgerDelegate.recordSupplierPayment(supplierId, amount, accountId, notes, currentUser)
 
-    // Personal Transactions (السحب والإيداع الشخصي لصاحب المشروع)
     suspend fun recordPersonalWithdrawal(
         amount: Double,
         accountId: String,
         notes: String,
         date: Long = System.currentTimeMillis(),
         currentUser: UserEntity?
-    ) = db.withTransaction {
-        requireAuthorizedActor(currentUser, Permissions.EXPENSES_MANAGE, "تسجيل سحب شخصي")
-        if (amount <= 0.0) {
-            throw IllegalArgumentException("مبلغ السحب الشخصي يجب أن يكون أكبر من الصفر")
-        }
-        if (accountId.isBlank()) {
-            throw IllegalArgumentException("يجب تحديد الخزينة أو الحساب")
-        }
-        db.accountDao().getAccountById(accountId)
-            ?: throw IllegalArgumentException("الخزينة أو الحساب المحدد غير موجود")
-        db.accountDao().adjustAccountBalance(accountId, -amount)
-        db.accountDao().insertTransaction(
-            FinancialTransactionEntity(
-                accountId = accountId,
-                type = TransactionType.PERSONAL_WITHDRAWAL.name,
-                amount = amount,
-                category = "سحب شخصي",
-                notes = notes.ifBlank { "سحب شخصي لصاحب المشروع" },
-                date = date,
-                userId = currentUser?.id ?: ""
-            )
-        )
-        db.auditLogDao().insertLog(
-            AuditLogEntity(
-                userId = currentUser?.id ?: "",
-                userName = currentUser?.fullName ?: "النظام",
-                action = "سحب شخصي",
-                details = "سحب شخصي بمبلغ $amount ج.م"
-            )
-        )
-    }
+    ) = financeLedgerDelegate.recordPersonalWithdrawal(amount, accountId, notes, date, currentUser)
 
     suspend fun recordPersonalDeposit(
         amount: Double,
@@ -2173,162 +1101,21 @@ class StoreRepository(
         notes: String,
         date: Long = System.currentTimeMillis(),
         currentUser: UserEntity?
-    ) = db.withTransaction {
-        requireAuthorizedActor(currentUser, Permissions.EXPENSES_MANAGE, "تسجيل إيداع شخصي")
-        if (amount <= 0.0) {
-            throw IllegalArgumentException("مبلغ الإيداع الشخصي يجب أن يكون أكبر من الصفر")
-        }
-        if (accountId.isBlank()) {
-            throw IllegalArgumentException("يجب تحديد الخزينة أو الحساب")
-        }
-        db.accountDao().getAccountById(accountId)
-            ?: throw IllegalArgumentException("الخزينة أو الحساب المحدد غير موجود")
-        db.accountDao().adjustAccountBalance(accountId, amount)
-        db.accountDao().insertTransaction(
-            FinancialTransactionEntity(
-                accountId = accountId,
-                type = TransactionType.PERSONAL_DEPOSIT.name,
-                amount = amount,
-                category = "إيداع شخصي",
-                notes = notes.ifBlank { "إيداع شخصي من صاحب المشروع" },
-                date = date,
-                userId = currentUser?.id ?: ""
-            )
-        )
-        db.auditLogDao().insertLog(
-            AuditLogEntity(
-                userId = currentUser?.id ?: "",
-                userName = currentUser?.fullName ?: "النظام",
-                action = "إيداع شخصي",
-                details = "إيداع شخصي بمبلغ $amount ج.م"
-            )
-        )
-    }
+    ) = financeLedgerDelegate.recordPersonalDeposit(amount, accountId, notes, date, currentUser)
 
-    // Transfer between accounts
     suspend fun transferBetweenAccounts(
         fromAccountId: String,
         toAccountId: String,
         amount: Double,
         notes: String,
         currentUser: UserEntity?
-    ) = db.withTransaction {
-        requireAuthorizedActor(currentUser, Permissions.ACCOUNTS_TRANSFER, "التحويل بين الحسابات والخزائن")
-        if (amount <= 0.0) {
-            throw IllegalArgumentException("مبلغ التحويل يجب أن يكون أكبر من الصفر")
-        }
-        if (fromAccountId.isBlank() || toAccountId.isBlank()) {
-            throw IllegalArgumentException("يجب تحديد حساب المصدر وحساب الوجهة")
-        }
-        if (fromAccountId == toAccountId) {
-            throw IllegalArgumentException("لا يمكن التحويل من الحساب إلى نفس الحساب")
-        }
-        val fromAccount = db.accountDao().getAccountById(fromAccountId)
-            ?: throw IllegalArgumentException("حساب المصدر غير موجود")
-        val toAccount = db.accountDao().getAccountById(toAccountId)
-            ?: throw IllegalArgumentException("حساب الوجهة غير موجود")
+    ) = financeLedgerDelegate.transferBetweenAccounts(fromAccountId, toAccountId, amount, notes, currentUser)
 
-        db.accountDao().adjustAccountBalance(fromAccountId, -amount)
-        db.accountDao().adjustAccountBalance(toAccountId, amount)
+    suspend fun addExpense(expense: ExpenseEntity, currentUser: UserEntity?) =
+        financeLedgerDelegate.addExpense(expense, currentUser)
 
-        val txId = UUID.randomUUID().toString()
-        db.accountDao().insertTransaction(
-            FinancialTransactionEntity(
-                id = txId,
-                accountId = fromAccountId,
-                targetAccountId = toAccountId,
-                type = TransactionType.TRANSFER_OUT.name,
-                amount = amount,
-                category = "تحويل داخلي",
-                notes = "تحويل إلى ${toAccount.name}: $notes",
-                userId = currentUser?.id ?: ""
-            )
-        )
-        db.accountDao().insertTransaction(
-            FinancialTransactionEntity(
-                accountId = toAccountId,
-                targetAccountId = fromAccountId,
-                type = TransactionType.TRANSFER_IN.name,
-                amount = amount,
-                category = "تحويل داخلي",
-                notes = "تحويل وارد من ${fromAccount.name}: $notes",
-                userId = currentUser?.id ?: ""
-            )
-        )
-        db.auditLogDao().insertLog(
-            AuditLogEntity(
-                userId = currentUser?.id ?: "",
-                userName = currentUser?.fullName ?: "النظام",
-                action = "تحويل بين الحسابات",
-                details = "تحويل $amount ج.م من ${fromAccount.name} إلى ${toAccount.name}"
-            )
-        )
-    }
-
-    // Expenses & Incomes
-    suspend fun addExpense(expense: ExpenseEntity, currentUser: UserEntity?) = db.withTransaction {
-        requireAuthorizedActor(currentUser, Permissions.EXPENSES_MANAGE, "تسجيل مصروف")
-        if (expense.amount <= 0.0) {
-            throw IllegalArgumentException("مبلغ المصروف يجب أن يكون أكبر من الصفر")
-        }
-        if (expense.accountId.isBlank()) {
-            throw IllegalArgumentException("يجب تحديد الخزينة أو الحساب للمصروف")
-        }
-        db.accountDao().getAccountById(expense.accountId)
-            ?: throw IllegalArgumentException("الخزينة أو الحساب المحدد للمصروف غير موجود")
-        db.expenseDao().insertExpense(expense)
-        db.accountDao().adjustAccountBalance(expense.accountId, -expense.amount)
-        db.accountDao().insertTransaction(
-            FinancialTransactionEntity(
-                accountId = expense.accountId,
-                type = TransactionType.EXPENSE.name,
-                amount = expense.amount,
-                category = expense.category,
-                notes = "مصروف: ${expense.category} - ${expense.notes}",
-                userId = currentUser?.id ?: ""
-            )
-        )
-        db.auditLogDao().insertLog(
-            AuditLogEntity(
-                userId = currentUser?.id ?: "",
-                userName = currentUser?.fullName ?: "النظام",
-                action = "تسجيل مصروف",
-                details = "${expense.category}: ${expense.amount} ج.م"
-            )
-        )
-    }
-
-    suspend fun addIncome(income: IncomeEntity, currentUser: UserEntity?) = db.withTransaction {
-        requireAuthorizedActor(currentUser, Permissions.EXPENSES_MANAGE, "تسجيل إيراد إضافي")
-        if (income.amount <= 0.0) {
-            throw IllegalArgumentException("مبلغ الإيراد يجب أن يكون أكبر من الصفر")
-        }
-        if (income.accountId.isBlank()) {
-            throw IllegalArgumentException("يجب تحديد الخزينة أو الحساب للإيراد")
-        }
-        db.accountDao().getAccountById(income.accountId)
-            ?: throw IllegalArgumentException("الخزينة أو الحساب المحدد للإيراد غير موجود")
-        db.incomeDao().insertIncome(income)
-        db.accountDao().adjustAccountBalance(income.accountId, income.amount)
-        db.accountDao().insertTransaction(
-            FinancialTransactionEntity(
-                accountId = income.accountId,
-                type = TransactionType.INCOME.name,
-                amount = income.amount,
-                category = income.source,
-                notes = "إيراد: ${income.source} - ${income.notes}",
-                userId = currentUser?.id ?: ""
-            )
-        )
-        db.auditLogDao().insertLog(
-            AuditLogEntity(
-                userId = currentUser?.id ?: "",
-                userName = currentUser?.fullName ?: "النظام",
-                action = "تسجيل إيراد إضافي",
-                details = "${income.source}: ${income.amount} ج.م"
-            )
-        )
-    }
+    suspend fun addIncome(income: IncomeEntity, currentUser: UserEntity?) =
+        financeLedgerDelegate.addIncome(income, currentUser)
 
     // Inventory Adjustment & Count
     suspend fun adjustProductStock(
@@ -2439,22 +1226,22 @@ class StoreRepository(
         countEntity
     }
 
-    // Orders Management
-    suspend fun getOrderById(id: String) = db.orderDao().getOrderById(id)
-    suspend fun getOrderItems(orderId: String) = db.orderDao().getItemsForOrderSync(orderId)
+    // Orders & Shipments Management (delegated to StoreOrdersDelegate)
+    suspend fun getOrderById(id: String) = ordersDelegate.getOrderById(id)
+    suspend fun getOrderItems(orderId: String) = ordersDelegate.getOrderItems(orderId)
     suspend fun getOrderItemMaterials(orderId: String): List<OrderItemMaterialEntity> =
-        db.orderItemMaterialDao().getMaterialsForOrder(orderId)
+        ordersDelegate.getOrderItemMaterials(orderId)
     fun getOrderItemMaterialsFlow(orderId: String): Flow<List<OrderItemMaterialEntity>> =
-        db.orderItemMaterialDao().getMaterialsForOrderFlow(orderId)
+        ordersDelegate.getOrderItemMaterialsFlow(orderId)
 
-    private data class StockCheckLine(
+    internal data class StockCheckLine(
         val itemId: String,
         val productId: String,
         val itemType: String,
         val quantity: Double
     )
 
-    private suspend fun validateStockAvailabilityIfRequired(
+    internal suspend fun validateStockAvailabilityIfRequired(
         lines: List<StockCheckLine>,
         materialsPerItem: Map<String, List<CustomJobMaterialInput>>
     ) {
@@ -2507,466 +1294,30 @@ class StoreRepository(
         items: List<OrderItemEntity>,
         currentUser: UserEntity?,
         itemMaterials: Map<String, List<CustomJobMaterialInput>> = emptyMap()
-    ): OrderEntity = db.withTransaction {
-        requireAuthorizedActor(currentUser, Permissions.ORDERS_MANAGE, "إنشاء طلب جديد")
-        val deviceIdx = currentDeviceIndex()
-        val maxOrderInRange = db.orderDao().getMaxOrderNumberInRange(
-            InvoiceNumbering.rangeStart(deviceIdx),
-            InvoiceNumbering.normalRangeEnd(deviceIdx)
-        )
-        val nextOrderNumber = InvoiceNumbering.nextNumber(deviceIdx, maxOrderInRange, 2000L)
-        val finalOrder = order.copy(orderNumber = nextOrderNumber)
-        db.orderDao().insertOrder(finalOrder)
-        val orderMaterialsToInsert = mutableListOf<OrderItemMaterialEntity>()
-        val itemsWithId = items.map { item ->
-            val mats = itemMaterials[item.id].orEmpty()
-            var resolvedBuyCost = item.buyCost
-            if (mats.isNotEmpty()) {
-                var totalMatCost = 0.0
-                for (m in mats) {
-                    val matProd = db.productDao().getProductById(m.materialId)
-                    val unitCost = if (m.unitCost > 0.0) m.unitCost else (matProd?.buyPrice ?: 0.0)
-                    val totalCost = round2(m.quantity * unitCost)
-                    totalMatCost += totalCost
-                    orderMaterialsToInsert.add(
-                        OrderItemMaterialEntity(
-                            orderId = finalOrder.id,
-                            orderItemId = item.id,
-                            materialId = m.materialId,
-                            materialName = m.materialName.ifBlank { matProd?.name ?: "" },
-                            quantity = m.quantity,
-                            unitCost = unitCost,
-                            totalCost = totalCost,
-                            unit = m.unit.ifBlank { matProd?.unit ?: "" }
-                        )
-                    )
-                }
-                if (resolvedBuyCost == null || resolvedBuyCost <= 0.0) {
-                    resolvedBuyCost = if (item.quantity > 0.0) round2(totalMatCost / item.quantity) else round2(totalMatCost)
-                }
-            }
-            item.copy(orderId = finalOrder.id, buyCost = resolvedBuyCost)
-        }
-        db.orderDao().insertOrderItems(itemsWithId)
-        if (orderMaterialsToInsert.isNotEmpty()) {
-            db.orderItemMaterialDao().insertMaterials(orderMaterialsToInsert)
-        }
-        db.auditLogDao().insertLog(
-            AuditLogEntity(
-                userId = currentUser?.id ?: "",
-                userName = currentUser?.fullName ?: "النظام",
-                action = "إنشاء طلب جديد",
-                details = "طلب #${finalOrder.orderNumber} للعميل ${finalOrder.customerName} بقيمة ${finalOrder.finalAmount} ج.م"
-            )
-        )
-        finalOrder
-    }
+    ): OrderEntity = ordersDelegate.createOrder(order, items, currentUser, itemMaterials)
 
     suspend fun updateOrderStatus(
         orderId: String,
         newStatus: OrderStatus,
         currentUser: UserEntity?
-    ) = db.withTransaction {
-        val order = db.orderDao().getOrderById(orderId) ?: return@withTransaction
-        if (order.status == newStatus.name) return@withTransaction
-
-        if ((order.status == OrderStatus.CANCELLED.name || order.status == OrderStatus.RETURNED.name) &&
-            newStatus == OrderStatus.DELIVERED
-        ) {
-            throw IllegalStateException("لا يمكن تسليم طلب ملغي أو مرتجع. يرجى إنشاء طلب جديد إذا رغب العميل في الشراء.")
-        }
-
-        // Disallow cancelling, returning, or changing status of an already delivered order (with saleId).
-        // Returns must be processed through ReturnsScreen to ensure consistent accounting and inventory return.
-        if (order.saleId != null) {
-            if (newStatus == OrderStatus.DELIVERED) {
-                // Idempotency: already delivered and sale created, do not duplicate deduction or payment
-                return@withTransaction
-            }
-            throw IllegalStateException("لا يمكن تغيير حالة طلب مسلَّم أو إلغاؤه بعد إصدار فاتورة البيع. الإرجاع يتم عبر شاشة المرتجعات فقط.")
-        }
-
-        requireAuthorizedActor(currentUser, Permissions.ORDERS_MANAGE, "تحديث حالة الطلب")
-
-        var linkedSaleId = order.saleId
-        var orderPaymentStatus = order.paymentStatus
-
-        // When order is marked as DELIVERED, automatically convert to Sale if not already done
-        if (newStatus == OrderStatus.DELIVERED && linkedSaleId == null) {
-            val items = db.orderDao().getItemsForOrderSync(orderId)
-            val orderMaterials = db.orderItemMaterialDao().getMaterialsForOrder(orderId)
-            val materialsByOrderItemId: Map<String, List<CustomJobMaterialInput>> =
-                orderMaterials.groupBy { it.orderItemId }.mapValues { (_, list) ->
-                    list.map { m ->
-                        CustomJobMaterialInput(
-                            materialId = m.materialId,
-                            materialName = m.materialName,
-                            quantity = m.quantity,
-                            unitCost = m.unitCost,
-                            unit = m.unit
-                        )
-                    }
-                }
-
-            // Validate stock availability across all order items & materials before any writes
-            validateStockAvailabilityIfRequired(
-                lines = items.map { item ->
-                    val prod = db.productDao().getProductById(item.productId)
-                    val resolvedType = if (item.itemType == ItemType.CUSTOM_JOB.name) {
-                        ItemType.CUSTOM_JOB.name
-                    } else {
-                        prod?.itemType ?: item.itemType
-                    }
-                    StockCheckLine(item.id, item.productId, resolvedType, item.quantity)
-                },
-                materialsPerItem = materialsByOrderItemId
-            )
-
-            val defaultAcc = db.accountDao().getAllAccounts().first().firstOrNull { it.isDefault }
-                ?: db.accountDao().getAllAccounts().first().firstOrNull()
-
-            // Order is considered paid (paidAmount = finalAmount and SALE_PAYMENT into default account)
-            // if paymentStatus == "PAID" OR paymentMethod == "عند الاستلام" OR paymentMethod == "مدفوع مسبقاً".
-            // ONLY "آجل" is recorded as customer debt.
-            val isCredit = order.paymentMethod == "آجل" && order.paymentStatus != "PAID"
-            val isPaid = !isCredit && (order.paymentStatus == "PAID" ||
-                    order.paymentMethod == "عند الاستلام" ||
-                    order.paymentMethod == "مدفوع مسبقاً" ||
-                    order.paymentMethod != "آجل")
-
-            val paidAmount = if (isPaid) order.finalAmount else 0.0
-            val remainingAmount = if (isPaid) 0.0 else order.finalAmount
-            val effectivePaymentMethod = if (isCredit) "آجل" else order.paymentMethod
-            orderPaymentStatus = if (isPaid) "PAID" else "UNPAID"
-
-            val customersList = db.customerDao().getAllCustomers().first()
-            val matchedCustomer = if (!order.customerId.isNullOrBlank()) {
-                customersList.find { it.id == order.customerId }
-            } else {
-                customersList.find {
-                    (order.customerPhone.isNotBlank() && it.phone == order.customerPhone) || it.name == order.customerName
-                }
-            }
-            var targetCustomerId = order.customerId ?: matchedCustomer?.id
-            if (targetCustomerId == null && remainingAmount > 0 && order.customerName.isNotBlank() && order.customerName != "عميل نقدي") {
-                val newCust = CustomerEntity(
-                    name = order.customerName.trim(),
-                    phone = order.customerPhone.trim(),
-                    address = order.address.trim(),
-                    notes = "عميل طلب أونلاين #${order.orderNumber}",
-                    balance = 0.0
-                )
-                db.customerDao().insertCustomer(newCust)
-                targetCustomerId = newCust.id
-            }
-
-            val deviceIdx = currentDeviceIndex()
-            val nextInv = allocateNextFreeSaleNumber(deviceIdx)
-            val roundedOrderPaid = round2(paidAmount)
-            val roundedOrderRemaining = round2(remainingAmount)
-            val sale = SaleEntity(
-                invoiceNumber = nextInv,
-                customerId = targetCustomerId,
-                customerName = order.customerName,
-                totalAmount = order.itemsTotal,
-                discountAmount = order.discount,
-                finalAmount = order.finalAmount,
-                paidAmount = roundedOrderPaid,
-                remainingAmount = roundedOrderRemaining,
-                paidAtSale = roundedOrderPaid,
-                creditAtSale = roundedOrderRemaining,
-                paymentMethod = effectivePaymentMethod,
-                accountId = if (roundedOrderPaid > 0) defaultAcc?.id else null,
-                notes = "تسليم طلب أونلاين #${order.orderNumber} (${order.source}) - طريقة الدفع: $effectivePaymentMethod",
-                userId = currentUser?.id ?: "",
-                userName = currentUser?.fullName ?: "مسؤول المبيعات"
-            )
-            val insertedOrderSaleRow = db.saleDao().insertSaleIgnore(sale)
-            if (insertedOrderSaleRow == -1L) {
-                throw IllegalStateException("تعذر حفظ فاتورة الطلب بسبب تضارب رقم الفاتورة، يرجى المحاولة مرة أخرى")
-            }
-
-            val materialsToInsert = mutableListOf<SaleItemMaterialEntity>()
-            val saleItems = items.map { item ->
-                val prod = db.productDao().getProductById(item.productId)
-                val type = if (item.itemType == ItemType.CUSTOM_JOB.name) {
-                    ItemType.CUSTOM_JOB.name
-                } else {
-                    prod?.itemType ?: item.itemType
-                }
-                var unitCost = item.buyCost ?: prod?.buyPrice ?: 0.0
-
-                when (type) {
-                    ItemType.SERVICE.name -> {
-                        val recipe = db.serviceRecipeItemDao().getRecipeForServiceSync(item.productId)
-                        var recipeCost = 0.0
-                        for (r in recipe) {
-                            val consumed = r.quantityPerUnit * item.quantity
-                            db.productDao().adjustStock(r.materialId, -consumed)
-                            val updatedMat = db.productDao().getProductById(r.materialId)
-                            val remStock = updatedMat?.currentStock ?: 0.0
-                            db.stockMovementDao().insertMovement(
-                                StockMovementEntity(
-                                    productId = r.materialId,
-                                    productName = r.materialName,
-                                    type = StockMovementType.SALE.name,
-                                    quantityChange = -consumed,
-                                    remainingStockAfter = remStock,
-                                    referenceId = sale.id,
-                                    referenceNumber = "ORD-${order.orderNumber}",
-                                    notes = "استهلاك مواد تنفيذ لطلب #${order.orderNumber}",
-                                    userId = currentUser?.id ?: ""
-                                )
-                            )
-                            val c = consumed * (updatedMat?.buyPrice ?: 0.0)
-                            recipeCost += c
-                            materialsToInsert.add(
-                                SaleItemMaterialEntity(
-                                    saleId = sale.id,
-                                    saleItemId = item.id,
-                                    materialId = r.materialId,
-                                    materialName = r.materialName,
-                                    quantityConsumed = consumed,
-                                    unitCost = updatedMat?.buyPrice ?: 0.0,
-                                    totalCost = c,
-                                    unit = r.unit
-                                )
-                            )
-                        }
-                        if (item.quantity > 0) unitCost = recipeCost / item.quantity
-                    }
-                    ItemType.PRODUCT.name -> {
-                        db.productDao().adjustStock(item.productId, -item.quantity)
-                        val updated = db.productDao().getProductById(item.productId)
-                        db.stockMovementDao().insertMovement(
-                            StockMovementEntity(
-                                productId = item.productId,
-                                productName = item.productName,
-                                type = StockMovementType.SALE.name,
-                                quantityChange = -item.quantity,
-                                remainingStockAfter = updated?.currentStock ?: 0.0,
-                                referenceId = sale.id,
-                                referenceNumber = "ORD-${order.orderNumber}",
-                                notes = "تسليم طلب #${order.orderNumber}",
-                                userId = currentUser?.id ?: ""
-                            )
-                        )
-                    }
-                    ItemType.MATERIAL.name -> {
-                        db.productDao().adjustStock(item.productId, -item.quantity)
-                        val updated = db.productDao().getProductById(item.productId)
-                        db.stockMovementDao().insertMovement(
-                            StockMovementEntity(
-                                productId = item.productId,
-                                productName = item.productName,
-                                type = StockMovementType.SALE.name,
-                                quantityChange = -item.quantity,
-                                remainingStockAfter = updated?.currentStock ?: 0.0,
-                                referenceId = sale.id,
-                                referenceNumber = "ORD-${order.orderNumber}",
-                                notes = "تسليم طلب #${order.orderNumber}",
-                                userId = currentUser?.id ?: ""
-                            )
-                        )
-                        unitCost = updated?.buyPrice ?: item.buyCost ?: prod?.buyPrice ?: 0.0
-                    }
-                    ItemType.CUSTOM_JOB.name -> {
-                        val specified = materialsByOrderItemId[item.id] ?: emptyList()
-                        var totalMaterialCost = 0.0
-                        for (mat in specified) {
-                            val consumed = mat.quantity
-                            db.productDao().adjustStock(mat.materialId, -consumed)
-                            val updatedMat = db.productDao().getProductById(mat.materialId)
-                            val remStock = updatedMat?.currentStock ?: 0.0
-                            db.stockMovementDao().insertMovement(
-                                StockMovementEntity(
-                                    productId = mat.materialId,
-                                    productName = mat.materialName,
-                                    type = StockMovementType.SALE.name,
-                                    quantityChange = -consumed,
-                                    remainingStockAfter = remStock,
-                                    referenceId = sale.id,
-                                    referenceNumber = "ORD-${order.orderNumber}",
-                                    notes = "استهلاك خامات لشغل مخصص: ${item.productName} (طلب #${order.orderNumber})",
-                                    userId = currentUser?.id ?: ""
-                                )
-                            )
-                            val matUnitCost = if (mat.unitCost > 0) mat.unitCost else (updatedMat?.buyPrice ?: 0.0)
-                            val cost = consumed * matUnitCost
-                            totalMaterialCost += cost
-                            materialsToInsert.add(
-                                SaleItemMaterialEntity(
-                                    saleId = sale.id,
-                                    saleItemId = item.id,
-                                    materialId = mat.materialId,
-                                    materialName = mat.materialName,
-                                    quantityConsumed = consumed,
-                                    unitCost = matUnitCost,
-                                    totalCost = cost,
-                                    unit = mat.unit
-                                )
-                            )
-                        }
-                        val matUnitCostAvg = if (item.quantity > 0) totalMaterialCost / item.quantity else 0.0
-                        unitCost = if (item.buyCost != null && item.buyCost > 0.0 && kotlin.math.abs(item.buyCost - round2(matUnitCostAvg)) > 0.01) {
-                            item.buyCost
-                        } else if (specified.isNotEmpty()) {
-                            matUnitCostAvg
-                        } else {
-                            item.buyCost ?: 0.0
-                        }
-                    }
-                    else -> {
-                        throw IllegalStateException("نوع الصنف غير معروف ولا يمكن خصم مخزونه: $type")
-                    }
-                }
-
-                SaleItemEntity(
-                    id = item.id,
-                    saleId = sale.id,
-                    productId = item.productId,
-                    productName = item.productName,
-                    unitPrice = item.unitPrice,
-                    buyCost = unitCost,
-                    quantity = item.quantity,
-                    discount = item.discount,
-                    subtotal = item.subtotal,
-                    itemType = type,
-                    notes = item.notes
-                )
-            }
-            db.saleDao().insertSaleItems(saleItems)
-            if (materialsToInsert.isNotEmpty()) {
-                db.saleItemMaterialDao().insertMaterials(materialsToInsert)
-            }
-
-            if (paidAmount > 0 && defaultAcc != null) {
-                db.accountDao().adjustAccountBalance(defaultAcc.id, paidAmount)
-                db.accountDao().insertTransaction(
-                    FinancialTransactionEntity(
-                        accountId = defaultAcc.id,
-                        type = TransactionType.SALE_PAYMENT.name,
-                        amount = paidAmount,
-                        referenceId = sale.id,
-                        referenceNumber = "ORD-${order.orderNumber}",
-                        category = "مبيعات أونلاين",
-                        notes = "تحصيل طلب مسلم #${order.orderNumber} ($effectivePaymentMethod)",
-                        userId = currentUser?.id ?: ""
-                    )
-                )
-            }
-
-            // If customer exists and remaining > 0, post Customer Debt into Customer Ledger
-            if (targetCustomerId != null && remainingAmount > 0) {
-                postCustomerEntry(
-                    customerId = targetCustomerId,
-                    type = CustomerLedgerType.SALE.name,
-                    debit = remainingAmount,
-                    credit = 0.0,
-                    refId = sale.id,
-                    refNumber = "INV-$nextInv",
-                    userId = currentUser?.id ?: "",
-                    notes = "فاتورة بيع لطلب آجل #${order.orderNumber}"
-                )
-            }
-
-            linkedSaleId = sale.id
-        }
-
-        val updatedOrder = order.copy(
-            status = newStatus.name,
-            paymentStatus = orderPaymentStatus,
-            saleId = linkedSaleId,
-            deliveredAt = if (newStatus == OrderStatus.DELIVERED) System.currentTimeMillis() else order.deliveredAt
-        )
-        db.orderDao().updateOrder(updatedOrder)
-        db.auditLogDao().insertLog(
-            AuditLogEntity(
-                userId = currentUser?.id ?: "",
-                userName = currentUser?.fullName ?: "النظام",
-                action = "تحديث حالة طلب",
-                details = "طلب #${order.orderNumber} أصبحت حالته: ${newStatus.name}"
-            )
-        )
-    }
+    ) = ordersDelegate.updateOrderStatus(orderId, newStatus, currentUser)
 
     suspend fun getShipmentForOrder(orderId: String): ShipmentEntity? =
-        db.shipmentDao().getShipmentForOrder(orderId)
+        ordersDelegate.getShipmentForOrder(orderId)
 
     fun getShipmentForOrderFlow(orderId: String): Flow<ShipmentEntity?> =
-        db.shipmentDao().getShipmentForOrderFlow(orderId)
+        ordersDelegate.getShipmentForOrderFlow(orderId)
 
     suspend fun saveShipment(
         shipment: ShipmentEntity,
         currentUser: UserEntity?
-    ): ShipmentEntity = db.withTransaction {
-        requireAuthorizedActor(currentUser, Permissions.ORDERS_MANAGE, "حفظ بوليصة شحن")
-        require(shipment.orderId.isNotBlank()) { "رقم الطلب مطلوب لبوليصة الشحن" }
-        val order = db.orderDao().getOrderById(shipment.orderId)
-            ?: throw IllegalArgumentException("الطلب غير موجود")
-        val existing = db.shipmentDao().getShipmentForOrder(shipment.orderId)
-        val now = System.currentTimeMillis()
-        val toSave = if (existing != null) {
-            shipment.copy(
-                id = existing.id,
-                orderId = existing.orderId,
-                parcelCount = shipment.parcelCount.coerceAtLeast(1),
-                codAmount = round2(shipment.codAmount.coerceAtLeast(0.0)),
-                createdAt = existing.createdAt,
-                updatedAt = now,
-                printedCount = existing.printedCount,
-                lastPrintedAt = existing.lastPrintedAt
-            )
-        } else {
-            shipment.copy(
-                parcelCount = shipment.parcelCount.coerceAtLeast(1),
-                codAmount = round2(shipment.codAmount.coerceAtLeast(0.0)),
-                createdAt = if (shipment.createdAt > 0L) shipment.createdAt else now,
-                updatedAt = now
-            )
-        }
-        if (existing != null) {
-            db.shipmentDao().updateShipment(toSave)
-        } else {
-            val insertedShip = db.shipmentDao().insertShipmentIgnore(toSave)
-            if (insertedShip == -1L) {
-                db.shipmentDao().updateShipment(toSave)
-            }
-        }
-        val orderNumLabel = order.orderNumber.toString()
-        db.auditLogDao().insertLog(
-            AuditLogEntity(
-                userId = currentUser?.id ?: "",
-                userName = currentUser?.fullName ?: "النظام",
-                action = if (existing == null) "إنشاء بوليصة شحن" else "تعديل بوليصة شحن",
-                details = "إنشاء/تعديل بوليصة شحن لطلب #$orderNumLabel"
-            )
-        )
-        toSave
-    }
+    ): ShipmentEntity = ordersDelegate.saveShipment(shipment, currentUser)
 
-    suspend fun deleteShipment(orderId: String, currentUser: UserEntity?) = db.withTransaction {
-        requireAuthorizedActor(currentUser, Permissions.ORDERS_MANAGE, "حذف بوليصة شحن")
-        val order = db.orderDao().getOrderById(orderId)
-        db.shipmentDao().deleteShipmentByOrderId(orderId)
-        val orderNumLabel = order?.orderNumber?.toString() ?: orderId
-        db.auditLogDao().insertLog(
-            AuditLogEntity(
-                userId = currentUser?.id ?: "",
-                userName = currentUser?.fullName ?: "النظام",
-                action = "حذف بوليصة شحن",
-                details = "حذف بوليصة شحن لطلب #$orderNumLabel"
-            )
-        )
-    }
+    suspend fun deleteShipment(orderId: String, currentUser: UserEntity?) =
+        ordersDelegate.deleteShipment(orderId, currentUser)
 
-    suspend fun markShipmentPrinted(orderId: String, currentUser: UserEntity? = null) = db.withTransaction {
-        if (currentUser != null) {
-            requireAuthorizedActor(currentUser, Permissions.ORDERS_MANAGE, "طباعة بوليصة شحن")
-        }
-        val now = System.currentTimeMillis()
-        db.shipmentDao().incrementPrintedCount(orderId, now)
-    }
+    suspend fun markShipmentPrinted(orderId: String, currentUser: UserEntity? = null) =
+        ordersDelegate.markShipmentPrinted(orderId, currentUser)
 
     // Insert Account (records INITIAL_BALANCE transaction when opening balance != 0)
     suspend fun insertAccount(account: AccountEntity, currentUser: UserEntity?) = db.withTransaction {
@@ -3213,207 +1564,59 @@ class StoreRepository(
         db.storeSettingsDao().updateSettings(settings.copy(sampleDataLoaded = false))
     }
 
-    // Reconciliation Checks (فحص التطابق)
-    suspend fun getCustomerReconciliationDiscrepancies(): List<CustomerDiscrepancy> {
-        val customers = db.customerDao().getAllCustomersList()
-        val discrepancies = mutableListOf<CustomerDiscrepancy>()
-        for (c in customers) {
-            val openSales = db.saleDao().getOpenInvoicesForCustomer(c.id)
-            val openInvoicesSum = round2(openSales.sumOf { maxOf(0.0, it.remainingAmount - it.debtOffsetAmount) })
-            val ledgerEntries = db.customerLedgerDao().getLedgerForCustomerSync(c.id)
-            val ledgerBal = ledgerEntries.lastOrNull()?.runningBalance ?: 0.0
-            val diff = round2(c.balance - openInvoicesSum)
-            if (Math.abs(c.balance - ledgerBal) > 0.01 || (c.balance > 0 && Math.abs(diff) > 0.01)) {
-                discrepancies.add(
-                    CustomerDiscrepancy(
-                        customer = c,
-                        cachedBalance = c.balance,
-                        ledgerBalance = ledgerBal,
-                        openInvoicesSum = openInvoicesSum,
-                        difference = diff
-                    )
-                )
-            }
-        }
-        return discrepancies
-    }
+    // Reconciliation Checks (delegated to StoreFinanceLedgerDelegate)
+    suspend fun getCustomerReconciliationDiscrepancies(): List<CustomerDiscrepancy> =
+        financeLedgerDelegate.getCustomerReconciliationDiscrepancies()
 
-    suspend fun reconcileCustomer(customerId: String, reason: String, currentUser: UserEntity?) = db.withTransaction {
-        requireAuthorizedActor(currentUser, Permissions.CUSTOMERS_ADJUST_BALANCE, "تسوية رصيد العميل")
-        val customer = db.customerDao().getCustomerById(customerId) ?: return@withTransaction
-        val openSales = db.saleDao().getOpenInvoicesForCustomer(customerId)
-        val openInvoicesSum = round2(openSales.sumOf { maxOf(0.0, it.remainingAmount - it.debtOffsetAmount) })
-        adjustCustomerBalance(
-            customerId = customerId,
-            newBalance = openInvoicesSum,
-            reason = "تسوية فحص التطابق مع الفواتير النشطة: $reason",
-            currentUser = currentUser
-        )
-    }
+    suspend fun reconcileCustomer(customerId: String, reason: String, currentUser: UserEntity?) =
+        financeLedgerDelegate.reconcileCustomer(customerId, reason, currentUser)
 
-    suspend fun getSupplierReconciliationDiscrepancies(): List<SupplierDiscrepancy> {
-        val suppliers = db.supplierDao().getAllSuppliers().first()
-        val discrepancies = mutableListOf<SupplierDiscrepancy>()
-        for (s in suppliers) {
-            val ledgerEntries = db.supplierLedgerDao().getLedgerForSupplierSync(s.id)
-            val ledgerBal = ledgerEntries.lastOrNull()?.runningBalance ?: 0.0
-            val diff = round2(s.balance - ledgerBal)
-            if (Math.abs(diff) > 0.01) {
-                discrepancies.add(
-                    SupplierDiscrepancy(
-                        supplier = s,
-                        cachedBalance = s.balance,
-                        ledgerBalance = ledgerBal,
-                        difference = diff
-                    )
-                )
-            }
-        }
-        return discrepancies
-    }
+    suspend fun getSupplierReconciliationDiscrepancies(): List<SupplierDiscrepancy> =
+        financeLedgerDelegate.getSupplierReconciliationDiscrepancies()
 
-    // =========================================================================
-    // NOTES (Private per-user + optional shared notes with 30-day trash purge)
-    // =========================================================================
-
+    // Notes (delegated to StoreNotesDelegate)
     fun observeNotes(
         userId: String,
         filter: NoteFilter,
         query: String,
         limit: Int = 100
-    ): Flow<List<NoteEntity>> {
-        if (userId.isBlank()) return kotlinx.coroutines.flow.flowOf(emptyList())
-        return db.noteDao().queryNotes(
-            userId = userId,
-            filter = filter.name,
-            query = query.trim(),
-            limit = limit.coerceAtLeast(1)
-        )
-    }
+    ): Flow<List<NoteEntity>> = notesDelegate.observeNotes(userId, filter, query, limit)
 
     suspend fun queryNotesSync(
         userId: String,
         filter: NoteFilter,
         query: String = "",
         limit: Int = 100
-    ): List<NoteEntity> {
-        if (userId.isBlank()) return emptyList()
-        return db.noteDao().queryNotesSync(
-            userId = userId,
-            filter = filter.name,
-            query = query.trim(),
-            limit = limit.coerceAtLeast(1)
-        )
-    }
+    ): List<NoteEntity> = notesDelegate.queryNotesSync(userId, filter, query, limit)
 
-    fun observeDueRemindersCount(userId: String, now: Long): Flow<Int> {
-        if (userId.isBlank()) return kotlinx.coroutines.flow.flowOf(0)
-        return db.noteDao().countDueReminders(userId, now)
-    }
+    fun observeDueRemindersCount(userId: String, now: Long): Flow<Int> =
+        notesDelegate.observeDueRemindersCount(userId, now)
 
-    suspend fun getNoteByIdForUser(noteId: String, userId: String): NoteEntity? {
-        if (userId.isBlank()) return null
-        val note = db.noteDao().getNoteById(noteId) ?: return null
-        // Strict privacy: private notes are ONLY visible to their owner (even ADMIN cannot view them)
-        if (!note.isShared && note.ownerUserId != userId) return null
-        // Deleted notes are only visible to their owner in Trash
-        if (note.deletedAt != null && note.ownerUserId != userId) return null
-        return note
-    }
+    suspend fun getNoteByIdForUser(noteId: String, userId: String): NoteEntity? =
+        notesDelegate.getNoteByIdForUser(noteId, userId)
 
-    suspend fun saveNote(note: NoteEntity, actor: UserEntity): NoteEntity {
-        val now = System.currentTimeMillis()
-        val existing = db.noteDao().getNoteById(note.id)
-        if (existing != null && existing.ownerUserId != actor.id) {
-            throw IllegalStateException("فقط صاحب الملاحظة يمكنه تعديلها")
-        }
-        val normalizedColor = NoteColorKey.fromKey(note.colorKey).name
-        val effectiveReminder = if (note.isArchived || note.deletedAt != null) null else note.reminderAt
-        val toSave = if (existing == null) {
-            note.copy(
-                colorKey = normalizedColor,
-                ownerUserId = actor.id,
-                ownerName = actor.fullName.ifBlank { actor.username },
-                reminderAt = effectiveReminder,
-                createdAt = if (note.createdAt > 0L) note.createdAt else now,
-                updatedAt = now
-            )
-        } else {
-            note.copy(
-                colorKey = normalizedColor,
-                ownerUserId = existing.ownerUserId,
-                ownerName = existing.ownerName.ifBlank { actor.fullName.ifBlank { actor.username } },
-                reminderAt = effectiveReminder,
-                createdAt = existing.createdAt,
-                updatedAt = now
-            )
-        }
-        db.noteDao().insertNote(toSave)
-        return toSave
-    }
+    suspend fun saveNote(note: NoteEntity, actor: UserEntity): NoteEntity =
+        notesDelegate.saveNote(note, actor)
 
-    suspend fun toggleNotePin(noteId: String, actor: UserEntity): NoteEntity {
-        val existing = db.noteDao().getNoteById(noteId)
-            ?: throw IllegalStateException("الملاحظة غير موجودة")
-        if (existing.ownerUserId != actor.id) {
-            throw IllegalStateException("فقط صاحب الملاحظة يمكنه تعديلها")
-        }
-        val updated = existing.copy(
-            isPinned = !existing.isPinned,
-            updatedAt = System.currentTimeMillis()
-        )
-        db.noteDao().updateNote(updated)
-        return updated
-    }
+    suspend fun toggleNotePin(noteId: String, actor: UserEntity): NoteEntity =
+        notesDelegate.toggleNotePin(noteId, actor)
 
-    suspend fun toggleNoteArchive(noteId: String, actor: UserEntity): NoteEntity {
-        val existing = db.noteDao().getNoteById(noteId)
-            ?: throw IllegalStateException("الملاحظة غير موجودة")
-        if (existing.ownerUserId != actor.id) {
-            throw IllegalStateException("فقط صاحب الملاحظة يمكنه تعديلها")
-        }
-        val newArchived = !existing.isArchived
-        val updated = existing.copy(
-            isArchived = newArchived,
-            isPinned = if (newArchived) false else existing.isPinned,
-            reminderAt = if (newArchived) null else existing.reminderAt,
-            updatedAt = System.currentTimeMillis()
-        )
-        db.noteDao().updateNote(updated)
-        return updated
-    }
+    suspend fun toggleNoteArchive(noteId: String, actor: UserEntity): NoteEntity =
+        notesDelegate.toggleNoteArchive(noteId, actor)
 
-    suspend fun softDeleteNote(noteId: String, actor: UserEntity, now: Long = System.currentTimeMillis()) {
-        val existing = db.noteDao().getNoteById(noteId) ?: return
-        if (existing.ownerUserId != actor.id) {
-            throw IllegalStateException("فقط صاحب الملاحظة يمكنه حذفها")
-        }
-        db.noteDao().softDeleteNote(id = noteId, deletedAt = now, updatedAt = now)
-    }
+    suspend fun softDeleteNote(noteId: String, actor: UserEntity, now: Long = System.currentTimeMillis()) =
+        notesDelegate.softDeleteNote(noteId, actor, now)
 
-    suspend fun restoreNote(noteId: String, actor: UserEntity, now: Long = System.currentTimeMillis()) {
-        val existing = db.noteDao().getNoteById(noteId) ?: return
-        if (existing.ownerUserId != actor.id) {
-            throw IllegalStateException("فقط صاحب الملاحظة يمكنه استرجاعها")
-        }
-        db.noteDao().restoreNote(id = noteId, updatedAt = now)
-    }
+    suspend fun restoreNote(noteId: String, actor: UserEntity, now: Long = System.currentTimeMillis()) =
+        notesDelegate.restoreNote(noteId, actor, now)
 
-    suspend fun deleteNotePermanently(noteId: String, actor: UserEntity) {
-        val existing = db.noteDao().getNoteById(noteId) ?: return
-        if (existing.ownerUserId != actor.id) {
-            throw IllegalStateException("فقط صاحب الملاحظة يمكنه حذفها نهائياً")
-        }
-        db.noteDao().deleteNotePermanently(noteId)
-    }
+    suspend fun deleteNotePermanently(noteId: String, actor: UserEntity) =
+        notesDelegate.deleteNotePermanently(noteId, actor)
 
     suspend fun purgeExpiredTrashNotes(
         now: Long = System.currentTimeMillis(),
         retentionDays: Long = 30L
-    ): Int {
-        val cutoff = now - (retentionDays * 24L * 60L * 60L * 1000L)
-        return db.noteDao().purgeExpiredTrash(cutoff)
-    }
+    ): Int = notesDelegate.purgeExpiredTrashNotes(now, retentionDays)
 }
 
 data class CustomerDiscrepancy(

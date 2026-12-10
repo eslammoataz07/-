@@ -45,9 +45,17 @@ fun DashboardScreen(
     onNavigateToOrders: () -> Unit,
     onNavigateToPurchases: () -> Unit,
     onNavigateToSuppliers: () -> Unit,
-    onSelectSale: (SaleEntity) -> Unit
+    onSelectSale: (SaleEntity) -> Unit,
+    onNavigateToBackup: () -> Unit = {}
 ) {
     val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
+    val cloudSyncState by viewModel.cloudSyncManager.state.collectAsStateWithLifecycle()
+    val autoBackupState by viewModel.autoBackupState.collectAsStateWithLifecycle()
+    val syncStaleBackupWarningAr = viewModel.autoBackupManager.getSyncStaleBackupWarningText(
+        isSyncActive = cloudSyncState.isLinkedActive,
+        currentState = autoBackupState,
+        dismissedAtMillis = cloudSyncState.staleBackupBannerDismissedAtMillis
+    )
     val canViewProfit = currentUser?.hasPermission(com.example.data.model.Permissions.REPORTS_PROFIT) == true
     val canPos = com.example.ui.navigation.AppScreen.canAccess(currentUser, com.example.ui.navigation.AppScreen.Pos)
     val canProducts = com.example.ui.navigation.AppScreen.canAccess(currentUser, com.example.ui.navigation.AppScreen.Products)
@@ -169,6 +177,69 @@ fun DashboardScreen(
                                     Icon(Icons.Default.PointOfSale, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text("بيع جديد (POS)", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!syncStaleBackupWarningAr.isNullOrBlank()) {
+                item {
+                    Card(
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.82f)
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("dashboard_sync_stale_backup_banner")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.WarningAmber,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                                Text(
+                                    text = syncStaleBackupWarningAr,
+                                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Button(
+                                    onClick = { viewModel.runAutoBackupNow() },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("dashboard_stale_backup_now_btn")
+                                ) {
+                                    Text("نسخة احتياطية الآن")
+                                }
+                                OutlinedButton(
+                                    onClick = onNavigateToBackup,
+                                    modifier = Modifier.heightIn(min = 48.dp)
+                                ) {
+                                    Text("النسخ")
+                                }
+                                TextButton(
+                                    onClick = { viewModel.cloudSyncManager.dismissStaleBackupBanner() },
+                                    modifier = Modifier.testTag("dashboard_stale_backup_dismiss_btn")
+                                ) {
+                                    Text("إخفاء")
                                 }
                             }
                         }

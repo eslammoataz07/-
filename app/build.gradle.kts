@@ -13,8 +13,14 @@ android {
     applicationId = "com.aistudio.matgari.pos"
     minSdk = 24
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0"
+    val appVersionCode = providers.gradleProperty("MATGARI_VERSION_CODE")
+      .map { it.trim().toInt() }
+      .getOrElse(2)
+    val appVersionName = providers.gradleProperty("MATGARI_VERSION_NAME")
+      .map { it.trim() }
+      .getOrElse("1.1.0")
+    versionCode = appVersionCode
+    versionName = appVersionName
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

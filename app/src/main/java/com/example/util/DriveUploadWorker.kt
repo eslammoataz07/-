@@ -115,27 +115,42 @@ class DriveUploadWorker(
             return@withContext Result.failure()
         }
 
-        val uploadResult = driveManager.uploadBackupBytes(
-            bytes = latestPair.second,
-            isEncrypted = true,
-            customFileName = latestPair.first
-        )
+        return@withContext try {
+            val uploadResult = driveManager.uploadBackupBytes(
+                bytes = latestPair.second,
+                isEncrypted = true,
+                customFileName = latestPair.first
+            )
 
-        if (uploadResult.isSuccess) {
-            Result.success()
-        } else {
-            val errMsg = uploadResult.exceptionOrNull()?.localizedMessage ?: "فشل الرفع التلقائي لـ Google Drive"
-            driveManager.setLastError(errMsg)
-            if (driveManager.state.value.needsReauth) {
-                driveManager.sendDriveFailureNotificationIfPermitted("أعد ربط Google Drive", errMsg)
-                return@withContext Result.failure()
-            }
-            if (runAttemptCount >= 4) {
-                driveManager.sendDriveFailureNotificationIfPermitted("فشل الرفع التلقائي إلى Google Drive", errMsg)
-                Result.failure()
+            if (uploadResult.isSuccess) {
+                Result.success()
             } else {
-                Result.retry()
+                val err = uploadResult.exceptionOrNull()
+                LocalCrashLogger.recordWorkerError(
+                    context = applicationContext,
+                    workerName = "DriveUploadWorker",
+                    throwable = err ?: IllegalStateException("DriveUploadWorker upload failed")
+                )
+                val errMsg = err?.localizedMessage ?: "فشل الرفع التلقائي لـ Google Drive"
+                driveManager.setLastError(errMsg)
+                if (driveManager.state.value.needsReauth) {
+                    driveManager.sendDriveFailureNotificationIfPermitted("أعد ربط Google Drive", errMsg)
+                    return@withContext Result.failure()
+                }
+                if (runAttemptCount >= 4) {
+                    driveManager.sendDriveFailureNotificationIfPermitted("فشل الرفع التلقائي إلى Google Drive", errMsg)
+                    Result.failure()
+                } else {
+                    Result.retry()
+                }
             }
+        } catch (t: Throwable) {
+            LocalCrashLogger.recordWorkerError(
+                context = applicationContext,
+                workerName = "DriveUploadWorker",
+                throwable = t
+            )
+            if (runAttemptCount >= 4) Result.failure() else Result.retry()
         }
     }
 }

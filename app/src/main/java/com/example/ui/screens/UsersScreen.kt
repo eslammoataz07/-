@@ -43,8 +43,14 @@ fun UsersScreen(
     BackHandler { onBack() }
 
     var selectedTab by remember { mutableIntStateOf(0) }
+    var auditLogsLimit by remember { mutableIntStateOf(50) }
     val users by viewModel.users.collectAsStateWithLifecycle()
-    val auditLogs by viewModel.auditLogs.collectAsStateWithLifecycle()
+    val totalAuditLogsCount by viewModel.totalAuditLogsCount.collectAsStateWithLifecycle()
+    val auditLogsFlow = remember(auditLogsLimit, selectedTab) {
+        if (selectedTab == 1) viewModel.getAuditLogsPaged(auditLogsLimit)
+        else kotlinx.coroutines.flow.flowOf(emptyList())
+    }
+    val auditLogs by auditLogsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
     val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
     val appLockEnabled by viewModel.appLockEnabled.collectAsStateWithLifecycle()
     val cloudSyncState by viewModel.cloudSyncManager.state.collectAsStateWithLifecycle()
@@ -109,7 +115,7 @@ fun UsersScreen(
                 Tab(
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
-                    text = { Text("سجل العمليات (${auditLogs.size})") },
+                    text = { Text("سجل العمليات ($totalAuditLogsCount)") },
                     icon = { Icon(Icons.Default.HistoryEdu, contentDescription = null) }
                 )
             }
@@ -262,6 +268,16 @@ fun UsersScreen(
                                     Text(log.details, style = MaterialTheme.typography.bodySmall)
                                     Spacer(modifier = Modifier.height(2.dp))
                                     Text("المستخدم: ${log.userName}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                        }
+                        if (totalAuditLogsCount > auditLogs.size) {
+                            item(key = "load_more_audit_logs") {
+                                OutlinedButton(
+                                    onClick = { auditLogsLimit += 50 },
+                                    modifier = Modifier.fillMaxWidth().testTag("load_more_audit_logs_button")
+                                ) {
+                                    Text("عرض المزيد (${auditLogs.size} / $totalAuditLogsCount)")
                                 }
                             }
                         }

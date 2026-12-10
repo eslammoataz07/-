@@ -14,6 +14,9 @@ data class CloudDevice(
     val name: String,
     val deviceIndex: Int = 0,
     val appVersion: String = "1.0",
+    val appVersionCode: Int = 0,
+    val dbVersion: Int = 0,
+    val protocolVersion: Int = CloudStoreMeta.CURRENT_PROTOCOL_VERSION,
     val registeredAt: Long = System.currentTimeMillis(),
     val lastSeenAt: Long = System.currentTimeMillis()
 )
@@ -53,8 +56,20 @@ data class InitialSyncConflict(
 sealed class RemoteStoreInspection {
     data object NoStore : RemoteStoreInspection()
     data class LegacyStore(val meta: CloudStoreMeta) : RemoteStoreInspection()
+    data class NewerProtocolStore(
+        val meta: CloudStoreMeta,
+        val remoteProtocolVersion: Int,
+        val supportedProtocolVersion: Int = CloudStoreMeta.CURRENT_PROTOCOL_VERSION
+    ) : RemoteStoreInspection()
     data class ActiveStore(val meta: CloudStoreMeta) : RemoteStoreInspection()
 }
+
+class UnsupportedProtocolVersionException(
+    val remoteProtocolVersion: Int,
+    val supportedProtocolVersion: Int
+) : IllegalStateException(
+    "UNSUPPORTED_PROTOCOL_VERSION:remote=$remoteProtocolVersion,supported=$supportedProtocolVersion"
+)
 
 /**
  * ملف `store_meta.json` على Google Drive (`appDataFolder`).
@@ -106,12 +121,21 @@ data class RemoteDeviceState(
     val deviceId: String,
     val deviceName: String,
     val deviceIndex: Int = 0,
+    val appVersion: String = "1.0",
+    val appVersionCode: Int = 0,
+    val dbVersion: Int = 0,
+    val protocolVersion: Int = CloudStoreMeta.CURRENT_PROTOCOL_VERSION,
     val registeredAt: Long = 0L,
     val lastAppliedSeqByDevice: Map<String, Long> = emptyMap(),
     val lastUploadedSeq: Long = 0L,
     val lastSeenAt: Long = System.currentTimeMillis(),
     val keyVersion: Int = 1
 )
+
+class SafetyBackupFailedException(
+    message: String = "SAFETY_BACKUP_FAILED",
+    cause: Throwable? = null
+) : IllegalStateException(message, cause)
 
 data class CloudAuthErrorTranslation(
     val code: String,
@@ -211,6 +235,16 @@ fun translateAuthError(errorCodeOrMessage: String?): CloudAuthErrorTranslation {
         upper.contains("LEGACY_PROTOCOL_STORE") -> CloudAuthErrorTranslation(
             code = "LEGACY_PROTOCOL_STORE",
             messageAr = "تم العثور على بيانات مزامنة قديمة على Google Drive غير متوافقة مع الإصدار الحالي. يمكنك حذف بيانات المزامنة القديمة والبدء من جديد."
+        )
+
+        upper.contains("UNSUPPORTED_PROTOCOL_VERSION") -> CloudAuthErrorTranslation(
+            code = "UNSUPPORTED_PROTOCOL_VERSION",
+            messageAr = "حدّث التطبيق — يوجد جهاز آخر يستخدم إصداراً أحدث من بروتوكول المزامنة. أُوقفت المزامنة على هذا الجهاز لحماية بياناتك."
+        )
+
+        upper.contains("SAFETY_BACKUP_FAILED") -> CloudAuthErrorTranslation(
+            code = "SAFETY_BACKUP_FAILED",
+            messageAr = "تعذر إنشاء نسخة أمان محلية قبل تطبيق التغييرات الكبيرة. تم إلغاء العملية تلقائياً لحماية بياناتك."
         )
 
         upper.contains("429") ||

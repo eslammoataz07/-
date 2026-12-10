@@ -63,80 +63,6 @@ enum class ReportPeriod(val label: String) {
     CUSTOM("مخصص")
 }
 
-enum class SimpleSummaryHelpTopic(val title: String, val explanation: String) {
-    SALES(
-        title = "كيف يُحسب «بعت بكام»؟",
-        explanation = "هو صافي مبيعاتك الفعلية خلال الفترة المختارة (إجمالي فواتير البيع بعد خصم أي مرتجعات مبيعات في نفس الفترة)."
-    ),
-    PROFIT(
-        title = "كيف يُحسب «كسبت كام»؟",
-        explanation = "صافي الربح = ربح البيع (سعر البيع ناقص تكلفة شراء البضاعة المباعة والخامات المستهلكة) ناقص المصروفات زائد الإيرادات الأخرى خلال الفترة."
-    ),
-    EXPENSES(
-        title = "كيف يُحسب «صرفت كام»؟",
-        explanation = "مجموع كل مصروفات المحل المسجلة في الفترة المختارة (مثل الإيجار، الكهرباء، اليوميات، والشحن)، مرتبة حسب أعلى البنود."
-    ),
-    CAPITAL(
-        title = "كيف يُحسب «رأس مالي دلوقتي»؟",
-        explanation = "رأس مال المشروع الحالي = الفلوس الموجودة في الخزن والحسابات + قيمة البضاعة والخامات في المخزن بسعر الشراء + المبالغ المستحقة لك عند العملاء + سلف الموردين − المبالغ المستحقة عليك للموردين − الأرصدة الدائنة للعملاء."
-    ),
-    INVENTORY(
-        title = "كيف يُحسب تقييم المخزون والربح المتوقع؟",
-        explanation = "تكلفة المخزون تشمل كل الأصناف والخامات المتوفرة (بكمية أكبر من صفر) مضروبة في سعر الشراء.\nأما قيمة المخزون بسعر البيع والربح المتوقع فيُحسبان للمنتجات القابلة للبيع (PRODUCT) فقط بدون الخامات."
-    )
-}
-
-fun buildSimpleSummaryShareText(
-    periodLabel: String,
-    report: UnifiedFinancialReport?,
-    capitalSnapshot: CapitalSnapshot?,
-    topExpenses: List<Pair<String, Double>>,
-    currency: String
-): String {
-    return buildString {
-        appendLine("📊 *ملخص المتجر البسيط*")
-        appendLine("📅 الفترة: $periodLabel")
-        appendLine("━━━━━━━━━━━━━━")
-        if (report != null) {
-            appendLine("💰 *بعت بكام:* ${formatCurrency(report.netSales, currency)} (${report.invoiceCount} فاتورة)")
-            appendLine("📈 *كسبت كام:* ${formatCurrency(report.netProfit, currency)}")
-            appendLine("   • ربح البيع ${formatCurrency(report.grossProfit, currency)} − المصروفات ${formatCurrency(report.expensesTotal, currency)} + إيرادات أخرى ${formatCurrency(report.otherIncomeTotal, currency)}")
-            appendLine("💸 *صرفت كام:* ${formatCurrency(report.expensesTotal, currency)}")
-            if (topExpenses.isNotEmpty()) {
-                val topStr = topExpenses.take(3).joinToString(" ، ") { "${it.first}: ${formatCurrency(it.second, currency)}" }
-                appendLine("   • أعلى البنود: $topStr")
-            }
-        } else {
-            appendLine("💰 *بعت بكام:* —")
-            appendLine("📈 *كسبت كام:* —")
-            appendLine("💸 *صرفت كام:* —")
-        }
-        appendLine("━━━━━━━━━━━━━━")
-        if (capitalSnapshot != null) {
-            appendLine("🏦 *رأس مالي دلوقتي:* ${formatCurrency(capitalSnapshot.capital, currency)}")
-            appendLine("   + فلوس في الخزن والحسابات: ${formatCurrency(capitalSnapshot.cash, currency)}")
-            appendLine("   + بضاعة في المخزن (بسعر الشراء): ${formatCurrency(capitalSnapshot.inventoryCost, currency)}")
-            appendLine("   + لي عند العملاء: ${formatCurrency(capitalSnapshot.receivables, currency)}")
-            if (capitalSnapshot.supplierAdvances > 0.0) {
-                appendLine("   + سلف عند الموردين: ${formatCurrency(capitalSnapshot.supplierAdvances, currency)}")
-            }
-            appendLine("   − عليّ للموردين: ${formatCurrency(capitalSnapshot.payables, currency)}")
-            if (capitalSnapshot.customerCredits > 0.0) {
-                appendLine("   − رصيد دائن للعملاء: ${formatCurrency(capitalSnapshot.customerCredits, currency)}")
-            }
-            appendLine("━━━━━━━━━━━━━━")
-            appendLine("📦 *المخزون:*")
-            appendLine("   • تكلفة المخزون (بسعر الشراء): ${formatCurrency(capitalSnapshot.inventoryCost, currency)}")
-            appendLine("   • قيمة المخزون (بسعر البيع): ${formatCurrency(capitalSnapshot.inventoryRetail, currency)}")
-            appendLine("   • الربح المتوقع لو بعت المخزون كله: ${formatCurrency(capitalSnapshot.expectedInventoryProfit, currency)} (${formatAmount(capitalSnapshot.expectedMarginPercent)}%)")
-            appendLine("   • الأصناف المتوفرة: ${capitalSnapshot.itemsCount} صنف، ${formatQuantity(capitalSnapshot.totalUnits)} قطعة")
-        } else {
-            appendLine("🏦 *رأس مالي دلوقتي:* —")
-            appendLine("📦 *المخزون:* —")
-        }
-    }.trim()
-}
-
 data class TopItemSummary(
     val productId: String,
     val productName: String,
@@ -283,92 +209,55 @@ fun ReportsScreen(
     // Expected Project Cash Balance (المفروض يكون معايا)
     val expectedProjectCash = cumTotalMoneyIn - cumTotalMoneyOut
 
-    // Period-specific Transactions (Bounded by startTime..endTime)
-    val periodTx by remember(viewModel) {
+    // Period-specific Transaction Totals (SQL Aggregated by type — zero full-list load)
+    val periodTxTotals by remember(viewModel) {
+        viewModel.periodTransactionTotalsFor(boundsFlow)
+    }.collectAsStateWithLifecycle(initialValue = emptyMap())
+
+    val periodPersonalWithdrawals = periodTxTotals[TransactionType.PERSONAL_WITHDRAWAL.name] ?: 0.0
+    val periodPersonalDeposits = periodTxTotals[TransactionType.PERSONAL_DEPOSIT.name] ?: 0.0
+    val periodMoneyIn =
+        (periodTxTotals[TransactionType.SALE_PAYMENT.name] ?: 0.0) +
+            (periodTxTotals[TransactionType.CUSTOMER_PAYMENT.name] ?: 0.0) +
+            (periodTxTotals[TransactionType.INCOME.name] ?: 0.0) +
+            (periodTxTotals[TransactionType.PERSONAL_DEPOSIT.name] ?: 0.0)
+    val periodMoneyOut =
+        (periodTxTotals[TransactionType.PURCHASE_PAYMENT.name] ?: 0.0) +
+            (periodTxTotals[TransactionType.EXPENSE.name] ?: 0.0) +
+            (periodTxTotals[TransactionType.SUPPLIER_PAYMENT.name] ?: 0.0) +
+            (periodTxTotals[TransactionType.SALE_RETURN_REFUND.name] ?: 0.0) +
+            (periodTxTotals[TransactionType.PERSONAL_WITHDRAWAL.name] ?: 0.0)
+
+    // Recent Personal Transactions in the selected range (SQL LIMIT 10)
+    val recentPersonalTransactions by remember(viewModel) {
         boundsFlow
-            .flatMapLatest { b -> viewModel.getTransactionsBetween(b.startMillis, b.endMillis) }
+            .flatMapLatest { b -> viewModel.getRecentPersonalTransactionsBetween(b.startMillis, b.endMillis, limit = 10) }
     }.collectAsStateWithLifecycle(initialValue = emptyList())
-
-    val periodPersonalWithdrawals = remember(periodTx) {
-        periodTx.filter { it.type == TransactionType.PERSONAL_WITHDRAWAL.name }.sumOf { it.amount }
-    }
-    val periodPersonalDeposits = remember(periodTx) {
-        periodTx.filter { it.type == TransactionType.PERSONAL_DEPOSIT.name }.sumOf { it.amount }
-    }
-    val periodMoneyIn = remember(periodTx) {
-        periodTx.filter {
-            it.type in listOf(
-                TransactionType.SALE_PAYMENT.name,
-                TransactionType.CUSTOMER_PAYMENT.name,
-                TransactionType.INCOME.name,
-                TransactionType.PERSONAL_DEPOSIT.name
-            )
-        }.sumOf { it.amount }
-    }
-    val periodMoneyOut = remember(periodTx) {
-        periodTx.filter {
-            it.type in listOf(
-                TransactionType.PURCHASE_PAYMENT.name,
-                TransactionType.EXPENSE.name,
-                TransactionType.SUPPLIER_PAYMENT.name,
-                TransactionType.SALE_RETURN_REFUND.name,
-                TransactionType.PERSONAL_WITHDRAWAL.name
-            )
-        }.sumOf { it.amount }
-    }
-
-    // Recent Personal Transactions in the selected range (up to 10 latest)
-    val recentPersonalTransactions = remember(periodTx) {
-        periodTx
-            .filter { it.type == TransactionType.PERSONAL_WITHDRAWAL.name || it.type == TransactionType.PERSONAL_DEPOSIT.name }
-            .sortedByDescending { it.date }
-            .take(10)
-    }
 
     // ==========================================
-    // 2. PERIOD SALES & EXPENSES (Bounded by startTime..endTime)
+    // 2. PERIOD SALES & EXPENSES (SQL Aggregated — zero full-table memory loads)
     // ==========================================
 
-    val periodSales by remember(viewModel) {
+    val returnsPeriodSummary by remember(viewModel) {
         boundsFlow
-            .flatMapLatest { b ->
-                viewModel.getSalesBetween(b.startMillis, b.endMillis)
-                    .map { list -> list.filter { it.status != SaleStatus.VOIDED.name } }
-            }
-    }.collectAsStateWithLifecycle(initialValue = emptyList())
+            .flatMapLatest { b -> viewModel.getReturnsPeriodSummary(b.startMillis, b.endMillis) }
+    }.collectAsStateWithLifecycle(initialValue = com.example.data.local.dao.ReturnsPeriodSummary())
+    val periodReturnsTotal = returnsPeriodSummary.saleReturnsTotal
 
-    val periodReturns by remember(viewModel) {
+    val expensesPeriodSummary by remember(viewModel) {
         boundsFlow
-            .flatMapLatest { b ->
-                viewModel.getReturnsBetween(b.startMillis, b.endMillis)
-                    .map { list -> list.filter { it.type == ReturnType.SALE_RETURN.name } }
-            }
-    }.collectAsStateWithLifecycle(initialValue = emptyList())
-    val periodReturnsTotal = remember(periodReturns) { periodReturns.sumOf { it.totalAmount } }
+            .flatMapLatest { b -> viewModel.getExpensesPeriodSummary(b.startMillis, b.endMillis) }
+    }.collectAsStateWithLifecycle(initialValue = com.example.data.local.dao.PeriodAmountCount())
+    val periodExpensesTotal = expensesPeriodSummary.total
+    val periodExpensesCount = expensesPeriodSummary.count
 
-    val periodExpenses by remember(viewModel) {
+    val incomesPeriodSummary by remember(viewModel) {
         boundsFlow
-            .flatMapLatest { b -> viewModel.getExpensesBetween(b.startMillis, b.endMillis) }
-    }.collectAsStateWithLifecycle(initialValue = emptyList())
-    val periodExpensesTotal = remember(periodExpenses) { periodExpenses.sumOf { it.amount } }
+            .flatMapLatest { b -> viewModel.getIncomesPeriodSummary(b.startMillis, b.endMillis) }
+    }.collectAsStateWithLifecycle(initialValue = com.example.data.local.dao.PeriodAmountCount())
+    val periodIncomesTotal = incomesPeriodSummary.total
 
-    val periodIncomes by remember(viewModel) {
-        boundsFlow
-            .flatMapLatest { b -> viewModel.getIncomesBetween(b.startMillis, b.endMillis) }
-    }.collectAsStateWithLifecycle(initialValue = emptyList())
-    val periodIncomesTotal = remember(periodIncomes) { periodIncomes.sumOf { it.amount } }
-
-    val rawPeriodItems by remember(viewModel) {
-        boundsFlow
-            .flatMapLatest { b -> viewModel.getSaleItemsForSalesBetween(b.startMillis, b.endMillis) }
-    }.collectAsStateWithLifecycle(initialValue = emptyList())
-
-    val periodItems = remember(rawPeriodItems, periodSales) {
-        val saleIds = periodSales.asSequence().map { it.id }.toHashSet()
-        rawPeriodItems.filter { it.saleId in saleIds }
-    }
-
-    // Unified Single Source of Truth Profit & Metrics Calculation via ProfitCalculator on bounded queries
+    // Unified Single Source of Truth Profit & Metrics Calculation via SQL Period Aggregates
     val unifiedReportState by remember(viewModel) {
         viewModel.unifiedReportFor(boundsFlow)
     }.collectAsStateWithLifecycle(initialValue = null)
@@ -385,23 +274,22 @@ fun ReportsScreen(
     val hasMissingCost = unifiedReport.hasMissingCost
     val invoiceCount = unifiedReport.invoiceCount
 
-    // Top Selling Items in Period
-    val topSellingItems = remember(periodItems) {
-        periodItems
-            .groupBy { it.productId.ifBlank { it.productName } }
-            .map { (_, items) ->
-                val first = items.first()
-                TopItemSummary(
-                    productId = first.productId,
-                    productName = first.productName,
-                    itemType = first.itemType,
-                    quantity = items.sumOf { it.quantity },
-                    totalRevenue = items.sumOf { it.subtotal },
-                    salesCount = items.map { it.saleId }.distinct().size
-                )
-            }
-            .sortedByDescending { it.quantity }
-            .take(5)
+    // Top Selling Items in Period (SQL GROUP BY + LIMIT 5)
+    val topSellingRows by remember(viewModel) {
+        boundsFlow
+            .flatMapLatest { b -> viewModel.getTopSellingItemsBetween(b.startMillis, b.endMillis, limit = 5) }
+    }.collectAsStateWithLifecycle(initialValue = emptyList())
+    val topSellingItems = remember(topSellingRows) {
+        topSellingRows.map { row ->
+            TopItemSummary(
+                productId = row.productId,
+                productName = row.productName,
+                itemType = row.itemType,
+                quantity = row.quantity,
+                totalRevenue = row.totalRevenue,
+                salesCount = row.salesCount
+            )
+        }
     }
 
     // Current Stock Status (Always shows current inventory)
@@ -420,18 +308,17 @@ fun ReportsScreen(
         suppliers.filter { it.balance > 0 }
     }
 
-    // Expenses by Category
-    val expensesByCategory = remember(periodExpenses) {
-        periodExpenses
-            .groupBy { it.category.ifBlank { "مصروفات عامة" } }
-            .map { (cat, list) ->
-                Pair(cat, list.sumOf { it.amount })
-            }
-            .sortedByDescending { it.second }
+    // Expenses by Category (SQL GROUP BY category)
+    val expensesByCategoryRows by remember(viewModel) {
+        boundsFlow
+            .flatMapLatest { b -> viewModel.getExpensesByCategoryBetween(b.startMillis, b.endMillis) }
+    }.collectAsStateWithLifecycle(initialValue = emptyList())
+    val expensesByCategory = remember(expensesByCategoryRows) {
+        expensesByCategoryRows.map { Pair(it.category, it.total) }
     }
 
     val dateFormat = remember { SimpleDateFormat("yyyy/MM/dd", Locale.getDefault()) }
-    val isPeriodEmpty = periodSales.isEmpty() && periodExpenses.isEmpty() && periodReturns.isEmpty()
+    val isPeriodEmpty = invoiceCount == 0 && periodExpensesCount == 0 && returnsPeriodSummary.saleReturnsCount == 0
 
     Scaffold(
         topBar = {
@@ -1062,7 +949,7 @@ fun ReportsScreen(
                         ReportMetricCard(
                             title = "المصروفات",
                             value = formatCurrency(periodExpensesTotal, currency),
-                            subtitle = "${periodExpenses.size} عملية صرف",
+                            subtitle = "$periodExpensesCount عملية صرف",
                             icon = Icons.Default.ReceiptLong,
                             iconColor = Color(0xFFD32F2F),
                             modifier = Modifier.weight(1f)
@@ -1130,7 +1017,7 @@ fun ReportsScreen(
                                     style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
                                     color = MaterialTheme.colorScheme.primary
                                 )
-                                if (periodSales.isNotEmpty()) {
+                                if (invoiceCount > 0) {
                                     Spacer(modifier = Modifier.height(2.dp))
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         Text(
@@ -1852,8 +1739,13 @@ fun ReportsScreen(
         )
     }
 
-    // 4. Invoices List Dialog for Selected Period
+    // 4. Invoices List Dialog for Selected Period (On-demand Paged)
     if (showInvoicesListDialog) {
+        var salesPageLimit by remember(startTime, endTime) { mutableIntStateOf(50) }
+        val pagedSales by remember(viewModel, startTime, endTime, salesPageLimit) {
+            viewModel.getActiveSalesBetweenPaged(startTime, endTime, limit = salesPageLimit, offset = 0)
+        }.collectAsStateWithLifecycle(initialValue = emptyList())
+
         Dialog(onDismissRequest = { showInvoicesListDialog = false }) {
             Surface(
                 shape = RoundedCornerShape(18.dp),
@@ -1876,7 +1768,7 @@ fun ReportsScreen(
 
                     Spacer(modifier = Modifier.height(10.dp))
 
-                    if (periodSales.isEmpty()) {
+                    if (pagedSales.isEmpty()) {
                         Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                             Text("لا توجد فواتير لهذه الفترة", color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
@@ -1886,7 +1778,7 @@ fun ReportsScreen(
                             modifier = Modifier.weight(1f),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            items(periodSales, key = { it.id }, contentType = { "sale" }) { sale ->
+                            items(pagedSales, key = { it.id }, contentType = { "sale" }) { sale ->
                                 Card(
                                     shape = RoundedCornerShape(10.dp),
                                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
@@ -1913,6 +1805,19 @@ fun ReportsScreen(
                                     }
                                 }
                             }
+                            if (pagedSales.size < invoiceCount) {
+                                item {
+                                    OutlinedButton(
+                                        onClick = { salesPageLimit += 50 },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 48.dp)
+                                            .testTag("reports_load_more_sales_btn")
+                                    ) {
+                                        Text("عرض المزيد (${pagedSales.size} / $invoiceCount)")
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1930,11 +1835,19 @@ fun ReportsScreen(
         )
     }
 
-    // 6. Item Sales History Dialog
+    // 6. Item Sales History Dialog (On-demand Paged)
     selectedTopItemForDetails?.let { item ->
-        val itemTransactions = remember(periodItems, item) {
-            periodItems.filter { (it.productId.isNotBlank() && it.productId == item.productId) || it.productName == item.productName }
-        }
+        var itemPageLimit by remember(item, startTime, endTime) { mutableIntStateOf(50) }
+        val itemTransactions by remember(viewModel, item, startTime, endTime, itemPageLimit) {
+            viewModel.getSaleItemsForProductBetweenPaged(
+                productId = item.productId,
+                productName = item.productName,
+                startTime = startTime,
+                endTime = endTime,
+                limit = itemPageLimit,
+                offset = 0
+            )
+        }.collectAsStateWithLifecycle(initialValue = emptyList())
         Dialog(onDismissRequest = { selectedTopItemForDetails = null }) {
             Surface(
                 shape = RoundedCornerShape(18.dp),
@@ -1964,15 +1877,17 @@ fun ReportsScreen(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         items(itemTransactions, key = { it.id }, contentType = { "sale_item" }) { lineItem ->
-                            val parentSale = periodSales.find { it.id == lineItem.saleId }
                             val df = SimpleDateFormat("yyyy/MM/dd hh:mm a", Locale.getDefault())
                             Card(
                                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clickable {
-                                        if (parentSale != null) {
-                                            selectedSaleForDetails = parentSale
+                                        scope.launch {
+                                            val parentSale = viewModel.getSaleDetails(lineItem.saleId).first
+                                            if (parentSale != null) {
+                                                selectedSaleForDetails = parentSale
+                                            }
                                         }
                                     }
                             ) {
@@ -1983,18 +1898,26 @@ fun ReportsScreen(
                                 ) {
                                     Column {
                                         Text(
-                                            text = if (parentSale != null) "فاتورة #${com.example.util.InvoiceNumbering.format(parentSale.invoiceNumber)} (${parentSale.customerName})" else "فاتورة بيع",
+                                            text = "فاتورة #${com.example.util.InvoiceNumbering.format(lineItem.invoiceNumber)} (${lineItem.customerName})",
                                             fontWeight = FontWeight.SemiBold,
                                             fontSize = 12.sp
                                         )
-                                        if (parentSale != null) {
-                                            Text(df.format(Date(parentSale.createdAt)), fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                        }
+                                        Text(df.format(Date(lineItem.saleCreatedAt)), fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
                                     Column(horizontalAlignment = Alignment.End) {
                                         Text("${formatQuantity(lineItem.quantity)} × ${formatCurrency(lineItem.unitPrice, currency)}", fontSize = 11.sp)
                                         Text(formatCurrency(lineItem.subtotal, currency), fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
                                     }
+                                }
+                            }
+                        }
+                        if (itemTransactions.size >= itemPageLimit) {
+                            item {
+                                OutlinedButton(
+                                    onClick = { itemPageLimit += 50 },
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                                ) {
+                                    Text("عرض المزيد")
                                 }
                             }
                         }
@@ -2188,11 +2111,15 @@ fun ReportsScreen(
         }
     }
 
-    // 10. Expense Category Details Dialog
+    // 10. Expense Category Details Dialog (On-demand Paged)
     selectedExpenseCategoryForDetails?.let { cat ->
-        val list = remember(periodExpenses, cat) {
-            periodExpenses.filter { it.category.ifBlank { "مصروفات عامة" } == cat }
+        var expensePageLimit by remember(cat, startTime, endTime) { mutableIntStateOf(50) }
+        val categoryTotal = remember(expensesByCategory, cat) {
+            expensesByCategory.firstOrNull { it.first == cat }?.second ?: 0.0
         }
+        val list by remember(viewModel, cat, startTime, endTime, expensePageLimit) {
+            viewModel.getExpensesByCategoryBetweenPaged(cat, startTime, endTime, limit = expensePageLimit, offset = 0)
+        }.collectAsStateWithLifecycle(initialValue = emptyList())
         Dialog(onDismissRequest = { selectedExpenseCategoryForDetails = null }) {
             Surface(
                 shape = RoundedCornerShape(18.dp),
@@ -2206,7 +2133,7 @@ fun ReportsScreen(
                     ) {
                         Column {
                             Text("مصروفات: $cat", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold))
-                            Text("إجمالي: ${formatCurrency(list.sumOf { it.amount }, currency)}", style = MaterialTheme.typography.bodySmall, color = Color(0xFFD32F2F))
+                            Text("إجمالي: ${formatCurrency(categoryTotal, currency)}", style = MaterialTheme.typography.bodySmall, color = Color(0xFFD32F2F))
                         }
                         IconButton(onClick = { selectedExpenseCategoryForDetails = null }) {
                             Icon(Icons.Default.Close, contentDescription = null)
@@ -2242,1307 +2169,25 @@ fun ReportsScreen(
                                 }
                             }
                         }
-                    }
-                }
-            }
-        }
-    }
-}
-
-// ==========================================
-// CASH AUDIT DIALOG (جرد النقدية الفعلية ومقارنتها)
-// ==========================================
-@Composable
-fun CashAuditDialog(
-    expectedCash: Double,
-    currency: String,
-    onDismiss: () -> Unit
-) {
-    var actualCashInput by remember { mutableStateOf("") }
-    val actualCash = actualCashInput.toDoubleOrNull()
-    val difference = if (actualCash != null) actualCash - expectedCash else null
-
-    Dialog(onDismissRequest = onDismiss) {
-        Surface(
-            shape = RoundedCornerShape(20.dp),
-            color = MaterialTheme.colorScheme.surface,
-            tonalElevation = 6.dp,
-            modifier = Modifier.fillMaxWidth().dialogMaxWidth().padding(horizontal = 4.dp)
-        ) {
-            Column(modifier = Modifier.padding(20.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Surface(
-                            shape = CircleShape,
-                            color = MaterialTheme.colorScheme.primaryContainer,
-                            modifier = Modifier.size(32.dp)
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(Icons.Default.PriceCheck, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
-                            }
-                        }
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = "جرد النقدية الفعلية",
-                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
-                        )
-                    }
-                    IconButton(onClick = onDismiss) {
-                        Icon(Icons.Default.Close, contentDescription = "إغلاق")
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(14.dp))
-
-                // Expected Cash Card
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(modifier = Modifier.padding(14.dp)) {
-                        Text(
-                            text = "المفروض يكون معايا (النقدية المتوقعة):",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = formatCurrency(expectedCash, currency),
-                            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(14.dp))
-
-                // Actual Cash Input Field
-                OutlinedTextField(
-                    value = actualCashInput,
-                    onValueChange = { actualCashInput = it },
-                    label = { Text("الموجود فعلياً بالدرج / الخزينة ($currency) *") },
-                    placeholder = { Text("مثال: 3200") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                    modifier = Modifier.fillMaxWidth().testTag("actual_cash_input"),
-                    singleLine = true,
-                    shape = RoundedCornerShape(12.dp)
-                )
-
-                // Comparison & Difference Result
-                if (difference != null) {
-                    Spacer(modifier = Modifier.height(14.dp))
-                    val diffAbs = abs(difference)
-                    val isExact = diffAbs < 0.01
-                    val isDeficit = difference < -0.01
-                    val isSurplus = difference > 0.01
-
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = when {
-                            isExact -> Color(0xFF2E7D32).copy(alpha = 0.12f)
-                            isDeficit -> Color(0xFFD32F2F).copy(alpha = 0.12f)
-                            else -> Color(0xFF0288D1).copy(alpha = 0.12f)
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.padding(14.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "الفرق بين المتوقع والفعلي:",
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 13.sp
-                                )
-                                Text(
-                                    text = "${if (difference > 0) "+" else ""}${formatCurrency(difference, currency)}",
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 16.sp,
-                                    color = when {
-                                        isExact -> Color(0xFF2E7D32)
-                                        isDeficit -> Color(0xFFD32F2F)
-                                        else -> Color(0xFF0288D1)
-                                    }
-                                )
-                            }
-
-                            Spacer(modifier = Modifier.height(6.dp))
-
-                            Text(
-                                text = when {
-                                    isExact -> "🟢 الرصيد الفعلي مطابق تماماً للرصيد المتوقع بناءً على الحركات المسجلة."
-                                    isDeficit -> "يوجد فرق قدره ${formatCurrency(diffAbs, currency)} أقل من الرصيد المتوقع حسب الحركات المسجلة."
-                                    else -> "يوجد فرق قدره ${formatCurrency(diffAbs, currency)} زيادة عن الرصيد المتوقع حسب الحركات المسجلة."
-                                },
-                                fontSize = 12.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(20.dp))
-
-                Button(
-                    onClick = onDismiss,
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Text("تم / إغلاق")
-                }
-            }
-        }
-    }
-}
-
-// ==========================================
-// ADD PERSONAL TRANSACTION DIALOG (سحب شخصي / إيداع شخصي)
-// ==========================================
-@Composable
-fun AddPersonalTransactionDialog(
-    accounts: List<AccountEntity>,
-    currency: String,
-    onDismiss: () -> Unit,
-    onConfirm: (TransactionType, Double, String, String, Long) -> Unit
-) {
-    val context = LocalContext.current
-    var selectedType by remember { mutableStateOf(TransactionType.PERSONAL_WITHDRAWAL) }
-    var amountInput by remember { mutableStateOf("") }
-    var notesInput by remember { mutableStateOf("") }
-    var selectedAccountId by remember { mutableStateOf(accounts.firstOrNull { it.isDefault }?.id ?: accounts.firstOrNull()?.id ?: "acc_cash") }
-    var selectedDate by remember { mutableLongStateOf(System.currentTimeMillis()) }
-
-    val amount = amountInput.toDoubleOrNull()
-    val isValid = amount != null && amount > 0
-    val dateFormat = remember { SimpleDateFormat("yyyy/MM/dd", Locale.getDefault()) }
-
-    Dialog(onDismissRequest = onDismiss) {
-        Surface(
-            shape = RoundedCornerShape(20.dp),
-            color = MaterialTheme.colorScheme.surface,
-            tonalElevation = 6.dp,
-            modifier = Modifier.fillMaxWidth().dialogMaxWidth().padding(horizontal = 4.dp)
-        ) {
-            Column(modifier = Modifier.padding(20.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "تسجيل حركة شخصية",
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
-                    )
-                    IconButton(onClick = onDismiss) {
-                        Icon(Icons.Default.Close, contentDescription = "إغلاق")
-                    }
-                }
-
-                Text(
-                    text = "سحب أو إيداع أموال خاصة بصاحب المشروع للفصل بين أموالك الخاصة ومال المشروع",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-
-                Spacer(modifier = Modifier.height(14.dp))
-
-                // Type Toggle (سحب شخصي vs إيداع شخصي)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    FilterChip(
-                        selected = selectedType == TransactionType.PERSONAL_WITHDRAWAL,
-                        onClick = { selectedType = TransactionType.PERSONAL_WITHDRAWAL },
-                        label = { Text("👤 سحب شخصي (-)", fontWeight = FontWeight.Bold) },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = Color(0xFFE65100).copy(alpha = 0.2f),
-                            selectedLabelColor = Color(0xFFE65100)
-                        ),
-                        modifier = Modifier.weight(1f)
-                    )
-
-                    FilterChip(
-                        selected = selectedType == TransactionType.PERSONAL_DEPOSIT,
-                        onClick = { selectedType = TransactionType.PERSONAL_DEPOSIT },
-                        label = { Text("👤 إيداع شخصي (+)", fontWeight = FontWeight.Bold) },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = Color(0xFF0288D1).copy(alpha = 0.2f),
-                            selectedLabelColor = Color(0xFF0288D1)
-                        ),
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(12.dp))
-
-                // Amount
-                OutlinedTextField(
-                    value = amountInput,
-                    onValueChange = { amountInput = it },
-                    label = { Text("المبلغ ($currency) *") },
-                    placeholder = { Text("مثال: 500") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                    modifier = Modifier.fillMaxWidth().testTag("personal_tx_amount_input"),
-                    singleLine = true,
-                    shape = RoundedCornerShape(12.dp)
-                )
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                // Date Picker Button
-                OutlinedCard(
-                    onClick = {
-                        showDatePickerDialog(context, selectedDate) { selected ->
-                            selectedDate = selected
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.padding(12.dp).fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Default.CalendarToday, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("تاريخ الحركة:", style = MaterialTheme.typography.bodySmall)
-                        }
-                        Text(dateFormat.format(Date(selectedDate)), fontWeight = FontWeight.Bold)
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                // Note
-                OutlinedTextField(
-                    value = notesInput,
-                    onValueChange = { notesInput = it },
-                    label = { Text("ملاحظة (اختيارية)") },
-                    placeholder = { Text(if (selectedType == TransactionType.PERSONAL_WITHDRAWAL) "مثال: مصروف شخصي للبيت" else "مثال: دعم سيولة نقدية") },
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true,
-                    shape = RoundedCornerShape(12.dp)
-                )
-
-                if (accounts.size > 1) {
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Text("الحساب / الخزينة:", style = MaterialTheme.typography.labelSmall)
-                    Spacer(modifier = Modifier.height(4.dp))
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        items(accounts, key = { it.id }, contentType = { "account" }) { acc ->
-                            FilterChip(
-                                selected = selectedAccountId == acc.id,
-                                onClick = { selectedAccountId = acc.id },
-                                label = { Text(acc.name, fontSize = 11.sp) }
-                            )
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(16.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    OutlinedButton(
-                        onClick = onDismiss,
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Text("إلغاء")
-                    }
-
-                    Button(
-                        onClick = {
-                            if (isValid) {
-                                onConfirm(selectedType, amount!!, selectedAccountId, notesInput.trim(), selectedDate)
-                            }
-                        },
-                        enabled = isValid,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = if (selectedType == TransactionType.PERSONAL_WITHDRAWAL) Color(0xFFE65100) else Color(0xFF0288D1)
-                        ),
-                        modifier = Modifier.weight(1.5f).testTag("save_personal_tx_button"),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Text(if (selectedType == TransactionType.PERSONAL_WITHDRAWAL) "تأكيد السحب" else "تأكيد الإيداع")
-                    }
-                }
-            }
-        }
-    }
-}
-
-// ==========================================
-// EXPECTED CASH DETAILS BREAKDOWN DIALOG
-// ==========================================
-@Composable
-fun ExpectedCashDetailsDialog(
-    expectedCash: Double,
-    cumInitialBalance: Double,
-    cumSalesCash: Double,
-    cumCustomerCollections: Double,
-    cumOtherIncomes: Double,
-    cumPersonalDeposits: Double,
-    cumPurchasesCash: Double,
-    cumExpensesCash: Double,
-    cumSupplierPayments: Double,
-    cumSaleRefunds: Double,
-    cumPersonalWithdrawals: Double,
-    currency: String,
-    onDismiss: () -> Unit
-) {
-    Dialog(onDismissRequest = onDismiss) {
-        Surface(
-            shape = RoundedCornerShape(20.dp),
-            modifier = Modifier.fillMaxWidth().dialogMaxWidth().fillMaxHeight(0.85f)
-        ) {
-            Column(modifier = Modifier.padding(18.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column {
-                        Text("تفاصيل رصيد المشروع", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold))
-                        Text("كيف تم حساب (المفروض يكون معايا)", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    IconButton(onClick = onDismiss) {
-                        Icon(Icons.Default.Close, contentDescription = "إغلاق")
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                LazyColumn(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    // Header Card
-                    item {
-                        Card(
-                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
-                            shape = RoundedCornerShape(12.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(14.dp).fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text("الرصيد المتوقع الإجمالي:", fontWeight = FontWeight.Bold)
-                                Text(
-                                    formatCurrency(expectedCash, currency),
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 16.sp,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                            }
-                        }
-                    }
-
-                    // Section: أموال دخلت (+)
-                    item {
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text("🟢 الأموال النقدية التي دخلت (+):", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = Color(0xFF2E7D32))
-                    }
-
-                    if (cumInitialBalance > 0) {
-                        item {
-                            CashBreakdownRow("رصيد بداية المشروع", "+${formatCurrency(cumInitialBalance, currency)}", Color(0xFF2E7D32))
-                        }
-                    }
-                    item {
-                        CashBreakdownRow("مبيعات نقدية محصلة", "+${formatCurrency(cumSalesCash, currency)}", Color(0xFF2E7D32))
-                    }
-                    if (cumCustomerCollections > 0) {
-                        item {
-                            CashBreakdownRow("تحصيلات ديون من العملاء", "+${formatCurrency(cumCustomerCollections, currency)}", Color(0xFF2E7D32))
-                        }
-                    }
-                    if (cumOtherIncomes > 0) {
-                        item {
-                            CashBreakdownRow("إيرادات نقدية أخرى", "+${formatCurrency(cumOtherIncomes, currency)}", Color(0xFF2E7D32))
-                        }
-                    }
-                    if (cumPersonalDeposits > 0) {
-                        item {
-                            CashBreakdownRow("إيداعات شخصية لصاحب المشروع", "+${formatCurrency(cumPersonalDeposits, currency)}", Color(0xFF0288D1))
-                        }
-                    }
-
-                    // Section: أموال خرجت (-)
-                    item {
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Text("🔴 الأموال النقدية التي خرجت (-):", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = Color(0xFFD32F2F))
-                    }
-
-                    item {
-                        CashBreakdownRow("مشتريات مدفوعة نقداً", "-${formatCurrency(cumPurchasesCash, currency)}", Color(0xFFD32F2F))
-                    }
-                    item {
-                        CashBreakdownRow("مصروفات مدفوعة نقداً", "-${formatCurrency(cumExpensesCash, currency)}", Color(0xFFD32F2F))
-                    }
-                    if (cumSupplierPayments > 0) {
-                        item {
-                            CashBreakdownRow("مدفوعات سداد للموردين", "-${formatCurrency(cumSupplierPayments, currency)}", Color(0xFFD32F2F))
-                        }
-                    }
-                    if (cumSaleRefunds > 0) {
-                        item {
-                            CashBreakdownRow("مرتجعات نقدية مستردة للعملاء", "-${formatCurrency(cumSaleRefunds, currency)}", Color(0xFFD32F2F))
-                        }
-                    }
-                    if (cumPersonalWithdrawals > 0) {
-                        item {
-                            CashBreakdownRow("سحوبات شخصية لصاحب المشروع", "-${formatCurrency(cumPersonalWithdrawals, currency)}", Color(0xFFE65100))
-                        }
-                    }
-
-                    item {
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(
-                                text = "ملاحظة: هذا الرصيد يحسب النقدية الفعلية فقط، ولا يحسب المبيعات الآجلة أو ديون العملاء كأنها دخلت، ولا يعتبر المخزون كأنه كاش موجود.",
-                                fontSize = 11.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(10.dp)
-                            )
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                Button(
-                    onClick = onDismiss,
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Text("إغلاق")
-                }
-            }
-        }
-    }
-}
-
-@Composable
-fun CashBreakdownRow(title: String, amount: String, color: Color) {
-    Surface(
-        shape = RoundedCornerShape(8.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Row(
-            modifier = Modifier.padding(10.dp).fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(title, fontSize = 12.sp)
-            Text(amount, fontWeight = FontWeight.Bold, fontSize = 13.sp, color = color)
-        }
-    }
-}
-
-@Composable
-fun ReportSectionHeader(title: String) {
-    Column(modifier = Modifier.fillMaxWidth()) {
-        Text(
-            text = title,
-            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-            color = MaterialTheme.colorScheme.onSurface
-        )
-        Spacer(modifier = Modifier.height(4.dp))
-        Divider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
-    }
-}
-
-@Composable
-fun ReportMetricCard(
-    title: String,
-    value: String,
-    subtitle: String? = null,
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    iconColor: Color,
-    modifier: Modifier = Modifier,
-    isWarning: Boolean = false
-) {
-    Card(
-        modifier = modifier,
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
-    ) {
-        Column(modifier = Modifier.padding(14.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Surface(
-                    shape = CircleShape,
-                    color = iconColor.copy(alpha = 0.12f),
-                    modifier = Modifier.size(28.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(icon, contentDescription = null, tint = iconColor, modifier = Modifier.size(16.dp))
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            Text(
-                text = value,
-                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                fontSize = 17.sp,
-                color = if (isWarning) Color(0xFFED6C02) else MaterialTheme.colorScheme.onSurface
-            )
-
-            if (subtitle != null) {
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.labelSmall,
-                    fontSize = 10.sp,
-                    color = if (isWarning) Color(0xFFED6C02) else MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-        }
-    }
-}
-
-fun formatCurrency(amount: Double, currency: String): String {
-    return String.format(Locale.US, "%,.2f %s", amount, currency)
-}
-
-fun formatQuantity(quantity: Double): String {
-    return if (quantity % 1.0 == 0.0) {
-        quantity.toLong().toString()
-    } else {
-        String.format(Locale.US, "%.2f", quantity).trimEnd('0').trimEnd('.')
-    }
-}
-
-fun showDatePickerDialog(context: Context, initialDate: Long, onDateSelected: (Long) -> Unit) {
-    val cal = Calendar.getInstance(com.example.domain.model.DateRangeHelper.CAIRO_TZ).apply { timeInMillis = initialDate }
-    DatePickerDialog(
-        context,
-        { _, year, month, dayOfMonth ->
-            val selected = Calendar.getInstance(com.example.domain.model.DateRangeHelper.CAIRO_TZ).apply {
-                set(Calendar.YEAR, year)
-                set(Calendar.MONTH, month)
-                set(Calendar.DAY_OF_MONTH, dayOfMonth)
-            }.timeInMillis
-            onDateSelected(selected)
-        },
-        cal.get(Calendar.YEAR),
-        cal.get(Calendar.MONTH),
-        cal.get(Calendar.DAY_OF_MONTH)
-    ).show()
-}
-
-@Composable
-fun ExactProfitBreakdownDialog(
-    grossSales: Double,
-    returnsTotal: Double,
-    netSales: Double,
-    cogs: Double,
-    grossProfit: Double,
-    expenses: Double,
-    otherIncomes: Double,
-    netProfit: Double,
-    hasMissingCost: Boolean,
-    currency: String,
-    periodLabel: String,
-    onDismiss: () -> Unit
-) {
-    Dialog(onDismissRequest = onDismiss) {
-        Surface(
-            shape = RoundedCornerShape(18.dp),
-            modifier = Modifier.fillMaxWidth().dialogMaxWidth().fillMaxHeight(0.85f)
-        ) {
-            Column(modifier = Modifier.padding(18.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column {
-                        Text("📊 تفاصيل حساب الربح الدقيق", style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold))
-                        Text("الفترة: $periodLabel", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, contentDescription = "إغلاق") }
-                }
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    item {
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(modifier = Modifier.padding(12.dp)) {
-                                Text("معادلة الحساب الدقيق:", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
-                                Text("صافي الربح = (المبيعات - المرتجعات) - تكلفة البضاعة المباعة (بعد رد المرتجع) + الإيرادات الأخرى - المصروفات التشغيلية", fontSize = 11.sp)
-                            }
-                        }
-                    }
-
-                    item {
-                        BreakdownRowItem(title = "1. إجمالي مبيعات الفواتير:", value = "+${formatCurrency(grossSales, currency)}", color = Color(0xFF2E7D32), subtitle = "إجمالي قيمة فواتير البيع المنشأة خلال الفترة")
-                    }
-                    item {
-                        BreakdownRowItem(title = "2. المرتجعات المخصومة:", value = "-${formatCurrency(returnsTotal, currency)}", color = Color(0xFFE65100), subtitle = "قيمة المنتجات المسترجعة المردودة للعملاء")
-                    }
-                    item {
-                        BreakdownRowItem(title = "3. صافي إيراد المبيعات:", value = formatCurrency(netSales, currency), color = MaterialTheme.colorScheme.primary, isBold = true, subtitle = "المبيعات الفعلية بعد استبعاد المرتجعات")
-                    }
-                    item {
-                        BreakdownRowItem(title = "4. تكلفة البضاعة المباعة (COGS):", value = "-${formatCurrency(cogs, currency)}", color = Color(0xFFD32F2F), subtitle = "سعر شراء الأصناف المباعة (مع استبعاد تكلفة المرتجع)")
-                    }
-                    item {
-                        BreakdownRowItem(title = "5. مجمل الربح التجاري:", value = formatCurrency(grossProfit, currency), color = if (grossProfit >= 0) Color(0xFF1B5E20) else Color(0xFFD32F2F), isBold = true, subtitle = "صافي المبيعات ناقص تكلفة البضاعة")
-                    }
-                    item {
-                        BreakdownRowItem(title = "6. المصروفات التشغيلية:", value = "-${formatCurrency(expenses, currency)}", color = Color(0xFFD32F2F), subtitle = "إيجار، رواتب، فواتير، ومصروفات نثرية")
-                    }
-                    if (otherIncomes > 0) {
-                        item {
-                            BreakdownRowItem(title = "7. إيرادات أخرى:", value = "+${formatCurrency(otherIncomes, currency)}", color = Color(0xFF0288D1), subtitle = "إيرادات خارج نشاط البيع المباشر")
-                        }
-                    }
-                    item {
-                        Divider(modifier = Modifier.padding(vertical = 4.dp))
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = if (netProfit >= 0) Color(0xFFE8F5E9) else Color(0xFFFFEBEE),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(14.dp).fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column {
-                                    Text("صافي الربح الدقيق للنشاط", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
-                                    Text(if (netProfit >= 0) "أرباح محققة للفترة" else "خسائر مسجلة للفترة", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
-                                Text(
-                                    text = formatCurrency(netProfit, currency),
-                                    style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
-                                    color = if (netProfit >= 0) Color(0xFF1B5E20) else Color(0xFFD32F2F)
-                                )
-                            }
-                        }
-                    }
-                    if (hasMissingCost) {
-                        item {
-                            Surface(
-                                shape = RoundedCornerShape(8.dp),
-                                color = Color(0xFFFFF3E0),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Row(modifier = Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(Icons.Default.Warning, contentDescription = null, tint = Color(0xFFE65100), modifier = Modifier.size(18.dp))
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text("ملاحظة: بعض الأصناف المباعة ليس لها سعر شراء مسجل في كارت الصنف، مما قد يجعل الربح أعلى من الواقع حتى يتم تسجيل سعر الشراء.", fontSize = 11.sp, color = Color(0xFFE65100))
+                        if (list.size >= expensePageLimit) {
+                            item(key = "load_more_expenses") {
+                                OutlinedButton(
+                                    onClick = { expensePageLimit += 50 },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                        .testTag("reports_expenses_load_more_btn")
+                                ) {
+                                    Text("عرض المزيد (${list.size})")
                                 }
                             }
                         }
                     }
                 }
-
-                Spacer(modifier = Modifier.height(10.dp))
-                Button(onClick = onDismiss, modifier = Modifier.fillMaxWidth()) {
-                    Text("إغلاق")
-                }
             }
         }
     }
 }
 
-@Composable
-fun BreakdownRowItem(
-    title: String,
-    value: String,
-    color: Color,
-    subtitle: String,
-    isBold: Boolean = false
-) {
-    Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)),
-        shape = RoundedCornerShape(10.dp)
-    ) {
-        Row(
-            modifier = Modifier.padding(12.dp).fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(title, fontWeight = if (isBold) FontWeight.Bold else FontWeight.SemiBold, fontSize = 13.sp)
-                Text(subtitle, fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            Text(value, fontWeight = FontWeight.Bold, fontSize = 14.sp, color = color)
-        }
-    }
-}
 
-fun formatAmount(amount: Double): String {
-    return if (amount % 1.0 == 0.0) {
-        amount.toLong().toString()
-    } else {
-        String.format(Locale.US, "%.2f", amount)
-    }
-}
-
-@Composable
-private fun SimpleSummaryHelpButton(
-    contentDescription: String,
-    onClick: () -> Unit
-) {
-    Surface(
-        onClick = onClick,
-        shape = CircleShape,
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
-        modifier = Modifier.size(28.dp)
-    ) {
-        Box(contentAlignment = Alignment.Center) {
-            Text(
-                text = "؟",
-                fontWeight = FontWeight.Bold,
-                fontSize = 13.sp,
-                color = MaterialTheme.colorScheme.primary
-            )
-        }
-    }
-}
-
-@Composable
-fun SimpleSummarySalesCard(
-    isLoaded: Boolean,
-    netSales: Double,
-    invoiceCount: Int,
-    currency: String,
-    onHelpClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    Card(
-        modifier = modifier,
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
-    ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Surface(
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
-                        modifier = Modifier.size(34.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                Icons.Default.PointOfSale,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                    }
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "بعت بكام",
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
-                    )
-                }
-                SimpleSummaryHelpButton(
-                    contentDescription = "شرح بعت بكام",
-                    onClick = onHelpClick
-                )
-            }
-
-            Spacer(modifier = Modifier.height(10.dp))
-
-            Text(
-                text = if (isLoaded) formatCurrency(netSales, currency) else "—",
-                style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
-                color = MaterialTheme.colorScheme.primary
-            )
-
-            Spacer(modifier = Modifier.height(4.dp))
-
-            Text(
-                text = if (isLoaded) "$invoiceCount فاتورة" else "—",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-    }
-}
-
-@Composable
-fun SimpleSummaryProfitCard(
-    isLoaded: Boolean,
-    netProfit: Double,
-    grossProfit: Double,
-    expensesTotal: Double,
-    otherIncomeTotal: Double,
-    currency: String,
-    onHelpClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val profitColor = if (!isLoaded) {
-        MaterialTheme.colorScheme.onSurface
-    } else if (netProfit >= 0.0) {
-        Color(0xFF2E7D32)
-    } else {
-        Color(0xFFD32F2F)
-    }
-
-    Card(
-        modifier = modifier,
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
-    ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Surface(
-                        shape = CircleShape,
-                        color = profitColor.copy(alpha = 0.12f),
-                        modifier = Modifier.size(34.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = if (!isLoaded || netProfit >= 0.0) Icons.Default.TrendingUp else Icons.Default.TrendingDown,
-                                contentDescription = null,
-                                tint = profitColor,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                    }
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "كسبت كام",
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
-                    )
-                }
-                SimpleSummaryHelpButton(
-                    contentDescription = "شرح كسبت كام",
-                    onClick = onHelpClick
-                )
-            }
-
-            Spacer(modifier = Modifier.height(10.dp))
-
-            Text(
-                text = if (isLoaded) formatCurrency(netProfit, currency) else "—",
-                style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
-                color = profitColor
-            )
-
-            Spacer(modifier = Modifier.height(4.dp))
-
-            Text(
-                text = if (isLoaded) {
-                    "ربح البيع ${formatCurrency(grossProfit, currency)} − المصروفات ${formatCurrency(expensesTotal, currency)} + إيرادات أخرى ${formatCurrency(otherIncomeTotal, currency)}"
-                } else {
-                    "—"
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-    }
-}
-
-@Composable
-fun SimpleSummaryExpensesCard(
-    isLoaded: Boolean,
-    expensesTotal: Double,
-    topCategories: List<Pair<String, Double>>,
-    currency: String,
-    onHelpClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val expenseColor = Color(0xFFD32F2F)
-    Card(
-        modifier = modifier,
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
-    ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Surface(
-                        shape = CircleShape,
-                        color = expenseColor.copy(alpha = 0.12f),
-                        modifier = Modifier.size(34.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                Icons.Default.MoneyOff,
-                                contentDescription = null,
-                                tint = expenseColor,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                    }
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "صرفت كام",
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
-                    )
-                }
-                SimpleSummaryHelpButton(
-                    contentDescription = "شرح صرفت كام",
-                    onClick = onHelpClick
-                )
-            }
-
-            Spacer(modifier = Modifier.height(10.dp))
-
-            Text(
-                text = if (isLoaded) formatCurrency(expensesTotal, currency) else "—",
-                style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
-                color = expenseColor
-            )
-
-            Spacer(modifier = Modifier.height(4.dp))
-
-            Text(
-                text = when {
-                    !isLoaded -> "—"
-                    topCategories.isEmpty() -> "لا توجد مصروفات مسجلة في هذه الفترة"
-                    else -> topCategories.joinToString(" • ") { "${it.first}: ${formatCurrency(it.second, currency)}" }
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-    }
-}
-
-@Composable
-fun SimpleSummaryCapitalCard(
-    snapshot: CapitalSnapshot?,
-    currency: String,
-    onHelpClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val isLoaded = snapshot != null
-    Card(
-        modifier = modifier,
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
-    ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Surface(
-                        shape = CircleShape,
-                        color = Color(0xFF0288D1).copy(alpha = 0.12f),
-                        modifier = Modifier.size(34.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                Icons.Default.AccountBalanceWallet,
-                                contentDescription = null,
-                                tint = Color(0xFF0288D1),
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                    }
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "رأس مالي دلوقتي",
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
-                    )
-                }
-                SimpleSummaryHelpButton(
-                    contentDescription = "شرح رأس مالي دلوقتي",
-                    onClick = onHelpClick
-                )
-            }
-
-            Spacer(modifier = Modifier.height(10.dp))
-
-            Text(
-                text = if (isLoaded) formatCurrency(snapshot!!.capital, currency) else "—",
-                style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
-                color = Color(0xFF0288D1)
-            )
-
-            Spacer(modifier = Modifier.height(10.dp))
-            Divider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-            Spacer(modifier = Modifier.height(8.dp))
-
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                SimpleSummaryBreakdownRow(
-                    label = "+ فلوس في الخزن والحسابات",
-                    value = if (isLoaded) formatCurrency(snapshot!!.cash, currency) else "—",
-                    valueColor = Color(0xFF2E7D32)
-                )
-                SimpleSummaryBreakdownRow(
-                    label = "+ بضاعة في المخزن (بسعر الشراء)",
-                    value = if (isLoaded) formatCurrency(snapshot!!.inventoryCost, currency) else "—",
-                    valueColor = Color(0xFF2E7D32)
-                )
-                SimpleSummaryBreakdownRow(
-                    label = "+ لي عند العملاء",
-                    value = if (isLoaded) formatCurrency(snapshot!!.receivables, currency) else "—",
-                    valueColor = Color(0xFF0288D1)
-                )
-                if (isLoaded && snapshot!!.supplierAdvances > 0.0) {
-                    SimpleSummaryBreakdownRow(
-                        label = "+ سلف عند الموردين",
-                        value = formatCurrency(snapshot.supplierAdvances, currency),
-                        valueColor = Color(0xFF0288D1)
-                    )
-                }
-                SimpleSummaryBreakdownRow(
-                    label = "− عليّ للموردين",
-                    value = if (isLoaded) formatCurrency(snapshot!!.payables, currency) else "—",
-                    valueColor = Color(0xFFE65100)
-                )
-                if (isLoaded && snapshot!!.customerCredits > 0.0) {
-                    SimpleSummaryBreakdownRow(
-                        label = "− رصيد دائن للعملاء",
-                        value = formatCurrency(snapshot.customerCredits, currency),
-                        valueColor = Color(0xFFE65100)
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(10.dp))
-
-            Text(
-                text = "رأس المال = فلوس + بضاعة بسعر الشراء + لي عند العملاء − عليّ للموردين",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-    }
-}
-
-@Composable
-fun SimpleSummaryInventoryCard(
-    snapshot: CapitalSnapshot?,
-    currency: String,
-    onHelpClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val isLoaded = snapshot != null
-    Card(
-        modifier = modifier,
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
-    ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Surface(
-                        shape = CircleShape,
-                        color = Color(0xFF2E7D32).copy(alpha = 0.12f),
-                        modifier = Modifier.size(34.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                Icons.Default.Inventory2,
-                                contentDescription = null,
-                                tint = Color(0xFF2E7D32),
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                    }
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "المخزون",
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
-                    )
-                }
-                SimpleSummaryHelpButton(
-                    contentDescription = "شرح المخزون",
-                    onClick = onHelpClick
-                )
-            }
-
-            Spacer(modifier = Modifier.height(10.dp))
-
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                SimpleSummaryBreakdownRow(
-                    label = "تكلفة المخزون (بسعر الشراء)",
-                    value = if (isLoaded) formatCurrency(snapshot!!.inventoryCost, currency) else "—",
-                    valueColor = MaterialTheme.colorScheme.onSurface
-                )
-                SimpleSummaryBreakdownRow(
-                    label = "قيمة المخزون (بسعر البيع)",
-                    value = if (isLoaded) formatCurrency(snapshot!!.inventoryRetail, currency) else "—",
-                    valueColor = MaterialTheme.colorScheme.primary
-                )
-                SimpleSummaryBreakdownRow(
-                    label = "الربح المتوقع لو بعت المخزون كله",
-                    value = if (isLoaded) {
-                        "${formatCurrency(snapshot!!.expectedInventoryProfit, currency)} (${formatAmount(snapshot.expectedMarginPercent)}%)"
-                    } else {
-                        "—"
-                    },
-                    valueColor = Color(0xFF2E7D32)
-                )
-            }
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            Text(
-                text = if (isLoaded) {
-                    "${snapshot!!.itemsCount} صنف، ${formatQuantity(snapshot.totalUnits)} قطعة"
-                } else {
-                    "—"
-                },
-                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-
-            if (isLoaded && (snapshot!!.missingCostCount > 0 || snapshot.negativeStockCount > 0)) {
-                Spacer(modifier = Modifier.height(8.dp))
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (snapshot.missingCostCount > 0) {
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = Color(0xFFED6C02).copy(alpha = 0.12f),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(
-                                    Icons.Default.Warning,
-                                    contentDescription = null,
-                                    tint = Color(0xFFED6C02),
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = "${snapshot.missingCostCount} صنف بدون سعر شراء — الربح المتوقع تقديري",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = Color(0xFFED6C02)
-                                )
-                            }
-                        }
-                    }
-
-                    if (snapshot.negativeStockCount > 0) {
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = Color(0xFFD32F2F).copy(alpha = 0.12f),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(
-                                    Icons.Default.ErrorOutline,
-                                    contentDescription = null,
-                                    tint = Color(0xFFD32F2F),
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = "${snapshot.negativeStockCount} صنف مخزونه بالسالب",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = Color(0xFFD32F2F)
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            Text(
-                text = "الخامات تُحسب في التكلفة فقط",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-    }
-}
-
-@Composable
-private fun SimpleSummaryBreakdownRow(
-    label: String,
-    value: String,
-    valueColor: Color
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.weight(1f)
-        )
-        Text(
-            text = value,
-            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
-            color = valueColor
-        )
-    }
-}
 

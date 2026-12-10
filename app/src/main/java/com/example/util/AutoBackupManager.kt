@@ -763,6 +763,7 @@ class AutoBackupManager(
         const val NOTIFICATION_CHANNEL_ID = "matgari_autobackup_alerts"
         const val NOTIFICATION_CHANNEL_NAME_AR = "تنبيهات النسخ الاحتياطي التلقائي"
         const val NOTIFICATION_ID_FAILURE = 4901
+        const val SYNC_STALE_BACKUP_MIN_MILLIS = 7L * 24L * 60L * 60L * 1000L // 7 days minimum threshold when sync is active
         const val EXTRA_OPEN_SCREEN = "extra_open_screen"
         const val EXTRA_OPEN_SCREEN_BACKUP = "BACKUP"
 
@@ -870,6 +871,45 @@ class AutoBackupManager(
         val elapsedMillis = (clock() - currentState.lastSuccessTime).coerceAtLeast(0L)
         val days = (elapsedMillis / (24L * 60L * 60L * 1000L)).coerceAtLeast(1L)
         return "تنبيه: آخر نسخة ناجحة منذ $days أيام (تجاوزت ضعف الفترة المختارة)"
+    }
+
+    /**
+     * Returns true when Cloud Sync is active and no verified local backup has succeeded within
+     * max(7 days, 2 * selected auto-backup interval), unless the user dismissed the banner within
+     * the current period. Disappears immediately after any successful local backup.
+     */
+    fun isBackupStaleForSync(
+        isSyncActive: Boolean,
+        currentState: AutoBackupState = _state.value,
+        dismissedAtMillis: Long = 0L
+    ): Boolean {
+        if (!isSyncActive) return false
+        val now = clock()
+        val thresholdMillis = maxOf(SYNC_STALE_BACKUP_MIN_MILLIS, currentState.interval.millis * 2L)
+        val isStale = if (currentState.lastSuccessTime <= 0L) {
+            true
+        } else {
+            (now - currentState.lastSuccessTime) >= thresholdMillis
+        }
+        if (!isStale) return false
+        if (dismissedAtMillis > 0L && (now - dismissedAtMillis) < thresholdMillis) {
+            return false
+        }
+        return true
+    }
+
+    fun getSyncStaleBackupWarningText(
+        isSyncActive: Boolean,
+        currentState: AutoBackupState = _state.value,
+        dismissedAtMillis: Long = 0L
+    ): String? {
+        if (!isBackupStaleForSync(isSyncActive, currentState, dismissedAtMillis)) return null
+        return if (currentState.lastSuccessTime <= 0L) {
+            "المزامنة مفعّلة ولم يتم حفظ أي نسخة احتياطية محلية بعد. المزامنة ليست نسخة احتياطية — احفظ نسخة الآن لحماية بياناتك."
+        } else {
+            val days = ((clock() - currentState.lastSuccessTime) / (24L * 60L * 60L * 1000L)).coerceAtLeast(1L)
+            "المزامنة مفعّلة وآخر نسخة احتياطية محلية كانت منذ $days يوم. يُنصح بأخذ نسخة احتياطية الآن."
+        }
     }
 
     fun isNotificationPermissionGranted(): Boolean {
@@ -1650,15 +1690,32 @@ class AutoBackupWorker(
             return@withContext Result.success()
         }
 
-        val runResult = manager.runAutoBackupNow(failFastIfMutexLocked = true)
-        when {
-            runResult.retryLater -> Result.retry()
-            runResult.success -> Result.success()
-            !manager.isAutoBackupEnabled() -> {
-                manager.cancelPeriodicAutoBackup()
-                Result.failure()
+        return@withContext try {
+            val runResult = manager.runAutoBackupNow(failFastIfMutexLocked = true)
+            when {
+                runResult.retryLater -> Result.retry()
+                runResult.success -> Result.success()
+                else -> {
+                    LocalCrashLogger.recordWorkerError(
+                        context = applicationContext,
+                        workerName = "AutoBackupWorker",
+                        throwable = IllegalStateException(runResult.message.ifBlank { "AutoBackupWorker failed" })
+                    )
+                    if (!manager.isAutoBackupEnabled()) {
+                        manager.cancelPeriodicAutoBackup()
+                        Result.failure()
+                    } else {
+                        Result.retry()
+                    }
+                }
             }
-            else -> Result.retry()
+        } catch (t: Throwable) {
+            LocalCrashLogger.recordWorkerError(
+                context = applicationContext,
+                workerName = "AutoBackupWorker",
+                throwable = t
+            )
+            Result.retry()
         }
     }
 }

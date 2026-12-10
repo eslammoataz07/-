@@ -817,6 +817,364 @@ fun SettingsScreen(
                                 }
                             }
 
+                            // بطاقة سجل أخطاء التطبيق المحلي (للمدير أو من لديه صلاحية الإعدادات فقط)
+                            if (com.example.util.LocalCrashLogger.canAccessCrashLogs(currentUser)) {
+                                item {
+                                    var crashEntries by remember {
+                                        mutableStateOf(com.example.util.LocalCrashLogger.getCrashes(context))
+                                    }
+                                    var showCrashLogDialog by remember { mutableStateOf(false) }
+                                    var crashLogPinVerified by remember(currentUser?.id, appLockEnabled) {
+                                        mutableStateOf(!appLockEnabled)
+                                    }
+                                    var pendingCrashAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+                                    var reauthPinInput by remember { mutableStateOf("") }
+                                    var reauthPinError by remember { mutableStateOf<String?>(null) }
+
+                                    fun runWithCrashLogAuth(action: () -> Unit) {
+                                        if (!appLockEnabled || crashLogPinVerified) {
+                                            action()
+                                        } else {
+                                            reauthPinInput = ""
+                                            reauthPinError = null
+                                            pendingCrashAction = action
+                                        }
+                                    }
+
+                                    fun shareCrashLog() {
+                                        try {
+                                            val file = com.example.util.LocalCrashLogger.exportReportToShareFile(context)
+                                            val uri = androidx.core.content.FileProvider.getUriForFile(
+                                                context,
+                                                "${context.packageName}.fileprovider",
+                                                file
+                                            )
+                                            val sendIntent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                                                type = "text/plain"
+                                                putExtra(android.content.Intent.EXTRA_SUBJECT, "سجل أخطاء تطبيق متجري")
+                                                putExtra(android.content.Intent.EXTRA_STREAM, uri)
+                                                putExtra(
+                                                    android.content.Intent.EXTRA_TEXT,
+                                                    com.example.util.LocalCrashLogger.formatExportReport(context, crashEntries)
+                                                )
+                                                addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            }
+                                            context.startActivity(
+                                                android.content.Intent.createChooser(sendIntent, "تصدير ومشاركة سجل الأخطاء")
+                                                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            )
+                                        } catch (_: Throwable) {
+                                            val reportText = com.example.util.LocalCrashLogger.formatExportReport(context, crashEntries)
+                                            val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                                            clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("سجل أخطاء متجري", reportText))
+                                            viewModel.showMessage("تم نسخ سجل الأخطاء إلى الحافظة")
+                                        }
+                                    }
+
+                                    Card(
+                                        shape = RoundedCornerShape(12.dp),
+                                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("local_crash_log_card")
+                                    ) {
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(14.dp),
+                                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                                    Text(
+                                                        text = "سجل أخطاء التطبيق المحلي",
+                                                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
+                                                        color = MaterialTheme.colorScheme.onSurface
+                                                    )
+                                                    Spacer(modifier = Modifier.height(2.dp))
+                                                    Text(
+                                                        text = "يحفظ آخر 50 خطأ غير معالج أو أخطاء المزامنة والنسخ محلياً فقط بدون أي بيانات مالية أو شخصية",
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                }
+                                                Surface(
+                                                    shape = RoundedCornerShape(10.dp),
+                                                    color = if (crashEntries.isEmpty())
+                                                        MaterialTheme.colorScheme.secondaryContainer
+                                                    else
+                                                        MaterialTheme.colorScheme.errorContainer
+                                                ) {
+                                                    Text(
+                                                        text = "${crashEntries.size} / ${com.example.util.LocalCrashLogger.MAX_ENTRIES}",
+                                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                                        color = if (crashEntries.isEmpty())
+                                                            MaterialTheme.colorScheme.onSecondaryContainer
+                                                        else
+                                                            MaterialTheme.colorScheme.onErrorContainer,
+                                                        modifier = Modifier
+                                                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                                                            .testTag("local_crash_log_count_badge")
+                                                    )
+                                                }
+                                            }
+
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                OutlinedButton(
+                                                    onClick = {
+                                                        runWithCrashLogAuth {
+                                                            crashEntries = com.example.util.LocalCrashLogger.getCrashes(context)
+                                                            showCrashLogDialog = true
+                                                        }
+                                                    },
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .heightIn(min = 48.dp)
+                                                        .testTag("view_crash_log_button")
+                                                ) {
+                                                    Icon(Icons.Default.BugReport, contentDescription = null, modifier = Modifier.size(18.dp))
+                                                    Spacer(modifier = Modifier.width(6.dp))
+                                                    Text("عرض السجل")
+                                                }
+                                                Button(
+                                                    onClick = {
+                                                        runWithCrashLogAuth {
+                                                            crashEntries = com.example.util.LocalCrashLogger.getCrashes(context)
+                                                            shareCrashLog()
+                                                        }
+                                                    },
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .heightIn(min = 48.dp)
+                                                        .testTag("export_crash_log_button")
+                                                ) {
+                                                    Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                                                    Spacer(modifier = Modifier.width(6.dp))
+                                                    Text("تصدير/مشاركة السجل")
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if (pendingCrashAction != null) {
+                                        AlertDialog(
+                                            onDismissRequest = {
+                                                pendingCrashAction = null
+                                                reauthPinInput = ""
+                                                reauthPinError = null
+                                            },
+                                            modifier = Modifier.testTag("crash_log_pin_reverify_dialog"),
+                                            title = { Text("تأكيد الهوية", fontWeight = FontWeight.Bold) },
+                                            text = {
+                                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                    Text(
+                                                        text = "أدخل الرقم السري (PIN) للمتابعة والوصول إلى سجل الأخطاء المحلي.",
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                    OutlinedTextField(
+                                                        value = reauthPinInput,
+                                                        onValueChange = {
+                                                            reauthPinInput = it.filter { ch -> ch.isDigit() }.take(12)
+                                                            reauthPinError = null
+                                                        },
+                                                        label = { Text("الرقم السري (PIN)") },
+                                                        visualTransformation = PasswordVisualTransformation(),
+                                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                                                        singleLine = true,
+                                                        isError = reauthPinError != null,
+                                                        supportingText = reauthPinError?.let { err -> { Text(err) } },
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .testTag("crash_log_pin_input")
+                                                    )
+                                                }
+                                            },
+                                            confirmButton = {
+                                                Button(
+                                                    onClick = {
+                                                        val ok = com.example.util.LocalCrashLogger.verifyCrashLogReauthPin(
+                                                            enteredPin = reauthPinInput,
+                                                            currentUser = currentUser,
+                                                            allUsers = allUsers
+                                                        )
+                                                        if (ok) {
+                                                            crashLogPinVerified = true
+                                                            val action = pendingCrashAction
+                                                            pendingCrashAction = null
+                                                            reauthPinInput = ""
+                                                            reauthPinError = null
+                                                            action?.invoke()
+                                                        } else {
+                                                            reauthPinError = "الرقم السري غير صحيح"
+                                                        }
+                                                    },
+                                                    modifier = Modifier.testTag("crash_log_pin_confirm_button")
+                                                ) {
+                                                    Text("تأكيد")
+                                                }
+                                            },
+                                            dismissButton = {
+                                                TextButton(
+                                                    onClick = {
+                                                        pendingCrashAction = null
+                                                        reauthPinInput = ""
+                                                        reauthPinError = null
+                                                    }
+                                                ) {
+                                                    Text("إلغاء")
+                                                }
+                                            }
+                                        )
+                                    }
+
+                                    if (showCrashLogDialog) {
+                                        val crashDateFormat = remember {
+                                            java.text.SimpleDateFormat("yyyy/MM/dd hh:mm:ss a", java.util.Locale.US)
+                                        }
+                                        var expandedCrashId by remember { mutableStateOf<String?>(null) }
+
+                                        AlertDialog(
+                                            onDismissRequest = { showCrashLogDialog = false },
+                                            modifier = Modifier.testTag("local_crash_log_dialog"),
+                                            title = {
+                                                Text(
+                                                    text = "سجل الأخطاء المحلي (${crashEntries.size})",
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                            },
+                                            text = {
+                                                Column(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                                ) {
+                                                    Text(
+                                                        text = "يعرض الوقت ونوع الخطأ والشاشة وإصدار التطبيق وتتبع المكدس بعد تنقيته من أي بيانات حساسة.",
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                    if (crashEntries.isEmpty()) {
+                                                        Surface(
+                                                            shape = RoundedCornerShape(8.dp),
+                                                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                                                            modifier = Modifier.fillMaxWidth()
+                                                        ) {
+                                                            Text(
+                                                                text = "لا توجد أخطاء مسجلة حتى الآن.",
+                                                                style = MaterialTheme.typography.bodySmall,
+                                                                modifier = Modifier.padding(12.dp)
+                                                            )
+                                                        }
+                                                    } else {
+                                                        LazyColumn(
+                                                            modifier = Modifier
+                                                                .fillMaxWidth()
+                                                                .heightIn(max = 320.dp),
+                                                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                                        ) {
+                                                            items(crashEntries, key = { it.id }) { entry ->
+                                                                val isExpanded = expandedCrashId == entry.id
+                                                                val sourceLabel = if (entry.source == com.example.util.CrashLogEntry.SOURCE_WORKER) "مهمة خلفية" else "خطأ غير معالج"
+                                                                val screenLabel = entry.screenName.takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
+                                                                val androidLabel = buildString {
+                                                                    append("Android ")
+                                                                    if (entry.androidRelease.isNotBlank()) append("${entry.androidRelease} ")
+                                                                    append("(SDK ${entry.androidSdk})")
+                                                                }
+                                                                Surface(
+                                                                    shape = RoundedCornerShape(10.dp),
+                                                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                                                                    modifier = Modifier
+                                                                        .fillMaxWidth()
+                                                                        .clickable {
+                                                                            expandedCrashId = if (isExpanded) null else entry.id
+                                                                        }
+                                                                ) {
+                                                                    Column(
+                                                                        modifier = Modifier.padding(10.dp),
+                                                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                                                    ) {
+                                                                        Text(
+                                                                            text = "${entry.exceptionType.substringAfterLast('.')} • $sourceLabel",
+                                                                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
+                                                                            color = MaterialTheme.colorScheme.error
+                                                                        )
+                                                                        Text(
+                                                                            text = "${crashDateFormat.format(java.util.Date(entry.timestampMillis))} • v${entry.appVersionName} (${entry.appVersionCode})$screenLabel • $androidLabel",
+                                                                            style = MaterialTheme.typography.labelSmall,
+                                                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                                        )
+                                                                        if (entry.message.isNotBlank()) {
+                                                                            Text(
+                                                                                text = entry.message,
+                                                                                style = MaterialTheme.typography.bodySmall,
+                                                                                maxLines = if (isExpanded) 10 else 2
+                                                                            )
+                                                                        }
+                                                                        if (isExpanded) {
+                                                                            HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                                                                            Text(
+                                                                                text = entry.stackTrace,
+                                                                                style = MaterialTheme.typography.labelSmall,
+                                                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                                            )
+                                                                        } else {
+                                                                            Text(
+                                                                                text = "اضغط لعرض تتبع الخطأ (Stack Trace)",
+                                                                                style = MaterialTheme.typography.labelSmall,
+                                                                                color = MaterialTheme.colorScheme.primary
+                                                                            )
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                            confirmButton = {
+                                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                    TextButton(
+                                                        onClick = { shareCrashLog() },
+                                                        modifier = Modifier.testTag("crash_log_dialog_export_button")
+                                                    ) {
+                                                        Text("تصدير/مشاركة السجل", fontWeight = FontWeight.Bold)
+                                                    }
+                                                    TextButton(
+                                                        onClick = { showCrashLogDialog = false },
+                                                        modifier = Modifier.testTag("crash_log_dialog_close_button")
+                                                    ) {
+                                                        Text("إغلاق")
+                                                    }
+                                                }
+                                            },
+                                            dismissButton = {
+                                                if (crashEntries.isNotEmpty()) {
+                                                    TextButton(
+                                                        onClick = {
+                                                            com.example.util.LocalCrashLogger.clearCrashes(context)
+                                                            crashEntries = emptyList()
+                                                            viewModel.showMessage("تم مسح سجل الأخطاء المحلي")
+                                                        },
+                                                        modifier = Modifier.testTag("crash_log_dialog_clear_button")
+                                                    ) {
+                                                        Text("مسح السجل", color = MaterialTheme.colorScheme.error)
+                                                    }
+                                                }
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+
                             // قسم الكاشير والباركود
                             item {
                                 val posPrefs by com.example.util.scan.PosPrefs.state.collectAsStateWithLifecycle()
@@ -1627,7 +1985,8 @@ fun SettingsScreen(
                             currentStoreName = initial.storeName,
                             onBack = { settingsPage = SettingsPage.HUB },
                             onNavigateToSecurity = { settingsPage = SettingsPage.SECURITY },
-                            onNavigateToUsers = onNavigateToUsers
+                            onNavigateToUsers = onNavigateToUsers,
+                            onNavigateToBackup = onNavigateToBackup
                         )
                     }
                 }

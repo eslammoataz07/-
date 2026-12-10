@@ -206,4 +206,48 @@ object ProfitCalculator {
             hasMissingCost = reportData.hasMissingCost
         )
     }
+
+    /**
+     * Builds the exact same UnifiedFinancialReport from lightweight SQLite aggregate rows
+     * without loading sales, sale_items, returns, expenses, incomes, or products into JVM RAM.
+     */
+    fun fromSqlAggregates(
+        salesAgg: com.example.data.local.dao.SalesPeriodAggregate,
+        cogsAgg: com.example.data.local.dao.SaleItemsCogsAggregate,
+        returnsSummary: com.example.data.local.dao.ReturnsPeriodSummary,
+        returnItemsAgg: com.example.data.local.dao.ReturnItemsPeriodAggregate,
+        expensesSummary: com.example.data.local.dao.PeriodAmountCount,
+        incomesSummary: com.example.data.local.dao.PeriodAmountCount
+    ): com.example.domain.model.UnifiedFinancialReport {
+        val grossSales = round2(salesAgg.grossSales)
+        val returnsNet = round2(returnItemsAgg.returnsNetSum)
+        val netRevenue = round2(salesAgg.grossSales - returnItemsAgg.returnsNetSum)
+        val taxLiability = round2(salesAgg.totalTaxCollected - returnItemsAgg.returnTaxSum)
+        val netCogs = round2(cogsAgg.soldCogs - returnItemsAgg.returnedCogs)
+        val grossProfit = round2(netRevenue - netCogs)
+        val expensesSum = round2(expensesSummary.total)
+        val incomesSum = round2(incomesSummary.total)
+        val netProfit = round2(grossProfit + incomesSum - expensesSum)
+        val margin = if (netRevenue > 0.0) {
+            round2((grossProfit / netRevenue) * 100.0)
+        } else 0.0
+
+        return com.example.domain.model.UnifiedFinancialReport(
+            grossSales = grossSales,
+            returnsTotal = returnsNet,
+            netSales = netRevenue,
+            totalCost = netCogs,
+            grossProfit = grossProfit,
+            expensesTotal = expensesSum,
+            otherIncomeTotal = incomesSum,
+            netProfit = netProfit,
+            taxCollected = taxLiability,
+            totalMarginPercent = margin,
+            cashSales = round2(salesAgg.totalCashSales),
+            creditSales = round2(salesAgg.totalCreditSales),
+            invoiceCount = salesAgg.invoiceCount,
+            returnCount = returnsSummary.returnCount,
+            hasMissingCost = cogsAgg.hasMissingCostFlag != 0
+        )
+    }
 }

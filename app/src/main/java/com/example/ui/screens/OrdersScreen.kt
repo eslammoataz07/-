@@ -87,38 +87,43 @@ fun OrdersScreen(
     BackHandler { onBack() }
     val context = LocalContext.current
 
-    val orders by viewModel.orders.collectAsStateWithLifecycle()
-    val shipments by viewModel.shipments.collectAsStateWithLifecycle()
+    val totalOrdersCount by viewModel.totalOrdersCount.collectAsStateWithLifecycle()
     val products by viewModel.products.collectAsStateWithLifecycle()
     val activeMaterials by viewModel.activeMaterials.collectAsStateWithLifecycle()
     val customers by viewModel.customers.collectAsStateWithLifecycle()
     val settings by viewModel.storeSettings.collectAsStateWithLifecycle()
     val currency = settings?.currencySymbol ?: "ج.م"
 
-    val shipmentsByOrderId = remember(shipments) {
-        shipments.associateBy { it.orderId }
-    }
-
     var selectedStatusFilter by remember { mutableStateOf<String?>("ALL") }
     var searchQuery by remember { mutableStateOf("") }
+    var ordersLimit by remember { mutableIntStateOf(50) }
     var showCreateOrderDialog by remember { mutableStateOf(false) }
     var viewingOrder by remember { mutableStateOf<OrderEntity?>(null) }
     var shipmentDialogOrder by remember { mutableStateOf<OrderEntity?>(null) }
     var promptWaybillForOrder by remember { mutableStateOf<OrderEntity?>(null) }
 
-    val filteredOrders = remember(orders, selectedStatusFilter, searchQuery) {
-        val parsedOrderNum = com.example.util.InvoiceNumbering.parse(searchQuery)
-        orders.filter { order ->
-            val matchStatus = selectedStatusFilter == "ALL" || order.status == selectedStatusFilter
-            val formattedNum = com.example.util.InvoiceNumbering.format(order.orderNumber)
-            val matchQuery = searchQuery.isBlank() ||
-                    order.customerName.contains(searchQuery, ignoreCase = true) ||
-                    order.customerPhone.contains(searchQuery) ||
-                    order.orderNumber.toString().contains(searchQuery) ||
-                    formattedNum.contains(searchQuery, ignoreCase = true) ||
-                    (parsedOrderNum != null && order.orderNumber == parsedOrderNum)
-            matchStatus && matchQuery
-        }
+    val effectiveStatus = selectedStatusFilter ?: "ALL"
+    val trimmedQuery = searchQuery.trim()
+    LaunchedEffect(effectiveStatus, trimmedQuery) {
+        ordersLimit = 50
+    }
+
+    val pagedOrdersFlow = remember(effectiveStatus, trimmedQuery, ordersLimit) {
+        viewModel.getOrdersPaged(effectiveStatus, trimmedQuery, ordersLimit)
+    }
+    val matchingOrdersCountFlow = remember(effectiveStatus, trimmedQuery) {
+        viewModel.getOrdersMatchingCount(effectiveStatus, trimmedQuery)
+    }
+    val filteredOrders by pagedOrdersFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+    val matchingOrdersCount by matchingOrdersCountFlow.collectAsStateWithLifecycle(initialValue = 0)
+
+    val visibleOrderIds = remember(filteredOrders) { filteredOrders.map { it.id } }
+    val visibleShipmentsFlow = remember(visibleOrderIds) {
+        viewModel.getShipmentsForOrderIds(visibleOrderIds)
+    }
+    val visibleShipments by visibleShipmentsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+    val shipmentsByOrderId = remember(visibleShipments) {
+        visibleShipments.associateBy { it.orderId }
     }
 
     Scaffold(
@@ -165,7 +170,7 @@ fun OrdersScreen(
 
             // Status Filter Tabs
             val statusFilters = listOf(
-                "ALL" to "الكل (${orders.size})",
+                "ALL" to "الكل ($totalOrdersCount)",
                 OrderStatus.NEW.name to "🆕 جديد",
                 OrderStatus.PREPARING.name to "⚙️ قيد التجهيز",
                 OrderStatus.SHIPPED.name to "🚚 تم الشحن",
@@ -246,6 +251,16 @@ fun OrdersScreen(
                                 shipmentDialogOrder = order
                             }
                         )
+                    }
+                    if (matchingOrdersCount > filteredOrders.size) {
+                        item(key = "load_more_orders") {
+                            OutlinedButton(
+                                onClick = { ordersLimit += 50 },
+                                modifier = Modifier.fillMaxWidth().testTag("load_more_orders_button")
+                            ) {
+                                Text("عرض المزيد (${filteredOrders.size} / $matchingOrdersCount)")
+                            }
+                        }
                     }
                 }
             }
@@ -342,7 +357,7 @@ fun OrdersScreen(
     }
 
     shipmentDialogOrder?.let { targetOrder ->
-        val latestOrder = orders.firstOrNull { it.id == targetOrder.id } ?: targetOrder
+        val latestOrder = filteredOrders.firstOrNull { it.id == targetOrder.id } ?: targetOrder
         ShipmentDialog(
             order = latestOrder,
             viewModel = viewModel,
@@ -1462,10 +1477,9 @@ fun OrderDetailsDialog(
     var showCancelOrderDialog by remember { mutableStateOf(false) }
     var showInternalWaybillDialog by remember { mutableStateOf(false) }
     var showWaybillPromptOnShip by remember { mutableStateOf(false) }
-    val shipments by viewModel.shipments.collectAsStateWithLifecycle()
-    val hasShipment = remember(shipments, order.id) {
-        shipments.any { it.orderId == order.id }
-    }
+    val orderShipmentFlow = remember(order.id) { viewModel.getShipmentForOrderFlow(order.id) }
+    val orderShipment by orderShipmentFlow.collectAsStateWithLifecycle(initialValue = null)
+    val hasShipment = orderShipment != null
 
     LaunchedEffect(order.id, order.status, order.saleId) {
         items = viewModel.getOrderItems(order.id)
@@ -1792,11 +1806,8 @@ fun ShipmentDialog(
     val scope = rememberCoroutineScope()
     val settingsState by viewModel.storeSettings.collectAsStateWithLifecycle()
     val effectiveSettings = settingsState ?: StoreSettingsEntity()
-    val allShipments by viewModel.shipments.collectAsStateWithLifecycle()
-
-    val existingShipment = remember(allShipments, order.id) {
-        allShipments.firstOrNull { it.orderId == order.id }
-    }
+    val existingShipmentFlow = remember(order.id) { viewModel.getShipmentForOrderFlow(order.id) }
+    val existingShipment by existingShipmentFlow.collectAsStateWithLifecycle(initialValue = null)
 
     var orderItems by remember { mutableStateOf<List<OrderItemEntity>>(emptyList()) }
     LaunchedEffect(order.id) {

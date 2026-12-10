@@ -107,6 +107,7 @@ class MatgariApp : Application(), ImageLoaderFactory {
 
     override fun onCreate() {
         super.onCreate()
+        com.example.util.LocalCrashLogger.install(this)
         database = AppDatabase.getInstance(this)
         repository = StoreRepository(
             db = database,
@@ -135,6 +136,8 @@ class MatgariApp : Application(), ImageLoaderFactory {
             deviceIdProvider = { deviceIdentity.deviceId },
             deviceNameProvider = { deviceIdentity.deviceName },
             appVersionProvider = { BuildConfig.VERSION_NAME },
+            appVersionCodeProvider = { BuildConfig.VERSION_CODE },
+            dbVersionProvider = { AppDatabase.CURRENT_DB_VERSION },
             deviceIndexProvider = { deviceIdentity.deviceIndex },
             onDeviceIndexAssigned = { assignedIdx ->
                 deviceIdentity.deviceIndex = assignedIdx
@@ -149,6 +152,9 @@ class MatgariApp : Application(), ImageLoaderFactory {
             },
             onCurrentUserInvalidated = {
                 authManager.onCurrentUserRemovedFromSync()
+            },
+            defaultSafetyBackupCreator = { reasonTag ->
+                cloudSyncManager.createVerifiedSafetyBackup(reasonTag)
             }
         )
         cloudSyncManager.syncEngine = syncEngine

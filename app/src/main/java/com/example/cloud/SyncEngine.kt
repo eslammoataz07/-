@@ -31,7 +31,8 @@ data class SyncCycleReport(
     val clockSkewWarningAr: String? = null,
     val currentUserInvalidated: Boolean = false,
     val deviceIndexAssigned: Int? = null,
-    val storeMeta: CloudStoreMeta? = null
+    val storeMeta: CloudStoreMeta? = null,
+    val safetyBackupPath: String? = null
 )
 
 sealed class ConnectToStoreResult {
@@ -67,7 +68,10 @@ class SyncEngine(
     private val keyStore: SyncKeyStore,
     private val deviceIdProvider: () -> String,
     private val deviceNameProvider: () -> String = { "جهاز متجري" },
-    private val appVersionProvider: () -> String = { "1.0" },
+    private val appVersionProvider: () -> String = { com.example.BuildConfig.VERSION_NAME },
+    private val appVersionCodeProvider: () -> Int = { com.example.BuildConfig.VERSION_CODE },
+    private val dbVersionProvider: () -> Int = { AppDatabase.CURRENT_DB_VERSION },
+    private val maxSupportedProtocolVersion: Int = CloudStoreMeta.CURRENT_PROTOCOL_VERSION,
     private val deviceIndexProvider: () -> Int = { 0 },
     private val onDeviceIndexAssigned: (Int) -> Unit = {},
     private val registeredAtProvider: () -> Long = { 0L },
@@ -77,7 +81,8 @@ class SyncEngine(
     private val onCurrentUserInvalidated: (suspend () -> Unit)? = null,
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val retryBaseDelayMs: Long = DEFAULT_RETRY_BASE_DELAY_MS,
-    private val snapshotIntervalSegments: Int = DEFAULT_SNAPSHOT_INTERVAL_SEGMENTS
+    private val snapshotIntervalSegments: Int = DEFAULT_SNAPSHOT_INTERVAL_SEGMENTS,
+    private val defaultSafetyBackupCreator: (suspend (reasonTag: String) -> String?)? = null
 ) {
     val applier = SyncLocalApplier(db = db, currentUserIdProvider = currentUserIdProvider)
     val recomputer = LedgerRecomputer(db = db)
@@ -103,6 +108,31 @@ class SyncEngine(
         if (pausedForRestore.get()) throw IllegalStateException("SYNC_PAUSED_FOR_RESTORE")
     }
 
+    private fun findUnsupportedRemoteProtocolVersion(
+        meta: CloudStoreMeta,
+        remoteStates: List<RemoteDeviceState> = emptyList()
+    ): Int? {
+        val maxRemote = maxOf(
+            meta.protocolVersion,
+            meta.devices.maxOfOrNull { it.protocolVersion } ?: 0,
+            remoteStates.maxOfOrNull { it.protocolVersion } ?: 0
+        )
+        return if (maxRemote > maxSupportedProtocolVersion) maxRemote else null
+    }
+
+    private fun requireSupportedProtocol(
+        meta: CloudStoreMeta,
+        remoteStates: List<RemoteDeviceState> = emptyList()
+    ) {
+        val unsupported = findUnsupportedRemoteProtocolVersion(meta, remoteStates)
+        if (unsupported != null) {
+            throw UnsupportedProtocolVersionException(
+                remoteProtocolVersion = unsupported,
+                supportedProtocolVersion = maxSupportedProtocolVersion
+            )
+        }
+    }
+
     // =========================================================================
     // 1. Inspect Remote Store on Google Drive
     // =========================================================================
@@ -113,10 +143,15 @@ class SyncEngine(
                 ?: return@runCatching RemoteStoreInspection.NoStore
             val bytes = retryWithBackoff { transport.downloadFile(accessToken, file.id) }
             val meta = DriveProtocolCodec.decodeStoreMeta(bytes)
-            if (meta.isLegacyProtocol) {
-                RemoteStoreInspection.LegacyStore(meta)
-            } else {
-                RemoteStoreInspection.ActiveStore(meta)
+            val unsupported = findUnsupportedRemoteProtocolVersion(meta)
+            when {
+                unsupported != null -> RemoteStoreInspection.NewerProtocolStore(
+                    meta = meta,
+                    remoteProtocolVersion = unsupported,
+                    supportedProtocolVersion = maxSupportedProtocolVersion
+                )
+                meta.isLegacyProtocol -> RemoteStoreInspection.LegacyStore(meta)
+                else -> RemoteStoreInspection.ActiveStore(meta)
             }
         }
     }
@@ -165,6 +200,7 @@ class SyncEngine(
             val existingMeta = DriveProtocolCodec.decodeStoreMeta(
                 retryWithBackoff { transport.downloadFile(accessToken, existingMetaFile.id) }
             )
+            requireSupportedProtocol(existingMeta)
             if (existingMeta.isLegacyProtocol) {
                 throw IllegalStateException("LEGACY_PROTOCOL_STORE")
             }
@@ -217,6 +253,9 @@ class SyncEngine(
             name = myDeviceName,
             deviceIndex = 0,
             appVersion = appVersionProvider(),
+            appVersionCode = appVersionCodeProvider(),
+            dbVersion = dbVersionProvider(),
+            protocolVersion = maxSupportedProtocolVersion,
             registeredAt = now,
             lastSeenAt = now
         )
@@ -224,7 +263,7 @@ class SyncEngine(
             storeId = storeId,
             name = storeName.ifBlank { "متجري" },
             createdAt = now,
-            protocolVersion = CloudStoreMeta.CURRENT_PROTOCOL_VERSION,
+            protocolVersion = maxSupportedProtocolVersion,
             schemaVersion = CloudStoreMeta.CURRENT_SYNC_SCHEMA_VERSION,
             bootstrapCompleted = true,
             devices = listOf(firstDevice),
@@ -248,6 +287,10 @@ class SyncEngine(
             deviceId = myDeviceId,
             deviceName = myDeviceName,
             deviceIndex = 0,
+            appVersion = appVersionProvider(),
+            appVersionCode = appVersionCodeProvider(),
+            dbVersion = dbVersionProvider(),
+            protocolVersion = maxSupportedProtocolVersion,
             registeredAt = now,
             lastAppliedSeqByDevice = emptyMap(),
             lastUploadedSeq = 0L,
@@ -300,6 +343,7 @@ class SyncEngine(
                 var meta = DriveProtocolCodec.decodeStoreMeta(
                     retryWithBackoff { transport.downloadFile(accessToken, metaFile.id) }
                 )
+                requireSupportedProtocol(meta)
                 if (meta.isLegacyProtocol) {
                     throw IllegalStateException("LEGACY_PROTOCOL_STORE")
                 }
@@ -345,10 +389,10 @@ class SyncEngine(
                     else -> InitialSyncChoice.USE_CLOUD
                 }
 
-                // Automatic safety backup BEFORE any overwrite when both sides have data
+                // Mandatory verified safety backup BEFORE any overwrite when both sides have data
                 val safetyBackupPath: String? = if (localHasData && cloudHasData) {
-                    onProgress?.invoke(SyncProgress(phaseLabelAr = "حفظ نسخة احتياطية محلية قبل الاستبدال...", completedSteps = 3, totalSteps = 5))
-                    createSafetyBackup?.invoke()
+                    onProgress?.invoke(SyncProgress(phaseLabelAr = "حفظ نسخة أمان محلية قبل الاستبدال...", completedSteps = 3, totalSteps = 5))
+                    requireVerifiedSafetyBackup("pre_sync_overwrite", createSafetyBackup)
                 } else {
                     null
                 }
@@ -400,6 +444,10 @@ class SyncEngine(
                         deviceId = myDeviceId,
                         deviceName = myDeviceName,
                         deviceIndex = myIndex,
+                        appVersion = appVersionProvider(),
+                        appVersionCode = appVersionCodeProvider(),
+                        dbVersion = dbVersionProvider(),
+                        protocolVersion = maxSupportedProtocolVersion,
                         registeredAt = myRegAt,
                         lastAppliedSeqByDevice = loadAppliedSeqMap(),
                         lastUploadedSeq = 0L,
@@ -483,6 +531,10 @@ class SyncEngine(
                         deviceId = myDeviceId,
                         deviceName = myDeviceName,
                         deviceIndex = myIndex,
+                        appVersion = appVersionProvider(),
+                        appVersionCode = appVersionCodeProvider(),
+                        dbVersion = dbVersionProvider(),
+                        protocolVersion = maxSupportedProtocolVersion,
                         registeredAt = myRegAt,
                         lastAppliedSeqByDevice = emptyMap(),
                         lastUploadedSeq = 0L,
@@ -568,8 +620,8 @@ class SyncEngine(
             runCatching {
                 requireNotPausedForRestore()
                 SyncCrypto.validateSyncPassword(syncPassword).getOrThrow()
-                onProgress?.invoke(SyncProgress(phaseLabelAr = "حفظ نسخة احتياطية محلية قبل البدء من جديد...", completedSteps = 1, totalSteps = 6))
-                val backupPath = createSafetyBackup?.invoke()
+                onProgress?.invoke(SyncProgress(phaseLabelAr = "حفظ نسخة أمان محلية قبل البدء من جديد...", completedSteps = 1, totalSteps = 6))
+                val backupPath = requireVerifiedSafetyBackup("pre_legacy_reset", createSafetyBackup)
                 onProgress?.invoke(SyncProgress(phaseLabelAr = "حذف بيانات المزامنة القديمة من Google Drive...", completedSteps = 2, totalSteps = 6))
                 deleteAllCloudSyncDataLocked(accessToken)
                 val meta = createNewStoreLocked(accessToken, storeId, storeName, syncPassword, actor, onProgress)
@@ -593,6 +645,7 @@ class SyncEngine(
                 val metaFile = findFileByExactName(accessToken, DriveProtocolCodec.STORE_META_FILE_NAME)
                     ?: throw IllegalStateException("CLOUD_DATA_DELETED")
                 val meta = DriveProtocolCodec.decodeStoreMeta(retryWithBackoff { transport.downloadFile(accessToken, metaFile.id) })
+                requireSupportedProtocol(meta)
                 if (meta.isLegacyProtocol) throw IllegalStateException("LEGACY_PROTOCOL_STORE")
 
                 val myDeviceId = deviceIdProvider()
@@ -646,6 +699,10 @@ class SyncEngine(
                     deviceId = myDeviceId,
                     deviceName = deviceNameProvider(),
                     deviceIndex = deviceIndexProvider(),
+                    appVersion = appVersionProvider(),
+                    appVersionCode = appVersionCodeProvider(),
+                    dbVersion = dbVersionProvider(),
+                    protocolVersion = maxSupportedProtocolVersion,
                     registeredAt = myRegAt,
                     lastAppliedSeqByDevice = loadAppliedSeqMap(),
                     lastUploadedSeq = db.syncDao().getStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ, 0L),
@@ -668,6 +725,7 @@ class SyncEngine(
             runCatching {
                 val meta = fetchStoreMeta(accessToken).getOrThrow()
                     ?: throw IllegalStateException("CLOUD_DATA_DELETED")
+                requireSupportedProtocol(meta)
                 val derived = SyncCrypto.verifyPassword(
                     password = newSyncPassword.trim(),
                     saltB64 = meta.encryptionSaltB64,
@@ -702,6 +760,7 @@ class SyncEngine(
     suspend fun syncNow(
         accessToken: String,
         forceSnapshotAndGc: Boolean = false,
+        createSafetyBackup: (suspend () -> String?)? = null,
         onProgress: ((SyncProgress) -> Unit)? = null
     ): Result<SyncCycleReport> = withContext(Dispatchers.IO) {
         syncMutex.withLock {
@@ -712,6 +771,7 @@ class SyncEngine(
                 var meta = DriveProtocolCodec.decodeStoreMeta(
                     retryWithBackoff { transport.downloadFile(accessToken, metaFile.id) }
                 )
+                requireSupportedProtocol(meta)
                 if (meta.isLegacyProtocol) {
                     throw IllegalStateException("LEGACY_PROTOCOL_STORE")
                 }
@@ -743,7 +803,7 @@ class SyncEngine(
 
                 // A) PULL new segments from all other peer devices
                 onProgress?.invoke(SyncProgress(phaseLabelAr = "جاري سحب التغييرات من Google Drive...", completedSteps = 1, totalSteps = 4))
-                val pullRes = pullNewSegmentsInternal(accessToken, meta, keyBytes)
+                val pullRes = pullNewSegmentsInternal(accessToken, meta, keyBytes, createSafetyBackup)
 
                 // Re-verify deviceIndex collision after pulling new peer segments so any concurrent peer
                 // deviceIndex conflict is resolved BEFORE any new local invoice/return number is issued.
@@ -775,6 +835,10 @@ class SyncEngine(
                     deviceId = myDeviceId,
                     deviceName = deviceNameProvider(),
                     deviceIndex = effectiveDeviceIndex,
+                    appVersion = appVersionProvider(),
+                    appVersionCode = appVersionCodeProvider(),
+                    dbVersion = dbVersionProvider(),
+                    protocolVersion = maxSupportedProtocolVersion,
                     registeredAt = effectiveRegAt,
                     lastAppliedSeqByDevice = loadAppliedSeqMap(),
                     lastUploadedSeq = myUploadedSeq,
@@ -816,7 +880,8 @@ class SyncEngine(
                     clockSkewWarningAr = pullRes.clockSkewWarningAr,
                     currentUserInvalidated = pullRes.currentUserInvalidated,
                     deviceIndexAssigned = effectiveDeviceIndex,
-                    storeMeta = meta
+                    storeMeta = meta,
+                    safetyBackupPath = pullRes.safetyBackupPath
                 )
             }
         }
@@ -832,6 +897,7 @@ class SyncEngine(
                 val metaFile = findFileByExactName(accessToken, DriveProtocolCodec.STORE_META_FILE_NAME)
                     ?: throw IllegalStateException("CLOUD_DATA_DELETED")
                 val meta = DriveProtocolCodec.decodeStoreMeta(retryWithBackoff { transport.downloadFile(accessToken, metaFile.id) })
+                requireSupportedProtocol(meta)
                 val keyBytes = keyStore.loadKey() ?: throw SecurityException("SYNC_PASSWORD_INVALID")
                 recomputer.ensureOpeningMovementsForPrimary(actor)
                 val outcome = createSnapshotAndSafeGc(accessToken, metaFile.id, meta, keyBytes)
@@ -874,11 +940,13 @@ class SyncEngine(
         }
 
         val stateFiles = listAllFilesWithPrefix(accessToken, DriveProtocolCodec.DEVICE_STATE_PREFIX)
+        val decodedRemoteStates = ArrayList<RemoteDeviceState>(stateFiles.size)
         for (file in stateFiles) {
             runCatching {
                 val bytes = retryWithBackoff { transport.downloadFile(accessToken, file.id) }
                 val dec = SyncCrypto.decryptEnvelope(keyBytes, bytes, expectedKeyVersion = currentMeta.keyVersion)
                 val st = DriveProtocolCodec.decodeRemoteDeviceState(dec.plaintext)
+                decodedRemoteStates.add(st)
                 val existing = peerMap[st.deviceId]
                 val effectiveRegAt = when {
                     st.registeredAt > 0L -> st.registeredAt
@@ -889,12 +957,18 @@ class SyncEngine(
                     deviceId = st.deviceId,
                     name = st.deviceName.ifBlank { existing?.name ?: "جهاز متجري" },
                     deviceIndex = st.deviceIndex.coerceIn(0, 35),
-                    appVersion = existing?.appVersion ?: "1.0",
+                    appVersion = st.appVersion.ifBlank { existing?.appVersion ?: "1.0" },
+                    appVersionCode = if (st.appVersionCode > 0) st.appVersionCode else (existing?.appVersionCode ?: 0),
+                    dbVersion = if (st.dbVersion > 0) st.dbVersion else (existing?.dbVersion ?: 0),
+                    protocolVersion = maxOf(st.protocolVersion, existing?.protocolVersion ?: CloudStoreMeta.CURRENT_PROTOCOL_VERSION),
                     registeredAt = effectiveRegAt,
                     lastSeenAt = maxOf(st.lastSeenAt, existing?.lastSeenAt ?: 0L)
                 )
             }
         }
+
+        // Stop immediately before touching Drive or local DB if any peer runs a newer unsupported protocol
+        requireSupportedProtocol(currentMeta, decodedRemoteStates)
 
         val existingMe = peerMap[myDeviceId]
         val localRegAt = registeredAtProvider()
@@ -917,6 +991,9 @@ class SyncEngine(
             name = myDeviceName,
             deviceIndex = initialMyIndex,
             appVersion = appVersionProvider(),
+            appVersionCode = appVersionCodeProvider(),
+            dbVersion = dbVersionProvider(),
+            protocolVersion = maxSupportedProtocolVersion,
             registeredAt = myRegisteredAt,
             lastSeenAt = now
         )
@@ -928,8 +1005,11 @@ class SyncEngine(
 
         onDeviceIndexAssigned(finalIndex)
 
-        val metaChanged = currentMeta.devices.map { Triple(it.deviceId, it.deviceIndex, it.registeredAt) } !=
-            resolvedList.map { Triple(it.deviceId, it.deviceIndex, it.registeredAt) }
+        val metaChanged = currentMeta.devices.map {
+            listOf(it.deviceId, it.deviceIndex, it.registeredAt, it.appVersion, it.appVersionCode, it.dbVersion, it.protocolVersion)
+        } != resolvedList.map {
+            listOf(it.deviceId, it.deviceIndex, it.registeredAt, it.appVersion, it.appVersionCode, it.dbVersion, it.protocolVersion)
+        }
 
         val updatedMeta = if (metaChanged) {
             val nextMeta = currentMeta.copy(devices = resolvedList)
@@ -963,8 +1043,35 @@ class SyncEngine(
         val segmentsDownloaded: Int,
         val corruptFilesSkipped: Int,
         val clockSkewWarningAr: String?,
-        val currentUserInvalidated: Boolean
+        val currentUserInvalidated: Boolean,
+        val safetyBackupPath: String? = null
     )
+
+    private data class PreparedPullSegment(
+        val file: DriveSyncFile,
+        val remoteDevId: String,
+        val seq: Long,
+        val lines: List<SyncLogLine>
+    )
+
+    private suspend fun requireVerifiedSafetyBackup(
+        reasonTag: String,
+        overrideCreator: (suspend () -> String?)?
+    ): String? {
+        val creator: (suspend () -> String?)? = overrideCreator
+            ?: defaultSafetyBackupCreator?.let { fn -> { fn(reasonTag) } }
+        if (creator == null) return null
+        val backupPath = try {
+            creator.invoke()
+        } catch (e: Throwable) {
+            throw SafetyBackupFailedException("SAFETY_BACKUP_FAILED: ${e.message}", e)
+        }
+        if (backupPath.isNullOrBlank()) {
+            throw SafetyBackupFailedException("SAFETY_BACKUP_FAILED: empty backup path")
+        }
+        logStore?.append("all", "safety_backup", "تم حفظ نسخة أمان محلية ($reasonTag): $backupPath")
+        return backupPath
+    }
 
     private data class DownloadedJoinDelta(
         val segments: List<SourcedSyncSegment>,
@@ -1027,7 +1134,8 @@ class SyncEngine(
     private suspend fun pullNewSegmentsInternal(
         accessToken: String,
         meta: CloudStoreMeta,
-        keyBytes: ByteArray
+        keyBytes: ByteArray,
+        createSafetyBackup: (suspend () -> String?)? = null
     ): PullOutcome {
         val myDeviceId = deviceIdProvider()
         val allLogFiles = listAllFilesWithPrefix(accessToken, DriveProtocolCodec.LOG_SEGMENT_PREFIX)
@@ -1049,7 +1157,10 @@ class SyncEngine(
         var userInvalidated = false
         val totalAffected = AffectedEntities()
         val blockedDevices = mutableSetOf<String>()
+        val preparedSegments = ArrayList<PreparedPullSegment>(candidates.size)
+        val skippedSeqUpdates = ArrayList<Pair<String, Long>>()
 
+        // Phase 1: Download & decrypt candidate segments in memory to inspect delete volume BEFORE touching local DB
         for ((file, remoteDevId, seq) in candidates) {
             if (remoteDevId in blockedDevices) {
                 continue
@@ -1059,7 +1170,7 @@ class SyncEngine(
                 SyncCrypto.decryptEnvelope(keyBytes, rawBytes, expectedKeyVersion = meta.keyVersion)
             } catch (e: WrongKeyVersionException) {
                 if (e.envelopeKeyVersion < meta.keyVersion) {
-                    setAppliedSeqForDevice(remoteDevId, seq)
+                    skippedSeqUpdates.add(remoteDevId to seq)
                     continue
                 }
                 throw e
@@ -1077,7 +1188,7 @@ class SyncEngine(
 
             if (decrypted.header.deviceId != remoteDevId) {
                 corruptCount++
-                setAppliedSeqForDevice(remoteDevId, seq)
+                skippedSeqUpdates.add(remoteDevId to seq)
                 continue
             }
 
@@ -1086,8 +1197,33 @@ class SyncEngine(
                 .mapNotNull { SyncLogLine.fromJsonLine(it) }
                 .toList()
 
-            for (line in lines) {
-                if (line.deviceId != remoteDevId) continue
+            preparedSegments.add(PreparedPullSegment(file, remoteDevId, seq, lines))
+        }
+
+        // Phase 2: If this batch contains a large number of DELETE operations, create & verify a local safety backup FIRST.
+        // If safety backup fails, ABORT immediately without applying a single remote delete or advancing appliedSeq!
+        val incomingDeleteCount = preparedSegments.sumOf { seg ->
+            seg.lines.count { line ->
+                line.deviceId == seg.remoteDevId &&
+                    line.op.equals("DELETE", ignoreCase = true) &&
+                    SyncTableRegistry.BY_TABLE_NAME[line.table] != null
+            }
+        }
+        val safetyBackupPath: String? = if (incomingDeleteCount >= LARGE_DELETE_BATCH_THRESHOLD) {
+            requireVerifiedSafetyBackup("pre_large_delete_sync", createSafetyBackup)
+        } else {
+            null
+        }
+
+        // Phase 3: Commit skipped old/spoofed sequence markers and apply validated segments
+        for ((devId, seq) in skippedSeqUpdates) {
+            setAppliedSeqForDevice(devId, seq)
+        }
+
+        val deviceIndexMap = meta.devices.associate { it.deviceId to it.deviceIndex }
+        for (seg in preparedSegments) {
+            for (line in seg.lines) {
+                if (line.deviceId != seg.remoteDevId) continue
                 val remoteHlc = HlcTimestamp.parse(line.hlc)
                 if (remoteHlc != null) {
                     val rec = hlc.receive(remoteHlc)
@@ -1096,10 +1232,10 @@ class SyncEngine(
                         clockSkewMsg = "تم رصد فرق ساعة يقارب $minutes دقيقة مع الجهاز الآخر. تأكد من ضبط التاريخ والوقت تلقائياً."
                         db.syncDao().upsertConflict(
                             SyncConflictEntity(
-                                id = "${SyncConflictEntity.TYPE_CLOCK_SKEW}:$remoteDevId",
+                                id = "${SyncConflictEntity.TYPE_CLOCK_SKEW}:${seg.remoteDevId}",
                                 type = SyncConflictEntity.TYPE_CLOCK_SKEW,
                                 entityType = "device",
-                                entityId = remoteDevId,
+                                entityId = seg.remoteDevId,
                                 titleAr = "تحذير فرق ساعة الجهاز",
                                 detailsAr = clockSkewMsg,
                                 createdAt = clock(),
@@ -1111,10 +1247,10 @@ class SyncEngine(
             }
 
             val applyRes = applier.applyLinesChunked(
-                lines = lines,
+                lines = seg.lines,
                 isSnapshot = false,
-                sourceFileName = file.name,
-                deviceIndexByDeviceId = meta.devices.associate { it.deviceId to it.deviceIndex }
+                sourceFileName = seg.file.name,
+                deviceIndexByDeviceId = deviceIndexMap
             )
             totalPulled += applyRes.appliedCount
             if (applyRes.currentUserInvalidated) userInvalidated = true
@@ -1126,7 +1262,7 @@ class SyncEngine(
             totalAffected.purchaseIds.addAll(applyRes.affected.purchaseIds)
             totalAffected.orderIds.addAll(applyRes.affected.orderIds)
 
-            setAppliedSeqForDevice(remoteDevId, seq)
+            setAppliedSeqForDevice(seg.remoteDevId, seg.seq)
             downloadedCount++
         }
 
@@ -1139,7 +1275,8 @@ class SyncEngine(
             segmentsDownloaded = downloadedCount,
             corruptFilesSkipped = corruptCount,
             clockSkewWarningAr = clockSkewMsg,
-            currentUserInvalidated = userInvalidated
+            currentUserInvalidated = userInvalidated,
+            safetyBackupPath = safetyBackupPath
         )
     }
 
@@ -1484,6 +1621,7 @@ class SyncEngine(
         const val DEFAULT_SNAPSHOT_INTERVAL_SEGMENTS = 20
         const val DEFAULT_RETRY_BASE_DELAY_MS = 500L
         const val MAX_BACKOFF_ATTEMPTS = 4
+        const val LARGE_DELETE_BATCH_THRESHOLD = 10
 
         /**
          * دالة نقية حتمية لحل أي تصادم في `deviceIndex` (0..35) بين الأجهزة المتساوية:

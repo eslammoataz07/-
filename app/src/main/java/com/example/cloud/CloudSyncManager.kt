@@ -52,6 +52,9 @@ data class CloudSyncUiState(
     val pendingChangesCount: Int = 0,
     val unresolvedConflictsCount: Int = 0,
     val consistencyDiscrepancies: List<IntegrityDiscrepancy> = emptyList(),
+    val lastConsistencyCheckMillis: Long = 0L,
+    val lastConsistencyCheckIssueCount: Int = -1,
+    val isCheckingConsistency: Boolean = false,
     val lastSyncLabelAr: String = "لم تتم بعد",
     val lastSyncTimestampMillis: Long = 0L,
     val isLoading: Boolean = false,
@@ -64,6 +67,8 @@ data class CloudSyncUiState(
     val pendingRowIdsByTable: Map<String, Set<String>> = emptyMap(),
     val requiresExplicitSyncConfirmation: Boolean = false,
     val requiresExplicitSyncReasonAr: String? = null,
+    val syncBackupAdviceDismissed: Boolean = false,
+    val staleBackupBannerDismissedAtMillis: Long = 0L,
     val errorCode: String? = null,
     val errorMessageAr: String? = null,
     val infoMessageAr: String? = null
@@ -77,10 +82,15 @@ data class CloudSyncUiState(
     val isLegacyStoreDetected: Boolean
         get() = remoteInspection is RemoteStoreInspection.LegacyStore
 
+    val isUpdateRequiredForSync: Boolean
+        get() = remoteInspection is RemoteStoreInspection.NewerProtocolStore ||
+            errorCode == "UNSUPPORTED_PROTOCOL_VERSION"
+
     val canSyncNow: Boolean
         get() = isLinkedActive &&
             !requiresExplicitSyncConfirmation &&
-            !needsSyncPasswordRotation
+            !needsSyncPasswordRotation &&
+            !isUpdateRequiredForSync
 }
 
 /**
@@ -136,12 +146,27 @@ class CloudSyncManager(
             wifiOnlySync = prefs.wifiOnlySync,
             lastSyncTimestampMillis = lastTs,
             lastSyncLabelAr = formatSyncTimeLabel(lastTs, prefs.lastSyncStatus),
+            lastConsistencyCheckMillis = prefs.lastConsistencyCheckMillis,
+            lastConsistencyCheckIssueCount = prefs.lastConsistencyCheckIssueCount,
             clockSkewWarningAr = prefs.lastClockSkewWarning,
             requiresExplicitSyncConfirmation = prefs.requiresExplicitSyncConfirmation,
             requiresExplicitSyncReasonAr = prefs.requiresExplicitSyncReason,
+            syncBackupAdviceDismissed = prefs.syncBackupAdviceDismissed,
+            staleBackupBannerDismissedAtMillis = prefs.staleBackupBannerDismissedAtMillis,
             errorCode = prefs.lastErrorCode,
             errorMessageAr = prefs.lastErrorArabic
         )
+    }
+
+    fun dismissSyncBackupAdvice() {
+        prefs.syncBackupAdviceDismissed = true
+        _state.update { it.copy(syncBackupAdviceDismissed = true) }
+    }
+
+    fun dismissStaleBackupBanner() {
+        val now = clock()
+        prefs.staleBackupBannerDismissedAtMillis = now
+        _state.update { it.copy(staleBackupBannerDismissedAtMillis = now) }
     }
 
     fun isCloudLinkActive(): Boolean {
@@ -235,16 +260,33 @@ class CloudSyncManager(
         }
     }
 
-    private suspend fun createDefaultSafetyBackup(): String? {
+    suspend fun createVerifiedSafetyBackup(tag: String = "pre_sync_overwrite"): String? {
         safetyBackupCreator?.let { return it.invoke() }
         val db = syncEngine?.db ?: return null
-        val file = DatabaseBackupUtils.backupDatabaseFile(
+        val sqliteBackup = DatabaseBackupUtils.backupDatabaseFile(
             context = appContext,
-            tag = "pre_sync_overwrite",
+            tag = tag,
             database = db
         )
-        return file?.absolutePath
+        if (sqliteBackup != null && sqliteBackup.exists() && sqliteBackup.length() > 0L) {
+            return sqliteBackup.absolutePath
+        }
+        // Fallback for in-memory or non-standard DB files: verified JSON backup via BackupHelper
+        return try {
+            val payload = com.example.util.BackupHelper.createBackupPayload(db)
+            val backupDir = java.io.File(appContext.filesDir, "db_backups").apply { mkdirs() }
+            val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(clock()))
+            val outFile = java.io.File(backupDir, "safety_${tag}_${ts}.json")
+            outFile.writeText(payload, Charsets.UTF_8)
+            val verifyText = outFile.readText(Charsets.UTF_8)
+            com.example.util.BackupRecordSummary.fromJson(verifyText)
+            if (outFile.exists() && outFile.length() > 0L) outFile.absolutePath else null
+        } catch (_: Throwable) {
+            null
+        }
     }
+
+    private suspend fun createDefaultSafetyBackup(): String? = createVerifiedSafetyBackup("pre_sync_overwrite")
 
     // =========================================================================
     // 1. Sign-In & Drive Authorization (`drive.appdata` ONLY)
@@ -712,6 +754,7 @@ class CloudSyncManager(
         _state.update { it.copy(isSyncing = true, errorCode = null, errorMessageAr = null) }
         val res = engine.syncNow(
             accessToken = token,
+            createSafetyBackup = { createVerifiedSafetyBackup("pre_large_delete_sync") },
             onProgress = { p -> _state.update { it.copy(syncProgress = p) } }
         )
         return if (res.isSuccess) {
@@ -725,6 +768,7 @@ class CloudSyncManager(
             prefs.lastErrorArabic = null
             prefs.lastClockSkewWarning = report.clockSkewWarningAr
 
+            val safetyNote = report.safetyBackupPath?.let { "\nتم حفظ نسخة أمان محلية تلقائياً في:\n$it" }.orEmpty()
             _state.update {
                 it.copy(
                     storeMeta = meta ?: it.storeMeta,
@@ -735,12 +779,17 @@ class CloudSyncManager(
                     isSyncing = false,
                     syncProgress = null,
                     needsSyncPasswordRotation = false,
+                    lastSafetyBackupPath = report.safetyBackupPath ?: it.lastSafetyBackupPath,
                     lastSyncTimestampMillis = now,
                     lastSyncLabelAr = formatSyncTimeLabel(now, prefs.lastSyncStatus),
                     clockSkewWarningAr = report.clockSkewWarningAr,
-                    infoMessageAr = if (manual) {
-                        "اكتملت المزامنة: تم رفع ${report.pushedRecords} وسحب ${report.pulledRecords} سجل."
-                    } else it.infoMessageAr
+                    infoMessageAr = when {
+                        report.safetyBackupPath != null ->
+                            "اكتملت المزامنة (رفع ${report.pushedRecords} / سحب ${report.pulledRecords}).$safetyNote"
+                        manual ->
+                            "اكتملت المزامنة: تم رفع ${report.pushedRecords} وسحب ${report.pulledRecords} سجل."
+                        else -> it.infoMessageAr
+                    }
                 )
             }
             refreshLocalSyncStats()
@@ -821,6 +870,20 @@ class CloudSyncManager(
                         )
                     }
                 }
+                is RemoteStoreInspection.NewerProtocolStore -> {
+                    _state.update {
+                        it.copy(
+                            isLoading = false,
+                            isConfigured = identityProvider.isConfigured(),
+                            currentIdentity = identityProvider.currentIdentity,
+                            remoteInspection = insp,
+                            storeMeta = insp.meta,
+                            devices = insp.meta.devices,
+                            errorCode = "UNSUPPORTED_PROTOCOL_VERSION",
+                            errorMessageAr = "حدّث التطبيق — يوجد جهاز آخر على إصدار بروتوكول أحدث (${insp.remoteProtocolVersion} مقابل ${insp.supportedProtocolVersion}). أُوقفت المزامنة لحماية بياناتك."
+                        )
+                    }
+                }
                 is RemoteStoreInspection.ActiveStore -> {
                     val meta = insp.meta
                     val myEntry = meta.findDevice(deviceIdentity.deviceId)
@@ -876,18 +939,48 @@ class CloudSyncManager(
 
     suspend fun runConsistencyCheck(): List<IntegrityDiscrepancy> {
         val engine = syncEngine ?: return emptyList()
-        val list = engine.recomputer.verifyConsistency()
-        _state.update { it.copy(consistencyDiscrepancies = list) }
-        return list
+        _state.update { it.copy(isCheckingConsistency = true) }
+        return try {
+            val list = engine.recomputer.verifyConsistency()
+            val now = clock()
+            prefs.lastConsistencyCheckMillis = now
+            prefs.lastConsistencyCheckIssueCount = list.size
+            _state.update {
+                it.copy(
+                    consistencyDiscrepancies = list,
+                    lastConsistencyCheckMillis = now,
+                    lastConsistencyCheckIssueCount = list.size,
+                    isCheckingConsistency = false,
+                    infoMessageAr = if (list.isEmpty()) {
+                        "فحص الاتساق مكتمل: كل الأرصدة والمخزون متطابقة تماماً."
+                    } else {
+                        "فحص الاتساق رصد ${list.size} فرق في الأرصدة أو المخزون."
+                    }
+                )
+            }
+            refreshLocalSyncStats()
+            list
+        } catch (t: Throwable) {
+            _state.update { it.copy(isCheckingConsistency = false) }
+            recordFailure(t)
+            emptyList()
+        }
     }
 
     suspend fun recomputeAllBalancesAndStock(): List<IntegrityDiscrepancy> {
         val engine = syncEngine ?: return emptyList()
+        _state.update { it.copy(isCheckingConsistency = true) }
         engine.recomputer.recomputeAll()
         val remaining = engine.recomputer.verifyConsistency()
+        val now = clock()
+        prefs.lastConsistencyCheckMillis = now
+        prefs.lastConsistencyCheckIssueCount = remaining.size
         _state.update {
             it.copy(
                 consistencyDiscrepancies = remaining,
+                lastConsistencyCheckMillis = now,
+                lastConsistencyCheckIssueCount = remaining.size,
+                isCheckingConsistency = false,
                 infoMessageAr = if (remaining.isEmpty()) {
                     "تمت إعادة الحساب بنجاح: كل الأرصدة والمخزون متطابقة تماماً."
                 } else {

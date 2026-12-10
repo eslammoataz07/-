@@ -24,131 +24,6 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 
-enum class ResumeMode {
-    REPLACE,
-    HOLD_CURRENT_FIRST
-}
-
-data class HeldPriceChange(
-    val productName: String,
-    val heldPrice: Double,
-    val currentPrice: Double
-)
-
-data class ResumeResult(
-    val restoredCount: Int,
-    val droppedItemNames: List<String>,
-    val priceChanges: List<HeldPriceChange>,
-    val customerMissing: Boolean,
-    val heldLabel: String = ""
-)
-
-data class CartItem(
-    val id: String = UUID.randomUUID().toString(),
-    val product: ProductEntity,
-    val quantity: Double = 1.0,
-    val unitPrice: Double = product.sellPrice,
-    val discount: Double = 0.0,
-    val itemType: String = product.itemType, // PRODUCT, SERVICE, CUSTOM_JOB
-    val customJobTitle: String = "",
-    val customJobDescription: String = "",
-    val customMaterials: List<CustomJobMaterialInput> = emptyList(),
-    val notes: String = ""
-) {
-    val subtotal: Double get() = (unitPrice * quantity) - discount
-    val displayName: String get() = if (itemType == "CUSTOM_JOB" && customJobTitle.isNotBlank()) customJobTitle else product.name
-    val totalCost: Double get() {
-        return when (itemType) {
-            ItemType.PRODUCT.name -> product.buyPrice * quantity
-            "CUSTOM_JOB" -> customMaterials.sumOf { it.totalCost }
-            ItemType.SERVICE.name -> {
-                if (customMaterials.isNotEmpty()) customMaterials.sumOf { it.totalCost }
-                else product.buyPrice * quantity
-            }
-            else -> 0.0
-        }
-    }
-    val hasKnownCost: Boolean get() {
-        return when (itemType) {
-            ItemType.PRODUCT.name -> product.buyPrice > 0.0
-            ItemType.SERVICE.name -> customMaterials.isNotEmpty() && customMaterials.sumOf { it.totalCost } > 0.0
-            "CUSTOM_JOB" -> customMaterials.isNotEmpty() && customMaterials.sumOf { it.totalCost } > 0.0
-            else -> false
-        }
-    }
-    val profit: Double get() = subtotal - totalCost
-}
-
-data class PurchaseCartItem(
-    val product: ProductEntity,
-    val quantity: Double = 1.0,
-    val unitBuyPrice: Double = product.buyPrice
-) {
-    val subtotal: Double get() = unitBuyPrice * quantity
-}
-
-data class CapitalSnapshot(
-    val cash: Double,
-    val inventoryCost: Double,
-    val receivables: Double,
-    val supplierAdvances: Double,
-    val payables: Double,
-    val customerCredits: Double,
-    val capital: Double = com.example.util.round2(cash + inventoryCost + receivables + supplierAdvances - payables - customerCredits),
-    val inventoryRetail: Double = 0.0,
-    val expectedInventoryProfit: Double = com.example.util.round2(inventoryRetail - inventoryCost),
-    val expectedMarginPercent: Double = if (inventoryRetail > 0.0) com.example.util.round2((expectedInventoryProfit / inventoryRetail) * 100.0) else 0.0,
-    val itemsCount: Int = 0,
-    val totalUnits: Double = 0.0,
-    val missingCostCount: Int = 0,
-    val negativeStockCount: Int = 0
-) {
-    companion object {
-        fun fromAggregates(
-            cash: Double,
-            inventoryTotals: com.example.data.local.dao.InventoryTotals,
-            receivables: Double,
-            supplierAdvances: Double,
-            payables: Double,
-            customerCredits: Double
-        ): CapitalSnapshot {
-            val cashRounded = com.example.util.round2(cash)
-            val invCostRounded = com.example.util.round2(inventoryTotals.costTotal)
-            val recRounded = com.example.util.round2(receivables)
-            val suppAdvRounded = com.example.util.round2(supplierAdvances)
-            val payRounded = com.example.util.round2(payables)
-            val custCredRounded = com.example.util.round2(customerCredits)
-            val capitalVal = com.example.util.round2(
-                cashRounded + invCostRounded + recRounded + suppAdvRounded - payRounded - custCredRounded
-            )
-            val invRetailRounded = com.example.util.round2(inventoryTotals.retailTotal)
-            val prodCostRounded = com.example.util.round2(inventoryTotals.productCostTotal)
-            val expProfit = com.example.util.round2(invRetailRounded - prodCostRounded)
-            val expMargin = if (invRetailRounded > 0.0) {
-                com.example.util.round2((expProfit / invRetailRounded) * 100.0)
-            } else {
-                0.0
-            }
-            return CapitalSnapshot(
-                cash = cashRounded,
-                inventoryCost = invCostRounded,
-                receivables = recRounded,
-                supplierAdvances = suppAdvRounded,
-                payables = payRounded,
-                customerCredits = custCredRounded,
-                capital = capitalVal,
-                inventoryRetail = invRetailRounded,
-                expectedInventoryProfit = expProfit,
-                expectedMarginPercent = expMargin,
-                itemsCount = inventoryTotals.itemsCount,
-                totalUnits = com.example.util.round2(inventoryTotals.totalUnits),
-                missingCostCount = inventoryTotals.missingCostCount,
-                negativeStockCount = inventoryTotals.negativeStockCount
-            )
-        }
-    }
-}
-
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val repository: StoreRepository = (application as MatgariApp).repository
@@ -194,7 +69,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         StoreSettingsEntity()
     )
 
-    // Data Flows (WhileSubscribed(5000) to avoid loading full history in memory eagerly)
+    // Master & Small Configuration Flows (growing transactional tables use SQL aggregates & paged queries)
     val products = repository.allProducts.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val activeProducts = repository.activeProducts.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val lowStockProducts = repository.lowStockProducts.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -205,23 +80,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val suppliers = repository.allSuppliers.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val activeSuppliers = repository.activeSuppliers.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val accounts = repository.allAccounts.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-    val sales = repository.allSales.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-    val allSaleItems = repository.allSaleItems.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-    val purchases = repository.allPurchases.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-    val returns = repository.allReturns.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-    val allReturnItems = repository.allReturnItems.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-    val expenses = repository.allExpenses.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-    val incomes = repository.allIncomes.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-    val stockMovements = repository.allStockMovements.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-    val auditLogs = repository.allAuditLogs.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val users = repository.allUsers.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-    val orders = repository.allOrders.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val pendingOrdersCount = repository.pendingOrdersCount.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
-    val shipments = repository.allShipments.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val materials = repository.allMaterials.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val activeMaterials = repository.activeMaterials.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val sellableItems = repository.sellableItems.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-    val consumedMaterials = repository.consumedMaterials.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     // Lightweight Counts & Recent Items
     val recentDashboardSales = repository.recentSales.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -230,6 +93,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val totalExpensesCount = repository.totalExpensesCount.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
     val totalIncomesCount = repository.totalIncomesCount.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
     val totalTransactionsCount = repository.totalTransactionsCount.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+    val totalAuditLogsCount = repository.totalAuditLogsCount.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+    val totalOrdersCount = repository.totalOrdersCount.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
 
     // Aggregates
     val totalInventoryCost = repository.totalInventoryCost.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0.0)
@@ -237,7 +102,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val totalCustomerDebt = repository.totalCustomerDebt.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0.0)
     val totalSupplierDebt = repository.totalSupplierDebt.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0.0)
     val totalAccountsBalance = repository.totalAccountsBalance.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0.0)
-    val allTransactions = repository.allTransactions.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val capitalSnapshot: StateFlow<CapitalSnapshot?> = combine(
         combine(
@@ -2480,6 +2344,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun getActivityTransactionsMatchingCount(typeFilter: String, query: String): Flow<Int> =
         repository.getActivityTransactionsMatchingCount(typeFilter, query)
 
+    fun getMovementsForProductPaged(productId: String, limit: Int): Flow<List<StockMovementEntity>> =
+        repository.getMovementsForProductPaged(productId, limit)
+
+    fun getMovementsCountForProduct(productId: String): Flow<Int> =
+        repository.getMovementsCountForProduct(productId)
+
+    fun getAuditLogsPaged(limit: Int): Flow<List<AuditLogEntity>> =
+        repository.getAuditLogsPaged(limit)
+
+    fun getOrdersPaged(statusFilter: String, query: String, limit: Int): Flow<List<OrderEntity>> =
+        repository.getOrdersPaged(statusFilter, query, limit)
+
+    fun getOrdersMatchingCount(statusFilter: String, query: String): Flow<Int> =
+        repository.getOrdersMatchingCount(statusFilter, query)
+
+    fun getShipmentsForOrderIds(orderIds: List<String>): Flow<List<ShipmentEntity>> =
+        repository.getShipmentsForOrderIds(orderIds)
+
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     fun cumulativeCashTotalsFor(endTime: Flow<Long>): Flow<Map<String, Double>> {
         return endTime
@@ -2495,7 +2377,80 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun cumulativeCashTotalsFor(endTime: Long): Flow<Map<String, Double>> =
         cumulativeCashTotalsFor(flowOf(endTime))
 
-    // Unified Report Reactive Flow with flatMapLatest & Dispatchers.Default
+    // SQL Period Aggregates & Paged Limit/Offset Accessors
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun periodTransactionTotalsFor(rangeFlow: Flow<com.example.domain.model.DateRangeBounds>): Flow<Map<String, Double>> {
+        return rangeFlow
+            .distinctUntilChanged { old, new -> old.startMillis == new.startMillis && old.endMillis == new.endMillis }
+            .flatMapLatest { b ->
+                repository.getPeriodTotalsByType(b.startMillis, b.endMillis).map { rows ->
+                    rows.associate { it.type to it.total }
+                }
+            }
+            .flowOn(Dispatchers.Default)
+    }
+
+    fun getPeriodTotalsByAccount(startTime: Long, endTime: Long) =
+        repository.getPeriodTotalsByAccount(startTime, endTime)
+
+    suspend fun getPeriodTotalsByAccountSync(startTime: Long, endTime: Long) =
+        withContext(Dispatchers.IO) { repository.getPeriodTotalsByAccountSync(startTime, endTime) }
+
+    fun getPeriodTotalsByDay(startTime: Long, endTime: Long, tzOffsetMillis: Long = com.example.domain.model.DateRangeHelper.CAIRO_TZ.getOffset(startTime).toLong()) =
+        repository.getPeriodTotalsByDay(startTime, endTime, tzOffsetMillis)
+
+    suspend fun getPeriodTotalsByDaySync(startTime: Long, endTime: Long, tzOffsetMillis: Long = com.example.domain.model.DateRangeHelper.CAIRO_TZ.getOffset(startTime).toLong()) =
+        withContext(Dispatchers.IO) { repository.getPeriodTotalsByDaySync(startTime, endTime, tzOffsetMillis) }
+
+    fun getDailySalesAggregates(startTime: Long, endTime: Long, tzOffsetMillis: Long = com.example.domain.model.DateRangeHelper.CAIRO_TZ.getOffset(startTime).toLong()) =
+        repository.getDailySalesAggregates(startTime, endTime, tzOffsetMillis)
+
+    suspend fun getDailySalesAggregatesSync(startTime: Long, endTime: Long, tzOffsetMillis: Long = com.example.domain.model.DateRangeHelper.CAIRO_TZ.getOffset(startTime).toLong()) =
+        withContext(Dispatchers.IO) { repository.getDailySalesAggregatesSync(startTime, endTime, tzOffsetMillis) }
+
+    fun getCategorySalesAggregates(startTime: Long, endTime: Long) =
+        repository.getCategorySalesAggregates(startTime, endTime)
+
+    suspend fun getCategorySalesAggregatesSync(startTime: Long, endTime: Long) =
+        withContext(Dispatchers.IO) { repository.getCategorySalesAggregatesSync(startTime, endTime) }
+
+    fun getTopSellingItemsBetween(startTime: Long, endTime: Long, limit: Int = 5) =
+        repository.getTopSellingItemsBetween(startTime, endTime, limit)
+
+    fun getExpensesPeriodSummary(startTime: Long, endTime: Long) =
+        repository.getExpensesPeriodSummary(startTime, endTime)
+
+    fun getExpensesByCategoryBetween(startTime: Long, endTime: Long) =
+        repository.getExpensesByCategoryBetween(startTime, endTime)
+
+    fun getExpensesByCategoryBetweenPaged(category: String, startTime: Long, endTime: Long, limit: Int, offset: Int = 0) =
+        repository.getExpensesByCategoryBetweenPaged(category, startTime, endTime, limit, offset)
+
+    fun getIncomesPeriodSummary(startTime: Long, endTime: Long) =
+        repository.getIncomesPeriodSummary(startTime, endTime)
+
+    fun getReturnsPeriodSummary(startTime: Long, endTime: Long) =
+        repository.getReturnsPeriodSummary(startTime, endTime)
+
+    fun getRecentPersonalTransactionsBetween(startTime: Long, endTime: Long, limit: Int = 10) =
+        repository.getRecentPersonalTransactionsBetween(startTime, endTime, limit)
+
+    fun getActiveSalesBetweenPaged(startTime: Long, endTime: Long, limit: Int, offset: Int = 0) =
+        repository.getActiveSalesBetweenPaged(startTime, endTime, limit, offset)
+
+    fun getSaleItemsForProductBetweenPaged(
+        productId: String,
+        productName: String,
+        startTime: Long,
+        endTime: Long,
+        limit: Int,
+        offset: Int = 0
+    ) = repository.getSaleItemsForProductBetweenPaged(productId, productName, startTime, endTime, limit, offset)
+
+    fun getTransactionsForAccountPaged(accountId: String, limit: Int, offset: Int = 0) =
+        repository.getTransactionsForAccountPaged(accountId, limit, offset)
+
+    // Unified Report Reactive Flow powered by SQL period aggregates (O(1) JVM memory)
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     fun unifiedReportFor(rangeFlow: Flow<com.example.domain.model.DateRangeBounds>): Flow<com.example.domain.model.UnifiedFinancialReport> {
         return rangeFlow
@@ -2505,27 +2460,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val end = bounds.endMillis
                 combine(
                     combine(
-                        repository.getSalesBetween(start, end),
-                        repository.getSaleItemsForSalesBetween(start, end),
-                        repository.getReturnsBetween(start, end)
-                    ) { s, si, r -> Triple(s, si, r) },
+                        repository.getSalesPeriodAggregate(start, end),
+                        repository.getSaleItemsCogsAggregate(start, end),
+                        repository.getReturnsPeriodSummary(start, end)
+                    ) { s, cogs, ret -> Triple(s, cogs, ret) },
                     combine(
-                        repository.getReturnItemsForReturnsBetween(start, end),
-                        repository.getExpensesBetween(start, end),
-                        repository.getIncomesBetween(start, end)
-                    ) { ri, e, i -> Triple(ri, e, i) },
-                    repository.allProducts
-                ) { (periodSales, periodSaleItems, periodReturns), (periodReturnItems, periodExpenses, periodIncomes), allProds ->
-                    com.example.util.ProfitCalculator.calculateUnifiedReport(
-                        sales = periodSales,
-                        saleItems = periodSaleItems,
-                        returns = periodReturns,
-                        returnItems = periodReturnItems,
-                        expenses = periodExpenses,
-                        incomes = periodIncomes,
-                        products = allProds,
-                        startTime = start,
-                        endTime = end
+                        repository.getReturnItemsPeriodAggregate(start, end),
+                        repository.getExpensesPeriodSummary(start, end),
+                        repository.getIncomesPeriodSummary(start, end)
+                    ) { retItems, exp, inc -> Triple(retItems, exp, inc) }
+                ) { (salesAgg, cogsAgg, returnsSummary), (returnItemsAgg, expensesSummary, incomesSummary) ->
+                    com.example.util.ProfitCalculator.fromSqlAggregates(
+                        salesAgg = salesAgg,
+                        cogsAgg = cogsAgg,
+                        returnsSummary = returnsSummary,
+                        returnItemsAgg = returnItemsAgg,
+                        expensesSummary = expensesSummary,
+                        incomesSummary = incomesSummary
                     )
                 }
             }
@@ -2637,26 +2588,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
         val start = bounds.startMillis
         val end = bounds.endMillis
-        val periodSales = db.saleDao().getSalesBetweenSync(start, end)
-        val periodSaleItems = db.saleDao().getSaleItemsForSalesBetweenSync(start, end)
-        val periodReturns = db.returnDao().getReturnsBetweenSync(start, end)
-        val periodReturnItems = db.returnDao().getReturnItemsForReturnsBetweenSync(start, end)
-        val periodExpenses = db.expenseDao().getExpensesBetweenSync(start, end)
-        val periodIncomes = db.incomeDao().getIncomesBetweenSync(start, end)
-        val allProds = db.productDao().getAllProductsList()
-        withContext(Dispatchers.Default) {
-            com.example.util.ProfitCalculator.calculateUnifiedReport(
-                sales = periodSales,
-                saleItems = periodSaleItems,
-                returns = periodReturns,
-                returnItems = periodReturnItems,
-                expenses = periodExpenses,
-                incomes = periodIncomes,
-                products = allProds,
-                startTime = start,
-                endTime = end
-            )
-        }
+        val salesAgg = db.saleDao().getSalesPeriodAggregateSync(start, end)
+        val cogsAgg = db.saleDao().getSaleItemsCogsAggregateSync(start, end)
+        val returnsSummary = db.returnDao().getReturnsPeriodSummarySync(start, end)
+        val returnItemsAgg = db.returnDao().getReturnItemsPeriodAggregateSync(start, end)
+        val expensesSummary = db.expenseDao().getExpensesPeriodSummarySync(start, end)
+        val incomesSummary = db.incomeDao().getIncomesPeriodSummarySync(start, end)
+        com.example.util.ProfitCalculator.fromSqlAggregates(
+            salesAgg = salesAgg,
+            cogsAgg = cogsAgg,
+            returnsSummary = returnsSummary,
+            returnItemsAgg = returnItemsAgg,
+            expensesSummary = expensesSummary,
+            incomesSummary = incomesSummary
+        )
     }
 
     suspend fun calculateTodaySalesCount(): Int = withContext(Dispatchers.IO) {

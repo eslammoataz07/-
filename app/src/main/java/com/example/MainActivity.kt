@@ -146,6 +146,7 @@ fun MatgariRootApp(
 
                     LaunchedEffect(currentScreen) {
                         com.example.util.PerfDiagnostics.setCurrentScreen(currentScreen.title)
+                        com.example.util.LocalCrashLogger.setCurrentScreen(currentScreen.title)
                         if (currentScreen !is AppScreen.Settings && currentScreen !is AppScreen.Backup) {
                             lastNonProtectedScreen = currentScreen
                         }
@@ -568,7 +569,8 @@ fun MatgariRootApp(
                                                     onSelectSale = { sale ->
                                                         selectedSaleForDetails = sale
                                                         currentScreen = AppScreen.Pos
-                                                    }
+                                                    },
+                                                    onNavigateToBackup = { currentScreen = AppScreen.Backup }
                                                 )
                                             }
                                             is AppScreen.Pos -> {
@@ -965,14 +967,14 @@ fun GlobalSearchDialog(
     val products by viewModel.products.collectAsStateWithLifecycle()
     val customers by viewModel.customers.collectAsStateWithLifecycle()
     val suppliers by viewModel.suppliers.collectAsStateWithLifecycle()
-    val orders by viewModel.orders.collectAsStateWithLifecycle()
-    val sales by viewModel.sales.collectAsStateWithLifecycle()
 
     val canViewProducts = AppScreen.canAccess(currentUser, AppScreen.Products)
     val canViewCustomers = AppScreen.canAccess(currentUser, AppScreen.Customers)
     val canViewSuppliers = AppScreen.canAccess(currentUser, AppScreen.Suppliers)
     val canViewOrders = AppScreen.canAccess(currentUser, AppScreen.Orders)
     val canViewSales = AppScreen.canAccess(currentUser, AppScreen.Pos)
+
+    val trimmedQuery = query.trim()
 
     val matchedProducts = remember(products, query, canViewProducts) {
         if (query.isBlank() || !canViewProducts) emptyList()
@@ -989,15 +991,17 @@ fun GlobalSearchDialog(
         else suppliers.filter { it.name.contains(query, ignoreCase = true) || it.phone.contains(query) }.take(5)
     }
 
-    val matchedOrders = remember(orders, query, canViewOrders) {
-        if (query.isBlank() || !canViewOrders) emptyList()
-        else orders.filter { it.orderNumber.toString().contains(query) || it.customerName.contains(query, ignoreCase = true) || it.customerPhone.contains(query) }.take(5)
+    val matchedOrdersFlow = remember(trimmedQuery, canViewOrders) {
+        if (trimmedQuery.isBlank() || !canViewOrders) kotlinx.coroutines.flow.flowOf(emptyList())
+        else viewModel.getOrdersPaged("ALL", trimmedQuery, 5)
     }
+    val matchedOrders by matchedOrdersFlow.collectAsStateWithLifecycle(initialValue = emptyList())
 
-    val matchedSales = remember(sales, query, canViewSales) {
-        if (query.isBlank() || !canViewSales) emptyList()
-        else sales.filter { it.invoiceNumber.toString().contains(query) || it.customerName.contains(query, ignoreCase = true) }.take(5)
+    val matchedSalesFlow = remember(trimmedQuery, canViewSales) {
+        if (trimmedQuery.isBlank() || !canViewSales) kotlinx.coroutines.flow.flowOf(emptyList())
+        else viewModel.getSalesHistoryPaged(trimmedQuery, 5)
     }
+    val matchedSales by matchedSalesFlow.collectAsStateWithLifecycle(initialValue = emptyList())
 
     Dialog(onDismissRequest = onDismiss) {
         Surface(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth().dialogMaxWidth().fillMaxHeight(0.85f)) {

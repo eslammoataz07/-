@@ -53,7 +53,6 @@ fun InventoryScreen(
 
     val products by viewModel.products.collectAsStateWithLifecycle()
     val lowStockProducts by viewModel.lowStockProducts.collectAsStateWithLifecycle()
-    val stockMovements by viewModel.stockMovements.collectAsStateWithLifecycle()
     val settings by viewModel.storeSettings.collectAsStateWithLifecycle()
     val currency = settings?.currencySymbol ?: "ج.م"
 
@@ -316,7 +315,15 @@ fun InventoryScreen(
 
     // Product Movement History Dialog
     selectedProductForHistory?.let { product ->
-        val productMovements = remember(stockMovements, product.id) { stockMovements.filter { it.productId == product.id } }
+        var movementsLimit by remember(product.id) { mutableIntStateOf(50) }
+        val productMovementsFlow = remember(product.id, movementsLimit) {
+            viewModel.getMovementsForProductPaged(product.id, movementsLimit)
+        }
+        val productMovementsCountFlow = remember(product.id) {
+            viewModel.getMovementsCountForProduct(product.id)
+        }
+        val productMovements by productMovementsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+        val totalProductMovementsCount by productMovementsCountFlow.collectAsStateWithLifecycle(initialValue = 0)
         Dialog(onDismissRequest = { selectedProductForHistory = null }) {
             Surface(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth().dialogMaxWidth().fillMaxHeight(0.75f)) {
                 Column(modifier = Modifier.padding(18.dp)) {
@@ -327,7 +334,7 @@ fun InventoryScreen(
                     Text("الرصيد الحالي: ${product.currentStock} ${product.unit}", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
 
                     Spacer(modifier = Modifier.height(10.dp))
-                    Text("سجل حركات المخزون لهذا المنتج:", style = MaterialTheme.typography.labelMedium)
+                    Text("سجل حركات المخزون لهذا المنتج ($totalProductMovementsCount):", style = MaterialTheme.typography.labelMedium)
                     Spacer(modifier = Modifier.height(6.dp))
 
                     if (productMovements.isEmpty()) {
@@ -353,6 +360,16 @@ fun InventoryScreen(
                                             )
                                             Text("الرصيد: ${mov.remainingStockAfter}", style = MaterialTheme.typography.labelSmall)
                                         }
+                                    }
+                                }
+                            }
+                            if (totalProductMovementsCount > productMovements.size) {
+                                item(key = "load_more_stock_movements") {
+                                    OutlinedButton(
+                                        onClick = { movementsLimit += 50 },
+                                        modifier = Modifier.fillMaxWidth().testTag("load_more_stock_movements_button")
+                                    ) {
+                                        Text("عرض المزيد (${productMovements.size} / $totalProductMovementsCount)")
                                     }
                                 }
                             }

@@ -38,25 +38,43 @@ class CloudMasterSyncWorker(
             return Result.success()
         }
 
-        val syncRes = manager.syncNow(manual = false, allowInteractiveAuth = false)
-        return if (syncRes.isSuccess) {
-            Result.success()
-        } else {
-            val msg = syncRes.exceptionOrNull()?.message.orEmpty().uppercase()
-            val nonRetryable = msg.contains("REAUTH_REQUIRED") ||
-                msg.contains("DRIVE_AUTH_REQUIRED") ||
-                msg.contains("CLOUD_DATA_DELETED") ||
-                msg.contains("LEGACY_PROTOCOL_STORE") ||
-                msg.contains("SYNC_PASSWORD_INVALID") ||
-                msg.contains("SYNC_KEY_ROTATED") ||
-                msg.contains("GOOGLE_SIGNIN_NOT_CONFIGURED") ||
-                msg.contains("SYNC_CONFIRMATION_REQUIRED") ||
-                msg.contains("SYNC_PAUSED_FOR_RESTORE")
-            if (nonRetryable || runAttemptCount >= MAX_RETRY_ATTEMPTS) {
-                Result.failure()
+        return try {
+            val syncRes = manager.syncNow(manual = false, allowInteractiveAuth = false)
+            if (syncRes.isSuccess) {
+                Result.success()
             } else {
-                Result.retry()
+                val err = syncRes.exceptionOrNull()
+                if (err != null) {
+                    com.example.util.LocalCrashLogger.recordWorkerError(
+                        context = applicationContext,
+                        workerName = "CloudMasterSyncWorker",
+                        throwable = err
+                    )
+                }
+                val msg = err?.message.orEmpty().uppercase()
+                val nonRetryable = msg.contains("REAUTH_REQUIRED") ||
+                    msg.contains("DRIVE_AUTH_REQUIRED") ||
+                    msg.contains("CLOUD_DATA_DELETED") ||
+                    msg.contains("LEGACY_PROTOCOL_STORE") ||
+                    msg.contains("UNSUPPORTED_PROTOCOL_VERSION") ||
+                    msg.contains("SYNC_PASSWORD_INVALID") ||
+                    msg.contains("SYNC_KEY_ROTATED") ||
+                    msg.contains("GOOGLE_SIGNIN_NOT_CONFIGURED") ||
+                    msg.contains("SYNC_CONFIRMATION_REQUIRED") ||
+                    msg.contains("SYNC_PAUSED_FOR_RESTORE")
+                if (nonRetryable || runAttemptCount >= MAX_RETRY_ATTEMPTS) {
+                    Result.failure()
+                } else {
+                    Result.retry()
+                }
             }
+        } catch (t: Throwable) {
+            com.example.util.LocalCrashLogger.recordWorkerError(
+                context = applicationContext,
+                workerName = "CloudMasterSyncWorker",
+                throwable = t
+            )
+            if (runAttemptCount >= MAX_RETRY_ATTEMPTS) Result.failure() else Result.retry()
         }
     }
 

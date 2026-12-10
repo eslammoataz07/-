@@ -46,7 +46,7 @@ import com.example.data.model.*
         SyncEventEntity::class,
         SyncConflictEntity::class
     ],
-    version = 18,
+    version = AppDatabase.CURRENT_DB_VERSION,
     exportSchema = true
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -77,6 +77,8 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun syncDao(): SyncDao
 
     companion object {
+        const val CURRENT_DB_VERSION = 19
+
         @Volatile
         private var INSTANCE: AppDatabase? = null
 
@@ -603,6 +605,43 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_18_19 = object : Migration(18, 19) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                val statements = listOf(
+                    "CREATE INDEX IF NOT EXISTS `index_products_sku` ON `products` (`sku`)",
+                    "CREATE INDEX IF NOT EXISTS `index_products_itemType_isActive` ON `products` (`itemType`, `isActive`)",
+                    "CREATE INDEX IF NOT EXISTS `index_service_recipe_items_materialId` ON `service_recipe_items` (`materialId`)",
+                    "CREATE INDEX IF NOT EXISTS `index_sale_item_materials_materialId` ON `sale_item_materials` (`materialId`)",
+                    "CREATE INDEX IF NOT EXISTS `index_sales_status_createdAt` ON `sales` (`status`, `createdAt`)",
+                    "CREATE INDEX IF NOT EXISTS `index_sales_customerId_createdAt` ON `sales` (`customerId`, `createdAt`)",
+                    "CREATE INDEX IF NOT EXISTS `index_sales_userId` ON `sales` (`userId`)",
+                    "CREATE INDEX IF NOT EXISTS `index_purchases_supplierId_createdAt` ON `purchases` (`supplierId`, `createdAt`)",
+                    "CREATE INDEX IF NOT EXISTS `index_purchases_invoiceNumber` ON `purchases` (`invoiceNumber`)",
+                    "CREATE INDEX IF NOT EXISTS `index_purchase_items_productId` ON `purchase_items` (`productId`)",
+                    "CREATE INDEX IF NOT EXISTS `index_returns_originalInvoiceId` ON `returns` (`originalInvoiceId`)",
+                    "CREATE INDEX IF NOT EXISTS `index_returns_entityId` ON `returns` (`entityId`)",
+                    "CREATE INDEX IF NOT EXISTS `index_returns_type_createdAt` ON `returns` (`type`, `createdAt`)",
+                    "CREATE INDEX IF NOT EXISTS `index_return_items_saleItemId` ON `return_items` (`saleItemId`)",
+                    "CREATE INDEX IF NOT EXISTS `index_return_items_productId` ON `return_items` (`productId`)",
+                    "CREATE INDEX IF NOT EXISTS `index_financial_transactions_accountId_date` ON `financial_transactions` (`accountId`, `date`)",
+                    "CREATE INDEX IF NOT EXISTS `index_financial_transactions_targetAccountId_date` ON `financial_transactions` (`targetAccountId`, `date`)",
+                    "CREATE INDEX IF NOT EXISTS `index_financial_transactions_type_referenceId` ON `financial_transactions` (`type`, `referenceId`)",
+                    "CREATE INDEX IF NOT EXISTS `index_expenses_category_date` ON `expenses` (`category`, `date`)",
+                    "CREATE INDEX IF NOT EXISTS `index_stock_movements_productId_date` ON `stock_movements` (`productId`, `date`)",
+                    "CREATE INDEX IF NOT EXISTS `index_stock_movements_date` ON `stock_movements` (`date`)",
+                    "CREATE INDEX IF NOT EXISTS `index_audit_logs_timestamp` ON `audit_logs` (`timestamp`)",
+                    "CREATE INDEX IF NOT EXISTS `index_audit_logs_userId` ON `audit_logs` (`userId`)",
+                    "CREATE INDEX IF NOT EXISTS `index_orders_status_createdAt` ON `orders` (`status`, `createdAt`)",
+                    "CREATE INDEX IF NOT EXISTS `index_orders_createdAt` ON `orders` (`createdAt`)",
+                    "CREATE INDEX IF NOT EXISTS `index_orders_orderNumber` ON `orders` (`orderNumber`)",
+                    "CREATE INDEX IF NOT EXISTS `index_order_items_productId` ON `order_items` (`productId`)",
+                    "CREATE INDEX IF NOT EXISTS `index_customer_ledger_customerId_date` ON `customer_ledger` (`customerId`, `date`)",
+                    "CREATE INDEX IF NOT EXISTS `index_supplier_ledger_supplierId_date` ON `supplier_ledger` (`supplierId`, `date`)"
+                )
+                statements.forEach { db.execSQL(it) }
+            }
+        }
+
         val SYNC_TRIGGERS_CALLBACK = object : Callback() {
             override fun onOpen(db: SupportSQLiteDatabase) {
                 super.onOpen(db)
@@ -634,7 +673,8 @@ abstract class AppDatabase : RoomDatabase() {
                     MIGRATION_14_15,
                     MIGRATION_15_16,
                     MIGRATION_16_17,
-                    MIGRATION_17_18
+                    MIGRATION_17_18,
+                    MIGRATION_18_19
                 )
                 .addCallback(SYNC_TRIGGERS_CALLBACK)
                 .build()

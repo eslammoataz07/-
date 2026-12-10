@@ -342,6 +342,55 @@ interface SupplierDao {
     suspend fun deleteSupplierById(id: String)
 }
 
+data class SalesPeriodAggregate(
+    val invoiceCount: Int = 0,
+    val grossSales: Double = 0.0,
+    val totalTaxCollected: Double = 0.0,
+    val totalCashSales: Double = 0.0,
+    val totalCreditSales: Double = 0.0
+)
+
+data class SaleItemsCogsAggregate(
+    val soldCogs: Double = 0.0,
+    val hasMissingCostFlag: Int = 0
+)
+
+data class DailySalesAggregate(
+    val dayBucket: Long,
+    val invoiceCount: Int,
+    val grossSales: Double,
+    val finalSales: Double
+)
+
+data class CategorySalesAggregate(
+    val categoryName: String,
+    val totalQuantity: Double,
+    val totalRevenue: Double,
+    val totalCost: Double
+)
+
+data class TopSellingItemRow(
+    val productId: String,
+    val productName: String,
+    val itemType: String,
+    val quantity: Double,
+    val totalRevenue: Double,
+    val salesCount: Int
+)
+
+data class SaleItemWithSaleInfo(
+    val id: String,
+    val saleId: String,
+    val productId: String,
+    val productName: String,
+    val unitPrice: Double,
+    val quantity: Double,
+    val subtotal: Double,
+    val invoiceNumber: Long,
+    val customerName: String,
+    val saleCreatedAt: Long
+)
+
 @Dao
 interface SaleDao {
     @Query("SELECT * FROM sales ORDER BY createdAt DESC")
@@ -511,6 +560,243 @@ interface SaleDao {
     @Query("SELECT * FROM sale_items")
     suspend fun getAllSaleItemsSync(): List<SaleItemEntity>
 
+    // Period SQL Aggregates & Paged Queries (avoids loading all sales/items into memory)
+    @Query("""
+        SELECT
+            COUNT(*) AS invoiceCount,
+            COALESCE(SUM(finalAmount - taxAmount), 0.0) AS grossSales,
+            COALESCE(SUM(taxAmount), 0.0) AS totalTaxCollected,
+            COALESCE(SUM(
+                CASE
+                    WHEN paidAtSale = 0.0 AND creditAtSale = 0.0 AND finalAmount > 0.0 THEN paidAmount
+                    ELSE paidAtSale
+                END
+            ), 0.0) AS totalCashSales,
+            COALESCE(SUM(
+                CASE
+                    WHEN paidAtSale = 0.0 AND creditAtSale = 0.0 AND finalAmount > 0.0 THEN remainingAmount
+                    ELSE creditAtSale
+                END
+            ), 0.0) AS totalCreditSales
+        FROM sales
+        WHERE createdAt >= :startTime AND createdAt <= :endTime AND status != 'VOIDED'
+    """)
+    fun getSalesPeriodAggregate(startTime: Long, endTime: Long): Flow<SalesPeriodAggregate>
+
+    @Query("""
+        SELECT
+            COUNT(*) AS invoiceCount,
+            COALESCE(SUM(finalAmount - taxAmount), 0.0) AS grossSales,
+            COALESCE(SUM(taxAmount), 0.0) AS totalTaxCollected,
+            COALESCE(SUM(
+                CASE
+                    WHEN paidAtSale = 0.0 AND creditAtSale = 0.0 AND finalAmount > 0.0 THEN paidAmount
+                    ELSE paidAtSale
+                END
+            ), 0.0) AS totalCashSales,
+            COALESCE(SUM(
+                CASE
+                    WHEN paidAtSale = 0.0 AND creditAtSale = 0.0 AND finalAmount > 0.0 THEN remainingAmount
+                    ELSE creditAtSale
+                END
+            ), 0.0) AS totalCreditSales
+        FROM sales
+        WHERE createdAt >= :startTime AND createdAt <= :endTime AND status != 'VOIDED'
+    """)
+    suspend fun getSalesPeriodAggregateSync(startTime: Long, endTime: Long): SalesPeriodAggregate
+
+    @Query("""
+        SELECT
+            COALESCE(SUM(
+                CASE
+                    WHEN si.buyCost > 0.0 THEN si.buyCost * si.quantity
+                    WHEN COALESCE(p.buyPrice, 0.0) > 0.0 THEN p.buyPrice * si.quantity
+                    ELSE 0.0
+                END
+            ), 0.0) AS soldCogs,
+            COALESCE(MAX(
+                CASE
+                    WHEN si.buyCost <= 0.0 AND COALESCE(p.buyPrice, 0.0) <= 0.0 AND si.itemType = 'PRODUCT' THEN 1
+                    ELSE 0
+                END
+            ), 0) AS hasMissingCostFlag
+        FROM sale_items si
+        INNER JOIN sales s ON si.saleId = s.id
+        LEFT JOIN products p ON si.productId = p.id
+        WHERE s.createdAt >= :startTime AND s.createdAt <= :endTime
+    """)
+    fun getSaleItemsCogsAggregate(startTime: Long, endTime: Long): Flow<SaleItemsCogsAggregate>
+
+    @Query("""
+        SELECT
+            COALESCE(SUM(
+                CASE
+                    WHEN si.buyCost > 0.0 THEN si.buyCost * si.quantity
+                    WHEN COALESCE(p.buyPrice, 0.0) > 0.0 THEN p.buyPrice * si.quantity
+                    ELSE 0.0
+                END
+            ), 0.0) AS soldCogs,
+            COALESCE(MAX(
+                CASE
+                    WHEN si.buyCost <= 0.0 AND COALESCE(p.buyPrice, 0.0) <= 0.0 AND si.itemType = 'PRODUCT' THEN 1
+                    ELSE 0
+                END
+            ), 0) AS hasMissingCostFlag
+        FROM sale_items si
+        INNER JOIN sales s ON si.saleId = s.id
+        LEFT JOIN products p ON si.productId = p.id
+        WHERE s.createdAt >= :startTime AND s.createdAt <= :endTime
+    """)
+    suspend fun getSaleItemsCogsAggregateSync(startTime: Long, endTime: Long): SaleItemsCogsAggregate
+
+    @Query("""
+        SELECT
+            ((createdAt + :tzOffsetMillis) / 86400000) AS dayBucket,
+            COUNT(*) AS invoiceCount,
+            COALESCE(SUM(finalAmount - taxAmount), 0.0) AS grossSales,
+            COALESCE(SUM(finalAmount), 0.0) AS finalSales
+        FROM sales
+        WHERE createdAt >= :startTime AND createdAt <= :endTime AND status != 'VOIDED'
+        GROUP BY ((createdAt + :tzOffsetMillis) / 86400000)
+        ORDER BY dayBucket ASC
+    """)
+    fun getDailySalesAggregates(startTime: Long, endTime: Long, tzOffsetMillis: Long): Flow<List<DailySalesAggregate>>
+
+    @Query("""
+        SELECT
+            ((createdAt + :tzOffsetMillis) / 86400000) AS dayBucket,
+            COUNT(*) AS invoiceCount,
+            COALESCE(SUM(finalAmount - taxAmount), 0.0) AS grossSales,
+            COALESCE(SUM(finalAmount), 0.0) AS finalSales
+        FROM sales
+        WHERE createdAt >= :startTime AND createdAt <= :endTime AND status != 'VOIDED'
+        GROUP BY ((createdAt + :tzOffsetMillis) / 86400000)
+        ORDER BY dayBucket ASC
+    """)
+    suspend fun getDailySalesAggregatesSync(startTime: Long, endTime: Long, tzOffsetMillis: Long): List<DailySalesAggregate>
+
+    @Query("""
+        SELECT
+            COALESCE(NULLIF(TRIM(c.name), ''), 'بدون تصنيف') AS categoryName,
+            COALESCE(SUM(si.quantity), 0.0) AS totalQuantity,
+            COALESCE(SUM(si.subtotal), 0.0) AS totalRevenue,
+            COALESCE(SUM(
+                CASE
+                    WHEN si.buyCost > 0.0 THEN si.buyCost * si.quantity
+                    WHEN COALESCE(p.buyPrice, 0.0) > 0.0 THEN p.buyPrice * si.quantity
+                    ELSE 0.0
+                END
+            ), 0.0) AS totalCost
+        FROM sale_items si
+        INNER JOIN sales s ON si.saleId = s.id
+        LEFT JOIN products p ON si.productId = p.id
+        LEFT JOIN categories c ON p.categoryId = c.id
+        WHERE s.createdAt >= :startTime AND s.createdAt <= :endTime AND s.status != 'VOIDED'
+        GROUP BY COALESCE(NULLIF(TRIM(c.name), ''), 'بدون تصنيف')
+        ORDER BY totalRevenue DESC
+    """)
+    fun getCategorySalesAggregates(startTime: Long, endTime: Long): Flow<List<CategorySalesAggregate>>
+
+    @Query("""
+        SELECT
+            COALESCE(NULLIF(TRIM(c.name), ''), 'بدون تصنيف') AS categoryName,
+            COALESCE(SUM(si.quantity), 0.0) AS totalQuantity,
+            COALESCE(SUM(si.subtotal), 0.0) AS totalRevenue,
+            COALESCE(SUM(
+                CASE
+                    WHEN si.buyCost > 0.0 THEN si.buyCost * si.quantity
+                    WHEN COALESCE(p.buyPrice, 0.0) > 0.0 THEN p.buyPrice * si.quantity
+                    ELSE 0.0
+                END
+            ), 0.0) AS totalCost
+        FROM sale_items si
+        INNER JOIN sales s ON si.saleId = s.id
+        LEFT JOIN products p ON si.productId = p.id
+        LEFT JOIN categories c ON p.categoryId = c.id
+        WHERE s.createdAt >= :startTime AND s.createdAt <= :endTime AND s.status != 'VOIDED'
+        GROUP BY COALESCE(NULLIF(TRIM(c.name), ''), 'بدون تصنيف')
+        ORDER BY totalRevenue DESC
+    """)
+    suspend fun getCategorySalesAggregatesSync(startTime: Long, endTime: Long): List<CategorySalesAggregate>
+
+    @Query("""
+        SELECT
+            MIN(si.productId) AS productId,
+            MIN(si.productName) AS productName,
+            MIN(si.itemType) AS itemType,
+            COALESCE(SUM(si.quantity), 0.0) AS quantity,
+            COALESCE(SUM(si.subtotal), 0.0) AS totalRevenue,
+            COUNT(DISTINCT si.saleId) AS salesCount
+        FROM sale_items si
+        INNER JOIN sales s ON si.saleId = s.id
+        WHERE s.createdAt >= :startTime AND s.createdAt <= :endTime AND s.status != 'VOIDED'
+        GROUP BY CASE WHEN TRIM(si.productId) != '' THEN si.productId ELSE si.productName END
+        ORDER BY quantity DESC, productName ASC
+        LIMIT :limit
+    """)
+    fun getTopSellingItemsBetween(startTime: Long, endTime: Long, limit: Int = 5): Flow<List<TopSellingItemRow>>
+
+    @Query("""
+        SELECT
+            MIN(si.productId) AS productId,
+            MIN(si.productName) AS productName,
+            MIN(si.itemType) AS itemType,
+            COALESCE(SUM(si.quantity), 0.0) AS quantity,
+            COALESCE(SUM(si.subtotal), 0.0) AS totalRevenue,
+            COUNT(DISTINCT si.saleId) AS salesCount
+        FROM sale_items si
+        INNER JOIN sales s ON si.saleId = s.id
+        WHERE s.createdAt >= :startTime AND s.createdAt <= :endTime AND s.status != 'VOIDED'
+        GROUP BY CASE WHEN TRIM(si.productId) != '' THEN si.productId ELSE si.productName END
+        ORDER BY quantity DESC, productName ASC
+        LIMIT :limit
+    """)
+    suspend fun getTopSellingItemsBetweenSync(startTime: Long, endTime: Long, limit: Int = 5): List<TopSellingItemRow>
+
+    @Query("""
+        SELECT * FROM sales
+        WHERE createdAt >= :startTime AND createdAt <= :endTime AND status != 'VOIDED'
+        ORDER BY createdAt DESC, id DESC
+        LIMIT :limit OFFSET :offset
+    """)
+    fun getActiveSalesBetweenPaged(startTime: Long, endTime: Long, limit: Int, offset: Int = 0): Flow<List<SaleEntity>>
+
+    @Query("""
+        SELECT * FROM sales
+        WHERE createdAt >= :startTime AND createdAt <= :endTime AND status != 'VOIDED'
+        ORDER BY createdAt DESC, id DESC
+        LIMIT :limit OFFSET :offset
+    """)
+    suspend fun getActiveSalesBetweenPagedSync(startTime: Long, endTime: Long, limit: Int, offset: Int = 0): List<SaleEntity>
+
+    @Query("""
+        SELECT
+            si.id AS id,
+            si.saleId AS saleId,
+            si.productId AS productId,
+            si.productName AS productName,
+            si.unitPrice AS unitPrice,
+            si.quantity AS quantity,
+            si.subtotal AS subtotal,
+            s.invoiceNumber AS invoiceNumber,
+            s.customerName AS customerName,
+            s.createdAt AS saleCreatedAt
+        FROM sale_items si
+        INNER JOIN sales s ON si.saleId = s.id
+        WHERE s.createdAt >= :startTime AND s.createdAt <= :endTime AND s.status != 'VOIDED'
+          AND ((:productId != '' AND si.productId = :productId) OR si.productName = :productName)
+        ORDER BY s.createdAt DESC, si.id DESC
+        LIMIT :limit OFFSET :offset
+    """)
+    fun getSaleItemsForProductBetweenPaged(
+        productId: String,
+        productName: String,
+        startTime: Long,
+        endTime: Long,
+        limit: Int,
+        offset: Int = 0
+    ): Flow<List<SaleItemWithSaleInfo>>
+
     @Query("DELETE FROM sale_items")
     suspend fun deleteAllSaleItems()
 }
@@ -610,6 +896,18 @@ interface PurchaseDao {
     @Query("DELETE FROM purchase_items")
     suspend fun deleteAllPurchaseItems()
 }
+
+data class ReturnsPeriodSummary(
+    val returnCount: Int = 0,
+    val saleReturnsCount: Int = 0,
+    val saleReturnsTotal: Double = 0.0
+)
+
+data class ReturnItemsPeriodAggregate(
+    val returnsNetSum: Double = 0.0,
+    val returnTaxSum: Double = 0.0,
+    val returnedCogs: Double = 0.0
+)
 
 @Dao
 interface ReturnDao {
@@ -715,12 +1013,88 @@ interface ReturnDao {
     @Query("DELETE FROM returns")
     suspend fun deleteAllReturns()
 
+    @Query("""
+        SELECT
+            COUNT(*) AS returnCount,
+            COALESCE(SUM(CASE WHEN type = 'SALE_RETURN' THEN 1 ELSE 0 END), 0) AS saleReturnsCount,
+            COALESCE(SUM(CASE WHEN type = 'SALE_RETURN' THEN totalAmount ELSE 0.0 END), 0.0) AS saleReturnsTotal
+        FROM returns
+        WHERE createdAt >= :startTime AND createdAt <= :endTime
+    """)
+    fun getReturnsPeriodSummary(startTime: Long, endTime: Long): Flow<ReturnsPeriodSummary>
+
+    @Query("""
+        SELECT
+            COUNT(*) AS returnCount,
+            COALESCE(SUM(CASE WHEN type = 'SALE_RETURN' THEN 1 ELSE 0 END), 0) AS saleReturnsCount,
+            COALESCE(SUM(CASE WHEN type = 'SALE_RETURN' THEN totalAmount ELSE 0.0 END), 0.0) AS saleReturnsTotal
+        FROM returns
+        WHERE createdAt >= :startTime AND createdAt <= :endTime
+    """)
+    suspend fun getReturnsPeriodSummarySync(startTime: Long, endTime: Long): ReturnsPeriodSummary
+
+    @Query("""
+        SELECT
+            COALESCE(SUM(ri.subtotal - ri.taxPortion), 0.0) AS returnsNetSum,
+            COALESCE(SUM(ri.taxPortion), 0.0) AS returnTaxSum,
+            COALESCE(SUM(
+                (CASE
+                    WHEN ri.unitCost > 0.0 THEN ri.unitCost
+                    ELSE COALESCE(p.buyPrice, 0.0)
+                END) * ri.quantity
+            ), 0.0) AS returnedCogs
+        FROM return_items ri
+        INNER JOIN returns r ON ri.returnId = r.id
+        LEFT JOIN products p ON ri.productId = p.id
+        WHERE r.createdAt >= :startTime AND r.createdAt <= :endTime
+    """)
+    fun getReturnItemsPeriodAggregate(startTime: Long, endTime: Long): Flow<ReturnItemsPeriodAggregate>
+
+    @Query("""
+        SELECT
+            COALESCE(SUM(ri.subtotal - ri.taxPortion), 0.0) AS returnsNetSum,
+            COALESCE(SUM(ri.taxPortion), 0.0) AS returnTaxSum,
+            COALESCE(SUM(
+                (CASE
+                    WHEN ri.unitCost > 0.0 THEN ri.unitCost
+                    ELSE COALESCE(p.buyPrice, 0.0)
+                END) * ri.quantity
+            ), 0.0) AS returnedCogs
+        FROM return_items ri
+        INNER JOIN returns r ON ri.returnId = r.id
+        LEFT JOIN products p ON ri.productId = p.id
+        WHERE r.createdAt >= :startTime AND r.createdAt <= :endTime
+    """)
+    suspend fun getReturnItemsPeriodAggregateSync(startTime: Long, endTime: Long): ReturnItemsPeriodAggregate
+
     @Query("DELETE FROM return_items")
     suspend fun deleteAllReturnItems()
 }
 
 data class TransactionTypeTotal(
     val type: String,
+    val total: Double
+)
+
+data class AccountTransactionSummary(
+    val accountId: String,
+    val transactionCount: Int,
+    val totalAmount: Double
+)
+
+data class DailyTransactionTotal(
+    val dayBucket: Long,
+    val type: String,
+    val total: Double
+)
+
+data class PeriodAmountCount(
+    val count: Int = 0,
+    val total: Double = 0.0
+)
+
+data class ExpenseCategoryTotal(
+    val category: String,
     val total: Double
 )
 
@@ -784,6 +1158,88 @@ interface AccountDao {
 
     @Query("SELECT COUNT(*) FROM financial_transactions")
     fun getTotalTransactionsCountFlow(): Flow<Int>
+
+    @Query("SELECT type, COALESCE(SUM(amount), 0.0) AS total FROM financial_transactions WHERE date >= :startTime AND date <= :endTime GROUP BY type")
+    fun getPeriodTotalsByType(startTime: Long, endTime: Long): Flow<List<TransactionTypeTotal>>
+
+    @Query("SELECT type, COALESCE(SUM(amount), 0.0) AS total FROM financial_transactions WHERE date >= :startTime AND date <= :endTime GROUP BY type")
+    suspend fun getPeriodTotalsByTypeSync(startTime: Long, endTime: Long): List<TransactionTypeTotal>
+
+    @Query("""
+        SELECT accountId, COUNT(*) AS transactionCount, COALESCE(SUM(amount), 0.0) AS totalAmount
+        FROM financial_transactions
+        WHERE date >= :startTime AND date <= :endTime
+        GROUP BY accountId
+        ORDER BY totalAmount DESC
+    """)
+    fun getPeriodTotalsByAccount(startTime: Long, endTime: Long): Flow<List<AccountTransactionSummary>>
+
+    @Query("""
+        SELECT accountId, COUNT(*) AS transactionCount, COALESCE(SUM(amount), 0.0) AS totalAmount
+        FROM financial_transactions
+        WHERE date >= :startTime AND date <= :endTime
+        GROUP BY accountId
+        ORDER BY totalAmount DESC
+    """)
+    suspend fun getPeriodTotalsByAccountSync(startTime: Long, endTime: Long): List<AccountTransactionSummary>
+
+    @Query("""
+        SELECT
+            ((date + :tzOffsetMillis) / 86400000) AS dayBucket,
+            type,
+            COALESCE(SUM(amount), 0.0) AS total
+        FROM financial_transactions
+        WHERE date >= :startTime AND date <= :endTime
+        GROUP BY ((date + :tzOffsetMillis) / 86400000), type
+        ORDER BY dayBucket ASC, type ASC
+    """)
+    fun getPeriodTotalsByDay(startTime: Long, endTime: Long, tzOffsetMillis: Long): Flow<List<DailyTransactionTotal>>
+
+    @Query("""
+        SELECT
+            ((date + :tzOffsetMillis) / 86400000) AS dayBucket,
+            type,
+            COALESCE(SUM(amount), 0.0) AS total
+        FROM financial_transactions
+        WHERE date >= :startTime AND date <= :endTime
+        GROUP BY ((date + :tzOffsetMillis) / 86400000), type
+        ORDER BY dayBucket ASC, type ASC
+    """)
+    suspend fun getPeriodTotalsByDaySync(startTime: Long, endTime: Long, tzOffsetMillis: Long): List<DailyTransactionTotal>
+
+    @Query("""
+        SELECT * FROM financial_transactions
+        WHERE date >= :startTime AND date <= :endTime
+          AND type IN ('PERSONAL_WITHDRAWAL', 'PERSONAL_DEPOSIT')
+        ORDER BY date DESC, id DESC
+        LIMIT :limit
+    """)
+    fun getRecentPersonalTransactionsBetween(startTime: Long, endTime: Long, limit: Int = 10): Flow<List<FinancialTransactionEntity>>
+
+    @Query("""
+        SELECT * FROM financial_transactions
+        WHERE (:typeFilter = 'ALL' OR type = :typeFilter)
+          AND (:query = '' OR notes LIKE '%' || :query || '%' OR referenceNumber LIKE '%' || :query || '%' OR category LIKE '%' || :query || '%')
+        ORDER BY date DESC, id DESC
+        LIMIT :limit OFFSET :offset
+    """)
+    suspend fun getActivityTransactionsPagedOffsetSync(typeFilter: String, query: String, limit: Int, offset: Int): List<FinancialTransactionEntity>
+
+    @Query("""
+        SELECT * FROM financial_transactions
+        WHERE accountId = :accountId OR targetAccountId = :accountId
+        ORDER BY date DESC, id DESC
+        LIMIT :limit OFFSET :offset
+    """)
+    fun getTransactionsForAccountPaged(accountId: String, limit: Int, offset: Int = 0): Flow<List<FinancialTransactionEntity>>
+
+    @Query("""
+        SELECT * FROM financial_transactions
+        WHERE accountId = :accountId OR targetAccountId = :accountId
+        ORDER BY date DESC, id DESC
+        LIMIT :limit OFFSET :offset
+    """)
+    suspend fun getTransactionsForAccountPagedSync(accountId: String, limit: Int, offset: Int = 0): List<FinancialTransactionEntity>
 
     @Query("SELECT * FROM financial_transactions WHERE accountId = :accountId OR targetAccountId = :accountId ORDER BY date DESC")
     fun getTransactionsForAccount(accountId: String): Flow<List<FinancialTransactionEntity>>
@@ -871,6 +1327,43 @@ interface ExpenseDao {
     @Delete
     suspend fun deleteExpense(expense: ExpenseEntity)
 
+    @Query("SELECT COUNT(*) AS count, COALESCE(SUM(amount), 0.0) AS total FROM expenses WHERE date >= :startTime AND date <= :endTime")
+    fun getExpensesPeriodSummary(startTime: Long, endTime: Long): Flow<PeriodAmountCount>
+
+    @Query("SELECT COUNT(*) AS count, COALESCE(SUM(amount), 0.0) AS total FROM expenses WHERE date >= :startTime AND date <= :endTime")
+    suspend fun getExpensesPeriodSummarySync(startTime: Long, endTime: Long): PeriodAmountCount
+
+    @Query("""
+        SELECT
+            CASE WHEN TRIM(category) = '' THEN 'مصروفات عامة' ELSE category END AS category,
+            COALESCE(SUM(amount), 0.0) AS total
+        FROM expenses
+        WHERE date >= :startTime AND date <= :endTime
+        GROUP BY CASE WHEN TRIM(category) = '' THEN 'مصروفات عامة' ELSE category END
+        ORDER BY total DESC
+    """)
+    fun getExpensesByCategoryBetween(startTime: Long, endTime: Long): Flow<List<ExpenseCategoryTotal>>
+
+    @Query("""
+        SELECT
+            CASE WHEN TRIM(category) = '' THEN 'مصروفات عامة' ELSE category END AS category,
+            COALESCE(SUM(amount), 0.0) AS total
+        FROM expenses
+        WHERE date >= :startTime AND date <= :endTime
+        GROUP BY CASE WHEN TRIM(category) = '' THEN 'مصروفات عامة' ELSE category END
+        ORDER BY total DESC
+    """)
+    suspend fun getExpensesByCategoryBetweenSync(startTime: Long, endTime: Long): List<ExpenseCategoryTotal>
+
+    @Query("""
+        SELECT * FROM expenses
+        WHERE date >= :startTime AND date <= :endTime
+          AND (CASE WHEN TRIM(category) = '' THEN 'مصروفات عامة' ELSE category END) = :category
+        ORDER BY date DESC, id DESC
+        LIMIT :limit OFFSET :offset
+    """)
+    fun getExpensesByCategoryBetweenPaged(category: String, startTime: Long, endTime: Long, limit: Int, offset: Int = 0): Flow<List<ExpenseEntity>>
+
     @Query("DELETE FROM expenses")
     suspend fun deleteAllExpenses()
 }
@@ -930,6 +1423,12 @@ interface IncomeDao {
     @Delete
     suspend fun deleteIncome(income: IncomeEntity)
 
+    @Query("SELECT COUNT(*) AS count, COALESCE(SUM(amount), 0.0) AS total FROM incomes WHERE date >= :startTime AND date <= :endTime")
+    fun getIncomesPeriodSummary(startTime: Long, endTime: Long): Flow<PeriodAmountCount>
+
+    @Query("SELECT COUNT(*) AS count, COALESCE(SUM(amount), 0.0) AS total FROM incomes WHERE date >= :startTime AND date <= :endTime")
+    suspend fun getIncomesPeriodSummarySync(startTime: Long, endTime: Long): PeriodAmountCount
+
     @Query("DELETE FROM incomes")
     suspend fun deleteAllIncomes()
 }
@@ -941,6 +1440,12 @@ interface StockMovementDao {
 
     @Query("SELECT * FROM stock_movements WHERE productId = :productId ORDER BY date DESC")
     fun getMovementsForProduct(productId: String): Flow<List<StockMovementEntity>>
+
+    @Query("SELECT * FROM stock_movements WHERE productId = :productId ORDER BY date DESC LIMIT :limit")
+    fun getMovementsForProductPaged(productId: String, limit: Int): Flow<List<StockMovementEntity>>
+
+    @Query("SELECT COUNT(*) FROM stock_movements WHERE productId = :productId")
+    fun getMovementsCountForProduct(productId: String): Flow<Int>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertMovement(movement: StockMovementEntity)
@@ -984,6 +1489,12 @@ interface AuditLogDao {
     @Query("SELECT * FROM audit_logs ORDER BY timestamp DESC LIMIT 500")
     fun getAllLogs(): Flow<List<AuditLogEntity>>
 
+    @Query("SELECT * FROM audit_logs ORDER BY timestamp DESC LIMIT :limit")
+    fun getLogsPaged(limit: Int): Flow<List<AuditLogEntity>>
+
+    @Query("SELECT COUNT(*) FROM audit_logs")
+    fun getTotalLogsCount(): Flow<Int>
+
     @Query("SELECT * FROM audit_logs ORDER BY timestamp ASC")
     fun getAllAuditLogsList(): Flow<List<AuditLogEntity>>
 
@@ -1019,6 +1530,42 @@ interface StoreSettingsDao {
 interface OrderDao {
     @Query("SELECT * FROM orders ORDER BY createdAt DESC")
     fun getAllOrders(): Flow<List<OrderEntity>>
+
+    @Query("SELECT COUNT(*) FROM orders")
+    fun getTotalOrdersCount(): Flow<Int>
+
+    @Query("""
+        SELECT * FROM orders
+        WHERE (:statusFilter = 'ALL' OR status = :statusFilter)
+          AND (:query = ''
+            OR customerName LIKE '%' || :query || '%'
+            OR customerPhone LIKE '%' || :query || '%'
+            OR CAST(orderNumber AS TEXT) LIKE '%' || :query || '%'
+            OR (:parsedNumber IS NOT NULL AND orderNumber = :parsedNumber))
+        ORDER BY createdAt DESC
+        LIMIT :limit
+    """)
+    fun getOrdersPaged(
+        statusFilter: String,
+        query: String,
+        limit: Int,
+        parsedNumber: Long? = null
+    ): Flow<List<OrderEntity>>
+
+    @Query("""
+        SELECT COUNT(*) FROM orders
+        WHERE (:statusFilter = 'ALL' OR status = :statusFilter)
+          AND (:query = ''
+            OR customerName LIKE '%' || :query || '%'
+            OR customerPhone LIKE '%' || :query || '%'
+            OR CAST(orderNumber AS TEXT) LIKE '%' || :query || '%'
+            OR (:parsedNumber IS NOT NULL AND orderNumber = :parsedNumber))
+    """)
+    fun getOrdersMatchingCount(
+        statusFilter: String,
+        query: String,
+        parsedNumber: Long? = null
+    ): Flow<Int>
 
     @Query("SELECT * FROM orders WHERE status = :status ORDER BY createdAt DESC")
     fun getOrdersByStatus(status: String): Flow<List<OrderEntity>>
@@ -1196,6 +1743,9 @@ interface ShipmentDao {
 
     @Query("SELECT * FROM order_shipments WHERE orderId = :orderId LIMIT 1")
     fun getShipmentForOrderFlow(orderId: String): Flow<ShipmentEntity?>
+
+    @Query("SELECT * FROM order_shipments WHERE orderId IN (:orderIds)")
+    fun getShipmentsForOrderIds(orderIds: List<String>): Flow<List<ShipmentEntity>>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertShipment(shipment: ShipmentEntity)

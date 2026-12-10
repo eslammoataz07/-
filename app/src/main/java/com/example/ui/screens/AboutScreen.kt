@@ -110,8 +110,10 @@ fun AboutScreen(
                             color = MaterialTheme.colorScheme.primary.copy(alpha = 0.1f)
                         ) {
                             Text(
-                                text = "الإصدار 1.0.0",
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
+                                text = "الإصدار ${com.example.BuildConfig.VERSION_NAME} (${com.example.BuildConfig.VERSION_CODE})",
+                                modifier = Modifier
+                                    .padding(horizontal = 14.dp, vertical = 4.dp)
+                                    .testTag("about_app_version_text"),
                                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                                 color = MaterialTheme.colorScheme.primary
                             )
@@ -351,7 +353,7 @@ fun AboutScreen(
                         Spacer(modifier = Modifier.height(4.dp))
 
                         Text(
-                            text = "الإصدار 1.0.0",
+                            text = "الإصدار ${com.example.BuildConfig.VERSION_NAME} (${com.example.BuildConfig.VERSION_CODE})",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

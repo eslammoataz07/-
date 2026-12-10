@@ -326,7 +326,9 @@ enum class ItemType {
     tableName = "products",
     indices = [
         androidx.room.Index(value = ["barcode"]),
-        androidx.room.Index(value = ["categoryId"])
+        androidx.room.Index(value = ["categoryId"]),
+        androidx.room.Index(value = ["sku"]),
+        androidx.room.Index(value = ["itemType", "isActive"])
     ]
 )
 data class ProductEntity(
@@ -362,7 +364,8 @@ data class ProductEntity(
 @Entity(
     tableName = "service_recipe_items",
     indices = [
-        androidx.room.Index(value = ["serviceId"])
+        androidx.room.Index(value = ["serviceId"]),
+        androidx.room.Index(value = ["materialId"])
     ]
 )
 data class ServiceRecipeItemEntity(
@@ -379,7 +382,8 @@ data class ServiceRecipeItemEntity(
 @Entity(
     tableName = "sale_item_materials",
     indices = [
-        androidx.room.Index(value = ["saleId"])
+        androidx.room.Index(value = ["saleId"]),
+        androidx.room.Index(value = ["materialId"])
     ]
 )
 data class SaleItemMaterialEntity(
@@ -451,7 +455,10 @@ enum class SaleStatus {
     indices = [
         androidx.room.Index(value = ["invoiceNumber"], unique = true),
         androidx.room.Index(value = ["customerId"]),
-        androidx.room.Index(value = ["createdAt"])
+        androidx.room.Index(value = ["createdAt"]),
+        androidx.room.Index(value = ["status", "createdAt"]),
+        androidx.room.Index(value = ["customerId", "createdAt"]),
+        androidx.room.Index(value = ["userId"])
     ]
 )
 data class SaleEntity(
@@ -508,7 +515,9 @@ data class SaleItemEntity(
 @Entity(
     tableName = "purchases",
     indices = [
-        androidx.room.Index(value = ["createdAt"])
+        androidx.room.Index(value = ["createdAt"]),
+        androidx.room.Index(value = ["supplierId", "createdAt"]),
+        androidx.room.Index(value = ["invoiceNumber"])
     ]
 )
 data class PurchaseEntity(
@@ -535,7 +544,8 @@ data class PurchaseEntity(
 @Entity(
     tableName = "purchase_items",
     indices = [
-        androidx.room.Index(value = ["purchaseId"])
+        androidx.room.Index(value = ["purchaseId"]),
+        androidx.room.Index(value = ["productId"])
     ]
 )
 data class PurchaseItemEntity(
@@ -557,7 +567,10 @@ enum class ReturnType {
     tableName = "returns",
     indices = [
         androidx.room.Index(value = ["returnNumber"], unique = true),
-        androidx.room.Index(value = ["createdAt"])
+        androidx.room.Index(value = ["createdAt"]),
+        androidx.room.Index(value = ["originalInvoiceId"]),
+        androidx.room.Index(value = ["entityId"]),
+        androidx.room.Index(value = ["type", "createdAt"])
     ]
 )
 data class ReturnEntity(
@@ -583,7 +596,9 @@ data class ReturnEntity(
 @Entity(
     tableName = "return_items",
     indices = [
-        androidx.room.Index(value = ["returnId"])
+        androidx.room.Index(value = ["returnId"]),
+        androidx.room.Index(value = ["saleItemId"]),
+        androidx.room.Index(value = ["productId"])
     ]
 )
 data class ReturnItemEntity(
@@ -645,7 +660,10 @@ enum class TransactionType {
     indices = [
         androidx.room.Index(value = ["accountId"]),
         androidx.room.Index(value = ["date"]),
-        androidx.room.Index(value = ["type", "date"])
+        androidx.room.Index(value = ["type", "date"]),
+        androidx.room.Index(value = ["accountId", "date"]),
+        androidx.room.Index(value = ["targetAccountId", "date"]),
+        androidx.room.Index(value = ["type", "referenceId"])
     ]
 )
 data class FinancialTransactionEntity(
@@ -665,7 +683,8 @@ data class FinancialTransactionEntity(
 @Entity(
     tableName = "expenses",
     indices = [
-        androidx.room.Index(value = ["date"])
+        androidx.room.Index(value = ["date"]),
+        androidx.room.Index(value = ["category", "date"])
     ]
 )
 data class ExpenseEntity(
@@ -714,7 +733,9 @@ enum class StockMovementType {
 @Entity(
     tableName = "stock_movements",
     indices = [
-        androidx.room.Index(value = ["productId"])
+        androidx.room.Index(value = ["productId"]),
+        androidx.room.Index(value = ["productId", "date"]),
+        androidx.room.Index(value = ["date"])
     ]
 )
 data class StockMovementEntity(
@@ -762,7 +783,13 @@ data class InventoryCountItemEntity(
     val unitCost: Double
 )
 
-@Entity(tableName = "audit_logs")
+@Entity(
+    tableName = "audit_logs",
+    indices = [
+        androidx.room.Index(value = ["timestamp"]),
+        androidx.room.Index(value = ["userId"])
+    ]
+)
 data class AuditLogEntity(
     @PrimaryKey val id: String = UUID.randomUUID().toString(),
     val userId: String = "",
@@ -844,7 +871,14 @@ enum class OrderStatus {
     RETURNED    // مرتجع
 }
 
-@Entity(tableName = "orders")
+@Entity(
+    tableName = "orders",
+    indices = [
+        androidx.room.Index(value = ["status", "createdAt"]),
+        androidx.room.Index(value = ["createdAt"]),
+        androidx.room.Index(value = ["orderNumber"])
+    ]
+)
 data class OrderEntity(
     @PrimaryKey val id: String = UUID.randomUUID().toString(),
     val orderNumber: Long = 0,
@@ -869,7 +903,8 @@ data class OrderEntity(
 @Entity(
     tableName = "order_items",
     indices = [
-        androidx.room.Index(value = ["orderId"])
+        androidx.room.Index(value = ["orderId"]),
+        androidx.room.Index(value = ["productId"])
     ]
 )
 data class OrderItemEntity(
@@ -948,7 +983,8 @@ enum class CustomerLedgerType {
     tableName = "customer_ledger",
     indices = [
         androidx.room.Index(value = ["customerId"]),
-        androidx.room.Index(value = ["date"])
+        androidx.room.Index(value = ["date"]),
+        androidx.room.Index(value = ["customerId", "date"])
     ]
 )
 data class CustomerLedgerEntryEntity(
@@ -978,7 +1014,8 @@ enum class SupplierLedgerType {
     tableName = "supplier_ledger",
     indices = [
         androidx.room.Index(value = ["supplierId"]),
-        androidx.room.Index(value = ["date"])
+        androidx.room.Index(value = ["date"]),
+        androidx.room.Index(value = ["supplierId", "date"])
     ]
 )
 data class SupplierLedgerEntryEntity(

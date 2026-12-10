@@ -191,6 +191,30 @@ class CloudSyncPrefs(context: Context) {
             prefs.edit().putLong(KEY_REGISTERED_AT, value).apply()
         }
 
+    var lastConsistencyCheckMillis: Long
+        get() = prefs.getLong(KEY_LAST_CONSISTENCY_CHECK_TS, 0L)
+        set(value) {
+            prefs.edit().putLong(KEY_LAST_CONSISTENCY_CHECK_TS, value).apply()
+        }
+
+    var lastConsistencyCheckIssueCount: Int
+        get() = prefs.getInt(KEY_LAST_CONSISTENCY_CHECK_ISSUES, -1)
+        set(value) {
+            prefs.edit().putInt(KEY_LAST_CONSISTENCY_CHECK_ISSUES, value).apply()
+        }
+
+    var syncBackupAdviceDismissed: Boolean
+        get() = prefs.getBoolean(KEY_SYNC_BACKUP_ADVICE_DISMISSED, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_SYNC_BACKUP_ADVICE_DISMISSED, value).apply()
+        }
+
+    var staleBackupBannerDismissedAtMillis: Long
+        get() = prefs.getLong(KEY_STALE_BACKUP_BANNER_DISMISSED_AT, 0L)
+        set(value) {
+            prefs.edit().putLong(KEY_STALE_BACKUP_BANNER_DISMISSED_AT, value).apply()
+        }
+
     var linkedAccountEmail: String?
         get() = signedInEmail
         set(value) {
@@ -221,5 +245,9 @@ class CloudSyncPrefs(context: Context) {
         private const val KEY_REQUIRES_EXPLICIT_SYNC_REASON = "requires_explicit_sync_reason"
         private const val KEY_CLOUD_DATA_DELETED = "cloud_data_deleted_on_drive"
         private const val KEY_REGISTERED_AT = "peer_registered_at_ms"
+        private const val KEY_LAST_CONSISTENCY_CHECK_TS = "last_consistency_check_ts_ms"
+        private const val KEY_LAST_CONSISTENCY_CHECK_ISSUES = "last_consistency_check_issue_count"
+        private const val KEY_SYNC_BACKUP_ADVICE_DISMISSED = "sync_backup_advice_dismissed"
+        private const val KEY_STALE_BACKUP_BANNER_DISMISSED_AT = "stale_backup_banner_dismissed_at_ms"
     }
 }

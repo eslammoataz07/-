@@ -100,6 +100,9 @@ object DriveProtocolCodec {
                     put("name", dev.name)
                     put("deviceIndex", dev.deviceIndex)
                     put("appVersion", dev.appVersion)
+                    put("appVersionCode", dev.appVersionCode)
+                    put("dbVersion", dev.dbVersion)
+                    put("protocolVersion", dev.protocolVersion)
                     put("registeredAt", dev.registeredAt)
                     put("lastSeenAt", dev.lastSeenAt)
                 }
@@ -143,6 +146,9 @@ object DriveProtocolCodec {
                     name = d.optString("name", ""),
                     deviceIndex = d.optInt("deviceIndex", i),
                     appVersion = d.optString("appVersion", "1.0"),
+                    appVersionCode = d.optInt("appVersionCode", 0),
+                    dbVersion = d.optInt("dbVersion", 0),
+                    protocolVersion = d.optInt("protocolVersion", protocolVersion),
                     registeredAt = regAt,
                     lastSeenAt = d.optLong("lastSeenAt", regAt)
                 )
@@ -173,6 +179,10 @@ object DriveProtocolCodec {
             put("deviceId", state.deviceId)
             put("deviceName", state.deviceName)
             put("deviceIndex", state.deviceIndex)
+            put("appVersion", state.appVersion)
+            put("appVersionCode", state.appVersionCode)
+            put("dbVersion", state.dbVersion)
+            put("protocolVersion", state.protocolVersion)
             put("registeredAt", state.registeredAt)
             put("lastAppliedSeqByDevice", appliedObj)
             put("lastUploadedSeq", state.lastUploadedSeq)
@@ -196,6 +206,10 @@ object DriveProtocolCodec {
             deviceId = obj.getString("deviceId"),
             deviceName = obj.optString("deviceName", ""),
             deviceIndex = obj.optInt("deviceIndex", 0),
+            appVersion = obj.optString("appVersion", "1.0"),
+            appVersionCode = obj.optInt("appVersionCode", 0),
+            dbVersion = obj.optInt("dbVersion", 0),
+            protocolVersion = obj.optInt("protocolVersion", CloudStoreMeta.CURRENT_PROTOCOL_VERSION),
             registeredAt = obj.optLong("registeredAt", 0L),
             lastAppliedSeqByDevice = map,
             lastUploadedSeq = obj.optLong("lastUploadedSeq", 0L),

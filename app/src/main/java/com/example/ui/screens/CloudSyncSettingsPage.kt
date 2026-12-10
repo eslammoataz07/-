@@ -31,7 +31,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.MatgariApp
 import com.example.cloud.*
 import com.example.ui.MainViewModel
+import com.example.util.IntegrityDiscrepancy
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /** ثابت متروك للتوافق — معطّل. */
 const val SHOW_EXPERIMENTAL_SYNC_BANNER = false
@@ -48,17 +52,24 @@ fun CloudSyncSettingsPage(
     currentStoreName: String,
     onBack: () -> Unit,
     @Suppress("UNUSED_PARAMETER") onNavigateToSecurity: () -> Unit = {},
-    @Suppress("UNUSED_PARAMETER") onNavigateToUsers: () -> Unit = {}
+    @Suppress("UNUSED_PARAMETER") onNavigateToUsers: () -> Unit = {},
+    onNavigateToBackup: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val cloudManager = viewModel.cloudSyncManager
     val uiState by cloudManager.state.collectAsStateWithLifecycle()
+    val autoBackupState by viewModel.autoBackupState.collectAsStateWithLifecycle()
     val unresolvedConflictsFlow = remember(cloudManager, cloudManager.syncEngine) {
         cloudManager.unresolvedConflictsFlow
     }
     val unresolvedConflicts by unresolvedConflictsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
     val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
+    val staleBackupWarningAr = viewModel.autoBackupManager.getSyncStaleBackupWarningText(
+        isSyncActive = uiState.isLinkedActive,
+        currentState = autoBackupState,
+        dismissedAtMillis = uiState.staleBackupBannerDismissedAtMillis
+    )
 
     var storeNameInput by remember(currentStoreName) {
         mutableStateOf(currentStoreName.ifBlank { "متجري" })
@@ -203,6 +214,180 @@ fun CloudSyncSettingsPage(
                             style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
                             color = MaterialTheme.colorScheme.onSecondaryContainer
                         )
+                    }
+                }
+            }
+
+            // First-time post-link advice: Sync is NOT a backup
+            if (uiState.isLinkedActive && !autoBackupState.enabled && !uiState.syncBackupAdviceDismissed) {
+                item {
+                    Card(
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.7f)
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("sync_not_backup_advice_card")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Shield,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onTertiaryContainer
+                                )
+                                Text(
+                                    text = "المزامنة ليست نسخة احتياطية",
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer
+                                )
+                            }
+                            Text(
+                                text = "أي حذف أو تعديل على جهاز ينتقل فوراً إلى باقي أجهزتك. فعّل النسخ الاحتياطي التلقائي المحلي أو احفظ نسخة يدوية فورية لحماية بياناتك.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Button(
+                                    onClick = {
+                                        viewModel.setAutoBackupEnabled(true)
+                                        cloudManager.dismissSyncBackupAdvice()
+                                    },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("sync_enable_auto_backup_btn")
+                                ) {
+                                    Text("تفعيل التلقائي")
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        viewModel.runAutoBackupNow()
+                                        cloudManager.dismissSyncBackupAdvice()
+                                    },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("sync_manual_backup_now_btn")
+                                ) {
+                                    Text("نسخة يدوية فورية")
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End
+                            ) {
+                                TextButton(onClick = { cloudManager.dismissSyncBackupAdvice() }) {
+                                    Text("إخفاء النصيحة")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Dismissible stale-backup warning banner when sync is active and no backup in >= 7 days (or 2x interval)
+            if (!staleBackupWarningAr.isNullOrBlank()) {
+                item {
+                    Card(
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.8f)
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("sync_stale_backup_banner")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.WarningAmber,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                                Text(
+                                    text = staleBackupWarningAr,
+                                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Button(
+                                    onClick = { viewModel.runAutoBackupNow() },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("sync_stale_backup_now_btn")
+                                ) {
+                                    Text("حفظ نسخة الآن")
+                                }
+                                OutlinedButton(
+                                    onClick = onNavigateToBackup,
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("sync_stale_open_backup_btn")
+                                ) {
+                                    Text("الإعدادات")
+                                }
+                                TextButton(
+                                    onClick = { cloudManager.dismissStaleBackupBanner() },
+                                    modifier = Modifier.testTag("sync_stale_dismiss_btn")
+                                ) {
+                                    Text("إخفاء")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Last automatic safety backup path notice (if created before overwrite or large remote delete batch)
+            if (!uiState.lastSafetyBackupPath.isNullOrBlank()) {
+                item {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("cloud_last_safety_backup_card")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.VerifiedUser,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = "آخر نسخة أمان محلية محفوظة:\n${uiState.lastSafetyBackupPath}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                        }
                     }
                 }
             }
@@ -487,6 +672,43 @@ fun CloudSyncSettingsPage(
                             }
                         )
                     }
+                } else if (uiState.isUpdateRequiredForSync) {
+                    item {
+                        Card(
+                            shape = RoundedCornerShape(16.dp),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("cloud_update_required_card")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.SystemUpdate,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onErrorContainer
+                                    )
+                                    Text(
+                                        text = "حدّث التطبيق للمتابعة",
+                                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                        color = MaterialTheme.colorScheme.onErrorContainer
+                                    )
+                                }
+                                Text(
+                                    text = uiState.errorMessageAr
+                                        ?: "يوجد جهاز آخر يستخدم إصداراً أحدث من بروتوكول المزامنة. أُوقفت المزامنة على هذا الجهاز لحماية بياناتك.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                            }
+                        }
+                    }
                 } else if (uiState.isLegacyStoreDetected) {
                     item {
                         LegacyStoreResetCard(
@@ -596,6 +818,56 @@ fun CloudSyncSettingsPage(
                             scope.launch { cloudManager.syncNow(manual = true) }
                         }
                     )
+                }
+
+                // Sync Health Dashboard Card
+                item {
+                    SyncHealthDashboardCard(
+                        devices = uiState.devices,
+                        currentDeviceId = uiState.currentDeviceId,
+                        currentDeviceName = uiState.currentDeviceName,
+                        currentDeviceIndex = uiState.currentDeviceIndex,
+                        currentDeviceLastSyncMillis = uiState.lastSyncTimestampMillis,
+                        pendingCount = uiState.pendingChangesCount,
+                        unresolvedConflictsCount = maxOf(uiState.unresolvedConflictsCount, unresolvedConflicts.size),
+                        lastConsistencyCheckMillis = uiState.lastConsistencyCheckMillis,
+                        lastConsistencyCheckIssueCount = uiState.lastConsistencyCheckIssueCount,
+                        discrepancies = uiState.consistencyDiscrepancies,
+                        isCheckingConsistency = uiState.isCheckingConsistency,
+                        isSyncing = uiState.isSyncing,
+                        onRunConsistencyCheck = {
+                            scope.launch { cloudManager.runConsistencyCheck() }
+                        }
+                    )
+                }
+
+                if (uiState.isUpdateRequiredForSync) {
+                    item {
+                        Card(
+                            shape = RoundedCornerShape(16.dp),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("cloud_update_required_card")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "حدّث التطبيق — تم إيقاف المزامنة لحماية بياناتك",
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                                Text(
+                                    text = uiState.errorMessageAr
+                                        ?: "يوجد جهاز آخر يستخدم إصداراً أحدث من بروتوكول المزامنة.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                            }
+                        }
+                    }
                 }
 
                 // Rotated sync password prompt if another device changed it
@@ -934,6 +1206,12 @@ fun CloudSyncSettingsPage(
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        Text(
+                            text = "متجري ${com.example.BuildConfig.VERSION_NAME} (${com.example.BuildConfig.VERSION_CODE}) • قاعدة البيانات v${com.example.data.local.AppDatabase.CURRENT_DB_VERSION} • بروتوكول المزامنة v${CloudStoreMeta.CURRENT_PROTOCOL_VERSION}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.testTag("cloud_sync_footer_version_text")
+                        )
                     }
                 }
             }
@@ -1060,6 +1338,286 @@ private fun LinkedStatusCard(
                 Spacer(Modifier.width(8.dp))
                 Text(if (isSyncing) "جاري المزامنة..." else "مزامنة الآن", fontWeight = FontWeight.Bold)
             }
+        }
+    }
+}
+
+@Composable
+internal fun SyncHealthDashboardCard(
+    devices: List<CloudDevice>,
+    currentDeviceId: String,
+    currentDeviceName: String,
+    currentDeviceIndex: Int,
+    currentDeviceLastSyncMillis: Long,
+    pendingCount: Int,
+    unresolvedConflictsCount: Int,
+    lastConsistencyCheckMillis: Long,
+    lastConsistencyCheckIssueCount: Int,
+    discrepancies: List<IntegrityDiscrepancy>,
+    isCheckingConsistency: Boolean,
+    isSyncing: Boolean,
+    onRunConsistencyCheck: () -> Unit
+) {
+    val dateFormat = remember { SimpleDateFormat("yyyy/MM/dd hh:mm a", Locale.US) }
+    val formatTs: (Long) -> String = { ts ->
+        if (ts > 0L) dateFormat.format(Date(ts)) else "لم تتم بعد"
+    }
+
+    val effectiveDevices = remember(devices, currentDeviceId, currentDeviceName, currentDeviceIndex, currentDeviceLastSyncMillis) {
+        val list = devices.toMutableList()
+        val hasCurrent = currentDeviceId.isNotBlank() && list.any { it.deviceId == currentDeviceId }
+        if (!hasCurrent && currentDeviceId.isNotBlank()) {
+            list.add(
+                0,
+                CloudDevice(
+                    deviceId = currentDeviceId,
+                    name = currentDeviceName.ifBlank { "هذا الجهاز" },
+                    deviceIndex = currentDeviceIndex,
+                    lastSeenAt = currentDeviceLastSyncMillis
+                )
+            )
+        }
+        list.sortedByDescending { d ->
+            if (d.deviceId == currentDeviceId) maxOf(d.lastSeenAt, currentDeviceLastSyncMillis) else d.lastSeenAt
+        }
+    }
+
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("sync_health_dashboard_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.HealthAndSafety,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+                Text(
+                    text = "لوحة صحة المزامنة",
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+                )
+            }
+
+            // Key counters row: Pending uploads + Open conflicts
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (pendingCount > 0) {
+                        MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.55f)
+                    } else {
+                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                    },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = "معلّق للرفع",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = pendingCount.toString(),
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                            modifier = Modifier.testTag("sync_health_pending_count")
+                        )
+                    }
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (unresolvedConflictsCount > 0) {
+                        MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f)
+                    } else {
+                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                    },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = "التعارضات المفتوحة",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = unresolvedConflictsCount.toString(),
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                            color = if (unresolvedConflictsCount > 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.testTag("sync_health_conflicts_count")
+                        )
+                    }
+                }
+            }
+
+            // Per-device last successful sync
+            HorizontalDivider()
+            Text(
+                text = "آخر مزامنة ناجحة لكل جهاز (${effectiveDevices.size})",
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            if (effectiveDevices.isEmpty()) {
+                Text(
+                    text = "لا توجد أجهزة مسجّلة بعد.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.testTag("sync_health_devices_list")
+                ) {
+                    effectiveDevices.forEach { device ->
+                        val isSelf = device.deviceId == currentDeviceId
+                        val effectiveLastTs = if (isSelf) {
+                            maxOf(device.lastSeenAt, currentDeviceLastSyncMillis)
+                        } else {
+                            device.lastSeenAt
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Smartphone,
+                                        contentDescription = null,
+                                        tint = if (isSelf) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Column {
+                                        Text(
+                                            text = if (isSelf) "${device.name} (هذا الجهاز)" else device.name,
+                                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold)
+                                        )
+                                        Text(
+                                            text = "آخر مزامنة: ${formatTs(effectiveLastTs)}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        val versionLine = buildString {
+                                            append("v${device.appVersion}")
+                                            if (device.appVersionCode > 0) append(" (${device.appVersionCode})")
+                                            if (device.dbVersion > 0) append(" • DB v${device.dbVersion}")
+                                            append(" • P${device.protocolVersion}")
+                                        }
+                                        Text(
+                                            text = versionLine,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Consistency check result section
+            HorizontalDivider()
+            val consistencyResultText = when {
+                lastConsistencyCheckMillis <= 0L && lastConsistencyCheckIssueCount < 0 ->
+                    "لم يُجرَ فحص اتساق بعد"
+                lastConsistencyCheckIssueCount == 0 ->
+                    "سليم — لا توجد فروقات في الأرصدة أو المخزون (${formatTs(lastConsistencyCheckMillis)})"
+                else ->
+                    "تم رصد $lastConsistencyCheckIssueCount فرق/ملاحظة (${formatTs(lastConsistencyCheckMillis)})"
+            }
+            val consistencyColor = when {
+                lastConsistencyCheckIssueCount > 0 -> MaterialTheme.colorScheme.error
+                lastConsistencyCheckIssueCount == 0 -> MaterialTheme.colorScheme.primary
+                else -> MaterialTheme.colorScheme.onSurfaceVariant
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = "نتيجة آخر فحص اتساق",
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = consistencyResultText,
+                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                    color = consistencyColor,
+                    modifier = Modifier.testTag("sync_health_consistency_result")
+                )
+                if (discrepancies.isNotEmpty()) {
+                    discrepancies.take(5).forEach { issue ->
+                        Text(
+                            text = "• ${issue.entityName}: المسجّل ${"%.2f".format(issue.storedValue)} / المحسوب ${"%.2f".format(issue.movementsSum)} (فرق ${"%.2f".format(issue.difference)})",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                    if (discrepancies.size > 5) {
+                        Text(
+                            text = "وغيرها (${discrepancies.size - 5}) — يمكنك استخدام «إعادة الحساب» بالأسفل لإصلاحها.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
+            OutlinedButton(
+                onClick = onRunConsistencyCheck,
+                enabled = !isCheckingConsistency && !isSyncing,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("sync_health_check_consistency_btn")
+            ) {
+                if (isCheckingConsistency) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text("جاري فحص الاتساق...")
+                } else {
+                    Icon(Icons.Default.FactCheck, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("فحص الاتساق الآن", fontWeight = FontWeight.SemiBold)
+                }
+            }
+
+            Text(
+                text = "إصدار التطبيق: ${com.example.BuildConfig.VERSION_NAME} (${com.example.BuildConfig.VERSION_CODE}) • قاعدة البيانات: v${com.example.data.local.AppDatabase.CURRENT_DB_VERSION} • البروتوكول: v${CloudStoreMeta.CURRENT_PROTOCOL_VERSION}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.testTag("cloud_sync_version_info")
+            )
         }
     }
 }
