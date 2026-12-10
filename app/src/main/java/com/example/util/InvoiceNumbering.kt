@@ -9,6 +9,7 @@ package com.example.util
 object InvoiceNumbering {
 
     const val RANGE_SIZE: Long = 10_000_000L
+    const val CONFLICT_SUBRANGE_OFFSET: Long = 9_000_000L
     const val MIN_DEVICE_INDEX: Int = 0
     const val MAX_DEVICE_INDEX: Int = 35
 
@@ -42,6 +43,18 @@ object InvoiceNumbering {
 
     fun rangeEnd(deviceIndex: Int): Long {
         return rangeStart(deviceIndex) + RANGE_SIZE - 1L
+    }
+
+    /**
+     * نهاية النطاق العادي لإصدار الفواتير والمرتجعات الجديدة (0 .. 8,999,999 داخل نطاق الجهاز)،
+     * مع حجز آخر مليون رقم (9,000,000 .. 9,999,999) كاحتياطي حتمي لإعادة الترقيم عند تعارض الأرقام.
+     */
+    fun normalRangeEnd(deviceIndex: Int): Long {
+        return rangeStart(deviceIndex) + CONFLICT_SUBRANGE_OFFSET - 1L
+    }
+
+    fun conflictRangeStart(deviceIndex: Int): Long {
+        return rangeStart(deviceIndex) + CONFLICT_SUBRANGE_OFFSET
     }
 
     /**

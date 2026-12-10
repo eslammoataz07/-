@@ -21,9 +21,47 @@
 #-renamesourcefileattribute SourceFile
 
 # Room R8 / Proguard rules
--keep class * extends androidx.room.RoomDatabase
+-keep class * extends androidx.room.RoomDatabase { *; }
+-keep @androidx.room.Entity class * { *; }
+-keep @androidx.room.Dao interface * { *; }
+-keep class * extends androidx.room.migration.Migration { *; }
 -dontwarn androidx.room.paging.**
 -keep class com.example.data.model.** { *; }
+
+# WorkManager R8 / Proguard rules (CoroutineWorker & ListenableWorker reflective instantiation)
+-keep class * extends androidx.work.ListenableWorker {
+    public <init>(android.content.Context, androidx.work.WorkerParameters);
+}
+-keep class * extends androidx.work.CoroutineWorker {
+    public <init>(android.content.Context, androidx.work.WorkerParameters);
+}
+-keep class * extends androidx.work.InputMerger {
+    public <init>();
+}
+-keep class * extends androidx.work.WorkerFactory { *; }
+
+# Jetpack Credentials, Google ID, and Google Play Services Auth / Drive OAuth rules
+# (Also preserves exception simpleName values inspected by translateAuthThrowable)
+-keep class androidx.credentials.** { *; }
+-keep class com.google.android.libraries.identity.googleid.** { *; }
+-keep class com.google.android.gms.auth.** { *; }
+-keep class com.google.android.gms.common.api.ApiException { *; }
+-keep class com.google.android.gms.common.api.ResolvableApiException { *; }
+-keep class com.google.android.gms.common.api.Status { *; }
+-dontwarn androidx.credentials.**
+-dontwarn com.google.android.libraries.identity.googleid.**
+
+# Jetpack Compose & Kotlin metadata rules
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,SourceFile,LineNumberTable
+-keep class androidx.compose.runtime.** { *; }
+-keepclassmembers class * {
+    @androidx.compose.runtime.Composable <methods>;
+}
+-keep class com.example.MatgariApp { *; }
+-keep class com.example.MainActivity { *; }
+
+# Cloud Sync Engine (Google Drive Peer-to-Peer Sync, Crypto, Models, Workers, Exceptions)
+-keep class com.example.cloud.** { *; }
 
 # Moshi rules
 -keepclassmembers class * {
@@ -43,8 +81,9 @@
 -dontwarn androidx.profileinstaller.**
 -dontwarn androidx.metrics.performance.**
 
-# Keep domain models, Room DAOs/database, and core app classes for release/releaseLocal
+# Keep domain models, Room DAOs/database, and core app utility/worker classes for release/releaseLocal
 -keep class com.example.domain.model.** { *; }
 -keep class com.example.data.local.** { *; }
 -keep class com.example.util.** { *; }
+
 

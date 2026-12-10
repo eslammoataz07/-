@@ -376,7 +376,8 @@ class SyncEngine(
                     onProgress?.invoke(SyncProgress(phaseLabelAr = "تطبيق بيانات السحابة وإعادة حساب الأرصدة...", completedSteps = 4, totalSteps = 5))
                     val applyRes = applier.replaceAllDataAtomicallyFromCloud(
                         snapshotLines = snapshotLines,
-                        deltaSegments = deltaBatch.segments
+                        deltaSegments = deltaBatch.segments,
+                        deviceIndexByDeviceId = meta.devices.associate { it.deviceId to it.deviceIndex }
                     ) {
                         recomputer.recomputeAllInCurrentTransaction()
                     }
@@ -682,7 +683,11 @@ class SyncEngine(
                         .lineSequence()
                         .mapNotNull { SyncLogLine.fromJsonLine(it) }
                         .toList()
-                    applier.applyLinesChunked(lines = lines, isSnapshot = true)
+                    applier.applyLinesChunked(
+                        lines = lines,
+                        isSnapshot = true,
+                        deviceIndexByDeviceId = meta.devices.associate { it.deviceId to it.deviceIndex }
+                    )
                     recomputer.recomputeAll()
                 }
                 meta
@@ -740,6 +745,25 @@ class SyncEngine(
                 onProgress?.invoke(SyncProgress(phaseLabelAr = "جاري سحب التغييرات من Google Drive...", completedSteps = 1, totalSteps = 4))
                 val pullRes = pullNewSegmentsInternal(accessToken, meta, keyBytes)
 
+                // Re-verify deviceIndex collision after pulling new peer segments so any concurrent peer
+                // deviceIndex conflict is resolved BEFORE any new local invoice/return number is issued.
+                var effectiveDeviceIndex = myDeviceIndex
+                var effectiveRegAt = myRegAt
+                if (pullRes.segmentsDownloaded > 0) {
+                    val refreshedMetaBytes = retryWithBackoff { transport.downloadFile(accessToken, metaFile.id) }
+                    val refreshedMeta = DriveProtocolCodec.decodeStoreMeta(refreshedMetaBytes)
+                    val postPullReg = registerPeerAndResolveDeviceIndex(
+                        accessToken = accessToken,
+                        metaFileId = metaFile.id,
+                        currentMeta = refreshedMeta,
+                        keyBytes = keyBytes,
+                        now = clock()
+                    )
+                    meta = postPullReg.updatedMeta
+                    effectiveDeviceIndex = postPullReg.assignedDeviceIndex
+                    effectiveRegAt = postPullReg.registeredAt
+                }
+
                 // B) PUSH local outbox changes as ONE immutable encrypted segment
                 onProgress?.invoke(SyncProgress(phaseLabelAr = "جاري رفع التغييرات المحلية المشفّرة...", completedSteps = 2, totalSteps = 4))
                 val pushRes = pushPendingOutboxInternal(accessToken, keyBytes, meta.keyVersion)
@@ -750,8 +774,8 @@ class SyncEngine(
                 val myState = RemoteDeviceState(
                     deviceId = myDeviceId,
                     deviceName = deviceNameProvider(),
-                    deviceIndex = myDeviceIndex,
-                    registeredAt = myRegAt,
+                    deviceIndex = effectiveDeviceIndex,
+                    registeredAt = effectiveRegAt,
                     lastAppliedSeqByDevice = loadAppliedSeqMap(),
                     lastUploadedSeq = myUploadedSeq,
                     lastSeenAt = clock(),
@@ -791,7 +815,7 @@ class SyncEngine(
                     segmentsGarbageCollected = gcCount,
                     clockSkewWarningAr = pullRes.clockSkewWarningAr,
                     currentUserInvalidated = pullRes.currentUserInvalidated,
-                    deviceIndexAssigned = myDeviceIndex,
+                    deviceIndexAssigned = effectiveDeviceIndex,
                     storeMeta = meta
                 )
             }
@@ -1089,7 +1113,8 @@ class SyncEngine(
             val applyRes = applier.applyLinesChunked(
                 lines = lines,
                 isSnapshot = false,
-                sourceFileName = file.name
+                sourceFileName = file.name,
+                deviceIndexByDeviceId = meta.devices.associate { it.deviceId to it.deviceIndex }
             )
             totalPulled += applyRes.appliedCount
             if (applyRes.currentUserInvalidated) userInvalidated = true
@@ -1148,6 +1173,7 @@ class SyncEngine(
 
                 val tickHlc = hlc.tick().encode()
                 if (item.opType == "DELETE") {
+                    val deleteTs = db.syncDao().getTombstone(item.tableName, item.entityId)?.deletedAt ?: item.createdAt
                     lines.add(
                         SyncLogLine(
                             table = item.tableName,
@@ -1155,13 +1181,25 @@ class SyncEngine(
                             op = "DELETE",
                             hlc = tickHlc,
                             deviceId = myDeviceId,
-                            updatedAt = item.createdAt,
+                            updatedAt = deleteTs,
                             payload = null
                         )
                     )
                 } else {
                     val payload = applier.readRowForUpload(item.tableName, item.entityId) ?: continue
                     val ts = payload.optLong("updatedAt", item.createdAt).takeIf { it > 0L } ?: item.createdAt
+                    val originHlc: String? = when (item.tableName) {
+                        SyncTableRegistry.TABLE_SALES,
+                        SyncTableRegistry.TABLE_RETURNS -> {
+                            val originTs = payload.optLong("createdAt", item.createdAt).takeIf { it > 0L } ?: item.createdAt
+                            resolveOrRecordLocalOriginHlc(item.tableName, item.entityId, originTs, myDeviceId)
+                        }
+                        SyncTableRegistry.TABLE_ORDER_SHIPMENTS -> {
+                            val originTs = payload.optLong("updatedAt", item.createdAt).takeIf { it > 0L } ?: item.createdAt
+                            resolveOrRecordLocalOriginHlc(item.tableName, item.entityId, originTs, myDeviceId)
+                        }
+                        else -> null
+                    }
                     lines.add(
                         SyncLogLine(
                             table = item.tableName,
@@ -1170,7 +1208,8 @@ class SyncEngine(
                             hlc = tickHlc,
                             deviceId = myDeviceId,
                             updatedAt = ts,
-                            payload = payload
+                            payload = payload,
+                            originHlc = originHlc
                         )
                     )
                 }
@@ -1206,6 +1245,30 @@ class SyncEngine(
         }
 
         return PushOutcome(pushedRecords = totalPushed, segmentsUploaded = totalSegments)
+    }
+
+    private suspend fun resolveOrRecordLocalOriginHlc(
+        tableName: String,
+        entityId: String,
+        originTsMs: Long,
+        myDeviceId: String
+    ): String {
+        val stateKey = "${SyncLocalApplier.ORIGIN_META_PREFIX}$tableName:$entityId"
+        val existing = db.syncDao().getStateValue(stateKey)
+        if (!existing.isNullOrBlank()) {
+            val sep = existing.indexOf('|')
+            if (sep > 0) {
+                val parsed = existing.substring(0, sep)
+                if (HlcTimestamp.parse(parsed) != null) return parsed
+            }
+        }
+        val encoded = HlcTimestamp(
+            physicalMs = originTsMs.coerceAtLeast(0L),
+            counter = 0,
+            deviceId = myDeviceId
+        ).encode()
+        db.syncDao().putState(SyncStateEntity(stateKey, "$encoded|$myDeviceId"))
+        return encoded
     }
 
     private data class SnapshotGcOutcome(

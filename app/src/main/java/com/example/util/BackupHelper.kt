@@ -904,7 +904,7 @@ object BackupHelper {
                             userName = obj.optString("userName", ""),
                             createdAt = obj.optLong("createdAt", System.currentTimeMillis())
                         )
-                        db.saleDao().insertSale(sale)
+                        db.saleDao().insertSaleIgnore(sale)
                     }
                 }
 
@@ -1037,7 +1037,7 @@ object BackupHelper {
                             userName = obj.optString("userName", ""),
                             createdAt = obj.optLong("createdAt", System.currentTimeMillis())
                         )
-                        db.returnDao().insertReturn(ret)
+                        db.returnDao().insertReturnIgnore(ret)
                     }
                 }
 
@@ -1245,7 +1245,9 @@ object BackupHelper {
                         )
                     }
                     if (shipmentsList.isNotEmpty()) {
-                        db.shipmentDao().insertShipments(shipmentsList)
+                        for (ship in shipmentsList) {
+                            db.shipmentDao().insertShipmentIgnore(ship)
+                        }
                     }
                 }
 

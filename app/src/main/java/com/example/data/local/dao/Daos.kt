@@ -447,11 +447,17 @@ interface SaleDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertSale(sale: SaleEntity): Long
 
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertSaleIgnore(sale: SaleEntity): Long
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertSales(sales: List<SaleEntity>)
 
     @Update
     suspend fun updateSale(sale: SaleEntity)
+
+    @Query("UPDATE sales SET invoiceNumber = :newInvoiceNumber WHERE id = :saleId")
+    suspend fun updateSaleInvoiceNumber(saleId: String, newInvoiceNumber: Long)
 
     // Items
     @Query("SELECT * FROM sale_items")
@@ -647,6 +653,9 @@ interface ReturnDao {
     @Query("SELECT * FROM returns WHERE id = :id LIMIT 1")
     suspend fun getReturnById(id: String): ReturnEntity?
 
+    @Query("SELECT * FROM returns WHERE returnNumber = :returnNumber LIMIT 1")
+    suspend fun getReturnByNumber(returnNumber: Long): ReturnEntity?
+
     @Query("SELECT MAX(returnNumber) FROM returns")
     suspend fun getMaxReturnNumber(): Long?
 
@@ -656,8 +665,17 @@ interface ReturnDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertReturn(returnEntity: ReturnEntity): Long
 
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertReturnIgnore(returnEntity: ReturnEntity): Long
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertReturns(returns: List<ReturnEntity>)
+
+    @Query("UPDATE returns SET returnNumber = :newReturnNumber WHERE id = :returnId")
+    suspend fun updateReturnNumber(returnId: String, newReturnNumber: Long)
+
+    @Query("UPDATE returns SET originalInvoiceNumber = :newInvoiceNumber WHERE originalInvoiceId = :saleId")
+    suspend fun updateOriginalInvoiceNumberForSale(saleId: String, newInvoiceNumber: Long)
 
     @Query("SELECT * FROM return_items WHERE returnId = :returnId")
     fun getItemsForReturn(returnId: String): Flow<List<ReturnItemEntity>>
@@ -1170,6 +1188,9 @@ interface ShipmentDao {
     @Query("SELECT * FROM order_shipments ORDER BY updatedAt DESC")
     suspend fun getAllShipmentsSync(): List<ShipmentEntity>
 
+    @Query("SELECT * FROM order_shipments WHERE id = :id LIMIT 1")
+    suspend fun getShipmentById(id: String): ShipmentEntity?
+
     @Query("SELECT * FROM order_shipments WHERE orderId = :orderId LIMIT 1")
     suspend fun getShipmentForOrder(orderId: String): ShipmentEntity?
 
@@ -1179,6 +1200,9 @@ interface ShipmentDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertShipment(shipment: ShipmentEntity)
 
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertShipmentIgnore(shipment: ShipmentEntity): Long
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertShipments(shipments: List<ShipmentEntity>)
 
@@ -1187,6 +1211,9 @@ interface ShipmentDao {
 
     @Query("UPDATE order_shipments SET printedCount = printedCount + 1, lastPrintedAt = :printedAt, updatedAt = :printedAt WHERE orderId = :orderId")
     suspend fun incrementPrintedCount(orderId: String, printedAt: Long)
+
+    @Query("DELETE FROM order_shipments WHERE id = :id")
+    suspend fun deleteShipmentById(id: String)
 
     @Query("DELETE FROM order_shipments WHERE orderId = :orderId")
     suspend fun deleteShipmentByOrderId(orderId: String)
@@ -1362,6 +1389,9 @@ interface SyncDao {
     @Query("SELECT * FROM sync_tombstones ORDER BY deletedAt ASC")
     suspend fun getAllTombstones(): List<SyncTombstoneEntity>
 
+    @Query("SELECT * FROM sync_tombstones WHERE entityType = :entityType AND entityId = :entityId LIMIT 1")
+    suspend fun getTombstone(entityType: String, entityId: String): SyncTombstoneEntity?
+
     @Query("SELECT * FROM sync_tombstones WHERE entityType = :entityType ORDER BY deletedAt ASC")
     suspend fun getTombstonesForTable(entityType: String): List<SyncTombstoneEntity>
 
@@ -1427,6 +1457,12 @@ interface SyncDao {
     // --- Sync Conflicts ---
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertConflict(conflict: SyncConflictEntity)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertConflictIgnore(conflict: SyncConflictEntity): Long
+
+    @Query("SELECT * FROM sync_conflicts WHERE id = :conflictId LIMIT 1")
+    suspend fun getConflictById(conflictId: String): SyncConflictEntity?
 
     @Query("SELECT * FROM sync_conflicts WHERE resolved = 0 ORDER BY createdAt DESC")
     fun observeUnresolvedConflicts(): Flow<List<SyncConflictEntity>>

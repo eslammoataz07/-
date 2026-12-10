@@ -4,6 +4,7 @@ import androidx.room.withTransaction
 import com.example.data.local.AppDatabase
 import com.example.data.model.*
 import com.example.util.EntityJsonCodec
+import com.example.util.InvoiceNumbering
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
@@ -283,7 +284,8 @@ class SyncLocalApplier(
                     }
                 SyncTableRegistry.TABLE_SALES ->
                     db.saleDao().getAllSales().first().forEach {
-                        lines.add(SyncLogLine(spec.tableName, it.id, "UPSERT", hlc, deviceId, it.createdAt, FullSyncCodec.encodeSale(it)))
+                        val (oHlc, oDev) = loadOriginMetaForExport(SyncTableRegistry.TABLE_SALES, it.id, it.createdAt, deviceId)
+                        lines.add(SyncLogLine(spec.tableName, it.id, "UPSERT", hlc, oDev, it.createdAt, FullSyncCodec.encodeSale(it), originHlc = oHlc))
                     }
                 SyncTableRegistry.TABLE_SALE_ITEMS ->
                     db.saleDao().getAllSaleItemsSync().forEach {
@@ -303,7 +305,8 @@ class SyncLocalApplier(
                     }
                 SyncTableRegistry.TABLE_RETURNS ->
                     db.returnDao().getAllReturns().first().forEach {
-                        lines.add(SyncLogLine(spec.tableName, it.id, "UPSERT", hlc, deviceId, it.createdAt, FullSyncCodec.encodeReturn(it)))
+                        val (oHlc, oDev) = loadOriginMetaForExport(SyncTableRegistry.TABLE_RETURNS, it.id, it.createdAt, deviceId)
+                        lines.add(SyncLogLine(spec.tableName, it.id, "UPSERT", hlc, oDev, it.createdAt, FullSyncCodec.encodeReturn(it), originHlc = oHlc))
                     }
                 SyncTableRegistry.TABLE_RETURN_ITEMS ->
                     db.returnDao().getAllReturnItemsSync().forEach {
@@ -347,7 +350,8 @@ class SyncLocalApplier(
                     }
                 SyncTableRegistry.TABLE_ORDER_SHIPMENTS ->
                     db.shipmentDao().getAllShipmentsSync().forEach {
-                        lines.add(SyncLogLine(spec.tableName, it.id, "UPSERT", hlc, deviceId, it.updatedAt, FullSyncCodec.encodeShipment(it)))
+                        val (oHlc, oDev) = loadOriginMetaForExport(SyncTableRegistry.TABLE_ORDER_SHIPMENTS, it.id, it.updatedAt, deviceId)
+                        lines.add(SyncLogLine(spec.tableName, it.id, "UPSERT", hlc, oDev, it.updatedAt, FullSyncCodec.encodeShipment(it), originHlc = oHlc))
                     }
                 SyncTableRegistry.TABLE_INVENTORY_COUNTS ->
                     db.inventoryCountDao().getAllCounts().first().forEach {
@@ -396,6 +400,7 @@ class SyncLocalApplier(
         isSnapshot: Boolean = false,
         sourceFileName: String? = null,
         chunkSize: Int = DEFAULT_CHUNK_SIZE,
+        deviceIndexByDeviceId: Map<String, Int> = emptyMap(),
         onChunkProgress: ((appliedSoFar: Int, total: Int) -> Unit)? = null
     ): ApplyBatchResult = withContext(Dispatchers.IO) {
         if (lines.isEmpty()) return@withContext ApplyBatchResult()
@@ -426,7 +431,8 @@ class SyncLocalApplier(
                                 line = line,
                                 isSnapshot = isSnapshot,
                                 fileSourceDeviceId = fileSourceDeviceId,
-                                affected = affected
+                                affected = affected,
+                                deviceIndexByDeviceId = deviceIndexByDeviceId
                             )
                             if (outcome.applied) totalApplied++ else totalSkipped++
                             if (outcome.currentUserInvalidated) userInvalidated = true
@@ -461,6 +467,7 @@ class SyncLocalApplier(
     suspend fun replaceAllDataAtomicallyFromCloud(
         snapshotLines: List<SyncLogLine>,
         deltaSegments: List<SourcedSyncSegment>,
+        deviceIndexByDeviceId: Map<String, Int> = emptyMap(),
         recomputeInTx: suspend () -> Unit
     ): ApplyBatchResult = withContext(Dispatchers.IO) {
         var totalApplied = 0
@@ -481,13 +488,17 @@ class SyncLocalApplier(
                     db.syncDao().deleteAllOutbox()
                     db.syncDao().deleteAllEvents()
                     db.syncDao().deleteAllConflicts()
+                    db.syncDao().deleteStateByPrefix(ORIGIN_META_PREFIX)
+                    db.syncDao().deleteStateByPrefix(RENUM_SALE_PREFIX)
+                    db.syncDao().deleteStateByPrefix(RENUM_RET_REF_PREFIX)
 
                     for (line in snapshotLines) {
                         val outcome = applySingleLine(
                             line = line,
                             isSnapshot = true,
                             fileSourceDeviceId = null,
-                            affected = affected
+                            affected = affected,
+                            deviceIndexByDeviceId = deviceIndexByDeviceId
                         )
                         if (outcome.applied) totalApplied++ else totalSkipped++
                     }
@@ -500,7 +511,8 @@ class SyncLocalApplier(
                                 line = line,
                                 isSnapshot = false,
                                 fileSourceDeviceId = segDeviceId,
-                                affected = affected
+                                affected = affected,
+                                deviceIndexByDeviceId = deviceIndexByDeviceId
                             )
                             if (outcome.applied) totalApplied++ else totalSkipped++
                         }
@@ -540,7 +552,8 @@ class SyncLocalApplier(
         line: SyncLogLine,
         isSnapshot: Boolean,
         fileSourceDeviceId: String?,
-        affected: AffectedEntities
+        affected: AffectedEntities,
+        deviceIndexByDeviceId: Map<String, Int>
     ): SingleLineOutcome {
         val spec = SyncTableRegistry.BY_TABLE_NAME[line.table] ?: return SingleLineOutcome(false)
         val excluded = spec.excludedColumns
@@ -560,10 +573,10 @@ class SyncLocalApplier(
         val payload = line.payload ?: return SingleLineOutcome(false)
 
         return when (line.table) {
-            // --- 9 Master Tables (LWW via updatedAt / HLC) ---
+            // --- 9 Master Tables (LWW via updatedAt / HLC + Tombstone Enforcement) ---
             SyncTableRegistry.TABLE_CATEGORIES -> {
                 val existing = db.categoryDao().getCategoryById(line.id)
-                if (!shouldApplyMaster(existing?.updatedAt, existing?.deviceId, line, isSnapshot)) {
+                if (!shouldApplyMaster(line.table, line.id, existing?.updatedAt, existing?.deviceId, line, isSnapshot)) {
                     return SingleLineOutcome(false)
                 }
                 val decoded = EntityJsonCodec.decodeCategory(payload, existing, excluded)
@@ -575,7 +588,7 @@ class SyncLocalApplier(
 
             SyncTableRegistry.TABLE_SUPPLIERS -> {
                 val existing = db.supplierDao().getSupplierById(line.id)
-                if (!shouldApplyMaster(existing?.updatedAt, existing?.deviceId, line, isSnapshot)) {
+                if (!shouldApplyMaster(line.table, line.id, existing?.updatedAt, existing?.deviceId, line, isSnapshot)) {
                     return SingleLineOutcome(false)
                 }
                 val decoded = EntityJsonCodec.decodeSupplier(payload, existing, excluded)
@@ -588,7 +601,7 @@ class SyncLocalApplier(
 
             SyncTableRegistry.TABLE_PRODUCTS -> {
                 val existing = db.productDao().getProductById(line.id)
-                if (!shouldApplyMaster(existing?.updatedAt, existing?.deviceId, line, isSnapshot)) {
+                if (!shouldApplyMaster(line.table, line.id, existing?.updatedAt, existing?.deviceId, line, isSnapshot)) {
                     return SingleLineOutcome(false)
                 }
                 val decoded = EntityJsonCodec.decodeProduct(payload, existing, excluded)
@@ -601,7 +614,7 @@ class SyncLocalApplier(
 
             SyncTableRegistry.TABLE_SERVICE_RECIPE_ITEMS -> {
                 val existing = db.serviceRecipeItemDao().getAllRecipeItems().first().firstOrNull { it.id == line.id }
-                if (!shouldApplyMaster(existing?.updatedAt, existing?.deviceId, line, isSnapshot)) {
+                if (!shouldApplyMaster(line.table, line.id, existing?.updatedAt, existing?.deviceId, line, isSnapshot)) {
                     return SingleLineOutcome(false)
                 }
                 val decoded = EntityJsonCodec.decodeServiceRecipeItem(payload, existing, excluded)
@@ -613,7 +626,7 @@ class SyncLocalApplier(
 
             SyncTableRegistry.TABLE_CUSTOMERS -> {
                 val existing = db.customerDao().getCustomerById(line.id)
-                if (!shouldApplyMaster(existing?.updatedAt, existing?.deviceId, line, isSnapshot)) {
+                if (!shouldApplyMaster(line.table, line.id, existing?.updatedAt, existing?.deviceId, line, isSnapshot)) {
                     return SingleLineOutcome(false)
                 }
                 val decoded = EntityJsonCodec.decodeCustomer(payload, existing, excluded)
@@ -626,7 +639,7 @@ class SyncLocalApplier(
 
             SyncTableRegistry.TABLE_ACCOUNTS -> {
                 val existing = db.accountDao().getAccountById(line.id)
-                if (!shouldApplyMaster(existing?.updatedAt, existing?.deviceId, line, isSnapshot)) {
+                if (!shouldApplyMaster(line.table, line.id, existing?.updatedAt, existing?.deviceId, line, isSnapshot)) {
                     return SingleLineOutcome(false)
                 }
                 val decoded = EntityJsonCodec.decodeAccount(payload, existing, excluded)
@@ -639,7 +652,7 @@ class SyncLocalApplier(
 
             SyncTableRegistry.TABLE_USERS -> {
                 val existing = db.userDao().getUserById(line.id)
-                if (!shouldApplyMaster(existing?.updatedAt, existing?.deviceId, line, isSnapshot)) {
+                if (!shouldApplyMaster(line.table, line.id, existing?.updatedAt, existing?.deviceId, line, isSnapshot)) {
                     return SingleLineOutcome(false)
                 }
                 val decoded = EntityJsonCodec.decodeUserForEncryptedSync(
@@ -660,7 +673,7 @@ class SyncLocalApplier(
 
             SyncTableRegistry.TABLE_STORE_SETTINGS -> {
                 val existing = db.storeSettingsDao().getSettings()
-                if (!shouldApplyMaster(existing?.updatedAt, existing?.deviceId, line, isSnapshot)) {
+                if (!shouldApplyMaster(line.table, line.id, existing?.updatedAt, existing?.deviceId, line, isSnapshot)) {
                     return SingleLineOutcome(false)
                 }
                 val decoded = EntityJsonCodec.decodeStoreSettings(payload, existing, excluded)
@@ -671,7 +684,7 @@ class SyncLocalApplier(
 
             SyncTableRegistry.TABLE_NOTES -> {
                 val existing = db.noteDao().getNoteById(line.id)
-                if (!shouldApplyMaster(existing?.updatedAt, existing?.deviceId, line, isSnapshot)) {
+                if (!shouldApplyMaster(line.table, line.id, existing?.updatedAt, existing?.deviceId, line, isSnapshot)) {
                     return SingleLineOutcome(false)
                 }
                 val decoded = EntityJsonCodec.decodeNote(payload, existing, excluded)
@@ -681,15 +694,9 @@ class SyncLocalApplier(
                 SingleLineOutcome(true)
             }
 
-            // --- 20 Operational Append-Only Tables (Idempotent Insert-or-Ignore by UUID) ---
+            // --- 20 Operational Append-Only Tables (Idempotent + Explicit Unique-Index Conflict Resolution) ---
             SyncTableRegistry.TABLE_SALES -> {
-                if (db.saleDao().getSaleById(line.id) != null) return SingleLineOutcome(false)
-                val decoded = FullSyncCodec.decodeSale(payload)
-                db.saleDao().insertSale(decoded)
-                affected.saleIds.add(decoded.id)
-                decoded.customerId?.let { affected.customerIds.add(it) }
-                decoded.accountId?.let { affected.accountIds.add(it) }
-                SingleLineOutcome(true)
+                applySaleWithUniqueConflictCheck(line, payload, affected, deviceIndexByDeviceId)
             }
 
             SyncTableRegistry.TABLE_SALE_ITEMS -> {
@@ -728,16 +735,7 @@ class SyncLocalApplier(
             }
 
             SyncTableRegistry.TABLE_RETURNS -> {
-                if (db.returnDao().getReturnById(line.id) != null) return SingleLineOutcome(false)
-                val decoded = FullSyncCodec.decodeReturn(payload)
-                db.returnDao().insertReturn(decoded)
-                decoded.originalInvoiceId?.let { affected.saleIds.add(it) }
-                decoded.entityId?.let {
-                    if (decoded.type == ReturnType.SALE_RETURN.name) affected.customerIds.add(it)
-                    else affected.supplierIds.add(it)
-                }
-                decoded.accountId?.let { affected.accountIds.add(it) }
-                SingleLineOutcome(true)
+                applyReturnWithUniqueConflictCheck(line, payload, affected, deviceIndexByDeviceId)
             }
 
             SyncTableRegistry.TABLE_RETURN_ITEMS -> {
@@ -751,7 +749,10 @@ class SyncLocalApplier(
 
             SyncTableRegistry.TABLE_STOCK_MOVEMENTS -> {
                 if (queryStockMovementById(line.id) != null) return SingleLineOutcome(false)
-                val decoded = FullSyncCodec.decodeStockMovement(payload)
+                val raw = FullSyncCodec.decodeStockMovement(payload)
+                val decoded = raw.copy(
+                    referenceNumber = rewriteRenumberedRef(raw.referenceId, raw.referenceNumber)
+                )
                 db.stockMovementDao().insertMovement(decoded)
                 affected.productIds.add(decoded.productId)
                 SingleLineOutcome(true)
@@ -759,7 +760,10 @@ class SyncLocalApplier(
 
             SyncTableRegistry.TABLE_FINANCIAL_TRANSACTIONS -> {
                 if (queryFinancialTransactionById(line.id) != null) return SingleLineOutcome(false)
-                val decoded = FullSyncCodec.decodeFinancialTransaction(payload)
+                val raw = FullSyncCodec.decodeFinancialTransaction(payload)
+                val decoded = raw.copy(
+                    referenceNumber = rewriteRenumberedRef(raw.referenceId, raw.referenceNumber)
+                )
                 db.accountDao().insertTransaction(decoded)
                 affected.accountIds.add(decoded.accountId)
                 decoded.targetAccountId?.let { affected.accountIds.add(it) }
@@ -768,7 +772,10 @@ class SyncLocalApplier(
 
             SyncTableRegistry.TABLE_CUSTOMER_LEDGER -> {
                 if (queryCustomerLedgerById(line.id) != null) return SingleLineOutcome(false)
-                val decoded = FullSyncCodec.decodeCustomerLedger(payload)
+                val raw = FullSyncCodec.decodeCustomerLedger(payload)
+                val decoded = raw.copy(
+                    refNumber = rewriteRenumberedRef(raw.refId, raw.refNumber)
+                )
                 db.customerLedgerDao().insertEntry(decoded)
                 affected.customerIds.add(decoded.customerId)
                 decoded.refId?.let { affected.saleIds.add(it) }
@@ -777,7 +784,10 @@ class SyncLocalApplier(
 
             SyncTableRegistry.TABLE_SUPPLIER_LEDGER -> {
                 if (querySupplierLedgerById(line.id) != null) return SingleLineOutcome(false)
-                val decoded = FullSyncCodec.decodeSupplierLedger(payload)
+                val raw = FullSyncCodec.decodeSupplierLedger(payload)
+                val decoded = raw.copy(
+                    refNumber = rewriteRenumberedRef(raw.refId, raw.refNumber)
+                )
                 db.supplierLedgerDao().insertEntry(decoded)
                 affected.supplierIds.add(decoded.supplierId)
                 SingleLineOutcome(true)
@@ -822,14 +832,7 @@ class SyncLocalApplier(
             }
 
             SyncTableRegistry.TABLE_ORDER_SHIPMENTS -> {
-                val existing = queryShipmentById(line.id)
-                val incomingUpdatedAt = payload.optLong("updatedAt", line.updatedAt)
-                if (!isSnapshot && existing != null && existing.updatedAt > incomingUpdatedAt) {
-                    return SingleLineOutcome(false)
-                }
-                val decoded = FullSyncCodec.decodeShipment(payload, existing)
-                db.shipmentDao().insertShipment(decoded)
-                SingleLineOutcome(true)
+                applyShipmentWithUniqueConflictCheck(line, payload, isSnapshot)
             }
 
             SyncTableRegistry.TABLE_INVENTORY_COUNTS -> {
@@ -869,6 +872,572 @@ class SyncLocalApplier(
         }
     }
 
+    // =========================================================================
+    // 4. Deterministic Unique-Index Conflict Resolution (sales, returns, order_shipments)
+    // =========================================================================
+
+    private data class OriginMeta(
+        val hlc: HlcTimestamp,
+        val deviceId: String
+    )
+
+    private suspend fun loadOriginMetaForExport(
+        table: String,
+        entityId: String,
+        fallbackTsMs: Long,
+        fallbackDeviceId: String
+    ): Pair<String, String> {
+        val stored = db.syncDao().getStateValue("$ORIGIN_META_PREFIX$table:$entityId")
+        if (!stored.isNullOrBlank()) {
+            val sep = stored.indexOf('|')
+            if (sep > 0) {
+                val hlcStr = stored.substring(0, sep)
+                val dev = stored.substring(sep + 1)
+                if (HlcTimestamp.parse(hlcStr) != null && dev.isNotBlank()) {
+                    return hlcStr to dev
+                }
+            }
+        }
+        val ts = fallbackTsMs.coerceAtLeast(0L)
+        return HlcTimestamp(physicalMs = ts, counter = 0, deviceId = fallbackDeviceId).encode() to fallbackDeviceId
+    }
+
+    private suspend fun recordOriginMeta(table: String, entityId: String, meta: OriginMeta) {
+        db.syncDao().putState(
+            SyncStateEntity(
+                key = "$ORIGIN_META_PREFIX$table:$entityId",
+                value = "${meta.hlc.encode()}|${meta.deviceId}"
+            )
+        )
+    }
+
+    private suspend fun resolveLocalOriginMeta(
+        table: String,
+        entityId: String,
+        fallbackTsMs: Long
+    ): OriginMeta {
+        val stored = db.syncDao().getStateValue("$ORIGIN_META_PREFIX$table:$entityId")
+        if (!stored.isNullOrBlank()) {
+            val sep = stored.indexOf('|')
+            if (sep > 0) {
+                val parsed = HlcTimestamp.parse(stored.substring(0, sep))
+                val dev = stored.substring(sep + 1)
+                if (parsed != null) {
+                    return OriginMeta(parsed, dev)
+                }
+            }
+        }
+        val localDev = db.syncDao().getStateValue(SyncStateEntity.KEY_DEVICE_ID).orEmpty()
+        return OriginMeta(
+            hlc = HlcTimestamp(physicalMs = fallbackTsMs.coerceAtLeast(0L), counter = 0, deviceId = localDev),
+            deviceId = localDev
+        )
+    }
+
+    private fun resolveIncomingOriginMeta(line: SyncLogLine, fallbackTsMs: Long): OriginMeta {
+        val parsedOrigin = line.originHlc?.let { HlcTimestamp.parse(it) }
+        val hlcTs = parsedOrigin
+            ?: if (fallbackTsMs > 0L) {
+                HlcTimestamp(physicalMs = fallbackTsMs, counter = 0, deviceId = line.deviceId)
+            } else {
+                HlcTimestamp.parse(line.hlc)
+                    ?: HlcTimestamp(physicalMs = line.updatedAt.coerceAtLeast(0L), counter = 0, deviceId = line.deviceId)
+            }
+        return OriginMeta(hlc = hlcTs, deviceId = line.deviceId)
+    }
+
+    /**
+     * مقارنة حتمية: القيمة السالبة تعني أن A أقدم من B، والموجبة تعني أن A أحدث من B.
+     * الترتيب: HLC (physicalMs ثم counter ثم hlc.deviceId) -> deviceId -> entityId.
+     */
+    private fun compareOrigin(a: OriginMeta, aId: String, b: OriginMeta, bId: String): Int {
+        val hlcCmp = a.hlc.compareTo(b.hlc)
+        if (hlcCmp != 0) return hlcCmp
+        val devCmp = a.deviceId.compareTo(b.deviceId)
+        if (devCmp != 0) return devCmp
+        return aId.compareTo(bId)
+    }
+
+    private fun canonicalPairConflictId(type: String, table: String, idA: String, idB: String): String {
+        val (first, second) = if (idA <= idB) idA to idB else idB to idA
+        return "$type:$table:$first:$second"
+    }
+
+    /**
+     * يحسب رقماً بديلاً حتمياً وفريداً للسجل الخاسر (الأحدث) في تعارض فهرس فريد:
+     * 1) إذا كان فهرس الجهاز الأصلي للسجل الخاسر مختلفاً عن فهرس الرقم المتصادم، يجرّب أولاً
+     *    `compose(loserDeviceIndex, seqOf(originalNumber))` داخل نطاق جهازه.
+     * 2) وإلا (أو إذا كان مشغولاً) يخصص أول رقم متاح حتمياً داخل النطاق الاحتياطي للتعارضات
+     *    `[rangeStart(loserDeviceIndex) + 9_000_000 .. rangeEnd(loserDeviceIndex)]` بدءاً من إزاحة الرقم الأصلي.
+     */
+    private suspend fun allocateDeterministicReplacementNumber(
+        originalNumber: Long,
+        loserDeviceId: String,
+        deviceIndexByDeviceId: Map<String, Int>,
+        isOccupied: suspend (Long) -> Boolean
+    ): Long {
+        val origIdx = InvoiceNumbering.deviceIndexOf(originalNumber)
+        val origSeq = InvoiceNumbering.seqOf(originalNumber).coerceIn(1L, InvoiceNumbering.RANGE_SIZE - 1L)
+        val loserIdx = (deviceIndexByDeviceId[loserDeviceId] ?: origIdx)
+            .coerceIn(InvoiceNumbering.MIN_DEVICE_INDEX, InvoiceNumbering.MAX_DEVICE_INDEX)
+
+        // 1) Preferred: same sequence inside loser's own resolved deviceIndex range
+        if (loserIdx != origIdx && origSeq < InvoiceNumbering.CONFLICT_SUBRANGE_OFFSET) {
+            val primaryCandidate = InvoiceNumbering.compose(loserIdx, origSeq)
+            if (!isOccupied(primaryCandidate)) return primaryCandidate
+        }
+
+        // 2) Deterministic conflict subrange inside loser's deviceIndex range [9_000_000 .. 9_999_999]
+        val subrangeSize = InvoiceNumbering.RANGE_SIZE - InvoiceNumbering.CONFLICT_SUBRANGE_OFFSET
+        val baseOffset = origSeq % subrangeSize
+        val subrangeStart = InvoiceNumbering.conflictRangeStart(loserIdx)
+        for (step in 0L until 10_000L) {
+            val candidate = subrangeStart + ((baseOffset + step) % subrangeSize)
+            if (!isOccupied(candidate)) return candidate
+        }
+
+        // 3) Extreme fallback: scan conflict subranges across all device indices 0..35
+        for (idx in InvoiceNumbering.MIN_DEVICE_INDEX..InvoiceNumbering.MAX_DEVICE_INDEX) {
+            val start = InvoiceNumbering.conflictRangeStart(idx)
+            for (step in 0L until 10_000L) {
+                val candidate = start + ((baseOffset + step) % subrangeSize)
+                if (!isOccupied(candidate)) return candidate
+            }
+        }
+        error("Unable to allocate unique replacement number for $originalNumber")
+    }
+
+    private suspend fun applySaleWithUniqueConflictCheck(
+        line: SyncLogLine,
+        payload: JSONObject,
+        affected: AffectedEntities,
+        deviceIndexByDeviceId: Map<String, Int>
+    ): SingleLineOutcome {
+        if (db.saleDao().getSaleById(line.id) != null) return SingleLineOutcome(false)
+        val decoded = FullSyncCodec.decodeSale(payload)
+        val incomingMeta = resolveIncomingOriginMeta(line, decoded.createdAt)
+        val colliding = db.saleDao().getSaleByInvoiceNumber(decoded.invoiceNumber)
+
+        if (colliding == null) {
+            val inserted = db.saleDao().insertSaleIgnore(decoded)
+            if (inserted == -1L) return SingleLineOutcome(false)
+            recordOriginMeta(SyncTableRegistry.TABLE_SALES, decoded.id, incomingMeta)
+            affected.saleIds.add(decoded.id)
+            decoded.customerId?.let { affected.customerIds.add(it) }
+            decoded.accountId?.let { affected.accountIds.add(it) }
+            return SingleLineOutcome(true)
+        }
+
+        if (colliding.id == decoded.id) {
+            return SingleLineOutcome(false)
+        }
+
+        val existingMeta = resolveLocalOriginMeta(SyncTableRegistry.TABLE_SALES, colliding.id, colliding.createdAt)
+        val cmp = compareOrigin(incomingMeta, decoded.id, existingMeta, colliding.id)
+        val originalNumber = decoded.invoiceNumber
+
+        if (cmp < 0) {
+            // Incoming sale is OLDER -> keeps originalNumber; existing local sale gets deterministic replacement number
+            val newNumber = allocateDeterministicReplacementNumber(
+                originalNumber = originalNumber,
+                loserDeviceId = existingMeta.deviceId,
+                deviceIndexByDeviceId = deviceIndexByDeviceId,
+                isOccupied = { db.saleDao().getSaleByInvoiceNumber(it) != null }
+            )
+            db.saleDao().updateSaleInvoiceNumber(colliding.id, newNumber)
+            updateSaleNumberReferences(colliding.id, originalNumber, newNumber)
+            val inserted = db.saleDao().insertSaleIgnore(decoded)
+            if (inserted == -1L) {
+                // Defensive guard: never lose data
+                val fallbackNum = allocateDeterministicReplacementNumber(
+                    originalNumber = originalNumber,
+                    loserDeviceId = incomingMeta.deviceId,
+                    deviceIndexByDeviceId = deviceIndexByDeviceId,
+                    isOccupied = { db.saleDao().getSaleByInvoiceNumber(it) != null }
+                )
+                db.saleDao().insertSaleIgnore(decoded.copy(invoiceNumber = fallbackNum))
+                updateSaleNumberReferences(decoded.id, originalNumber, fallbackNum)
+            }
+            recordOriginMeta(SyncTableRegistry.TABLE_SALES, decoded.id, incomingMeta)
+            recordOriginMeta(SyncTableRegistry.TABLE_SALES, colliding.id, existingMeta)
+            recordUniqueNumberConflict(
+                table = SyncTableRegistry.TABLE_SALES,
+                winnerId = decoded.id,
+                loserId = colliding.id,
+                originalNumber = originalNumber,
+                newNumber = newNumber,
+                labelAr = "فاتورة بيع"
+            )
+            affected.saleIds.add(decoded.id)
+            affected.saleIds.add(colliding.id)
+            decoded.customerId?.let { affected.customerIds.add(it) }
+            decoded.accountId?.let { affected.accountIds.add(it) }
+            colliding.customerId?.let { affected.customerIds.add(it) }
+            colliding.accountId?.let { affected.accountIds.add(it) }
+        } else {
+            // Existing local sale is OLDER -> keeps originalNumber; incoming sale gets deterministic replacement number
+            val newNumber = allocateDeterministicReplacementNumber(
+                originalNumber = originalNumber,
+                loserDeviceId = incomingMeta.deviceId,
+                deviceIndexByDeviceId = deviceIndexByDeviceId,
+                isOccupied = { db.saleDao().getSaleByInvoiceNumber(it) != null }
+            )
+            val renumbered = decoded.copy(invoiceNumber = newNumber)
+            db.saleDao().insertSaleIgnore(renumbered)
+            updateSaleNumberReferences(renumbered.id, originalNumber, newNumber)
+            recordOriginMeta(SyncTableRegistry.TABLE_SALES, renumbered.id, incomingMeta)
+            recordOriginMeta(SyncTableRegistry.TABLE_SALES, colliding.id, existingMeta)
+            recordUniqueNumberConflict(
+                table = SyncTableRegistry.TABLE_SALES,
+                winnerId = colliding.id,
+                loserId = renumbered.id,
+                originalNumber = originalNumber,
+                newNumber = newNumber,
+                labelAr = "فاتورة بيع"
+            )
+            affected.saleIds.add(renumbered.id)
+            renumbered.customerId?.let { affected.customerIds.add(it) }
+            renumbered.accountId?.let { affected.accountIds.add(it) }
+        }
+        return SingleLineOutcome(true)
+    }
+
+    private suspend fun applyReturnWithUniqueConflictCheck(
+        line: SyncLogLine,
+        payload: JSONObject,
+        affected: AffectedEntities,
+        deviceIndexByDeviceId: Map<String, Int>
+    ): SingleLineOutcome {
+        if (db.returnDao().getReturnById(line.id) != null) return SingleLineOutcome(false)
+        var decoded = FullSyncCodec.decodeReturn(payload)
+        // If the referenced sale was already renumbered on this device, keep originalInvoiceNumber in sync.
+        val linkedSaleId = decoded.originalInvoiceId
+        if (!linkedSaleId.isNullOrBlank()) {
+            val linkedSale = db.saleDao().getSaleById(linkedSaleId)
+            if (linkedSale != null && linkedSale.invoiceNumber != decoded.originalInvoiceNumber) {
+                decoded = decoded.copy(originalInvoiceNumber = linkedSale.invoiceNumber)
+            }
+        }
+
+        val incomingMeta = resolveIncomingOriginMeta(line, decoded.createdAt)
+        val colliding = db.returnDao().getReturnByNumber(decoded.returnNumber)
+
+        if (colliding == null) {
+            val inserted = db.returnDao().insertReturnIgnore(decoded)
+            if (inserted == -1L) return SingleLineOutcome(false)
+            recordOriginMeta(SyncTableRegistry.TABLE_RETURNS, decoded.id, incomingMeta)
+            trackReturnAffected(decoded, affected)
+            return SingleLineOutcome(true)
+        }
+
+        if (colliding.id == decoded.id) {
+            return SingleLineOutcome(false)
+        }
+
+        val existingMeta = resolveLocalOriginMeta(SyncTableRegistry.TABLE_RETURNS, colliding.id, colliding.createdAt)
+        val cmp = compareOrigin(incomingMeta, decoded.id, existingMeta, colliding.id)
+        val originalNumber = decoded.returnNumber
+
+        if (cmp < 0) {
+            // Incoming return is OLDER -> keeps originalNumber; existing return gets deterministic replacement number
+            val newNumber = allocateDeterministicReplacementNumber(
+                originalNumber = originalNumber,
+                loserDeviceId = existingMeta.deviceId,
+                deviceIndexByDeviceId = deviceIndexByDeviceId,
+                isOccupied = { db.returnDao().getReturnByNumber(it) != null }
+            )
+            db.returnDao().updateReturnNumber(colliding.id, newNumber)
+            updateReturnNumberReferences(colliding.id, colliding.originalInvoiceId, originalNumber, newNumber)
+            val inserted = db.returnDao().insertReturnIgnore(decoded)
+            if (inserted == -1L) {
+                val fallbackNum = allocateDeterministicReplacementNumber(
+                    originalNumber = originalNumber,
+                    loserDeviceId = incomingMeta.deviceId,
+                    deviceIndexByDeviceId = deviceIndexByDeviceId,
+                    isOccupied = { db.returnDao().getReturnByNumber(it) != null }
+                )
+                db.returnDao().insertReturnIgnore(decoded.copy(returnNumber = fallbackNum))
+                updateReturnNumberReferences(decoded.id, decoded.originalInvoiceId, originalNumber, fallbackNum)
+            }
+            recordOriginMeta(SyncTableRegistry.TABLE_RETURNS, decoded.id, incomingMeta)
+            recordOriginMeta(SyncTableRegistry.TABLE_RETURNS, colliding.id, existingMeta)
+            recordUniqueNumberConflict(
+                table = SyncTableRegistry.TABLE_RETURNS,
+                winnerId = decoded.id,
+                loserId = colliding.id,
+                originalNumber = originalNumber,
+                newNumber = newNumber,
+                labelAr = "مرتجع"
+            )
+            trackReturnAffected(decoded, affected)
+            trackReturnAffected(colliding, affected)
+        } else {
+            // Existing return is OLDER -> keeps originalNumber; incoming return gets deterministic replacement number
+            val newNumber = allocateDeterministicReplacementNumber(
+                originalNumber = originalNumber,
+                loserDeviceId = incomingMeta.deviceId,
+                deviceIndexByDeviceId = deviceIndexByDeviceId,
+                isOccupied = { db.returnDao().getReturnByNumber(it) != null }
+            )
+            val renumbered = decoded.copy(returnNumber = newNumber)
+            db.returnDao().insertReturnIgnore(renumbered)
+            updateReturnNumberReferences(renumbered.id, renumbered.originalInvoiceId, originalNumber, newNumber)
+            recordOriginMeta(SyncTableRegistry.TABLE_RETURNS, renumbered.id, incomingMeta)
+            recordOriginMeta(SyncTableRegistry.TABLE_RETURNS, colliding.id, existingMeta)
+            recordUniqueNumberConflict(
+                table = SyncTableRegistry.TABLE_RETURNS,
+                winnerId = colliding.id,
+                loserId = renumbered.id,
+                originalNumber = originalNumber,
+                newNumber = newNumber,
+                labelAr = "مرتجع"
+            )
+            trackReturnAffected(renumbered, affected)
+        }
+        return SingleLineOutcome(true)
+    }
+
+    private fun trackReturnAffected(ret: ReturnEntity, affected: AffectedEntities) {
+        ret.originalInvoiceId?.let { affected.saleIds.add(it) }
+        ret.entityId?.let {
+            if (ret.type == ReturnType.SALE_RETURN.name) affected.customerIds.add(it)
+            else affected.supplierIds.add(it)
+        }
+        ret.accountId?.let { affected.accountIds.add(it) }
+    }
+
+    private suspend fun applyShipmentWithUniqueConflictCheck(
+        line: SyncLogLine,
+        payload: JSONObject,
+        isSnapshot: Boolean
+    ): SingleLineOutcome {
+        val existingById = db.shipmentDao().getShipmentById(line.id)
+        val decoded = FullSyncCodec.decodeShipment(payload, existingById)
+        val incomingMeta = resolveIncomingOriginMeta(line, decoded.updatedAt)
+
+        if (existingById != null) {
+            val existingMeta = resolveLocalOriginMeta(
+                SyncTableRegistry.TABLE_ORDER_SHIPMENTS,
+                existingById.id,
+                existingById.updatedAt
+            )
+            val cmp = compareOrigin(incomingMeta, decoded.id, existingMeta, existingById.id)
+            if (!isSnapshot && cmp <= 0) {
+                return SingleLineOutcome(false)
+            }
+            // Same shipment ID: update in place (no REPLACE)
+            db.shipmentDao().updateShipment(decoded)
+            recordOriginMeta(SyncTableRegistry.TABLE_ORDER_SHIPMENTS, decoded.id, incomingMeta)
+            return SingleLineOutcome(true)
+        }
+
+        val existingByOrder = db.shipmentDao().getShipmentForOrder(decoded.orderId)
+        if (existingByOrder == null) {
+            val inserted = db.shipmentDao().insertShipmentIgnore(decoded)
+            if (inserted == -1L) return SingleLineOutcome(false)
+            recordOriginMeta(SyncTableRegistry.TABLE_ORDER_SHIPMENTS, decoded.id, incomingMeta)
+            return SingleLineOutcome(true)
+        }
+
+        // Unique-index conflict on order_shipments.orderId between two different shipment UUIDs:
+        // Keep the NEWER shipment by (HLC, deviceId, id); never delete or alter orders/order_items.
+        val existingMeta = resolveLocalOriginMeta(
+            SyncTableRegistry.TABLE_ORDER_SHIPMENTS,
+            existingByOrder.id,
+            existingByOrder.updatedAt
+        )
+        val cmp = compareOrigin(incomingMeta, decoded.id, existingMeta, existingByOrder.id)
+        val winnerId = if (cmp > 0) decoded.id else existingByOrder.id
+        val loserId = if (cmp > 0) existingByOrder.id else decoded.id
+        val conflictId = canonicalPairConflictId(
+            SyncConflictEntity.TYPE_SHIPMENT_CONFLICT,
+            SyncTableRegistry.TABLE_ORDER_SHIPMENTS,
+            decoded.id,
+            existingByOrder.id
+        )
+        db.syncDao().insertConflictIgnore(
+            SyncConflictEntity(
+                id = conflictId,
+                type = SyncConflictEntity.TYPE_SHIPMENT_CONFLICT,
+                entityType = SyncTableRegistry.TABLE_ORDER_SHIPMENTS,
+                entityId = decoded.orderId,
+                titleAr = "تعارض بوليصة شحن للطلب",
+                detailsAr = "وُجدت بوليصتا شحن مختلفتان لنفس الطلب (${decoded.orderId}) من جهازين أثناء العمل دون اتصال. تم الإبقاء على البوليصة الأحدث ($winnerId) واستبعاد الأقدم ($loserId) دون المساس ببنود الطلب.",
+                createdAt = maxOf(decoded.updatedAt, existingByOrder.updatedAt),
+                resolved = false
+            )
+        )
+
+        return if (cmp > 0) {
+            db.shipmentDao().deleteShipmentById(existingByOrder.id)
+            db.shipmentDao().insertShipmentIgnore(decoded)
+            recordOriginMeta(SyncTableRegistry.TABLE_ORDER_SHIPMENTS, decoded.id, incomingMeta)
+            SingleLineOutcome(true)
+        } else {
+            recordOriginMeta(SyncTableRegistry.TABLE_ORDER_SHIPMENTS, existingByOrder.id, existingMeta)
+            SingleLineOutcome(false)
+        }
+    }
+
+    private suspend fun updateSaleNumberReferences(saleId: String, oldNumber: Long, newNumber: Long) {
+        db.returnDao().updateOriginalInvoiceNumberForSale(saleId, newNumber)
+        val sqliteDb = db.openHelper.writableDatabase
+        val oldInv = "INV-$oldNumber"
+        val newInv = "INV-$newNumber"
+        val oldHash = "#$oldNumber"
+        val newHash = "#$newNumber"
+        val oldPlain = oldNumber.toString()
+        val newPlain = newNumber.toString()
+
+        sqliteDb.execSQL(
+            "UPDATE stock_movements SET referenceNumber = CASE WHEN referenceNumber = ? THEN ? WHEN referenceNumber = ? THEN ? WHEN referenceNumber = ? THEN ? ELSE referenceNumber END WHERE referenceId = ?",
+            arrayOf<Any>(oldInv, newInv, oldHash, newHash, oldPlain, newPlain, saleId)
+        )
+        sqliteDb.execSQL(
+            "UPDATE financial_transactions SET referenceNumber = CASE WHEN referenceNumber = ? THEN ? WHEN referenceNumber = ? THEN ? WHEN referenceNumber = ? THEN ? ELSE referenceNumber END WHERE referenceId = ?",
+            arrayOf<Any>(oldInv, newInv, oldHash, newHash, oldPlain, newPlain, saleId)
+        )
+        sqliteDb.execSQL(
+            "UPDATE customer_ledger SET refNumber = CASE WHEN refNumber = ? THEN ? WHEN refNumber = ? THEN ? WHEN refNumber = ? THEN ? ELSE refNumber END WHERE refId = ?",
+            arrayOf<Any>(oldInv, newInv, oldHash, newHash, oldPlain, newPlain, saleId)
+        )
+        db.syncDao().putState(
+            SyncStateEntity(
+                key = "$RENUM_SALE_PREFIX$saleId",
+                value = "$oldNumber|$newNumber"
+            )
+        )
+    }
+
+    private suspend fun updateReturnNumberReferences(
+        returnId: String,
+        originalInvoiceId: String?,
+        oldNumber: Long,
+        newNumber: Long
+    ) {
+        val sqliteDb = db.openHelper.writableDatabase
+        val oldRet = "RET-$oldNumber"
+        val newRet = "RET-$newNumber"
+        val oldHash = "#$oldNumber"
+        val newHash = "#$newNumber"
+
+        sqliteDb.execSQL(
+            "UPDATE stock_movements SET referenceNumber = CASE WHEN referenceNumber = ? THEN ? WHEN referenceNumber = ? THEN ? ELSE referenceNumber END WHERE referenceId = ?",
+            arrayOf<Any>(oldRet, newRet, oldHash, newHash, returnId)
+        )
+        sqliteDb.execSQL(
+            "UPDATE financial_transactions SET referenceNumber = ? WHERE referenceId = ? AND referenceNumber = ?",
+            arrayOf<Any>(newRet, returnId, oldRet)
+        )
+        sqliteDb.execSQL(
+            "UPDATE customer_ledger SET refNumber = ? WHERE refId = ? AND refNumber = ?",
+            arrayOf<Any>(newRet, returnId, oldRet)
+        )
+        sqliteDb.execSQL(
+            "UPDATE supplier_ledger SET refNumber = ? WHERE refId = ? AND refNumber = ?",
+            arrayOf<Any>(newRet, returnId, oldRet)
+        )
+        db.syncDao().putState(SyncStateEntity("$RENUM_RET_REF_PREFIX$returnId:$oldNumber", newNumber.toString()))
+
+        if (!originalInvoiceId.isNullOrBlank()) {
+            sqliteDb.execSQL(
+                "UPDATE stock_movements SET referenceNumber = ? WHERE referenceId = ? AND referenceNumber = ?",
+                arrayOf<Any>(newRet, originalInvoiceId, oldRet)
+            )
+            sqliteDb.execSQL(
+                "UPDATE financial_transactions SET referenceNumber = ? WHERE referenceId = ? AND referenceNumber = ?",
+                arrayOf<Any>(newRet, originalInvoiceId, oldRet)
+            )
+            sqliteDb.execSQL(
+                "UPDATE customer_ledger SET refNumber = ? WHERE refId = ? AND refNumber = ?",
+                arrayOf<Any>(newRet, originalInvoiceId, oldRet)
+            )
+            sqliteDb.execSQL(
+                "UPDATE supplier_ledger SET refNumber = ? WHERE refId = ? AND refNumber = ?",
+                arrayOf<Any>(newRet, originalInvoiceId, oldRet)
+            )
+            db.syncDao().putState(SyncStateEntity("$RENUM_RET_REF_PREFIX$originalInvoiceId:$oldNumber", newNumber.toString()))
+        }
+    }
+
+    private suspend fun rewriteRenumberedRef(referenceId: String?, refNumber: String): String {
+        if (referenceId.isNullOrBlank() || refNumber.isBlank()) return refNumber
+        if (refNumber.startsWith("RET-")) {
+            val oldNum = refNumber.removePrefix("RET-").toLongOrNull()
+            if (oldNum != null) {
+                val mapped = db.syncDao().getStateValue("$RENUM_RET_REF_PREFIX$referenceId:$oldNum")?.toLongOrNull()
+                if (mapped != null) return "RET-$mapped"
+            }
+        }
+        val saleMap = db.syncDao().getStateValue("$RENUM_SALE_PREFIX$referenceId") ?: return refNumber
+        val sep = saleMap.indexOf('|')
+        if (sep <= 0) return refNumber
+        val oldNum = saleMap.substring(0, sep)
+        val newNum = saleMap.substring(sep + 1)
+        return when (refNumber) {
+            "INV-$oldNum" -> "INV-$newNum"
+            "#$oldNum" -> "#$newNum"
+            oldNum -> newNum
+            else -> refNumber
+        }
+    }
+
+    private suspend fun recordUniqueNumberConflict(
+        table: String,
+        winnerId: String,
+        loserId: String,
+        originalNumber: Long,
+        newNumber: Long,
+        labelAr: String
+    ) {
+        val conflictId = canonicalPairConflictId(
+            SyncConflictEntity.TYPE_UNIQUE_NUMBER_CONFLICT,
+            table,
+            winnerId,
+            loserId
+        )
+        val origDisplay = InvoiceNumbering.format(originalNumber)
+        val newDisplay = InvoiceNumbering.format(newNumber)
+        db.syncDao().insertConflictIgnore(
+            SyncConflictEntity(
+                id = conflictId,
+                type = SyncConflictEntity.TYPE_UNIQUE_NUMBER_CONFLICT,
+                entityType = table,
+                entityId = loserId,
+                titleAr = "تعارض رقم $labelAr أثناء المزامنة",
+                detailsAr = "تطابق رقم $labelAr ($origDisplay) بين جهازين أثناء العمل دون اتصال. احتفظ السجل الأقدم بالرقم ($origDisplay)، وتم ترقيم السجل الآخر تلقائياً إلى ($newDisplay) مع حفظ جميع البنود وتحديث المراجع.",
+                createdAt = System.currentTimeMillis(),
+                resolved = false
+            )
+        )
+    }
+
+    // =========================================================================
+    // 5. Master Table Tombstone vs Update Rules (All 9 Master Tables)
+    // =========================================================================
+
+    private suspend fun recordDeleteUpdateConflict(
+        table: String,
+        entityId: String,
+        updateTs: Long,
+        deleteTs: Long
+    ) {
+        val tableLabelAr = SyncTableRegistry.BY_TABLE_NAME[table]?.labelAr ?: table
+        val conflictId = "${SyncConflictEntity.TYPE_DELETE_UPDATE_CONFLICT}:$table:$entityId"
+        db.syncDao().insertConflictIgnore(
+            SyncConflictEntity(
+                id = conflictId,
+                type = SyncConflictEntity.TYPE_DELETE_UPDATE_CONFLICT,
+                entityType = table,
+                entityId = entityId,
+                titleAr = "تعارض حذف وتعديل في $tableLabelAr",
+                detailsAr = "تم تعديل سجل في $tableLabelAr ($entityId) بتوقيت أحدث من عملية حذف سابقة على جهاز آخر. تم اعتماد التعديل الأحدث وإعادة تفعيل السجل تلقائياً للمراجعة.",
+                createdAt = maxOf(updateTs, deleteTs),
+                resolved = false
+            )
+        )
+    }
+
     private suspend fun applyMasterDelete(
         line: SyncLogLine,
         affected: AffectedEntities
@@ -876,18 +1445,51 @@ class SyncLocalApplier(
         val table = line.table
         val id = line.id
         val sqliteDb = db.openHelper.writableDatabase
-        var localUpdatedAt: Long? = null
         if (table in SyncTableRegistry.TABLE_NAMES) {
-            sqliteDb.query("SELECT updatedAt FROM `$table` WHERE CAST(id AS TEXT) = ? LIMIT 1", arrayOf(id)).use { c ->
-                if (c.moveToFirst()) localUpdatedAt = c.getLong(0)
+            var localUpdatedAt: Long? = null
+            var localDeviceId: String? = null
+            sqliteDb.query(
+                "SELECT updatedAt, deviceId FROM `$table` WHERE CAST(id AS TEXT) = ? LIMIT 1",
+                arrayOf(id)
+            ).use { c ->
+                if (c.moveToFirst()) {
+                    localUpdatedAt = c.getLong(0)
+                    localDeviceId = if (c.isNull(1)) null else c.getString(1)
+                }
             }
-            if (localUpdatedAt != null && localUpdatedAt!! > line.updatedAt) {
-                return SingleLineOutcome(false)
+            if (localUpdatedAt != null) {
+                val localDev = localDeviceId ?: ""
+                val localUpdateIsNewer = localUpdatedAt!! > line.updatedAt ||
+                    (localUpdatedAt!! == line.updatedAt && localDev > line.deviceId)
+                if (localUpdateIsNewer) {
+                    recordDeleteUpdateConflict(
+                        table = table,
+                        entityId = id,
+                        updateTs = localUpdatedAt!!,
+                        deleteTs = line.updatedAt
+                    )
+                    return SingleLineOutcome(false)
+                }
+            }
+            val existingTomb = db.syncDao().getTombstone(table, id)
+            if (existingTomb != null && localUpdatedAt == null) {
+                val existingDev = existingTomb.deviceId ?: ""
+                val incomingDeleteIsNewer = line.updatedAt > existingTomb.deletedAt ||
+                    (line.updatedAt == existingTomb.deletedAt && line.deviceId > existingDev)
+                if (!incomingDeleteIsNewer) {
+                    return SingleLineOutcome(false)
+                }
             }
             sqliteDb.execSQL("DELETE FROM `$table` WHERE CAST(id AS TEXT) = ?", arrayOf<Any>(id))
+            val finalDeletedAt = maxOf(line.updatedAt, existingTomb?.deletedAt ?: 0L)
+            val finalDeleteDev = if (existingTomb != null && existingTomb.deletedAt > line.updatedAt) {
+                existingTomb.deviceId
+            } else {
+                line.deviceId
+            }
             sqliteDb.execSQL(
                 "INSERT OR REPLACE INTO `sync_tombstones` (`entityType`, `entityId`, `deletedAt`, `deviceId`) VALUES (?, ?, ?, ?)",
-                arrayOf<Any?>(table, id, line.updatedAt, line.deviceId)
+                arrayOf<Any?>(table, id, finalDeletedAt, finalDeleteDev)
             )
             if (table == SyncTableRegistry.TABLE_PRODUCTS) {
                 sqliteDb.query("SELECT DISTINCT saleId FROM sale_items WHERE productId = ?", arrayOf(id)).use { c ->
@@ -900,14 +1502,36 @@ class SyncLocalApplier(
         return SingleLineOutcome(false)
     }
 
-    private fun shouldApplyMaster(
+    private suspend fun shouldApplyMaster(
+        table: String,
+        entityId: String,
         localUpdatedAt: Long?,
         localDeviceId: String?,
         incoming: SyncLogLine,
         isSnapshot: Boolean
     ): Boolean {
+        val incomingTs = maxOf(incoming.updatedAt, incoming.payload?.optLong("updatedAt", 0L) ?: 0L)
+
+        // Check tombstone first: a newer delete MUST NOT be resurrected by a stale offline update;
+        // a deterministically newer update after an older delete wins AND logs a conflict.
+        val tombstone = db.syncDao().getTombstone(table, entityId)
+        if (tombstone != null) {
+            val tombDev = tombstone.deviceId ?: ""
+            val updateIsNewer = incomingTs > tombstone.deletedAt ||
+                (incomingTs == tombstone.deletedAt && incoming.deviceId > tombDev)
+            if (!updateIsNewer) {
+                return false
+            }
+            recordDeleteUpdateConflict(
+                table = table,
+                entityId = entityId,
+                updateTs = incomingTs,
+                deleteTs = tombstone.deletedAt
+            )
+            return true
+        }
+
         if (isSnapshot || localUpdatedAt == null) return true
-        val incomingTs = incoming.updatedAt
         if (incomingTs > localUpdatedAt) return true
         if (incomingTs < localUpdatedAt) return false
         return incoming.deviceId >= (localDeviceId ?: "")
@@ -1067,5 +1691,8 @@ class SyncLocalApplier(
     companion object {
         const val DEFAULT_CHUNK_SIZE = 500
         const val MAX_SNAPSHOT_AUDIT_LOGS = 2000
+        const val ORIGIN_META_PREFIX = "meta_"
+        const val RENUM_SALE_PREFIX = "renum_sales:"
+        const val RENUM_RET_REF_PREFIX = "renum_ret_ref:"
     }
 }

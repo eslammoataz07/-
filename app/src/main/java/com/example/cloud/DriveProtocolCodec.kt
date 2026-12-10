@@ -13,7 +13,8 @@ data class SyncLogLine(
     val hlc: String,
     val deviceId: String,
     val updatedAt: Long,
-    val payload: JSONObject? = null
+    val payload: JSONObject? = null,
+    val originHlc: String? = null
 ) {
     fun toJsonLine(): String = JSONObject().apply {
         put("t", table)
@@ -23,6 +24,7 @@ data class SyncLogLine(
         put("dev", deviceId)
         put("ts", updatedAt)
         if (payload != null) put("p", payload)
+        if (!originHlc.isNullOrBlank()) put("ohlc", originHlc)
     }.toString()
 
     companion object {
@@ -37,7 +39,8 @@ data class SyncLogLine(
                 hlc = obj.optString("hlc", ""),
                 deviceId = obj.optString("dev", ""),
                 updatedAt = obj.optLong("ts", 0L),
-                payload = obj.optJSONObject("p")
+                payload = obj.optJSONObject("p"),
+                originHlc = obj.optString("ohlc", "").takeIf { it.isNotBlank() && it != "null" }
             )
         }
     }

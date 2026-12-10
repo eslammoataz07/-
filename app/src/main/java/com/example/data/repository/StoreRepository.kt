@@ -25,6 +25,38 @@ class StoreRepository(
         InvoiceNumbering.MAX_DEVICE_INDEX
     )
 
+    private suspend fun allocateNextFreeSaleNumber(deviceIdx: Int): Long {
+        val maxInRange = db.saleDao().getMaxInvoiceNumberInRange(
+            InvoiceNumbering.rangeStart(deviceIdx),
+            InvoiceNumbering.normalRangeEnd(deviceIdx)
+        )
+        var candidate = InvoiceNumbering.nextNumber(deviceIdx, maxInRange, 1000L)
+        val rangeLimit = InvoiceNumbering.rangeEnd(deviceIdx)
+        while (db.saleDao().getSaleByInvoiceNumber(candidate) != null) {
+            candidate++
+            if (candidate > rangeLimit) {
+                throw IllegalStateException("نفدت الأرقام المتاحة لنطاق الجهاز #$deviceIdx")
+            }
+        }
+        return candidate
+    }
+
+    private suspend fun allocateNextFreeReturnNumber(deviceIdx: Int): Long {
+        val maxInRange = db.returnDao().getMaxReturnNumberInRange(
+            InvoiceNumbering.rangeStart(deviceIdx),
+            InvoiceNumbering.normalRangeEnd(deviceIdx)
+        )
+        var candidate = InvoiceNumbering.nextNumber(deviceIdx, maxInRange, 8000L)
+        val rangeLimit = InvoiceNumbering.rangeEnd(deviceIdx)
+        while (db.returnDao().getReturnByNumber(candidate) != null) {
+            candidate++
+            if (candidate > rangeLimit) {
+                throw IllegalStateException("نفدت أرقام المرتجعات المتاحة لنطاق الجهاز #$deviceIdx")
+            }
+        }
+        return candidate
+    }
+
     var onUserBiometricInvalidated: ((String) -> Unit)? = null
     var onAllBiometricsReset: (() -> Unit)? = null
 
@@ -1234,11 +1266,7 @@ class StoreRepository(
         }
 
         val deviceIdx = currentDeviceIndex()
-        val maxSaleInRange = db.saleDao().getMaxInvoiceNumberInRange(
-            InvoiceNumbering.rangeStart(deviceIdx),
-            InvoiceNumbering.rangeEnd(deviceIdx)
-        )
-        val nextInvoiceNumber = InvoiceNumbering.nextNumber(deviceIdx, maxSaleInRange, 1000L)
+        val nextInvoiceNumber = allocateNextFreeSaleNumber(deviceIdx)
         val finalSale = sale.copy(
             invoiceNumber = nextInvoiceNumber,
             customerId = effectiveCustomerId,
@@ -1250,7 +1278,10 @@ class StoreRepository(
             userId = currentUser?.id ?: "",
             userName = currentUser?.fullName ?: "مسؤول المبيعات"
         )
-        db.saleDao().insertSale(finalSale)
+        val insertedSaleRow = db.saleDao().insertSaleIgnore(finalSale)
+        if (insertedSaleRow == -1L) {
+            throw IllegalStateException("تعذر حفظ الفاتورة بسبب تضارب رقم الفاتورة، يرجى المحاولة مرة أخرى")
+        }
 
         val updatedItems = mutableListOf<SaleItemEntity>()
         val materialsToInsert = mutableListOf<SaleItemMaterialEntity>()
@@ -1524,7 +1555,7 @@ class StoreRepository(
         val deviceIdx = currentDeviceIndex()
         val maxPurchInRange = db.purchaseDao().getMaxInvoiceNumberInRange(
             InvoiceNumbering.rangeStart(deviceIdx),
-            InvoiceNumbering.rangeEnd(deviceIdx)
+            InvoiceNumbering.normalRangeEnd(deviceIdx)
         )
         val nextNumber = InvoiceNumbering.nextNumber(deviceIdx, maxPurchInRange, 5000L)
         val finalPurchase = purchase.copy(
@@ -1666,11 +1697,7 @@ class StoreRepository(
 
         // Process each return item and calculate exact proportional refund
         val deviceIdx = currentDeviceIndex()
-        val maxRetInRange = db.returnDao().getMaxReturnNumberInRange(
-            InvoiceNumbering.rangeStart(deviceIdx),
-            InvoiceNumbering.rangeEnd(deviceIdx)
-        )
-        val nextReturnNo = InvoiceNumbering.nextNumber(deviceIdx, maxRetInRange, 8000L)
+        val nextReturnNo = allocateNextFreeReturnNumber(deviceIdx)
         val processedItems = mutableListOf<ReturnItemEntity>()
 
         for (item in itemsToReturn) {
@@ -1817,7 +1844,10 @@ class StoreRepository(
             userId = currentUser?.id ?: "",
             userName = currentUser?.fullName ?: "النظام"
         )
-        db.returnDao().insertReturn(returnEntity)
+        val insertedReturnRow = db.returnDao().insertReturnIgnore(returnEntity)
+        if (insertedReturnRow == -1L) {
+            throw IllegalStateException("تعذر حفظ المرتجع بسبب تضارب رقم المرتجع، يرجى المحاولة مرة أخرى")
+        }
 
         val itemsWithReturnId = processedItems.map { it.copy(returnId = returnEntity.id) }
         db.returnDao().insertReturnItems(itemsWithReturnId)
@@ -2482,7 +2512,7 @@ class StoreRepository(
         val deviceIdx = currentDeviceIndex()
         val maxOrderInRange = db.orderDao().getMaxOrderNumberInRange(
             InvoiceNumbering.rangeStart(deviceIdx),
-            InvoiceNumbering.rangeEnd(deviceIdx)
+            InvoiceNumbering.normalRangeEnd(deviceIdx)
         )
         val nextOrderNumber = InvoiceNumbering.nextNumber(deviceIdx, maxOrderInRange, 2000L)
         val finalOrder = order.copy(orderNumber = nextOrderNumber)
@@ -2631,11 +2661,7 @@ class StoreRepository(
             }
 
             val deviceIdx = currentDeviceIndex()
-            val maxInvInRange = db.saleDao().getMaxInvoiceNumberInRange(
-                InvoiceNumbering.rangeStart(deviceIdx),
-                InvoiceNumbering.rangeEnd(deviceIdx)
-            )
-            val nextInv = InvoiceNumbering.nextNumber(deviceIdx, maxInvInRange, 1000L)
+            val nextInv = allocateNextFreeSaleNumber(deviceIdx)
             val roundedOrderPaid = round2(paidAmount)
             val roundedOrderRemaining = round2(remainingAmount)
             val sale = SaleEntity(
@@ -2655,7 +2681,10 @@ class StoreRepository(
                 userId = currentUser?.id ?: "",
                 userName = currentUser?.fullName ?: "مسؤول المبيعات"
             )
-            db.saleDao().insertSale(sale)
+            val insertedOrderSaleRow = db.saleDao().insertSaleIgnore(sale)
+            if (insertedOrderSaleRow == -1L) {
+                throw IllegalStateException("تعذر حفظ فاتورة الطلب بسبب تضارب رقم الفاتورة، يرجى المحاولة مرة أخرى")
+            }
 
             val materialsToInsert = mutableListOf<SaleItemMaterialEntity>()
             val saleItems = items.map { item ->
@@ -2896,7 +2925,14 @@ class StoreRepository(
                 updatedAt = now
             )
         }
-        db.shipmentDao().insertShipment(toSave)
+        if (existing != null) {
+            db.shipmentDao().updateShipment(toSave)
+        } else {
+            val insertedShip = db.shipmentDao().insertShipmentIgnore(toSave)
+            if (insertedShip == -1L) {
+                db.shipmentDao().updateShipment(toSave)
+            }
+        }
         val orderNumLabel = order.orderNumber.toString()
         db.auditLogDao().insertLog(
             AuditLogEntity(
