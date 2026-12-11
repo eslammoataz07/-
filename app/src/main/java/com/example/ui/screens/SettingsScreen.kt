@@ -71,9 +71,17 @@ fun SettingsScreen(
     viewModel: MainViewModel,
     onBack: () -> Unit,
     onNavigateToUsers: () -> Unit = {},
-    onNavigateToBackup: () -> Unit = {}
+    onNavigateToBackup: () -> Unit = {},
+    initialPage: SettingsPage = SettingsPage.HUB,
+    onInitialPageConsumed: () -> Unit = {}
 ) {
-    var settingsPage by rememberSaveable { mutableStateOf(SettingsPage.HUB) }
+    var settingsPage by rememberSaveable { mutableStateOf(initialPage) }
+    LaunchedEffect(initialPage) {
+        if (initialPage != SettingsPage.HUB) {
+            settingsPage = initialPage
+            onInitialPageConsumed()
+        }
+    }
 
     val context = androidx.compose.ui.platform.LocalContext.current
     val scope = rememberCoroutineScope()

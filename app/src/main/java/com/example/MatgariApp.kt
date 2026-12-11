@@ -70,7 +70,14 @@ class MatgariApp : Application(), ImageLoaderFactory {
     }
 
     val driveAuthProvider: DriveAuthProvider by lazy {
-        GoogleDriveAuthProvider(this)
+        GoogleDriveAuthProvider(
+            appContext = this,
+            accountEmailProvider = {
+                cloudIdentityProvider.currentIdentity?.email
+                    ?: GoogleIdentityProvider.getPersistedEmail(this)
+                    ?: cloudSyncPrefs.signedInEmail
+            }
+        )
     }
 
     val driveSyncTransport: DriveSyncTransport by lazy {

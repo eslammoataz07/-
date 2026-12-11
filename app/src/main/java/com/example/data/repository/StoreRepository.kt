@@ -1617,7 +1617,173 @@ class StoreRepository(
         now: Long = System.currentTimeMillis(),
         retentionDays: Long = 30L
     ): Int = notesDelegate.purgeExpiredTrashNotes(now, retentionDays)
+
+    // -------------------------------------------------------------------------
+    // Products Excel Import / Export & Duplicate / Internal Barcode Management
+    // -------------------------------------------------------------------------
+
+    suspend fun exportProductsToExcel(
+        outputDir: java.io.File,
+        baseFileName: String = com.example.util.excel.ProductExcelManager.defaultExportFileName(),
+        currentUser: UserEntity?,
+        maxRowsPerSheet: Int = com.example.util.excel.ProductExcelManager.DEFAULT_MAX_ROWS_PER_SHEET,
+        splitIntoSeparateFiles: Boolean = false,
+        isCancelled: () -> Boolean = { false },
+        onProgress: ((exportedRows: Int, totalRows: Int) -> Unit)? = null
+    ): com.example.util.excel.ProductExportResult {
+        return com.example.util.excel.ProductExcelManager.exportProductsStreaming(
+            db = db,
+            repository = this,
+            outputDir = outputDir,
+            baseFileName = baseFileName,
+            actor = currentUser,
+            maxRowsPerSheet = maxRowsPerSheet,
+            splitIntoSeparateFiles = splitIntoSeparateFiles,
+            isCancelled = isCancelled,
+            onProgress = onProgress
+        )
+    }
+
+    suspend fun previewProductsExcelImport(
+        file: java.io.File,
+        fileNameHint: String? = null,
+        currentUser: UserEntity?,
+        options: com.example.util.excel.ProductImportOptions = com.example.util.excel.ProductImportOptions(),
+        errorReportOutputFile: java.io.File? = null,
+        isCancelled: () -> Boolean = { false },
+        onProgress: ((processedRows: Int) -> Unit)? = null
+    ): com.example.util.excel.ProductImportPreview {
+        return com.example.util.excel.ProductExcelManager.previewImport(
+            db = db,
+            repository = this,
+            file = file,
+            fileNameHint = fileNameHint,
+            actor = currentUser,
+            options = options,
+            errorReportOutputFile = errorReportOutputFile,
+            isCancelled = isCancelled,
+            onProgress = onProgress
+        )
+    }
+
+    suspend fun importProductsFromExcel(
+        context: android.content.Context,
+        file: java.io.File,
+        fileNameHint: String? = null,
+        currentUser: UserEntity?,
+        options: com.example.util.excel.ProductImportOptions = com.example.util.excel.ProductImportOptions(),
+        totalRowsEstimate: Int = 0,
+        errorReportOutputFile: java.io.File? = null,
+        safetyBackupCreator: (suspend () -> java.io.File?)? = null,
+        cloudSyncManager: com.example.cloud.CloudSyncManager? = null,
+        syncScope: kotlinx.coroutines.CoroutineScope? = null,
+        isCancelled: () -> Boolean = { false },
+        onProgress: ((com.example.util.excel.ProductImportProgress) -> Unit)? = null
+    ): com.example.util.excel.ProductImportResult {
+        return com.example.util.excel.ProductExcelManager.executeImport(
+            context = context,
+            db = db,
+            repository = this,
+            file = file,
+            fileNameHint = fileNameHint,
+            actor = currentUser,
+            options = options,
+            totalRowsEstimate = totalRowsEstimate,
+            errorReportOutputFile = errorReportOutputFile,
+            safetyBackupCreator = safetyBackupCreator,
+            cloudSyncManager = cloudSyncManager,
+            syncScope = syncScope,
+            isCancelled = isCancelled,
+            onProgress = onProgress
+        )
+    }
+
+    suspend fun findDuplicateBarcodes(currentUser: UserEntity?): List<DuplicateBarcodeGroup> {
+        requireAuthorizedActor(currentUser, Permissions.PRODUCTS_VIEW, "فحص الباركودات المكررة")
+        val duplicates = db.productDao().getProductsWithDuplicateBarcodes()
+        return duplicates
+            .groupBy { it.barcode.trim() }
+            .entries
+            .filter { it.key.isNotEmpty() && it.value.size > 1 }
+            .map { (barcode, list) -> DuplicateBarcodeGroup(barcode = barcode, products = list) }
+    }
+
+    suspend fun resolveDuplicateBarcode(
+        productId: String,
+        newBarcode: String,
+        currentUser: UserEntity?
+    ) = db.withTransaction {
+        val actor = requireAuthorizedActor(currentUser, Permissions.PRODUCTS_EDIT, "تعديل باركود منتج")
+        val product = db.productDao().getProductById(productId)
+            ?: throw IllegalArgumentException("المنتج غير موجود")
+        val cleaned = newBarcode.trim()
+        if (cleaned.isNotEmpty()) {
+            val conflicting = db.productDao().getAllProductsByBarcode(cleaned)
+                .firstOrNull { it.id != productId }
+            if (conflicting != null) {
+                throw DuplicateEntityException("الباركود ($cleaned) مستخدم بالفعل للمنتج: ${conflicting.name}")
+            }
+        }
+        val now = System.currentTimeMillis()
+        db.productDao().updateProductBarcode(productId, cleaned, maxOf(now, product.updatedAt + 1L))
+        db.auditLogDao().insertLog(
+            AuditLogEntity(
+                userId = actor.id,
+                userName = actor.fullName,
+                action = "تعديل باركود منتج",
+                details = "${product.name}: '${product.barcode}' ← '$cleaned'"
+            )
+        )
+    }
+
+    suspend fun getProductsWithoutBarcode(currentUser: UserEntity?): List<ProductEntity> {
+        requireAuthorizedActor(currentUser, Permissions.PRODUCTS_VIEW, "عرض المنتجات بدون باركود")
+        return db.productDao().getProductsWithoutBarcode()
+    }
+
+    suspend fun getAllNonEmptyBarcodes(): Set<String> =
+        db.productDao().getAllNonEmptyBarcodes().toSet()
+
+    suspend fun assignGeneratedBarcodes(
+        assignments: Map<String, String>,
+        currentUser: UserEntity?
+    ): Int {
+        val actor = requireAuthorizedActor(currentUser, Permissions.PRODUCTS_EDIT, "توليد وحفظ باركودات داخلية للمنتجات")
+        if (assignments.isEmpty()) return 0
+        var updatedCount = 0
+        db.withTransaction {
+            val now = System.currentTimeMillis()
+            val existingBarcodes = db.productDao().getAllNonEmptyBarcodes().toMutableSet()
+            for ((productId, rawBarcode) in assignments) {
+                val cleaned = rawBarcode.trim()
+                if (cleaned.isEmpty()) continue
+                if (cleaned in existingBarcodes) {
+                    throw DuplicateEntityException("تعارض باركود أثناء الحفظ: $cleaned موجود بالفعل")
+                }
+                val product = db.productDao().getProductById(productId) ?: continue
+                db.productDao().updateProductBarcode(productId, cleaned, maxOf(now, product.updatedAt + 1L))
+                existingBarcodes.add(cleaned)
+                updatedCount++
+            }
+            if (updatedCount > 0) {
+                db.auditLogDao().insertLog(
+                    AuditLogEntity(
+                        userId = actor.id,
+                        userName = actor.fullName,
+                        action = "توليد باركود داخلي للمنتجات",
+                        details = "تم توليد وحفظ باركود داخلي لعدد $updatedCount منتج"
+                    )
+                )
+            }
+        }
+        return updatedCount
+    }
 }
+
+data class DuplicateBarcodeGroup(
+    val barcode: String,
+    val products: List<ProductEntity>
+)
 
 data class CustomerDiscrepancy(
     val customer: CustomerEntity,

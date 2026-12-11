@@ -65,7 +65,9 @@ sealed class DriveAuthResult {
     ) : DriveAuthResult()
 
     data class ReauthRequired(
-        val reason: String = "أعد ربط حساب جوجل"
+        val reason: String = "أعد ربط حساب جوجل",
+        val reasonCode: String = "REAUTH_REQUIRED",
+        val technicalDetail: String = reasonCode
     ) : DriveAuthResult()
 
     data class Error(
@@ -87,4 +89,12 @@ interface DriveAuthProvider {
     fun saveAccessToken(token: String, expiresAtMillis: Long = System.currentTimeMillis() + 50L * 60L * 1000L)
 
     fun clearAccessToken()
+
+    /**
+     * يمسح رمز الوصول المنتهي/المرفوض محلياً ومن طبقة خدمات Google (مثل GoogleAuthUtil.clearToken)
+     * قبل محاولة التجديد الصامت بعد استجابة HTTP 401.
+     */
+    suspend fun invalidateAccessToken(token: String?) {
+        clearAccessToken()
+    }
 }

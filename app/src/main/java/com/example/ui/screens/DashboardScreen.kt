@@ -46,7 +46,8 @@ fun DashboardScreen(
     onNavigateToPurchases: () -> Unit,
     onNavigateToSuppliers: () -> Unit,
     onSelectSale: (SaleEntity) -> Unit,
-    onNavigateToBackup: () -> Unit = {}
+    onNavigateToBackup: () -> Unit = {},
+    onNavigateToCloudSync: () -> Unit = {}
 ) {
     val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
     val cloudSyncState by viewModel.cloudSyncManager.state.collectAsStateWithLifecycle()
@@ -178,6 +179,56 @@ fun DashboardScreen(
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text("بيع جديد (POS)", fontWeight = FontWeight.Bold, fontSize = 13.sp)
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (cloudSyncState.isLinkedActive && (cloudSyncState.needsGoogleReauth || cloudSyncState.needsDriveAuthorization)) {
+                item {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.85f),
+                        border = androidx.compose.foundation.BorderStroke(
+                            1.dp,
+                            MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("dashboard_reauth_banner")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.CloudOff,
+                                contentDescription = "توقفت المزامنة السحابية",
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "توقفت مزامنة Google Drive مؤقتاً",
+                                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                                Text(
+                                    text = cloudSyncState.lastAuthFailureReasonAr
+                                        ?: "أعد ربط حساب جوجل لاستئناف المزامنة بين أجهزتك.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f),
+                                    maxLines = 2
+                                )
+                            }
+                            FilledTonalButton(
+                                onClick = onNavigateToCloudSync,
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("dashboard_reauth_btn")
+                            ) {
+                                Text("إعادة الربط", fontWeight = FontWeight.Bold)
                             }
                         }
                     }

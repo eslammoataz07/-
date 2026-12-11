@@ -26,274 +26,48 @@ data class ExcelSheetData(
 
 /**
  * Generates standard Microsoft Excel (.xlsx) workbooks conforming to the OpenXML standard.
- * Uses the universal OpenXML shared strings table (xl/sharedStrings.xml) which guarantees
- * 100% full compatibility across all mobile viewers (WPS Office, MS Excel Mobile, Google Sheets)
- * as well as desktop Microsoft Excel, Apple Numbers, and LibreOffice.
+ * Uses [com.example.util.excel.StreamingXlsxWorkbook] for true O(1) memory streaming output
+ * while maintaining full compatibility with Microsoft Excel, Google Sheets, WPS Office,
+ * Apple Numbers, and LibreOffice.
  */
 object ExcelExportHelper {
 
-    private fun escapeXml(text: String): String {
-        return text
-            .replace("&", "&amp;")
-            .replace("<", "&lt;")
-            .replace(">", "&gt;")
-            .replace("\"", "&quot;")
-            .replace("'", "&apos;")
-    }
-
-    private fun getColumnLetter(colIndex: Int): String {
-        var c = colIndex
-        val sb = StringBuilder()
-        while (c >= 0) {
-            sb.insert(0, ('A'.code + (c % 26)).toChar())
-            c = (c / 26) - 1
-        }
-        return sb.toString()
-    }
-
     /**
-     * Builds and writes a full multi-sheet .xlsx OpenXML zip file with a global Shared String Table.
+     * Streams a multi-sheet .xlsx OpenXML zip file directly to disk using constant memory.
      */
     fun writeMultiSheetXlsx(
         file: File,
         sheets: List<ExcelSheetData>
     ) {
-        // Collect all unique strings across all sheets for the sharedStrings.xml table
-        val stringIndexMap = LinkedHashMap<String, Int>()
-        var stringCounter = 0
-
-        fun registerString(str: String): Int {
-            return stringIndexMap.getOrPut(str) {
-                stringCounter++
-            }
+        if (sheets.isEmpty()) return
+        val specs = sheets.map { sheet ->
+            val textCols = sheet.headers.mapIndexedNotNull { idx, h ->
+                val lower = h.lowercase(Locale.ROOT)
+                if (lower.contains("باركود") || lower.contains("barcode") || lower.contains("sku") || lower.contains("هاتف") || lower.contains("واتساب")) {
+                    idx
+                } else null
+            }.toSet()
+            com.example.util.excel.StreamingSheetSpec(
+                name = sheet.name,
+                headers = sheet.headers,
+                colWidths = sheet.colWidths,
+                textColumnIndices = textCols,
+                rightToLeft = true,
+                freezeHeaderRow = true
+            )
         }
-
-        // Register headers and cell strings
-        for (sheet in sheets) {
-            for (h in sheet.headers) {
-                registerString(h)
-            }
-            for (row in sheet.rows) {
-                for (cell in row) {
-                    if (cell != null && cell !is Number) {
-                        registerString(cell.toString())
+        val totalRows = sheets.sumOf { it.rows.size }
+        com.example.util.excel.StreamingXlsxWorkbook.open(
+            file = file,
+            sheetSpecs = specs,
+            useSharedStrings = totalRows <= 5_000
+        ).use { workbook ->
+            for (sheetIdx in sheets.indices) {
+                workbook.beginSheet(sheetIdx).use { rowWriter ->
+                    for (row in sheets[sheetIdx].rows) {
+                        rowWriter.writeRow(row)
                     }
                 }
-            }
-        }
-
-        // 1. [Content_Types].xml
-        val contentTypesBuilder = StringBuilder()
-        contentTypesBuilder.append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n")
-        contentTypesBuilder.append("<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\n")
-        contentTypesBuilder.append("  <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\n")
-        contentTypesBuilder.append("  <Default Extension=\"xml\" ContentType=\"application/xml\"/>\n")
-        contentTypesBuilder.append("  <Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>\n")
-        contentTypesBuilder.append("  <Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>\n")
-        contentTypesBuilder.append("  <Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStringTable+xml\"/>\n")
-        for (i in sheets.indices) {
-            val sheetNum = i + 1
-            contentTypesBuilder.append("  <Override PartName=\"/xl/worksheets/sheet$sheetNum.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>\n")
-        }
-        contentTypesBuilder.append("</Types>")
-
-        // 2. _rels/.rels
-        val rootRelsXml = """
-            <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-            <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-              <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
-            </Relationships>
-        """.trimIndent()
-
-        // 3. xl/_rels/workbook.xml.rels
-        val wbRelsBuilder = StringBuilder()
-        wbRelsBuilder.append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n")
-        wbRelsBuilder.append("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n")
-        var relId = 1
-        for (i in sheets.indices) {
-            val sheetNum = i + 1
-            wbRelsBuilder.append("  <Relationship Id=\"rId$relId\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet$sheetNum.xml\"/>\n")
-            relId++
-        }
-        val stylesRelId = "rId$relId"
-        wbRelsBuilder.append("  <Relationship Id=\"$stylesRelId\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>\n")
-        relId++
-        val sharedStringsRelId = "rId$relId"
-        wbRelsBuilder.append("  <Relationship Id=\"$sharedStringsRelId\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings\" Target=\"sharedStrings.xml\"/>\n")
-        wbRelsBuilder.append("</Relationships>")
-
-        // 4. xl/workbook.xml
-        val wbBuilder = StringBuilder()
-        wbBuilder.append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n")
-        wbBuilder.append("<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\n")
-        wbBuilder.append("  <sheets>\n")
-        for (i in sheets.indices) {
-            val sheetNum = i + 1
-            val safeName = escapeXml(sheets[i].name.ifBlank { "ورقة $sheetNum" })
-            wbBuilder.append("    <sheet name=\"$safeName\" sheetId=\"$sheetNum\" r:id=\"rId$sheetNum\"/>\n")
-        }
-        wbBuilder.append("  </sheets>\n")
-        wbBuilder.append("</workbook>")
-
-        // 5. xl/styles.xml
-        val stylesXml = """
-            <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-            <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-              <fonts count="2">
-                <font>
-                  <sz val="11"/>
-                  <color theme="1"/>
-                  <name val="Calibri"/>
-                  <family val="2"/>
-                </font>
-                <font>
-                  <b/>
-                  <sz val="11"/>
-                  <color rgb="FFFFFFFF"/>
-                  <name val="Calibri"/>
-                  <family val="2"/>
-                </font>
-              </fonts>
-              <fills count="4">
-                <fill><patternFill patternType="none"/></fill>
-                <fill><patternFill patternType="gray125"/></fill>
-                <fill><patternFill patternType="solid"><fgColor rgb="FF1E3A8A"/></patternFill></fill>
-                <fill><patternFill patternType="solid"><fgColor rgb="FFF1F5F9"/></patternFill></fill>
-              </fills>
-              <borders count="2">
-                <border><left/><right/><top/><bottom/><diagonal/></border>
-                <border>
-                  <left style="thin"><color rgb="FFCBD5E1"/></left>
-                  <right style="thin"><color rgb="FFCBD5E1"/></right>
-                  <top style="thin"><color rgb="FFCBD5E1"/></top>
-                  <bottom style="thin"><color rgb="FFCBD5E1"/></bottom>
-                  <diagonal/>
-                </border>
-              </borders>
-              <cellStyleXfs count="1">
-                <xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>
-              </cellStyleXfs>
-              <cellXfs count="5">
-                <!-- 0: Standard Text (White bg, border, centered) -->
-                <xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1">
-                  <alignment horizontal="center" vertical="center"/>
-                </xf>
-                <!-- 1: Header (Navy bg, bold white, border, centered, wrap) -->
-                <xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1">
-                  <alignment horizontal="center" vertical="center" wrapText="1"/>
-                </xf>
-                <!-- 2: Zebra Text (Soft blue-gray bg, border, centered) -->
-                <xf numFmtId="0" fontId="0" fillId="3" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1">
-                  <alignment horizontal="center" vertical="center"/>
-                </xf>
-                <!-- 3: Number 0.00 (White bg, border, right-aligned) -->
-                <xf numFmtId="2" fontId="0" fillId="0" borderId="1" xfId="0" applyFont="1" applyNumberFormat="1" applyBorder="1" applyAlignment="1">
-                  <alignment horizontal="right" vertical="center"/>
-                </xf>
-                <!-- 4: Zebra Number 0.00 (Soft bg, border, right-aligned) -->
-                <xf numFmtId="2" fontId="0" fillId="3" borderId="1" xfId="0" applyFont="1" applyNumberFormat="1" applyFill="1" applyBorder="1" applyAlignment="1">
-                  <alignment horizontal="right" vertical="center"/>
-                </xf>
-              </cellXfs>
-            </styleSheet>
-        """.trimIndent()
-
-        // 6. xl/sharedStrings.xml
-        val sharedStringsBuilder = StringBuilder()
-        sharedStringsBuilder.append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n")
-        sharedStringsBuilder.append("<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"${stringIndexMap.size}\" uniqueCount=\"${stringIndexMap.size}\">\n")
-        for ((str, _) in stringIndexMap) {
-            val escaped = escapeXml(str)
-            sharedStringsBuilder.append("  <si><t xml:space=\"preserve\">$escaped</t></si>\n")
-        }
-        sharedStringsBuilder.append("</sst>")
-
-        // 7. Worksheets xml
-        val worksheetXmls = sheets.map { sheet ->
-            val sheetXmlBuilder = StringBuilder()
-            sheetXmlBuilder.append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n")
-            sheetXmlBuilder.append("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\n")
-
-            // Right-to-Left and Frozen Header
-            sheetXmlBuilder.append("  <sheetViews>\n")
-            sheetXmlBuilder.append("    <sheetView tabSelected=\"1\" workbookViewId=\"0\" rightToLeft=\"1\">\n")
-            sheetXmlBuilder.append("      <pane ySplit=\"1\" topLeftCell=\"A2\" activePane=\"bottomLeft\" state=\"frozen\"/>\n")
-            sheetXmlBuilder.append("    </sheetView>\n")
-            sheetXmlBuilder.append("  </sheetViews>\n")
-            sheetXmlBuilder.append("  <sheetFormatPr defaultRowHeight=\"22\" baseColWidth=\"15\"/>\n")
-
-            // Columns definition with custom widths
-            if (sheet.colWidths.isNotEmpty()) {
-                sheetXmlBuilder.append("  <cols>\n")
-                for (i in sheet.colWidths.indices) {
-                    val colIndex1 = i + 1
-                    val w = sheet.colWidths[i]
-                    sheetXmlBuilder.append("    <col min=\"$colIndex1\" max=\"$colIndex1\" width=\"$w\" customWidth=\"1\"/>\n")
-                }
-                sheetXmlBuilder.append("  </cols>\n")
-            }
-
-            // Sheet Data
-            sheetXmlBuilder.append("  <sheetData>\n")
-
-            // Row 1: Headers
-            sheetXmlBuilder.append("    <row r=\"1\" ht=\"28\" customHeight=\"1\">\n")
-            for (i in sheet.headers.indices) {
-                val cellRef = "${getColumnLetter(i)}1"
-                val strIdx = stringIndexMap[sheet.headers[i]] ?: 0
-                sheetXmlBuilder.append("      <c r=\"$cellRef\" s=\"1\" t=\"s\"><v>$strIdx</v></c>\n")
-            }
-            sheetXmlBuilder.append("    </row>\n")
-
-            // Rows 2..N: Data
-            for (rowIndex in sheet.rows.indices) {
-                val rNumber = rowIndex + 2
-                val isZebra = rowIndex % 2 == 1
-                val rowData = sheet.rows[rowIndex]
-
-                sheetXmlBuilder.append("    <row r=\"$rNumber\" ht=\"22\" customHeight=\"1\">\n")
-                for (colIndex in rowData.indices) {
-                    val cellRef = "${getColumnLetter(colIndex)}$rNumber"
-                    val cellVal = rowData[colIndex]
-
-                    if (cellVal is Number) {
-                        val styleIdx = if (isZebra) 4 else 3
-                        val formattedVal = String.format(Locale.US, "%.2f", cellVal.toDouble())
-                        sheetXmlBuilder.append("      <c r=\"$cellRef\" s=\"$styleIdx\"><v>$formattedVal</v></c>\n")
-                    } else {
-                        val styleIdx = if (isZebra) 2 else 0
-                        val textVal = cellVal?.toString() ?: ""
-                        val strIdx = stringIndexMap[textVal] ?: 0
-                        sheetXmlBuilder.append("      <c r=\"$cellRef\" s=\"$styleIdx\" t=\"s\"><v>$strIdx</v></c>\n")
-                    }
-                }
-                sheetXmlBuilder.append("    </row>\n")
-            }
-
-            sheetXmlBuilder.append("  </sheetData>\n")
-            sheetXmlBuilder.append("</worksheet>")
-            sheetXmlBuilder.toString()
-        }
-
-        // Write all files into the ZIP archive
-        ZipOutputStream(FileOutputStream(file)).use { zos ->
-            fun putXmlEntry(path: String, content: String) {
-                val entry = ZipEntry(path)
-                zos.putNextEntry(entry)
-                val bytes = content.toByteArray(Charsets.UTF_8)
-                zos.write(bytes)
-                zos.closeEntry()
-            }
-
-            putXmlEntry("[Content_Types].xml", contentTypesBuilder.toString())
-            putXmlEntry("_rels/.rels", rootRelsXml)
-            putXmlEntry("xl/_rels/workbook.xml.rels", wbRelsBuilder.toString())
-            putXmlEntry("xl/workbook.xml", wbBuilder.toString())
-            putXmlEntry("xl/styles.xml", stylesXml)
-            putXmlEntry("xl/sharedStrings.xml", sharedStringsBuilder.toString())
-            for (i in worksheetXmls.indices) {
-                val sheetNum = i + 1
-                putXmlEntry("xl/worksheets/sheet$sheetNum.xml", worksheetXmls[i])
             }
         }
     }

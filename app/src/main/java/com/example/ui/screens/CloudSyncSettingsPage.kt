@@ -218,6 +218,78 @@ fun CloudSyncSettingsPage(
                 }
             }
 
+            // Unobtrusive prominent in-app banner when Google re-authorization is needed
+            if (uiState.isLinkedActive && (uiState.needsGoogleReauth || uiState.needsDriveAuthorization)) {
+                item {
+                    Card(
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.9f)
+                        ),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("sync_reauth_banner")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.CloudOff,
+                                    contentDescription = "يلزم إعادة ربط حساب جوجل",
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "يلزم إعادة ربط حساب جوجل",
+                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                                    )
+                                    Text(
+                                        text = uiState.lastAuthFailureReasonAr
+                                            ?: "توقفت المزامنة مؤقتاً بسبب انتهاء تفويض Google Drive.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                                    )
+                                }
+                            }
+                            uiState.lastAuthFailureCode?.let { code ->
+                                Text(
+                                    text = "سبب آخر فشل مصادقة: $code" +
+                                        if (uiState.consecutiveAuthFailures > 0) " (عدد المحاولات المتتالية: ${uiState.consecutiveAuthFailures})" else "",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f),
+                                    modifier = Modifier.testTag("sync_reauth_reason_code_text")
+                                )
+                            }
+                            Button(
+                                onClick = {
+                                    val pi = uiState.pendingDriveAuthIntent
+                                    if (pi != null) {
+                                        driveAuthLauncher.launch(IntentSenderRequest.Builder(pi).build())
+                                    } else {
+                                        startGoogleSignIn()
+                                    }
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("sync_reauth_button")
+                            ) {
+                                Icon(Icons.Default.Refresh, contentDescription = null)
+                                Spacer(Modifier.width(8.dp))
+                                Text("إعادة ربط حساب جوجل", fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+            }
+
             // First-time post-link advice: Sync is NOT a backup
             if (uiState.isLinkedActive && !autoBackupState.enabled && !uiState.syncBackupAdviceDismissed) {
                 item {
@@ -589,8 +661,8 @@ fun CloudSyncSettingsPage(
                         }
                     }
                 }
-            } else if (uiState.needsDriveAuthorization) {
-                // State 3: Needs Google Drive appDataFolder authorization
+            } else if (uiState.needsDriveAuthorization && !uiState.isLinkedActive) {
+                // State 3: Needs Google Drive appDataFolder authorization before initial linking
                 item {
                     Card(
                         shape = RoundedCornerShape(16.dp),

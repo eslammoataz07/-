@@ -215,6 +215,50 @@ class CloudSyncPrefs(context: Context) {
             prefs.edit().putLong(KEY_STALE_BACKUP_BANNER_DISMISSED_AT, value).apply()
         }
 
+    var consecutiveAuthFailures: Int
+        get() = prefs.getInt(KEY_CONSECUTIVE_AUTH_FAILURES, 0).coerceAtLeast(0)
+        set(value) {
+            prefs.edit().putInt(KEY_CONSECUTIVE_AUTH_FAILURES, value.coerceAtLeast(0)).apply()
+        }
+
+    var lastReauthNotificationMillis: Long
+        get() = prefs.getLong(KEY_LAST_REAUTH_NOTIFICATION_MS, 0L)
+        set(value) {
+            prefs.edit().putLong(KEY_LAST_REAUTH_NOTIFICATION_MS, value).apply()
+        }
+
+    var needsGoogleReauth: Boolean
+        get() = prefs.getBoolean(KEY_NEEDS_GOOGLE_REAUTH, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_NEEDS_GOOGLE_REAUTH, value).apply()
+        }
+
+    var lastAuthFailureCode: String?
+        get() = prefs.getString(KEY_LAST_AUTH_FAILURE_CODE, null)?.takeIf { it.isNotBlank() }
+        set(value) {
+            if (value.isNullOrBlank()) {
+                prefs.edit().remove(KEY_LAST_AUTH_FAILURE_CODE).apply()
+            } else {
+                prefs.edit().putString(KEY_LAST_AUTH_FAILURE_CODE, value).apply()
+            }
+        }
+
+    var lastAuthFailureReason: String?
+        get() = prefs.getString(KEY_LAST_AUTH_FAILURE_REASON, null)?.takeIf { it.isNotBlank() }
+        set(value) {
+            if (value.isNullOrBlank()) {
+                prefs.edit().remove(KEY_LAST_AUTH_FAILURE_REASON).apply()
+            } else {
+                prefs.edit().putString(KEY_LAST_AUTH_FAILURE_REASON, value).apply()
+            }
+        }
+
+    var lastAuthFailureAtMillis: Long
+        get() = prefs.getLong(KEY_LAST_AUTH_FAILURE_AT_MS, 0L)
+        set(value) {
+            prefs.edit().putLong(KEY_LAST_AUTH_FAILURE_AT_MS, value).apply()
+        }
+
     var linkedAccountEmail: String?
         get() = signedInEmail
         set(value) {
@@ -249,5 +293,11 @@ class CloudSyncPrefs(context: Context) {
         private const val KEY_LAST_CONSISTENCY_CHECK_ISSUES = "last_consistency_check_issue_count"
         private const val KEY_SYNC_BACKUP_ADVICE_DISMISSED = "sync_backup_advice_dismissed"
         private const val KEY_STALE_BACKUP_BANNER_DISMISSED_AT = "stale_backup_banner_dismissed_at_ms"
+        private const val KEY_CONSECUTIVE_AUTH_FAILURES = "consecutive_auth_failures"
+        private const val KEY_LAST_REAUTH_NOTIFICATION_MS = "last_reauth_notification_ms"
+        private const val KEY_NEEDS_GOOGLE_REAUTH = "needs_google_reauth"
+        private const val KEY_LAST_AUTH_FAILURE_CODE = "last_auth_failure_code"
+        private const val KEY_LAST_AUTH_FAILURE_REASON = "last_auth_failure_reason"
+        private const val KEY_LAST_AUTH_FAILURE_AT_MS = "last_auth_failure_at_ms"
     }
 }

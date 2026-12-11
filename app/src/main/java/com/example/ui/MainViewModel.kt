@@ -3245,6 +3245,305 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             Result.failure(e)
         }
     }
+
+    // ----------------------------------------------------
+    // Products Streaming Excel Import / Export & Duplicate Barcodes
+    // ----------------------------------------------------
+
+    data class ProductExcelUiState(
+        val isPreviewing: Boolean = false,
+        val isImporting: Boolean = false,
+        val isExporting: Boolean = false,
+        val selectedFile: File? = null,
+        val selectedFileName: String? = null,
+        val options: com.example.util.excel.ProductImportOptions = com.example.util.excel.ProductImportOptions(),
+        val preview: com.example.util.excel.ProductImportPreview? = null,
+        val importProgress: com.example.util.excel.ProductImportProgress? = null,
+        val importResult: com.example.util.excel.ProductImportResult? = null,
+        val exportProgressRows: Int = 0,
+        val exportTotalRows: Int = 0,
+        val lastExportResult: com.example.util.excel.ProductExportResult? = null,
+        val lastError: String? = null
+    )
+
+    private val _productExcelState = MutableStateFlow(ProductExcelUiState())
+    val productExcelState: StateFlow<ProductExcelUiState> = _productExcelState.asStateFlow()
+
+    private var activeExcelJob: kotlinx.coroutines.Job? = null
+    private val excelCancelRequested = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    private val _duplicateBarcodeGroups = MutableStateFlow<List<com.example.data.repository.DuplicateBarcodeGroup>>(emptyList())
+    val duplicateBarcodeGroups: StateFlow<List<com.example.data.repository.DuplicateBarcodeGroup>> = _duplicateBarcodeGroups.asStateFlow()
+
+    private val _isScanningDuplicates = MutableStateFlow(false)
+    val isScanningDuplicates: StateFlow<Boolean> = _isScanningDuplicates.asStateFlow()
+
+    fun resetProductExcelDialogState() {
+        if (_productExcelState.value.isImporting || _productExcelState.value.isExporting || _productExcelState.value.isPreviewing) {
+            return
+        }
+        _productExcelState.value = ProductExcelUiState()
+    }
+
+    fun updateProductExcelOptions(options: com.example.util.excel.ProductImportOptions) {
+        val prev = _productExcelState.value
+        _productExcelState.value = prev.copy(options = options, preview = null, importResult = null, lastError = null)
+        val file = prev.selectedFile
+        if (file != null && file.exists()) {
+            runProductExcelPreview(file, prev.selectedFileName, options)
+        }
+    }
+
+    fun cancelActiveProductExcelOperation() {
+        excelCancelRequested.set(true)
+    }
+
+    fun loadExcelFileFromUriForPreview(uri: android.net.Uri, displayName: String?) {
+        activeExcelJob?.cancel()
+        excelCancelRequested.set(false)
+        activeExcelJob = viewModelScope.launch(Dispatchers.IO) {
+            _productExcelState.value = _productExcelState.value.copy(
+                isPreviewing = true,
+                preview = null,
+                importResult = null,
+                lastError = null
+            )
+            try {
+                val app = getApplication<Application>()
+                val importDir = File(app.cacheDir, "excel_imports").apply { mkdirs() }
+                val safeName = (displayName ?: "products_import.xlsx").replace(Regex("[^A-Za-z0-9._\\-\u0600-\u06FF ]"), "_")
+                val copiedFile = File(importDir, "staging_${System.currentTimeMillis()}_$safeName")
+                app.contentResolver.openInputStream(uri)?.use { input ->
+                    copiedFile.outputStream().use { output -> input.copyTo(output, 64 * 1024) }
+                } ?: throw IllegalArgumentException("تعذر قراءة الملف المختار.")
+
+                _productExcelState.value = _productExcelState.value.copy(
+                    selectedFile = copiedFile,
+                    selectedFileName = displayName ?: safeName
+                )
+                runPreviewInternal(copiedFile, displayName ?: safeName, _productExcelState.value.options)
+            } catch (e: Exception) {
+                _productExcelState.value = _productExcelState.value.copy(
+                    isPreviewing = false,
+                    lastError = e.message ?: "تعذر تحليل الملف المختار"
+                )
+            }
+        }
+    }
+
+    fun runProductExcelPreview(
+        file: File,
+        fileNameHint: String? = null,
+        options: com.example.util.excel.ProductImportOptions = _productExcelState.value.options
+    ) {
+        activeExcelJob?.cancel()
+        excelCancelRequested.set(false)
+        activeExcelJob = viewModelScope.launch(Dispatchers.IO) {
+            runPreviewInternal(file, fileNameHint, options)
+        }
+    }
+
+    private suspend fun runPreviewInternal(
+        file: File,
+        fileNameHint: String?,
+        options: com.example.util.excel.ProductImportOptions
+    ) {
+        _productExcelState.value = _productExcelState.value.copy(
+            isPreviewing = true,
+            preview = null,
+            importResult = null,
+            lastError = null
+        )
+        try {
+            val app = getApplication<Application>()
+            val errFile = File(
+                File(app.cacheDir, "excel_exports").apply { mkdirs() },
+                "اخطاء_معاينة_${System.currentTimeMillis()}.xlsx"
+            )
+            val preview = repository.previewProductsExcelImport(
+                file = file,
+                fileNameHint = fileNameHint,
+                currentUser = currentUser.value,
+                options = options,
+                errorReportOutputFile = errFile,
+                isCancelled = { excelCancelRequested.get() }
+            )
+            _productExcelState.value = _productExcelState.value.copy(
+                isPreviewing = false,
+                preview = preview,
+                lastError = null
+            )
+        } catch (e: Exception) {
+            _productExcelState.value = _productExcelState.value.copy(
+                isPreviewing = false,
+                lastError = e.message ?: "فشلت معاينة الملف"
+            )
+        }
+    }
+
+    fun startProductExcelImport() {
+        val state = _productExcelState.value
+        val file = state.selectedFile ?: return
+        if (state.isImporting) return
+
+        activeExcelJob?.cancel()
+        excelCancelRequested.set(false)
+        activeExcelJob = viewModelScope.launch(Dispatchers.IO) {
+            _productExcelState.value = state.copy(
+                isImporting = true,
+                importProgress = com.example.util.excel.ProductImportProgress(0, state.preview?.totalDataRows ?: 0, 0, 0, 0, 0, 0, 0),
+                importResult = null,
+                lastError = null
+            )
+            try {
+                val app = getApplication<Application>()
+                val errFile = File(
+                    File(app.cacheDir, "excel_exports").apply { mkdirs() },
+                    "اخطاء_الاستيراد_${System.currentTimeMillis()}.xlsx"
+                )
+                val result = repository.importProductsFromExcel(
+                    context = app,
+                    file = file,
+                    fileNameHint = state.selectedFileName,
+                    currentUser = currentUser.value,
+                    options = state.options,
+                    totalRowsEstimate = state.preview?.totalDataRows ?: 0,
+                    errorReportOutputFile = errFile,
+                    cloudSyncManager = cloudSyncManager,
+                    syncScope = viewModelScope,
+                    isCancelled = { excelCancelRequested.get() },
+                    onProgress = { progress ->
+                        _productExcelState.value = _productExcelState.value.copy(importProgress = progress)
+                    }
+                )
+                _productExcelState.value = _productExcelState.value.copy(
+                    isImporting = false,
+                    importResult = result,
+                    lastError = null
+                )
+                val statusMsg = if (result.cancelled) {
+                    "تم إيقاف الاستيراد — حُفظت ${result.addedCount} إضافة و ${result.updatedCount} تحديث في الدفعات السابقة"
+                } else {
+                    "اكتمل الاستيراد: +${result.addedCount} جديد، ${result.updatedCount} محدث، ${result.errorCount} خطأ"
+                }
+                showMessage(statusMsg)
+            } catch (e: Exception) {
+                val err = e.message ?: "حدث خطأ أثناء الاستيراد"
+                _productExcelState.value = _productExcelState.value.copy(
+                    isImporting = false,
+                    lastError = err
+                )
+                showMessage(err)
+            }
+        }
+    }
+
+    fun generateAndShareProductExcelTemplate(onReady: (File) -> Unit) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val app = getApplication<Application>()
+                val dir = File(app.cacheDir, "excel_exports").apply { mkdirs() }
+                val outFile = File(dir, "نموذج_استيراد_المنتجات_متجري.xlsx")
+                val includeCost = currentUser.value?.hasPermission(Permissions.PRODUCTS_VIEW_COST) != false
+                com.example.util.excel.ProductExcelManager.generateTemplateXlsx(outFile, includeCost)
+                withContext(Dispatchers.Main) {
+                    onReady(outFile)
+                }
+            } catch (e: Exception) {
+                showMessage(e.message ?: "تعذر إنشاء نموذج Excel")
+            }
+        }
+    }
+
+    fun exportProductsStreamingToExcel(onCompleted: (com.example.util.excel.ProductExportResult) -> Unit) {
+        if (_productExcelState.value.isExporting) return
+        excelCancelRequested.set(false)
+        activeExcelJob = viewModelScope.launch(Dispatchers.IO) {
+            _productExcelState.value = _productExcelState.value.copy(
+                isExporting = true,
+                exportProgressRows = 0,
+                exportTotalRows = 0,
+                lastError = null
+            )
+            try {
+                val app = getApplication<Application>()
+                val outDir = File(app.cacheDir, "excel_exports").apply { mkdirs() }
+                val res = repository.exportProductsToExcel(
+                    outputDir = outDir,
+                    currentUser = currentUser.value,
+                    isCancelled = { excelCancelRequested.get() },
+                    onProgress = { exported, total ->
+                        _productExcelState.value = _productExcelState.value.copy(
+                            exportProgressRows = exported,
+                            exportTotalRows = total
+                        )
+                    }
+                )
+                _productExcelState.value = _productExcelState.value.copy(
+                    isExporting = false,
+                    lastExportResult = res
+                )
+                showMessage("تم تصدير ${res.totalExported} منتج بنجاح (${res.files.size} ملف)")
+                withContext(Dispatchers.Main) {
+                    onCompleted(res)
+                }
+            } catch (e: Exception) {
+                val err = e.message ?: "تعذر تصدير المنتجات إلى Excel"
+                _productExcelState.value = _productExcelState.value.copy(
+                    isExporting = false,
+                    lastError = err
+                )
+                showMessage(err)
+            }
+        }
+    }
+
+    fun scanDuplicateBarcodes() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _isScanningDuplicates.value = true
+            try {
+                _duplicateBarcodeGroups.value = repository.findDuplicateBarcodes(currentUser.value)
+            } catch (e: Exception) {
+                showMessage(e.message ?: "تعذر فحص الباركودات المكررة")
+            } finally {
+                _isScanningDuplicates.value = false
+            }
+        }
+    }
+
+    fun resolveDuplicateBarcode(productId: String, newBarcode: String, onDone: () -> Unit = {}) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                repository.resolveDuplicateBarcode(productId, newBarcode, currentUser.value)
+                _duplicateBarcodeGroups.value = repository.findDuplicateBarcodes(currentUser.value)
+                showMessage("تم تحديث الباركود بنجاح")
+                withContext(Dispatchers.Main) { onDone() }
+            } catch (e: Exception) {
+                showMessage(e.message ?: "تعذر تحديث الباركود")
+            }
+        }
+    }
+
+    suspend fun getProductsWithoutBarcode(): List<ProductEntity> = withContext(Dispatchers.IO) {
+        repository.getProductsWithoutBarcode(currentUser.value)
+    }
+
+    suspend fun getAllNonEmptyBarcodes(): Set<String> = withContext(Dispatchers.IO) {
+        repository.getAllNonEmptyBarcodes()
+    }
+
+    suspend fun assignGeneratedBarcodes(assignments: Map<String, String>): Result<Int> = withContext(Dispatchers.IO) {
+        try {
+            val count = repository.assignGeneratedBarcodes(assignments, currentUser.value)
+            showMessage("تم توليد وحفظ الباركود الداخلي لعدد $count منتج")
+            Result.success(count)
+        } catch (e: Exception) {
+            val err = e.message ?: "تعذر حفظ الباركودات المولدة"
+            showMessage(err)
+            Result.failure(e)
+        }
+    }
 }
+
 
 

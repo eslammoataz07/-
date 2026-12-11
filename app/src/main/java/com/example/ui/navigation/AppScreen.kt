@@ -24,6 +24,7 @@ sealed class AppScreen(val route: String, val title: String = route) {
     object Backup : AppScreen("backup", "النسخ الاحتياطي")
     object Settings : AppScreen("settings", "الإعدادات")
     object About : AppScreen("about", "عن التطبيق")
+    object BarcodePrint : AppScreen("barcode_print", "طباعة الباركود")
 
     companion object {
         /**
@@ -48,7 +49,8 @@ sealed class AppScreen(val route: String, val title: String = route) {
                 ActivityLog to Permissions.AUDIT_VIEW,
                 Users to Permissions.USERS_MANAGE,
                 Backup to Permissions.BACKUP_RESTORE,
-                Settings to Permissions.SETTINGS_EDIT
+                Settings to Permissions.SETTINGS_EDIT,
+                BarcodePrint to Permissions.PRODUCTS_VIEW
             )
         }
 

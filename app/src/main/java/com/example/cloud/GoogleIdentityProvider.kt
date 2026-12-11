@@ -1,5 +1,6 @@
 package com.example.cloud
 
+import android.accounts.Account
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
@@ -14,14 +15,18 @@ import androidx.credentials.exceptions.GetCredentialException
 import androidx.credentials.exceptions.NoCredentialException
 import com.example.BuildConfig
 import com.example.R
+import com.google.android.gms.auth.GoogleAuthException
 import com.google.android.gms.auth.GoogleAuthUtil
+import com.google.android.gms.auth.UserRecoverableAuthException
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.Identity
 import com.google.android.gms.auth.api.signin.GoogleSignIn
 import com.google.android.gms.auth.api.signin.GoogleSignInOptions
 import com.google.android.gms.common.api.ApiException
+import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.android.gms.common.api.Scope
 import com.google.android.gms.tasks.Task
+import java.io.IOException
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import kotlinx.coroutines.Dispatchers
@@ -236,6 +241,21 @@ class GoogleIdentityProvider(
         private const val KEY_STORE_UID = "store_uid"
         private const val KEY_EMAIL = "google_email"
         private const val KEY_GOOGLE_SUB = "google_sub"
+        const val GOOGLE_ACCOUNT_TYPE = "com.google"
+
+        fun getPersistedEmail(context: Context): String? {
+            return context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(KEY_EMAIL, null)
+                ?.trim()
+                ?.lowercase(Locale.ROOT)
+                ?.takeIf { it.isNotBlank() }
+        }
+
+        fun getPersistedGoogleAccount(context: Context): Account? {
+            val email = getPersistedEmail(context) ?: return null
+            return Account(email, GOOGLE_ACCOUNT_TYPE)
+        }
 
         /**
          * فك تشفير حمولة JWT (الجزء الثاني من idToken) لاستخراج `sub` و `email` بأمان.
@@ -266,7 +286,14 @@ class GoogleIdentityProvider(
  *   ليتوقف العامل بأمان ويُرسل إشعار «أعد ربط حساب جوجل».
  */
 class GoogleDriveAuthProvider(
-    private val appContext: Context
+    private val appContext: Context,
+    private val accountEmailProvider: () -> String? = {
+        GoogleIdentityProvider.getPersistedEmail(appContext)
+            ?: CloudSyncPrefs(appContext).signedInEmail
+    },
+    private val clock: () -> Long = { System.currentTimeMillis() },
+    private val directTokenFetcher: (suspend (Account, String) -> String?)? = null,
+    private val directTokenInvalidator: (suspend (String) -> Unit)? = null
 ) : DriveAuthProvider {
 
     private val tokenPrefs: SharedPreferences =
@@ -278,35 +305,77 @@ class GoogleDriveAuthProvider(
     @Volatile
     private var memoryExpiresAt: Long = 0L
 
+    internal fun resolveTargetAccount(): Account? {
+        val persistedEmail = accountEmailProvider()
+            ?.trim()
+            ?.lowercase(Locale.ROOT)
+            ?.takeIf { it.isNotBlank() }
+        if (persistedEmail != null) {
+            return Account(persistedEmail, GoogleIdentityProvider.GOOGLE_ACCOUNT_TYPE)
+        }
+        @Suppress("DEPRECATION")
+        val lastSignedIn = runCatching { GoogleSignIn.getLastSignedInAccount(appContext) }.getOrNull()
+        lastSignedIn?.account?.let { return it }
+        val lastEmail = lastSignedIn?.email?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotBlank() }
+        return lastEmail?.let { Account(it, GoogleIdentityProvider.GOOGLE_ACCOUNT_TYPE) }
+    }
+
     override suspend fun authorizeDriveAppData(allowInteractiveResolution: Boolean): DriveAuthResult {
         getCachedAccessToken()?.let { cached ->
             return DriveAuthResult.Authorized(cached, memoryExpiresAt)
         }
         return withContext(Dispatchers.IO) {
-            // 1. إذا كان المستخدم مسجّلاً عبر GoogleSignIn بنطاق drive.appdata نحصل على الرمز مباشرةً بدون خطوة موافقة ثانية
-            @Suppress("DEPRECATION")
-            val lastGoogleAccount = runCatching { GoogleSignIn.getLastSignedInAccount(appContext) }.getOrNull()
-            val androidAccount = lastGoogleAccount?.account
-            if (androidAccount != null) {
-                val directToken = runCatching {
-                    GoogleAuthUtil.getToken(
-                        appContext,
-                        androidAccount,
-                        "oauth2:${CloudIdentity.DRIVE_APPDATA_SCOPE}"
+            val targetAccount = resolveTargetAccount()
+            if (targetAccount == null && !allowInteractiveResolution) {
+                return@withContext DriveAuthResult.ReauthRequired(
+                    reason = "أعد ربط حساب جوجل — لم يُعثر على حساب محفوظ",
+                    reasonCode = "NO_SAVED_ACCOUNT",
+                    technicalDetail = "NO_SAVED_ACCOUNT"
+                )
+            }
+
+            var directFailureCode: String? = null
+            val scopeString = "oauth2:${CloudIdentity.DRIVE_APPDATA_SCOPE}"
+
+            // 1. محاولة التجديد الصامت المباشر عبر الحساب المحفوظ (يعمل في الخلفية حتى لو كان GoogleSignIn.getLastSignedInAccount == null)
+            if (targetAccount != null) {
+                try {
+                    val directToken = if (directTokenFetcher != null) {
+                        directTokenFetcher.invoke(targetAccount, scopeString)
+                    } else {
+                        GoogleAuthUtil.getToken(appContext, targetAccount, scopeString)
+                    }
+                    if (!directToken.isNullOrBlank()) {
+                        val expiresAt = clock() + DEFAULT_TOKEN_TTL_MS
+                        saveAccessToken(directToken, expiresAt)
+                        return@withContext DriveAuthResult.Authorized(directToken, expiresAt)
+                    } else {
+                        directFailureCode = "EMPTY_TOKEN_DIRECT"
+                    }
+                } catch (e: IOException) {
+                    // خطأ شبكة عابر أثناء التجديد الصامت — لا نعتبره ReauthRequired
+                    return@withContext DriveAuthResult.Error(
+                        code = "NETWORK_ERROR",
+                        messageAr = "تعذر الاتصال بخدمات Google لتجديد رمز الدخول مؤقتاً. ستتم إعادة المحاولة لاحقاً.",
+                        cause = e
                     )
-                }.getOrNull()
-                if (!directToken.isNullOrBlank()) {
-                    val expiresAt = System.currentTimeMillis() + DEFAULT_TOKEN_TTL_MS
-                    saveAccessToken(directToken, expiresAt)
-                    return@withContext DriveAuthResult.Authorized(directToken, expiresAt)
+                } catch (_: UserRecoverableAuthException) {
+                    directFailureCode = "USER_RECOVERABLE_AUTH"
+                } catch (e: GoogleAuthException) {
+                    directFailureCode = "GOOGLE_AUTH_EXCEPTION_${e.javaClass.simpleName}"
+                } catch (e: Exception) {
+                    directFailureCode = "DIRECT_EXCEPTION_${e.javaClass.simpleName}"
                 }
             }
 
-            // 2. التفويض عبر Identity AuthorizationClient (لمسار Credential Manager)
+            // 2. التفويض عبر Identity AuthorizationClient مع تمرير setAccount(targetAccount) لتجنب طلب اختيار الحساب في الخلفية
             try {
-                val request = AuthorizationRequest.builder()
+                val requestBuilder = AuthorizationRequest.builder()
                     .setRequestedScopes(listOf(Scope(CloudIdentity.DRIVE_APPDATA_SCOPE)))
-                    .build()
+                if (targetAccount != null) {
+                    requestBuilder.setAccount(targetAccount)
+                }
+                val request = requestBuilder.build()
 
                 val authResult = Identity.getAuthorizationClient(appContext)
                     .authorize(request)
@@ -318,19 +387,62 @@ class GoogleDriveAuthProvider(
                             pendingIntent = authResult.pendingIntent
                         )
                     } else {
-                        DriveAuthResult.ReauthRequired("أعد ربط حساب جوجل")
+                        DriveAuthResult.ReauthRequired(
+                            reason = "أعد ربط حساب جوجل — يتطلب تفويضاً تفاعلياً",
+                            reasonCode = "HAS_RESOLUTION",
+                            technicalDetail = listOfNotNull("HAS_RESOLUTION", directFailureCode).joinToString("|")
+                        )
                     }
                 }
 
                 val token = authResult.accessToken?.takeIf { it.isNotBlank() }
-                    ?: return@withContext DriveAuthResult.ReauthRequired("أعد ربط حساب جوجل")
+                    ?: return@withContext DriveAuthResult.ReauthRequired(
+                        reason = "أعد ربط حساب جوجل — تعذر استلام رمز الوصول",
+                        reasonCode = "EMPTY_TOKEN",
+                        technicalDetail = listOfNotNull("EMPTY_TOKEN", directFailureCode).joinToString("|")
+                    )
 
-                val expiresAt = System.currentTimeMillis() + DEFAULT_TOKEN_TTL_MS
+                val expiresAt = clock() + DEFAULT_TOKEN_TTL_MS
                 saveAccessToken(token, expiresAt)
                 DriveAuthResult.Authorized(token, expiresAt)
-            } catch (e: Exception) {
+            } catch (e: ApiException) {
+                val status = e.statusCode
+                if (status == CommonStatusCodes.NETWORK_ERROR ||
+                    status == CommonStatusCodes.TIMEOUT ||
+                    status == CommonStatusCodes.SERVICE_VERSION_UPDATE_REQUIRED ||
+                    status == CommonStatusCodes.INTERNAL_ERROR
+                ) {
+                    return@withContext DriveAuthResult.Error(
+                        code = "NETWORK_ERROR_$status",
+                        messageAr = "تعذر الاتصال بخدمات Google مؤقتاً (رمز $status).",
+                        cause = e
+                    )
+                }
+                val code = "API_EXCEPTION_$status"
                 if (!allowInteractiveResolution) {
-                    DriveAuthResult.ReauthRequired("أعد ربط حساب جوجل")
+                    DriveAuthResult.ReauthRequired(
+                        reason = "أعد ربط حساب جوجل (رمز Google: $status)",
+                        reasonCode = code,
+                        technicalDetail = listOfNotNull(code, directFailureCode).joinToString("|")
+                    )
+                } else {
+                    val translated = translateAuthThrowable(e)
+                    DriveAuthResult.Error(translated.code, translated.messageAr, e)
+                }
+            } catch (e: IOException) {
+                DriveAuthResult.Error(
+                    code = "NETWORK_ERROR",
+                    messageAr = "تعذر الاتصال بالإنترنت أثناء تجديد تفويض Google Drive.",
+                    cause = e
+                )
+            } catch (e: Exception) {
+                val code = "EXCEPTION_${e.javaClass.simpleName}"
+                if (!allowInteractiveResolution) {
+                    DriveAuthResult.ReauthRequired(
+                        reason = "أعد ربط حساب جوجل",
+                        reasonCode = code,
+                        technicalDetail = listOfNotNull(code, directFailureCode).joinToString("|")
+                    )
                 } else {
                     val translated = translateAuthThrowable(e)
                     DriveAuthResult.Error(translated.code, translated.messageAr, e)
@@ -347,8 +459,12 @@ class GoogleDriveAuthProvider(
             val result = Identity.getAuthorizationClient(appContext)
                 .getAuthorizationResultFromIntent(data)
             val token = result.accessToken?.takeIf { it.isNotBlank() }
-                ?: return DriveAuthResult.ReauthRequired("تعذر الحصول على رمز الوصول من Google Drive")
-            val expiresAt = System.currentTimeMillis() + DEFAULT_TOKEN_TTL_MS
+                ?: return DriveAuthResult.ReauthRequired(
+                    reason = "تعذر الحصول على رمز الوصول من Google Drive",
+                    reasonCode = "EMPTY_TOKEN_ACTIVITY_RESULT",
+                    technicalDetail = "EMPTY_TOKEN_ACTIVITY_RESULT"
+                )
+            val expiresAt = clock() + DEFAULT_TOKEN_TTL_MS
             saveAccessToken(token, expiresAt)
             DriveAuthResult.Authorized(token, expiresAt)
         } catch (e: Exception) {
@@ -358,7 +474,7 @@ class GoogleDriveAuthProvider(
     }
 
     override fun getCachedAccessToken(): String? {
-        val now = System.currentTimeMillis()
+        val now = clock()
         val mem = memoryToken
         if (!mem.isNullOrBlank() && now < memoryExpiresAt - TOKEN_SAFETY_MARGIN_MS) {
             return mem
@@ -390,6 +506,22 @@ class GoogleDriveAuthProvider(
         memoryToken = null
         memoryExpiresAt = 0L
         tokenPrefs.edit().clear().apply()
+    }
+
+    override suspend fun invalidateAccessToken(token: String?) {
+        val toClear = token?.takeIf { it.isNotBlank() } ?: memoryToken
+        clearAccessToken()
+        if (!toClear.isNullOrBlank()) {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    if (directTokenInvalidator != null) {
+                        directTokenInvalidator.invoke(toClear)
+                    } else {
+                        GoogleAuthUtil.clearToken(appContext, toClear)
+                    }
+                }
+            }
+        }
     }
 
     private fun getOrCreateKeystoreKey(): SecretKey? {

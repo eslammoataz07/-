@@ -42,6 +42,11 @@ data class CloudSyncUiState(
     val currentDeviceIndex: Int = 0,
     val isCurrentDeviceRegistered: Boolean = false,
     val needsDriveAuthorization: Boolean = false,
+    val needsGoogleReauth: Boolean = false,
+    val consecutiveAuthFailures: Int = 0,
+    val lastAuthFailureCode: String? = null,
+    val lastAuthFailureReasonAr: String? = null,
+    val lastAuthFailureAtMillis: Long = 0L,
     val pendingDriveAuthIntent: PendingIntent? = null,
     val needsSyncPasswordRotation: Boolean = false,
     val isCloudDataDeleted: Boolean = false,
@@ -141,6 +146,11 @@ class CloudSyncManager(
             currentDeviceName = deviceIdentity.deviceName,
             currentDeviceIndex = deviceIdentity.deviceIndex,
             isCurrentDeviceRegistered = hasSavedLink,
+            needsGoogleReauth = prefs.needsGoogleReauth,
+            consecutiveAuthFailures = prefs.consecutiveAuthFailures,
+            lastAuthFailureCode = prefs.lastAuthFailureCode,
+            lastAuthFailureReasonAr = prefs.lastAuthFailureReason,
+            lastAuthFailureAtMillis = prefs.lastAuthFailureAtMillis,
             isCloudDataDeleted = prefs.cloudDataDeletedOnDrive,
             autoSyncEnabled = prefs.autoSyncEnabled,
             wifiOnlySync = prefs.wifiOnlySync,
@@ -245,6 +255,7 @@ class CloudSyncManager(
         keyStore.clear()
         driveAuthProvider.clearAccessToken()
         prefs.clearAll()
+        cancelReauthNotification()
         deviceIdentity.deviceIndex = 0
         updatePeriodicSyncSchedule()
         _state.update {
@@ -253,6 +264,11 @@ class CloudSyncManager(
                 remoteInspection = null,
                 devices = emptyList(),
                 isCurrentDeviceRegistered = false,
+                needsGoogleReauth = false,
+                consecutiveAuthFailures = 0,
+                lastAuthFailureCode = null,
+                lastAuthFailureReasonAr = null,
+                lastAuthFailureAtMillis = 0L,
                 isCloudDataDeleted = false,
                 pendingInitialChoice = null,
                 infoMessageAr = "تم فصل الربط السحابي محلياً بعد مسح بيانات المتجر."
@@ -318,7 +334,18 @@ class CloudSyncManager(
 
         when (val auth = driveAuthProvider.authorizeDriveAppData(allowInteractiveResolution = true)) {
             is DriveAuthResult.Authorized -> {
-                _state.update { it.copy(needsDriveAuthorization = false, pendingDriveAuthIntent = null) }
+                clearAuthFailureStateAndCancelNotification()
+                _state.update {
+                    it.copy(
+                        needsDriveAuthorization = false,
+                        needsGoogleReauth = false,
+                        consecutiveAuthFailures = 0,
+                        lastAuthFailureCode = null,
+                        lastAuthFailureReasonAr = null,
+                        lastAuthFailureAtMillis = 0L,
+                        pendingDriveAuthIntent = null
+                    )
+                }
                 refreshCloudStatus()
             }
             is DriveAuthResult.NeedsUserResolution -> {
@@ -332,14 +359,7 @@ class CloudSyncManager(
                 }
             }
             is DriveAuthResult.ReauthRequired -> {
-                _state.update {
-                    it.copy(
-                        isLoading = false,
-                        needsDriveAuthorization = true,
-                        errorCode = "REAUTH_REQUIRED",
-                        errorMessageAr = auth.reason
-                    )
-                }
+                recordAuthFailureOnly(auth.reasonCode, auth.reason, auth.technicalDetail)
             }
             is DriveAuthResult.Error -> {
                 _state.update { it.copy(isLoading = false, errorCode = auth.code, errorMessageAr = auth.messageAr) }
@@ -351,9 +371,15 @@ class CloudSyncManager(
     suspend fun onDriveAuthorizationCompleted(result: DriveAuthResult) {
         when (result) {
             is DriveAuthResult.Authorized -> {
+                clearAuthFailureStateAndCancelNotification()
                 _state.update {
                     it.copy(
                         needsDriveAuthorization = false,
+                        needsGoogleReauth = false,
+                        consecutiveAuthFailures = 0,
+                        lastAuthFailureCode = null,
+                        lastAuthFailureReasonAr = null,
+                        lastAuthFailureAtMillis = 0L,
                         pendingDriveAuthIntent = null,
                         errorCode = null,
                         errorMessageAr = null
@@ -362,7 +388,7 @@ class CloudSyncManager(
                 refreshCloudStatus()
             }
             is DriveAuthResult.ReauthRequired -> {
-                _state.update { it.copy(needsDriveAuthorization = true, errorCode = "REAUTH_REQUIRED", errorMessageAr = result.reason) }
+                recordAuthFailureOnly(result.reasonCode, result.reason, result.technicalDetail)
             }
             is DriveAuthResult.Error -> {
                 _state.update { it.copy(errorCode = result.code, errorMessageAr = result.messageAr) }
@@ -573,6 +599,7 @@ class CloudSyncManager(
         prefs.lastSyncStatus = "مزامنة مفعّلة"
         prefs.lastErrorCode = null
         prefs.lastErrorArabic = null
+        clearAuthFailureStateAndCancelNotification()
         updatePeriodicSyncSchedule()
         _state.update {
             it.copy(
@@ -586,6 +613,11 @@ class CloudSyncManager(
                 pendingInitialChoice = null,
                 lastSafetyBackupPath = safetyBackupPath ?: it.lastSafetyBackupPath,
                 needsDriveAuthorization = false,
+                needsGoogleReauth = false,
+                consecutiveAuthFailures = 0,
+                lastAuthFailureCode = null,
+                lastAuthFailureReasonAr = null,
+                lastAuthFailureAtMillis = 0L,
                 pendingDriveAuthIntent = null,
                 needsSyncPasswordRotation = false,
                 autoSyncEnabled = true,
@@ -618,6 +650,7 @@ class CloudSyncManager(
         driveAuthProvider.clearAccessToken()
         keyStore.clear()
         prefs.clearAll()
+        cancelReauthNotification()
         deviceIdentity.deviceIndex = 0
         updatePeriodicSyncSchedule()
         _state.update {
@@ -627,6 +660,11 @@ class CloudSyncManager(
                 remoteInspection = null,
                 devices = emptyList(),
                 isCurrentDeviceRegistered = false,
+                needsGoogleReauth = false,
+                consecutiveAuthFailures = 0,
+                lastAuthFailureCode = null,
+                lastAuthFailureReasonAr = null,
+                lastAuthFailureAtMillis = 0L,
                 isCloudDataDeleted = false,
                 pendingInitialChoice = null,
                 infoMessageAr = "تم فك الربط من هذا الجهاز. بياناتك المحلية محفوظة كما هي."
@@ -741,22 +779,75 @@ class CloudSyncManager(
             return Result.success(SyncCycleReport())
         }
 
-        val token = obtainAccessToken(allowInteractive = allowInteractiveAuth)
-        if (token == null) {
-            if (!allowInteractiveAuth) {
-                notifyGoogleReauthRequired()
+        val tokenOutcome = obtainAccessTokenDetailed(allowInteractive = allowInteractiveAuth)
+        val initialToken = when (tokenOutcome) {
+            is TokenOutcome.Success -> tokenOutcome.token
+            is TokenOutcome.TransientError -> {
+                val err = tokenOutcome.cause ?: IllegalStateException(tokenOutcome.code)
+                recordFailure(err)
+                return Result.failure(err)
             }
-            val err = IllegalStateException("REAUTH_REQUIRED")
-            recordFailure(err)
-            return Result.failure(err)
+            is TokenOutcome.NeedsResolution -> {
+                val err = IllegalStateException("REAUTH_REQUIRED")
+                handleAuthFailure(
+                    reasonCode = tokenOutcome.reasonCode,
+                    reasonAr = tokenOutcome.reasonAr,
+                    technicalDetail = tokenOutcome.technicalDetail,
+                    allowInteractiveAuth = allowInteractiveAuth
+                )
+                return Result.failure(err)
+            }
         }
 
         _state.update { it.copy(isSyncing = true, errorCode = null, errorMessageAr = null) }
-        val res = engine.syncNow(
-            accessToken = token,
+        var res = engine.syncNow(
+            accessToken = initialToken,
             createSafetyBackup = { createVerifiedSafetyBackup("pre_large_delete_sync") },
             onProgress = { p -> _state.update { it.copy(syncProgress = p) } }
         )
+
+        // عند تلقي HTTP 401: امسح الرمز المنتهي وحاول تجديداً صامتاً مرة واحدة قبل إعلان الحاجة لإعادة الربط
+        if (res.isFailure && isHttp401OrReauthError(res.exceptionOrNull())) {
+            driveAuthProvider.invalidateAccessToken(initialToken)
+            logStore.append("auth", "401_silent_refresh_retry", "HTTP_401 detected — clearing token and attempting 1 silent refresh")
+            when (val refreshed = obtainAccessTokenDetailed(allowInteractive = false)) {
+                is TokenOutcome.Success -> {
+                    res = engine.syncNow(
+                        accessToken = refreshed.token,
+                        createSafetyBackup = { createVerifiedSafetyBackup("pre_large_delete_sync") },
+                        onProgress = { p -> _state.update { it.copy(syncProgress = p) } }
+                    )
+                    if (res.isFailure && isHttp401OrReauthError(res.exceptionOrNull())) {
+                        driveAuthProvider.invalidateAccessToken(refreshed.token)
+                        val err = res.exceptionOrNull() ?: IllegalStateException("REAUTH_REQUIRED:HTTP_401_AFTER_RETRY")
+                        handleAuthFailure(
+                            reasonCode = "HTTP_401_AFTER_RETRY",
+                            reasonAr = "أعد ربط حساب جوجل — انتهت صلاحية تفويض Google Drive حتى بعد محاولة التجديد التلقائي.",
+                            technicalDetail = "HTTP_401_AFTER_SILENT_RETRY",
+                            allowInteractiveAuth = allowInteractiveAuth
+                        )
+                        return Result.failure(err)
+                    }
+                }
+                is TokenOutcome.TransientError -> {
+                    val err = refreshed.cause ?: IllegalStateException(refreshed.code)
+                    recordFailure(err)
+                    return Result.failure(err)
+                }
+                is TokenOutcome.NeedsResolution -> {
+                    val code = "HTTP_401_${refreshed.reasonCode}"
+                    val err = IllegalStateException("REAUTH_REQUIRED:$code")
+                    handleAuthFailure(
+                        reasonCode = code,
+                        reasonAr = refreshed.reasonAr,
+                        technicalDetail = "HTTP_401|${refreshed.technicalDetail}",
+                        allowInteractiveAuth = allowInteractiveAuth
+                    )
+                    return Result.failure(err)
+                }
+            }
+        }
+
         return if (res.isSuccess) {
             val report = res.getOrThrow()
             val now = clock()
@@ -767,6 +858,7 @@ class CloudSyncManager(
             prefs.lastErrorCode = null
             prefs.lastErrorArabic = null
             prefs.lastClockSkewWarning = report.clockSkewWarningAr
+            clearAuthFailureStateAndCancelNotification()
 
             val safetyNote = report.safetyBackupPath?.let { "\nتم حفظ نسخة أمان محلية تلقائياً في:\n$it" }.orEmpty()
             _state.update {
@@ -776,6 +868,13 @@ class CloudSyncManager(
                     devices = meta?.devices ?: it.devices,
                     currentDeviceIndex = deviceIdentity.deviceIndex,
                     isCloudDataDeleted = false,
+                    needsDriveAuthorization = false,
+                    needsGoogleReauth = false,
+                    consecutiveAuthFailures = 0,
+                    lastAuthFailureCode = null,
+                    lastAuthFailureReasonAr = null,
+                    lastAuthFailureAtMillis = 0L,
+                    pendingDriveAuthIntent = null,
                     isSyncing = false,
                     syncProgress = null,
                     needsSyncPasswordRotation = false,
@@ -801,9 +900,6 @@ class CloudSyncManager(
                 handleCloudDataDeletedOnDrive()
             } else if (msg.contains("SYNC_KEY_ROTATED")) {
                 _state.update { it.copy(needsSyncPasswordRotation = true) }
-            } else if (msg.contains("401") || msg.contains("REAUTH")) {
-                driveAuthProvider.clearAccessToken()
-                if (!allowInteractiveAuth) notifyGoogleReauthRequired()
             }
             recordFailure(err)
             Result.failure(err ?: IllegalStateException("SYNC_FAILED"))
@@ -1011,14 +1107,41 @@ class CloudSyncManager(
         _state.update { it.copy(currentDeviceName = trimmed) }
     }
 
+    @Volatile
+    private var bulkOperationSuppressCount: Int = 0
+
+    @Volatile
+    private var hadLocalChangesDuringBulkOp: Boolean = false
+
+    fun beginBulkLocalMutation() {
+        bulkOperationSuppressCount++
+        debounceSyncJob?.cancel()
+    }
+
+    fun endBulkLocalMutation(scope: CoroutineScope? = null) {
+        if (bulkOperationSuppressCount > 0) {
+            bulkOperationSuppressCount--
+        }
+        if (bulkOperationSuppressCount == 0 && hadLocalChangesDuringBulkOp) {
+            hadLocalChangesDuringBulkOp = false
+            if (scope != null) {
+                onLocalMasterTableChanged(scope)
+            }
+        }
+    }
+
     fun onLocalMasterTableChanged(scope: CoroutineScope) {
         if (syncEngine?.isApplyingRemote == true) return
         if (!isCloudLinkActive() || !prefs.autoSyncEnabled || prefs.requiresExplicitSyncConfirmation) return
+        if (bulkOperationSuppressCount > 0) {
+            hadLocalChangesDuringBulkOp = true
+            return
+        }
 
         debounceSyncJob?.cancel()
         debounceSyncJob = scope.launch(Dispatchers.IO) {
             delay(debounceDelayMs)
-            if (syncEngine?.isApplyingRemote == true) return@launch
+            if (syncEngine?.isApplyingRemote == true || bulkOperationSuppressCount > 0) return@launch
             syncNow(manual = false, allowInteractiveAuth = false)
         }
     }
@@ -1103,10 +1226,29 @@ class CloudSyncManager(
         )
     }
 
-    private suspend fun obtainAccessToken(allowInteractive: Boolean): String? {
-        driveAuthProvider.getCachedAccessToken()?.let { return it }
+    private sealed class TokenOutcome {
+        data class Success(val token: String) : TokenOutcome()
+        data class NeedsResolution(
+            val reasonCode: String,
+            val reasonAr: String,
+            val technicalDetail: String
+        ) : TokenOutcome()
+        data class TransientError(
+            val code: String,
+            val messageAr: String,
+            val cause: Throwable? = null
+        ) : TokenOutcome()
+    }
+
+    private fun isHttp401OrReauthError(err: Throwable?): Boolean {
+        val msg = err?.message.orEmpty().uppercase()
+        return msg.contains("401") || msg.contains("REAUTH") || msg.contains("UNAUTHENTICATED")
+    }
+
+    private suspend fun obtainAccessTokenDetailed(allowInteractive: Boolean): TokenOutcome {
+        driveAuthProvider.getCachedAccessToken()?.let { return TokenOutcome.Success(it) }
         return when (val auth = driveAuthProvider.authorizeDriveAppData(allowInteractive)) {
-            is DriveAuthResult.Authorized -> auth.accessToken
+            is DriveAuthResult.Authorized -> TokenOutcome.Success(auth.accessToken)
             is DriveAuthResult.NeedsUserResolution -> {
                 _state.update {
                     it.copy(
@@ -1115,14 +1257,128 @@ class CloudSyncManager(
                         infoMessageAr = auth.messageAr
                     )
                 }
-                null
+                TokenOutcome.NeedsResolution(
+                    reasonCode = "HAS_RESOLUTION",
+                    reasonAr = auth.messageAr,
+                    technicalDetail = "HAS_RESOLUTION"
+                )
             }
             is DriveAuthResult.ReauthRequired -> {
-                _state.update { it.copy(needsDriveAuthorization = true) }
-                null
+                TokenOutcome.NeedsResolution(
+                    reasonCode = auth.reasonCode,
+                    reasonAr = auth.reason,
+                    technicalDetail = auth.technicalDetail
+                )
             }
-            is DriveAuthResult.Error -> null
+            is DriveAuthResult.Error -> {
+                TokenOutcome.TransientError(
+                    code = auth.code,
+                    messageAr = auth.messageAr,
+                    cause = auth.cause
+                )
+            }
         }
+    }
+
+    private suspend fun obtainAccessToken(allowInteractive: Boolean): String? {
+        return (obtainAccessTokenDetailed(allowInteractive) as? TokenOutcome.Success)?.token
+    }
+
+    private fun recordAuthFailureOnly(reasonCode: String, reasonAr: String, technicalDetail: String) {
+        val now = clock()
+        val cleanCode = reasonCode.trim().ifBlank { "REAUTH_REQUIRED" }.take(64)
+        val cleanDetail = technicalDetail.trim().ifBlank { cleanCode }.take(120)
+        prefs.needsGoogleReauth = true
+        prefs.lastAuthFailureCode = cleanCode
+        prefs.lastAuthFailureReason = reasonAr
+        prefs.lastAuthFailureAtMillis = now
+        prefs.lastErrorCode = cleanCode
+        prefs.lastErrorArabic = reasonAr
+        _state.update {
+            it.copy(
+                isLoading = false,
+                isSyncing = false,
+                syncProgress = null,
+                needsDriveAuthorization = true,
+                needsGoogleReauth = true,
+                lastAuthFailureCode = cleanCode,
+                lastAuthFailureReasonAr = reasonAr,
+                lastAuthFailureAtMillis = now,
+                errorCode = cleanCode,
+                errorMessageAr = reasonAr
+            )
+        }
+        logStore.append("auth", "reauth_required", "branch=$cleanCode detail=$cleanDetail")
+    }
+
+    private fun handleAuthFailure(
+        reasonCode: String,
+        reasonAr: String,
+        technicalDetail: String,
+        allowInteractiveAuth: Boolean
+    ) {
+        val now = clock()
+        val cleanCode = reasonCode.trim().ifBlank { "REAUTH_REQUIRED" }.take(64)
+        val cleanDetail = technicalDetail.trim().ifBlank { cleanCode }.take(120)
+        val nextCount = prefs.consecutiveAuthFailures + 1
+        prefs.consecutiveAuthFailures = nextCount
+        prefs.needsGoogleReauth = true
+        prefs.lastAuthFailureCode = cleanCode
+        prefs.lastAuthFailureReason = reasonAr
+        prefs.lastAuthFailureAtMillis = now
+        prefs.lastErrorCode = cleanCode
+        prefs.lastErrorArabic = reasonAr
+
+        _state.update {
+            it.copy(
+                isLoading = false,
+                isSyncing = false,
+                syncProgress = null,
+                needsDriveAuthorization = true,
+                needsGoogleReauth = true,
+                consecutiveAuthFailures = nextCount,
+                lastAuthFailureCode = cleanCode,
+                lastAuthFailureReasonAr = reasonAr,
+                lastAuthFailureAtMillis = now,
+                errorCode = cleanCode,
+                errorMessageAr = reasonAr
+            )
+        }
+        logStore.append(
+            table = "auth",
+            operation = "reauth_required",
+            result = "branch=$cleanCode consecutive=$nextCount detail=$cleanDetail"
+        )
+
+        if (!allowInteractiveAuth) {
+            maybeNotifyGoogleReauthRequired(consecutiveCount = nextCount, now = now)
+        }
+    }
+
+    private fun clearAuthFailureStateAndCancelNotification() {
+        prefs.consecutiveAuthFailures = 0
+        prefs.needsGoogleReauth = false
+        prefs.lastAuthFailureCode = null
+        prefs.lastAuthFailureReason = null
+        prefs.lastAuthFailureAtMillis = 0L
+        cancelReauthNotification()
+    }
+
+    private fun cancelReauthNotification() {
+        runCatching {
+            val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            nm.cancel(SYNC_REAUTH_NOTIFICATION_ID)
+        }
+    }
+
+    private fun maybeNotifyGoogleReauthRequired(consecutiveCount: Int, now: Long) {
+        if (consecutiveCount < REAUTH_NOTIFY_MIN_CONSECUTIVE_FAILURES) return
+        val lastNotified = prefs.lastReauthNotificationMillis
+        if (lastNotified > 0L && (now - lastNotified) < REAUTH_NOTIFY_COOLDOWN_MS) {
+            return
+        }
+        prefs.lastReauthNotificationMillis = now
+        notifyGoogleReauthRequired()
     }
 
     private fun notifyGoogleReauthRequired() {
@@ -1131,24 +1387,32 @@ class CloudSyncManager(
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 val ch = NotificationChannel(
                     SYNC_NOTIFICATION_CHANNEL_ID,
-                    "مزامنة متجري السحابية",
-                    NotificationManager.IMPORTANCE_DEFAULT
-                )
+                    "مزامنة متجري السحابية (تنبيه صامت)",
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply {
+                    description = "تنبيه صامت عند توقف تفويض Google Drive للمزامنة السحابية"
+                    setSound(null, null)
+                    enableVibration(false)
+                }
                 nm.createNotificationChannel(ch)
             }
             val intent = Intent(appContext, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                putExtra(EXTRA_OPEN_SCREEN, EXTRA_OPEN_SCREEN_CLOUD_SYNC)
+                putExtra(EXTRA_FOCUS_REAUTH, true)
             }
             val pi = PendingIntent.getActivity(
                 appContext,
-                4011,
+                SYNC_REAUTH_NOTIFICATION_ID,
                 intent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
             val notification = NotificationCompat.Builder(appContext, SYNC_NOTIFICATION_CHANNEL_ID)
                 .setSmallIcon(R.mipmap.ic_launcher)
                 .setContentTitle("أعد ربط حساب جوجل")
-                .setContentText("توقفت مزامنة متجري على Google Drive مؤقتاً. افتح إعدادات المزامنة لإعادة ربط حساب جوجل.")
+                .setContentText("توقفت مزامنة متجري على Google Drive مؤقتاً. افتح شاشة المزامنة لإعادة ربط حساب جوجل.")
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setOnlyAlertOnce(true)
                 .setAutoCancel(true)
                 .setContentIntent(pi)
                 .build()
@@ -1194,7 +1458,12 @@ class CloudSyncManager(
         const val AUTO_SYNC_DEBOUNCE_MS = 15_000L
         const val FOREGROUND_SYNC_COOLDOWN_MS = 30_000L
         const val FOREGROUND_POLL_INTERVAL_MS = 3L * 60L * 1000L
-        private const val SYNC_NOTIFICATION_CHANNEL_ID = "matgari_drive_sync_alerts"
-        private const val SYNC_REAUTH_NOTIFICATION_ID = 4011
+        const val REAUTH_NOTIFY_MIN_CONSECUTIVE_FAILURES = 3
+        const val REAUTH_NOTIFY_COOLDOWN_MS = 24L * 60L * 60L * 1000L
+        const val SYNC_NOTIFICATION_CHANNEL_ID = "matgari_drive_sync_reauth_low_v2"
+        const val SYNC_REAUTH_NOTIFICATION_ID = 4011
+        const val EXTRA_OPEN_SCREEN = "extra_open_screen"
+        const val EXTRA_OPEN_SCREEN_CLOUD_SYNC = "cloud_sync"
+        const val EXTRA_FOCUS_REAUTH = "extra_focus_reauth"
     }
 }

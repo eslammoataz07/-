@@ -129,6 +129,9 @@ interface ProductDao {
     @Update
     suspend fun updateProduct(product: ProductEntity)
 
+    @Update
+    suspend fun updateProducts(products: List<ProductEntity>)
+
     @Query("UPDATE products SET currentStock = currentStock + :delta WHERE id = :productId")
     suspend fun adjustStock(productId: String, delta: Double)
 
@@ -204,7 +207,50 @@ interface ProductDao {
 
     @Query("DELETE FROM products WHERE id = :id")
     suspend fun deleteProductById(id: String)
+
+    // Keyset-paginated streaming query for large exports (constant RAM, no OFFSET scan)
+    @Query("SELECT * FROM products WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
+    suspend fun getProductsPageAfterId(lastId: String, limit: Int): List<ProductEntity>
+
+    // Lightweight lookup projection for streaming Excel import matching
+    @Query("SELECT id, barcode, sku, currentStock, buyPrice, sellPrice, itemType FROM products WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
+    suspend fun getProductLookupPageAfterId(lastId: String, limit: Int): List<ProductImportLookup>
+
+    // Duplicate barcode detection (e.g. after multi-device sync)
+    @Query("""
+        SELECT * FROM products
+        WHERE TRIM(barcode) != '' AND TRIM(barcode) IN (
+            SELECT TRIM(barcode) FROM products
+            WHERE TRIM(barcode) != ''
+            GROUP BY TRIM(barcode)
+            HAVING COUNT(*) > 1
+        )
+        ORDER BY TRIM(barcode) ASC, name ASC
+    """)
+    suspend fun getProductsWithDuplicateBarcodes(): List<ProductEntity>
+
+    @Query("SELECT * FROM products WHERE TRIM(barcode) = TRIM(:barcode)")
+    suspend fun getAllProductsByBarcode(barcode: String): List<ProductEntity>
+
+    @Query("SELECT DISTINCT TRIM(barcode) FROM products WHERE TRIM(barcode) != ''")
+    suspend fun getAllNonEmptyBarcodes(): List<String>
+
+    @Query("SELECT * FROM products WHERE TRIM(barcode) = '' ORDER BY name ASC")
+    suspend fun getProductsWithoutBarcode(): List<ProductEntity>
+
+    @Query("UPDATE products SET barcode = :barcode, updatedAt = :updatedAt WHERE id = :productId")
+    suspend fun updateProductBarcode(productId: String, barcode: String, updatedAt: Long)
 }
+
+data class ProductImportLookup(
+    val id: String,
+    val barcode: String,
+    val sku: String,
+    val currentStock: Double,
+    val buyPrice: Double,
+    val sellPrice: Double,
+    val itemType: String
+)
 
 data class InventoryTotals(
     val costTotal: Double = 0.0,
@@ -1449,6 +1495,9 @@ interface StockMovementDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertMovement(movement: StockMovementEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertMovements(movements: List<StockMovementEntity>)
 
     @Query("DELETE FROM stock_movements")
     suspend fun deleteAllStockMovements()

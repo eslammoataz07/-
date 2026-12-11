@@ -43,9 +43,12 @@ import java.util.UUID
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ProductsScreen(
-    viewModel: MainViewModel
+    viewModel: MainViewModel,
+    onOpenBarcodePrinting: ((List<String>) -> Unit)? = null
 ) {
+    val context = androidx.compose.ui.platform.LocalContext.current
     val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
+    val canViewProducts = currentUser == null || currentUser?.hasPermission(com.example.data.model.Permissions.PRODUCTS_VIEW) == true
     val canEditProducts = currentUser == null || currentUser?.hasPermission(com.example.data.model.Permissions.PRODUCTS_EDIT) == true
     val canViewCost = currentUser == null || currentUser?.hasPermission(com.example.data.model.Permissions.PRODUCTS_VIEW_COST) == true
     val canAdjustInventory = currentUser == null || currentUser?.hasPermission(com.example.data.model.Permissions.INVENTORY_ADJUST) == true
@@ -54,6 +57,7 @@ fun ProductsScreen(
     val categories by viewModel.categories.collectAsStateWithLifecycle()
     val settings by viewModel.storeSettings.collectAsStateWithLifecycle()
     val cloudSyncState by viewModel.cloudSyncManager.state.collectAsStateWithLifecycle()
+    val excelUiState by viewModel.productExcelState.collectAsStateWithLifecycle()
     val pendingProductIds = cloudSyncState.pendingRowIdsByTable[com.example.cloud.SyncTableRegistry.TABLE_PRODUCTS].orEmpty()
     val currency = settings?.currencySymbol ?: "ج.م"
 
@@ -66,6 +70,11 @@ fun ProductsScreen(
     var isNewProduct by remember { mutableStateOf(false) }
     var showProductDialog by remember { mutableStateOf(false) }
     var showCategoryDialog by remember { mutableStateOf(false) }
+    var showOverflowMenu by remember { mutableStateOf(false) }
+    var showExcelImportDialog by remember { mutableStateOf(false) }
+    var showDuplicateBarcodesDialog by remember { mutableStateOf(false) }
+    var isMultiSelectForBarcode by remember { mutableStateOf(false) }
+    val selectedBarcodeProductIds = remember { mutableStateListOf<String>() }
     var productForStockAdjust by remember { mutableStateOf<ProductEntity?>(null) }
 
     val coroutineScope = rememberCoroutineScope()
@@ -183,6 +192,207 @@ fun ProductsScreen(
                             .testTag("manage_categories_button")
                     ) {
                         Icon(Icons.Default.Category, contentDescription = "إدارة التصنيفات", tint = MaterialTheme.colorScheme.onSecondaryContainer)
+                    }
+                }
+                if (canViewProducts) {
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Box {
+                        IconButton(
+                            onClick = { showOverflowMenu = true },
+                            modifier = Modifier
+                                .size(50.dp)
+                                .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(12.dp))
+                                .testTag("products_more_menu_button")
+                        ) {
+                            Icon(
+                                Icons.Default.MoreVert,
+                                contentDescription = "خيارات Excel والباركود",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = showOverflowMenu,
+                            onDismissRequest = { showOverflowMenu = false }
+                        ) {
+                            if (canEditProducts) {
+                                DropdownMenuItem(
+                                    text = { Text("استيراد من Excel / CSV") },
+                                    leadingIcon = { Icon(Icons.Default.FileUpload, contentDescription = null) },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        showExcelImportDialog = true
+                                    },
+                                    modifier = Modifier.testTag("products_menu_import_excel")
+                                )
+                            }
+                            DropdownMenuItem(
+                                text = { Text("تنزيل نموذج Excel") },
+                                leadingIcon = { Icon(Icons.Default.Download, contentDescription = null) },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    viewModel.generateAndShareProductExcelTemplate { file ->
+                                        com.example.util.ShareHelper.shareXlsxFile(
+                                            context,
+                                            file,
+                                            "نموذج استيراد المنتجات - متجري"
+                                        )
+                                    }
+                                },
+                                modifier = Modifier.testTag("products_menu_download_template")
+                            )
+                            DropdownMenuItem(
+                                text = { Text("تصدير المنتجات (Excel)") },
+                                leadingIcon = { Icon(Icons.Default.FileDownload, contentDescription = null) },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    viewModel.exportProductsStreamingToExcel { res ->
+                                        res.files.firstOrNull()?.let { f ->
+                                            com.example.util.ShareHelper.shareXlsxFile(
+                                                context,
+                                                f,
+                                                "تصدير منتجات متجري (${res.totalExported} منتج)"
+                                            )
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.testTag("products_menu_export_excel")
+                            )
+                            DropdownMenuItem(
+                                text = { Text("فحص الباركودات المكررة") },
+                                leadingIcon = { Icon(Icons.Default.QrCodeScanner, contentDescription = null) },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    showDuplicateBarcodesDialog = true
+                                },
+                                modifier = Modifier.testTag("products_menu_duplicate_barcodes")
+                            )
+                            if (onOpenBarcodePrinting != null) {
+                                HorizontalDivider()
+                                DropdownMenuItem(
+                                    text = { Text("طباعة الباركود وتوليده") },
+                                    leadingIcon = { Icon(Icons.Default.Print, contentDescription = null) },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        onOpenBarcodePrinting(emptyList())
+                                    },
+                                    modifier = Modifier.testTag("products_menu_barcode_print")
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(if (isMultiSelectForBarcode) "إنهاء تحديد الطباعة" else "تحديد منتجات لطباعة الباركود") },
+                                    leadingIcon = { Icon(Icons.Default.CheckBox, contentDescription = null) },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        isMultiSelectForBarcode = !isMultiSelectForBarcode
+                                        if (!isMultiSelectForBarcode) {
+                                            selectedBarcodeProductIds.clear()
+                                        }
+                                    },
+                                    modifier = Modifier.testTag("products_menu_multiselect_barcode")
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // شريط تقدم خلفي غير معطّل أثناء تصدير/استيراد Excel
+            if (excelUiState.isExporting || excelUiState.isImporting) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                            val label = if (excelUiState.isExporting) {
+                                "جاري تصدير Excel: ${excelUiState.exportProgressRows} / ${excelUiState.exportTotalRows}"
+                            } else {
+                                val p = excelUiState.importProgress
+                                "جاري استيراد Excel: ${p?.processedRows ?: 0} صف (+${p?.addedCount ?: 0})"
+                            }
+                            Text(label, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                        }
+                        TextButton(onClick = { viewModel.cancelActiveProductExcelOperation() }) {
+                            Text("إلغاء", color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                }
+            }
+
+            if (isMultiSelectForBarcode && onOpenBarcodePrinting != null) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    modifier = Modifier.fillMaxWidth().testTag("products_multiselect_bar")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "تم تحديد ${selectedBarcodeProductIds.size}",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            TextButton(
+                                onClick = {
+                                    val visibleIds = filteredProducts.map { it.id }
+                                    if (visibleIds.all { it in selectedBarcodeProductIds }) {
+                                        selectedBarcodeProductIds.removeAll(visibleIds.toSet())
+                                    } else {
+                                        visibleIds.forEach { id ->
+                                            if (id !in selectedBarcodeProductIds) selectedBarcodeProductIds.add(id)
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.testTag("products_multiselect_toggle_all")
+                            ) {
+                                Text("الكل")
+                            }
+                            Button(
+                                onClick = {
+                                    val chosen = selectedBarcodeProductIds.toList()
+                                    isMultiSelectForBarcode = false
+                                    selectedBarcodeProductIds.clear()
+                                    onOpenBarcodePrinting(chosen)
+                                },
+                                enabled = selectedBarcodeProductIds.isNotEmpty(),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier.testTag("products_multiselect_print_button")
+                            ) {
+                                Icon(Icons.Default.Print, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("طباعة (${selectedBarcodeProductIds.size})")
+                            }
+                            IconButton(
+                                onClick = {
+                                    isMultiSelectForBarcode = false
+                                    selectedBarcodeProductIds.clear()
+                                },
+                                modifier = Modifier.size(40.dp).testTag("products_multiselect_cancel")
+                            ) {
+                                Icon(Icons.Default.Close, contentDescription = "إلغاء التحديد")
+                            }
+                        }
                     }
                 }
             }
@@ -304,33 +514,63 @@ fun ProductsScreen(
                 ) {
                     items(filteredProducts, key = { it.id }, contentType = { "product" }) { product ->
                         val categoryName = categoryNameById[product.categoryId] ?: "عام"
-                        ProductRowCard(
-                            product = product,
-                            categoryName = categoryName,
-                            currency = currency,
-                            canEditProducts = canEditProducts,
-                            canViewCost = canViewCost,
-                            canAdjustInventory = canAdjustInventory,
-                            isPendingSync = product.id in pendingProductIds,
-                            onEdit = {
-                                productToEdit = product
-                                isNewProduct = false
-                                showProductDialog = true
-                            },
-                            onViewDetails = { viewingProductDetails = product },
-                            onToggleActive = { viewModel.toggleProductActive(product) },
-                            onDelete = {
-                                coroutineScope.launch {
-                                    val hasHistory = viewModel.productHasHistory(product.id)
-                                    if (hasHistory) {
-                                        productBlockedFromDelete = product
+                        val isSelectedForPrint = product.id in selectedBarcodeProductIds
+                        val toggleSelection = {
+                            if (isSelectedForPrint) {
+                                selectedBarcodeProductIds.remove(product.id)
+                            } else {
+                                selectedBarcodeProductIds.add(product.id)
+                            }
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .then(
+                                    if (isMultiSelectForBarcode) {
+                                        Modifier.clickable { toggleSelection() }
                                     } else {
-                                        productToDeleteSafely = product
+                                        Modifier
                                     }
-                                }
-                            },
-                            onAdjustStock = { productForStockAdjust = product }
-                        )
+                                ),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (isMultiSelectForBarcode) {
+                                Checkbox(
+                                    checked = isSelectedForPrint,
+                                    onCheckedChange = { toggleSelection() },
+                                    modifier = Modifier.testTag("product_select_checkbox_${product.id}")
+                                )
+                            }
+                            Box(modifier = Modifier.weight(1f)) {
+                                ProductRowCard(
+                                    product = product,
+                                    categoryName = categoryName,
+                                    currency = currency,
+                                    canEditProducts = canEditProducts,
+                                    canViewCost = canViewCost,
+                                    canAdjustInventory = canAdjustInventory,
+                                    isPendingSync = product.id in pendingProductIds,
+                                    onEdit = {
+                                        productToEdit = product
+                                        isNewProduct = false
+                                        showProductDialog = true
+                                    },
+                                    onViewDetails = { viewingProductDetails = product },
+                                    onToggleActive = { viewModel.toggleProductActive(product) },
+                                    onDelete = {
+                                        coroutineScope.launch {
+                                            val hasHistory = viewModel.productHasHistory(product.id)
+                                            if (hasHistory) {
+                                                productBlockedFromDelete = product
+                                            } else {
+                                                productToDeleteSafely = product
+                                            }
+                                        }
+                                    },
+                                    onAdjustStock = { productForStockAdjust = product }
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -362,6 +602,23 @@ fun ProductsScreen(
             onDismiss = { showCategoryDialog = false },
             onSaveCategory = { cat -> viewModel.saveCategory(cat) {} },
             onDeleteCategory = { cat -> viewModel.deleteCategory(cat) }
+        )
+    }
+
+    // Excel Import Dialog
+    if (showExcelImportDialog) {
+        ProductExcelImportDialog(
+            viewModel = viewModel,
+            onDismiss = { showExcelImportDialog = false }
+        )
+    }
+
+    // Duplicate Barcodes Inspector Dialog
+    if (showDuplicateBarcodesDialog) {
+        DuplicateBarcodesInspectorDialog(
+            viewModel = viewModel,
+            canEditProducts = canEditProducts,
+            onDismiss = { showDuplicateBarcodesDialog = false }
         )
     }
 

@@ -51,6 +51,7 @@ class MainActivity : FragmentActivity() {
 
     private val viewModel: MainViewModel by viewModels()
     private val pendingDeepLinkScreen = kotlinx.coroutines.flow.MutableStateFlow<AppScreen?>(null)
+    private val pendingDeepLinkSettingsPage = kotlinx.coroutines.flow.MutableStateFlow<SettingsPage?>(null)
     private val pendingDeepLinkNoteId = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
 
     private fun handleNavigationIntent(incomingIntent: android.content.Intent?) {
@@ -58,6 +59,13 @@ class MainActivity : FragmentActivity() {
         if (target == com.example.util.AutoBackupManager.EXTRA_OPEN_SCREEN_BACKUP) {
             pendingDeepLinkScreen.value = AppScreen.Backup
             incomingIntent.removeExtra(com.example.util.AutoBackupManager.EXTRA_OPEN_SCREEN)
+        }
+        val syncTarget = incomingIntent?.getStringExtra(com.example.cloud.CloudSyncManager.EXTRA_OPEN_SCREEN)
+        if (syncTarget == com.example.cloud.CloudSyncManager.EXTRA_OPEN_SCREEN_CLOUD_SYNC) {
+            pendingDeepLinkSettingsPage.value = SettingsPage.CLOUD
+            pendingDeepLinkScreen.value = AppScreen.Settings
+            incomingIntent.removeExtra(com.example.cloud.CloudSyncManager.EXTRA_OPEN_SCREEN)
+            incomingIntent.removeExtra(com.example.cloud.CloudSyncManager.EXTRA_FOCUS_REAUTH)
         }
         val openNoteId = incomingIntent?.getStringExtra(com.example.util.NoteReminderScheduler.EXTRA_OPEN_NOTE_ID)
         if (!openNoteId.isNullOrBlank()) {
@@ -108,6 +116,7 @@ class MainActivity : FragmentActivity() {
             MatgariRootApp(
                 viewModel = viewModel,
                 pendingDeepLinkScreen = pendingDeepLinkScreen,
+                pendingDeepLinkSettingsPage = pendingDeepLinkSettingsPage,
                 pendingDeepLinkNoteId = pendingDeepLinkNoteId
             )
         }
@@ -121,6 +130,9 @@ fun MatgariRootApp(
     pendingDeepLinkScreen: kotlinx.coroutines.flow.MutableStateFlow<AppScreen?> = remember {
         kotlinx.coroutines.flow.MutableStateFlow(null)
     },
+    pendingDeepLinkSettingsPage: kotlinx.coroutines.flow.MutableStateFlow<SettingsPage?> = remember {
+        kotlinx.coroutines.flow.MutableStateFlow(null)
+    },
     pendingDeepLinkNoteId: kotlinx.coroutines.flow.MutableStateFlow<String?> = remember {
         kotlinx.coroutines.flow.MutableStateFlow(null)
     }
@@ -129,15 +141,21 @@ fun MatgariRootApp(
         // Ensure RTL for Arabic Interface
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
             val deepLinkScreen by pendingDeepLinkScreen.collectAsStateWithLifecycle()
+            val deepLinkSettingsPage by pendingDeepLinkSettingsPage.collectAsStateWithLifecycle()
             val deepLinkNoteId by pendingDeepLinkNoteId.collectAsStateWithLifecycle()
             var currentScreen by remember {
                 mutableStateOf<AppScreen>(pendingDeepLinkScreen.value ?: AppScreen.Dashboard)
             }
+            var pendingSettingsTargetPage by remember { mutableStateOf<SettingsPage?>(null) }
             var previousScreen by remember { mutableStateOf<AppScreen>(AppScreen.Dashboard) }
             var lastNonProtectedScreen by remember { mutableStateOf<AppScreen>(AppScreen.Dashboard) }
             var reauthTicker by remember { mutableLongStateOf(0L) }
 
-                    LaunchedEffect(deepLinkScreen) {
+                    LaunchedEffect(deepLinkScreen, deepLinkSettingsPage) {
+                        deepLinkSettingsPage?.let { page ->
+                            pendingSettingsTargetPage = page
+                            pendingDeepLinkSettingsPage.value = null
+                        }
                         deepLinkScreen?.let { targetScreen ->
                             currentScreen = targetScreen
                             pendingDeepLinkScreen.value = null
@@ -175,6 +193,7 @@ fun MatgariRootApp(
                     var showCalculatorDialog by rememberSaveable { mutableStateOf(false) }
                     var showNotesDialog by rememberSaveable { mutableStateOf(false) }
                     var activeDeepLinkNoteId by remember { mutableStateOf<String?>(null) }
+                    var preselectedBarcodeProductIds by remember { mutableStateOf<List<String>>(emptyList()) }
 
                     LaunchedEffect(deepLinkNoteId) {
                         if (!deepLinkNoteId.isNullOrBlank()) {
@@ -570,7 +589,11 @@ fun MatgariRootApp(
                                                         selectedSaleForDetails = sale
                                                         currentScreen = AppScreen.Pos
                                                     },
-                                                    onNavigateToBackup = { currentScreen = AppScreen.Backup }
+                                                    onNavigateToBackup = { currentScreen = AppScreen.Backup },
+                                                    onNavigateToCloudSync = {
+                                                        pendingSettingsTargetPage = SettingsPage.CLOUD
+                                                        currentScreen = AppScreen.Settings
+                                                    }
                                                 )
                                             }
                                             is AppScreen.Pos -> {
@@ -581,7 +604,20 @@ fun MatgariRootApp(
                                                 )
                                             }
                                             is AppScreen.Products -> {
-                                                ProductsScreen(viewModel = viewModel)
+                                                ProductsScreen(
+                                                    viewModel = viewModel,
+                                                    onOpenBarcodePrinting = { selectedIds ->
+                                                        preselectedBarcodeProductIds = selectedIds
+                                                        currentScreen = AppScreen.BarcodePrint
+                                                    }
+                                                )
+                                            }
+                                            is AppScreen.BarcodePrint -> {
+                                                BarcodePrintScreen(
+                                                    viewModel = viewModel,
+                                                    initialSelectedProductIds = preselectedBarcodeProductIds,
+                                                    onBack = { currentScreen = AppScreen.Products }
+                                                )
                                             }
                                             is AppScreen.Customers -> {
                                                 CustomersScreen(viewModel = viewModel, onBack = { currentScreen = AppScreen.Dashboard })
@@ -630,7 +666,9 @@ fun MatgariRootApp(
                                                     viewModel = viewModel,
                                                     onBack = { currentScreen = AppScreen.More },
                                                     onNavigateToUsers = { currentScreen = AppScreen.Users },
-                                                    onNavigateToBackup = { currentScreen = AppScreen.Backup }
+                                                    onNavigateToBackup = { currentScreen = AppScreen.Backup },
+                                                    initialPage = pendingSettingsTargetPage ?: SettingsPage.HUB,
+                                                    onInitialPageConsumed = { pendingSettingsTargetPage = null }
                                                 )
                                             }
                                             is AppScreen.About -> {
