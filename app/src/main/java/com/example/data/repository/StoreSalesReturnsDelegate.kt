@@ -369,11 +369,44 @@ internal class StoreSalesReturnsDelegate(
             materialsPerItem = materialsPerItem
         )
 
-        // Check minAllowedPrice with POS_BELOW_MIN_PRICE permission
-        for (item in items) {
+        // Check minAllowedPrice against effective unit price AFTER line discount + proportional invoice discount share
+        val lineNetsAfterItemDisc = items.map { item ->
+            val gross = calcLineGross(item.unitPrice, item.quantity)
+            val lineDisc = round2(item.discount.coerceAtLeast(0.0)).coerceAtMost(gross)
+            round2((gross - lineDisc).coerceAtLeast(0.0))
+        }
+        val sumItemDiscounts = sumMoney(items.map { item ->
+            val gross = calcLineGross(item.unitPrice, item.quantity)
+            round2(item.discount.coerceAtLeast(0.0)).coerceAtMost(gross)
+        })
+        val invoiceLevelDiscount = round2((roundedDiscount - sumItemDiscounts).coerceAtLeast(0.0))
+        val totalNetAfterItemDisc = sumMoney(lineNetsAfterItemDisc)
+
+        for ((index, item) in items.withIndex()) {
             val prod = db.productDao().getProductById(item.productId)
-            if (prod != null && prod.minAllowedPrice > 0.0 && item.unitPrice < prod.minAllowedPrice) {
-                repo.requirePermission(actor, Permissions.POS_BELOW_MIN_PRICE, "البيع بأقل من الحد الأدنى للسعر (${prod.minAllowedPrice}) للمنتج ${prod.name}")
+            if (prod != null && prod.minAllowedPrice > 0.0) {
+                val lineNetAfterItemDisc = lineNetsAfterItemDisc[index]
+                val invoiceDiscountShareBd = if (invoiceLevelDiscount > 0.0 && totalNetAfterItemDisc > 0.0 && lineNetAfterItemDisc > 0.0) {
+                    BigDecimal(invoiceLevelDiscount.toString())
+                        .multiply(BigDecimal(lineNetAfterItemDisc.toString()))
+                        .divide(BigDecimal(totalNetAfterItemDisc.toString()), 6, RoundingMode.HALF_UP)
+                } else {
+                    BigDecimal.ZERO
+                }
+                val effectiveLineTotalBd = BigDecimal(lineNetAfterItemDisc.toString())
+                    .subtract(invoiceDiscountShareBd)
+                    .max(BigDecimal.ZERO)
+                val effectiveUnitPriceBd = effectiveLineTotalBd
+                    .divide(BigDecimal(item.quantity.toString()), 4, RoundingMode.HALF_UP)
+                val minAllowedBd = BigDecimal(prod.minAllowedPrice.toString())
+                if (effectiveUnitPriceBd.add(BigDecimal("0.001")) < minAllowedBd) {
+                    val formattedEff = effectiveUnitPriceBd.setScale(2, RoundingMode.HALF_UP).toPlainString()
+                    repo.requirePermission(
+                        actor,
+                        Permissions.POS_BELOW_MIN_PRICE,
+                        "البيع بأقل من الحد الأدنى للسعر (${prod.minAllowedPrice}) للمنتج ${prod.name} (السعر الفعلي بعد الخصم: $formattedEff)"
+                    )
+                }
             }
         }
 
@@ -393,14 +426,25 @@ internal class StoreSalesReturnsDelegate(
             null
         }
 
+        var creditLimitOverrideDetails: String? = null
         if (roundedRemaining > 0) {
             if (effectiveCustomerId.isNullOrBlank()) {
                 throw IllegalStateException("البيع بالآجل يتطلب تحديد عميل مسجل")
             }
             val customer = db.customerDao().getCustomerById(effectiveCustomerId)
-            val isUserAdmin = currentUser?.role == UserRole.ADMIN.name
-            if (customer != null && customer.creditLimit > 0.0 && (customer.balance + roundedRemaining) > customer.creditLimit && !isUserAdmin) {
-                throw IllegalStateException("تجاوز الحد الائتماني للعميل (${customer.creditLimit} ج.م)")
+            val isUserAdmin = actor.role == UserRole.ADMIN.name
+            if (customer != null && customer.creditLimit > 0.0 && round2(customer.balance + roundedRemaining) > round2(customer.creditLimit)) {
+                if (!isUserAdmin) {
+                    throw IllegalStateException("تجاوز الحد الائتماني للعميل (${customer.creditLimit} ج.م)")
+                } else {
+                    val projectedBalance = round2(customer.balance + roundedRemaining)
+                    creditLimitOverrideDetails =
+                        "تجاوز المدير (${actor.fullName}) الحد الائتماني للعميل «${customer.name}» - " +
+                        "الحد الائتماني: ${round2(customer.creditLimit)} ج.م، " +
+                        "الرصيد السابق: ${round2(customer.balance)} ج.م، " +
+                        "مبلغ الآجل: $roundedRemaining ج.م (إجمالي الفاتورة: $roundedFinal ج.م)، " +
+                        "الرصيد بعد الفاتورة: $projectedBalance ج.م"
+                }
             }
         }
 
@@ -422,6 +466,10 @@ internal class StoreSalesReturnsDelegate(
         )
         val insertedSaleRow = db.saleDao().insertSaleIgnore(finalSale)
         if (insertedSaleRow == -1L) {
+            val existingSameId = db.saleDao().getSaleById(finalSale.id)
+            if (existingSameId != null) {
+                throw IllegalStateException("تم حفظ هذه الفاتورة مسبقاً برقم #${existingSameId.invoiceNumber}")
+            }
             throw IllegalStateException("تعذر حفظ الفاتورة بسبب تضارب رقم الفاتورة، يرجى المحاولة مرة أخرى")
         }
 
@@ -452,7 +500,9 @@ internal class StoreSalesReturnsDelegate(
                             userId = currentUser?.id ?: ""
                         )
                     )
-                    updatedItems.add(item)
+                    // Authoritative product buy cost from DB at sale time
+                    val prodBuyCost = round2(updatedProd?.buyPrice ?: item.buyCost)
+                    updatedItems.add(item.copy(buyCost = prodBuyCost))
                 }
                 ItemType.SERVICE.name -> {
                     val specified = materialsPerItem[item.id]
@@ -529,7 +579,12 @@ internal class StoreSalesReturnsDelegate(
                             )
                         }
                     }
-                    val unitBuyCost = if (item.quantity > 0) round2(totalMaterialCost / item.quantity) else 0.0
+                    val unitBuyCost = if (item.quantity > 0.0) {
+                        BigDecimal(totalMaterialCost.toString())
+                            .divide(BigDecimal(item.quantity.toString()), 2, RoundingMode.HALF_UP)
+                            .toDouble()
+                            .let { if (it == 0.0) 0.0 else it }
+                    } else 0.0
                     updatedItems.add(item.copy(buyCost = unitBuyCost))
                 }
                 "CUSTOM_JOB" -> {
@@ -569,7 +624,12 @@ internal class StoreSalesReturnsDelegate(
                             )
                         )
                     }
-                    val unitBuyCost = if (item.quantity > 0) round2(totalMaterialCost / item.quantity) else 0.0
+                    val unitBuyCost = if (item.quantity > 0.0) {
+                        BigDecimal(totalMaterialCost.toString())
+                            .divide(BigDecimal(item.quantity.toString()), 2, RoundingMode.HALF_UP)
+                            .toDouble()
+                            .let { if (it == 0.0) 0.0 else it }
+                    } else 0.0
                     updatedItems.add(item.copy(buyCost = unitBuyCost))
                 }
                 ItemType.MATERIAL.name -> {
@@ -644,6 +704,17 @@ internal class StoreSalesReturnsDelegate(
                 details = "فاتورة رقم #$nextInvoiceNumber بمبلغ ${finalSale.finalAmount} ج.م للعميل ${finalSale.customerName}$debtNote"
             )
         )
+
+        creditLimitOverrideDetails?.let { overrideMsg ->
+            db.auditLogDao().insertLog(
+                AuditLogEntity(
+                    userId = actor.id,
+                    userName = actor.fullName,
+                    action = "تجاوز الحد الائتماني",
+                    details = "$overrideMsg - فاتورة رقم #$nextInvoiceNumber"
+                )
+            )
+        }
 
         return@withTransaction finalSale
     }

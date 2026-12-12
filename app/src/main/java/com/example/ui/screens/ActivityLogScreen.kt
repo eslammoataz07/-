@@ -276,7 +276,7 @@ private fun ActivityLogCard(
     dateFormat: SimpleDateFormat
 ) {
     val meta = getTransactionMeta(tx.type)
-    val isIn = isMoneyIn(tx.type)
+    val isIn = if (tx.type == TransactionType.ADJUSTMENT.name) tx.amount >= 0.0 else isMoneyIn(tx.type)
 
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -351,7 +351,7 @@ private fun ActivityLogCard(
 
             // Amount
             Text(
-                text = String.format(Locale.US, "%s%.2f %s", if (isIn) "+" else "-", tx.amount, currency),
+                text = String.format(Locale.US, "%s%.2f %s", if (isIn) "+" else "-", kotlin.math.abs(tx.amount), currency),
                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                 color = if (isIn) Color(0xFF2E7D32) else Color(0xFFC62828)
             )
@@ -374,6 +374,11 @@ private fun getTransactionMeta(type: String): TxMeta = when (type) {
     TransactionType.SUPPLIER_PAYMENT.name -> TxMeta("دفع لمورد", Icons.Default.Payment, Color(0xFFAD1457))
     TransactionType.SALE_RETURN_REFUND.name -> TxMeta("مرتجع مبيعات", Icons.Default.AssignmentReturn, Color(0xFFE65100))
     TransactionType.PURCHASE_PAYMENT.name -> TxMeta("شراء بضاعة", Icons.Default.ShoppingBag, Color(0xFF00897B))
+    TransactionType.PURCHASE_RETURN_COLLECT.name -> TxMeta("تحصيل مرتجع شراء", Icons.Default.AssignmentReturn, Color(0xFF2E7D32))
+    TransactionType.CUSTOMER_CREDIT_PAYOUT.name -> TxMeta("صرف رصيد عميل", Icons.Default.MoneyOff, Color(0xFFC62828))
+    TransactionType.TRANSFER_IN.name -> TxMeta("تحويل وارد", Icons.Default.SyncAlt, Color(0xFF1565C0))
+    TransactionType.TRANSFER_OUT.name -> TxMeta("تحويل صادر", Icons.Default.SyncAlt, Color(0xFF546E7A))
+    TransactionType.ADJUSTMENT.name -> TxMeta("تسوية / إلغاء", Icons.Default.Tune, Color(0xFF455A64))
     TransactionType.INCOME.name -> TxMeta("إيراد إضافي", Icons.Default.AttachMoney, Color(0xFF2E7D32))
     TransactionType.INITIAL_BALANCE.name -> TxMeta("رصيد بداية", Icons.Default.AccountBalance, Color(0xFF3949AB))
     else -> TxMeta("حركة مالية", Icons.Default.SyncAlt, Color(0xFF546E7A))

@@ -114,6 +114,7 @@ fun ReportsScreen(
     }.collectAsStateWithLifecycle(initialValue = emptyList())
     val totalCustDebt by viewModel.totalCustomerDebt.collectAsStateWithLifecycle()
     val totalSuppDebt by viewModel.totalSupplierDebt.collectAsStateWithLifecycle()
+    val totalAccountsBalance by viewModel.totalAccountsBalance.collectAsStateWithLifecycle()
     val settings by viewModel.storeSettings.collectAsStateWithLifecycle()
     val currency = settings?.currencySymbol ?: "ج.م"
 
@@ -154,6 +155,7 @@ fun ReportsScreen(
     var showCashAuditDialog by remember { mutableStateOf(false) }
     var showAddPersonalTxDialog by remember { mutableStateOf(false) }
     var showExpectedCashDetailsDialog by remember { mutableStateOf(false) }
+    var showCashReconciliationDialog by remember { mutableStateOf(false) }
 
     // Date Range Timestamps using Cairo TimeZone DateRangeHelper
     val dateRangeType = when (selectedPeriod) {
@@ -183,50 +185,60 @@ fun ReportsScreen(
     val cumulativeTotalsByType by remember(viewModel) {
         viewModel.cumulativeCashTotalsFor(boundsFlow.map { it.endMillis })
     }.collectAsStateWithLifecycle(initialValue = null)
+    val allTimeTotalsByType by remember(viewModel) {
+        viewModel.cumulativeCashTotalsFor(flowOf(Long.MAX_VALUE))
+    }.collectAsStateWithLifecycle(initialValue = null)
     val isCumulativeLoaded = cumulativeTotalsByType != null
     val cumTotals = cumulativeTotalsByType ?: emptyMap()
 
-    // Money In Breakdown (Cumulative)
-    val cumSalesCash = cumTotals[TransactionType.SALE_PAYMENT.name] ?: 0.0
-    val cumCustomerCollections = cumTotals[TransactionType.CUSTOMER_PAYMENT.name] ?: 0.0
-    val cumOtherIncomes = cumTotals[TransactionType.INCOME.name] ?: 0.0
-    val cumPersonalDeposits = cumTotals[TransactionType.PERSONAL_DEPOSIT.name] ?: 0.0
-    val cumInitialBalance = cumTotals[TransactionType.INITIAL_BALANCE.name] ?: 0.0
+    val cumCashSummary = remember(cumTotals) {
+        com.example.util.ProjectCashCalculator.calculateCumulative(cumTotals)
+    }
+    val allTimeCashSummary = remember(allTimeTotalsByType) {
+        com.example.util.ProjectCashCalculator.calculateCumulative(allTimeTotalsByType ?: emptyMap())
+    }
 
-    // Total Money In
-    val cumTotalMoneyIn = cumSalesCash + cumCustomerCollections + cumOtherIncomes + cumPersonalDeposits + cumInitialBalance
+    val cumSalesCash = cumCashSummary.salesCash
+    val cumCustomerCollections = cumCashSummary.customerCollections
+    val cumOtherIncomes = cumCashSummary.otherIncomes
+    val cumPersonalDeposits = cumCashSummary.personalDeposits
+    val cumInitialBalance = cumCashSummary.initialBalance
+    val cumPurchaseReturnCollects = cumCashSummary.purchaseReturnCollects
 
-    // Money Out Breakdown (Cumulative)
-    val cumPurchasesCash = cumTotals[TransactionType.PURCHASE_PAYMENT.name] ?: 0.0
-    val cumExpensesCash = cumTotals[TransactionType.EXPENSE.name] ?: 0.0
-    val cumSupplierPayments = cumTotals[TransactionType.SUPPLIER_PAYMENT.name] ?: 0.0
-    val cumSaleRefunds = cumTotals[TransactionType.SALE_RETURN_REFUND.name] ?: 0.0
-    val cumPersonalWithdrawals = cumTotals[TransactionType.PERSONAL_WITHDRAWAL.name] ?: 0.0
-
-    // Total Money Out
-    val cumTotalMoneyOut = cumPurchasesCash + cumExpensesCash + cumSupplierPayments + cumSaleRefunds + cumPersonalWithdrawals
+    val cumPurchasesCash = cumCashSummary.purchasesCash
+    val cumExpensesCash = cumCashSummary.expensesCash
+    val cumSupplierPayments = cumCashSummary.supplierPayments
+    val cumSaleRefunds = cumCashSummary.saleRefunds
+    val cumPersonalWithdrawals = cumCashSummary.personalWithdrawals
+    val cumCustomerCreditPayouts = cumCashSummary.customerCreditPayouts
+    val cumAdjustments = cumCashSummary.adjustments
 
     // Expected Project Cash Balance (المفروض يكون معايا)
-    val expectedProjectCash = cumTotalMoneyIn - cumTotalMoneyOut
+    val expectedProjectCash = cumCashSummary.expectedProjectCash
+
+    // Reconciliation check: actual accounts balance vs expected project cash
+    val cashReconciliation = remember(totalAccountsBalance, cumCashSummary, allTimeCashSummary) {
+        com.example.util.ProjectCashCalculator.reconcile(
+            actualAccountsBalance = totalAccountsBalance ?: 0.0,
+            periodExpectedCash = cumCashSummary.expectedProjectCash,
+            allTimeExpectedCash = allTimeCashSummary.expectedProjectCash,
+            transferIn = allTimeCashSummary.transferIn,
+            transferOut = allTimeCashSummary.transferOut
+        )
+    }
 
     // Period-specific Transaction Totals (SQL Aggregated by type — zero full-list load)
     val periodTxTotals by remember(viewModel) {
         viewModel.periodTransactionTotalsFor(boundsFlow)
     }.collectAsStateWithLifecycle(initialValue = emptyMap())
 
-    val periodPersonalWithdrawals = periodTxTotals[TransactionType.PERSONAL_WITHDRAWAL.name] ?: 0.0
-    val periodPersonalDeposits = periodTxTotals[TransactionType.PERSONAL_DEPOSIT.name] ?: 0.0
-    val periodMoneyIn =
-        (periodTxTotals[TransactionType.SALE_PAYMENT.name] ?: 0.0) +
-            (periodTxTotals[TransactionType.CUSTOMER_PAYMENT.name] ?: 0.0) +
-            (periodTxTotals[TransactionType.INCOME.name] ?: 0.0) +
-            (periodTxTotals[TransactionType.PERSONAL_DEPOSIT.name] ?: 0.0)
-    val periodMoneyOut =
-        (periodTxTotals[TransactionType.PURCHASE_PAYMENT.name] ?: 0.0) +
-            (periodTxTotals[TransactionType.EXPENSE.name] ?: 0.0) +
-            (periodTxTotals[TransactionType.SUPPLIER_PAYMENT.name] ?: 0.0) +
-            (periodTxTotals[TransactionType.SALE_RETURN_REFUND.name] ?: 0.0) +
-            (periodTxTotals[TransactionType.PERSONAL_WITHDRAWAL.name] ?: 0.0)
+    val periodCashSummary = remember(periodTxTotals) {
+        com.example.util.ProjectCashCalculator.calculatePeriod(periodTxTotals)
+    }
+    val periodPersonalWithdrawals = periodCashSummary.personalWithdrawals
+    val periodPersonalDeposits = periodCashSummary.personalDeposits
+    val periodMoneyIn = periodCashSummary.moneyIn
+    val periodMoneyOut = periodCashSummary.moneyOut
 
     // Recent Personal Transactions in the selected range (SQL LIMIT 10)
     val recentPersonalTransactions by remember(viewModel) {
@@ -782,6 +794,85 @@ fun ReportsScreen(
                                     fontSize = 10.sp,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f)
                                 )
+                            }
+                        }
+
+                        // Visible Reconciliation Check: الرصيد الفعلي للحسابات = المفروض يكون معايا
+                        if (isCumulativeLoaded) {
+                            Spacer(modifier = Modifier.height(10.dp))
+                            val reconMatched = cashReconciliation.isMatched
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (reconMatched) Color(0xFFE8F5E9) else Color(0xFFFFF3E0),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("reports_cash_reconciliation_card")
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Icon(
+                                                imageVector = if (reconMatched) Icons.Default.CheckCircle else Icons.Default.WarningAmber,
+                                                contentDescription = null,
+                                                tint = if (reconMatched) Color(0xFF2E7D32) else Color(0xFFE65100),
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Column {
+                                                Text(
+                                                    text = "الرصيد الفعلي للحسابات = المفروض يكون معايا",
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = if (reconMatched) Color(0xFF1B5E20) else Color(0xFFBF360C)
+                                                )
+                                                Text(
+                                                    text = if (reconMatched) {
+                                                        "مطابق تماماً (${formatCurrency(cashReconciliation.actualAccountsBalance, currency)})"
+                                                    } else {
+                                                        val sign = if (cashReconciliation.difference > 0) "+" else "-"
+                                                        "الفعلي: ${formatCurrency(cashReconciliation.actualAccountsBalance, currency)} • الفرق: $sign${formatCurrency(kotlin.math.abs(cashReconciliation.difference), currency)}"
+                                                    },
+                                                    fontSize = 11.sp,
+                                                    color = if (reconMatched) Color(0xFF2E7D32) else Color(0xFFE65100)
+                                                )
+                                            }
+                                        }
+                                        if (!reconMatched) {
+                                            TextButton(
+                                                onClick = { showCashReconciliationDialog = true },
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                                modifier = Modifier.testTag("reports_cash_reconciliation_reason_btn")
+                                            ) {
+                                                Text(
+                                                    text = "إظهار السبب",
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = Color(0xFFBF360C)
+                                                )
+                                            }
+                                        } else {
+                                            TextButton(
+                                                onClick = { showCashReconciliationDialog = true },
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                                modifier = Modifier.testTag("reports_cash_reconciliation_reason_btn")
+                                            ) {
+                                                Text(
+                                                    text = "التفاصيل",
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = Color(0xFF2E7D32)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
 
@@ -1729,13 +1820,27 @@ fun ReportsScreen(
             cumCustomerCollections = cumCustomerCollections,
             cumOtherIncomes = cumOtherIncomes,
             cumPersonalDeposits = cumPersonalDeposits,
+            cumPurchaseReturnCollects = cumPurchaseReturnCollects,
             cumPurchasesCash = cumPurchasesCash,
             cumExpensesCash = cumExpensesCash,
             cumSupplierPayments = cumSupplierPayments,
             cumSaleRefunds = cumSaleRefunds,
             cumPersonalWithdrawals = cumPersonalWithdrawals,
+            cumCustomerCreditPayouts = cumCustomerCreditPayouts,
+            cumAdjustments = cumAdjustments,
+            cumTransferIn = cumCashSummary.transferIn,
+            cumTransferOut = cumCashSummary.transferOut,
             currency = currency,
             onDismiss = { showExpectedCashDetailsDialog = false }
+        )
+    }
+
+    // 3b. Cash Reconciliation Reason Dialog
+    if (showCashReconciliationDialog) {
+        CashReconciliationReasonDialog(
+            reconciliation = cashReconciliation,
+            currency = currency,
+            onDismiss = { showCashReconciliationDialog = false }
         )
     }
 

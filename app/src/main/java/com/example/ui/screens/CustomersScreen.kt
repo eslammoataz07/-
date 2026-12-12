@@ -850,6 +850,7 @@ fun UnreliableCustomerWarningDialog(
     customer: CustomerEntity,
     currency: String = "ج.م",
     actionDescription: String = "",
+    isProcessing: Boolean = false,
     onProceed: () -> Unit,
     onCancel: () -> Unit
 ) {
@@ -858,6 +859,7 @@ fun UnreliableCustomerWarningDialog(
         unreliableReason = customer.unreliableReason,
         currentDebt = customer.balance,
         currency = currency,
+        isProcessing = isProcessing,
         onProceed = onProceed,
         onCancel = onCancel
     )
@@ -869,11 +871,12 @@ fun UnreliableCustomerWarningDialog(
     unreliableReason: String,
     currentDebt: Double,
     currency: String = "ج.م",
+    isProcessing: Boolean = false,
     onProceed: () -> Unit,
     onCancel: () -> Unit
 ) {
     AlertDialog(
-        onDismissRequest = onCancel,
+        onDismissRequest = { if (!isProcessing) onCancel() },
         modifier = Modifier.testTag("unreliable_customer_warning_dialog"),
         icon = {
             Icon(
@@ -914,16 +917,28 @@ fun UnreliableCustomerWarningDialog(
         },
         confirmButton = {
             Button(
-                onClick = onProceed,
+                onClick = { if (!isProcessing) onProceed() },
+                enabled = !isProcessing,
                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD97706)),
                 modifier = Modifier.testTag("unreliable_customer_proceed_btn")
             ) {
-                Text("متابعة", fontWeight = FontWeight.Bold)
+                if (isProcessing) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = Color.White
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("جاري الحفظ...", fontWeight = FontWeight.Bold)
+                } else {
+                    Text("متابعة", fontWeight = FontWeight.Bold)
+                }
             }
         },
         dismissButton = {
             OutlinedButton(
                 onClick = onCancel,
+                enabled = !isProcessing,
                 modifier = Modifier.testTag("unreliable_customer_cancel_btn")
             ) {
                 Text("إلغاء")

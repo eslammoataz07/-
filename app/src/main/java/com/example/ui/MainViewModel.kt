@@ -16,6 +16,7 @@ import com.example.util.pos.HeldSalesStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
@@ -143,6 +144,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _posTaxEnabled = MutableStateFlow(false)
     val posTaxEnabled: StateFlow<Boolean> = _posTaxEnabled.asStateFlow()
+
+    // Checkout concurrency guard & per-attempt idempotent saleId
+    private val checkoutMutex = Mutex()
+    private val _isCheckoutInProgress = MutableStateFlow(false)
+    val isCheckoutInProgress: StateFlow<Boolean> = _isCheckoutInProgress.asStateFlow()
+
+    private val saleAttemptLock = Any()
+    @Volatile
+    private var currentSaleAttemptId: String? = null
+
+    internal fun getOrCreateSaleAttemptId(): String = synchronized(saleAttemptLock) {
+        currentSaleAttemptId ?: UUID.randomUUID().toString().also { currentSaleAttemptId = it }
+    }
+
+    internal fun invalidateSaleAttemptId() = synchronized(saleAttemptLock) {
+        currentSaleAttemptId = null
+    }
 
     // Held POS Sales State
     var heldSalesClock: () -> Long = { System.currentTimeMillis() }
@@ -655,6 +673,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
                 _cart.value = currentList
+                invalidateSaleAttemptId()
             }
             return
         }
@@ -674,6 +693,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         _cart.value = currentList
+        invalidateSaleAttemptId()
     }
 
     fun addCustomJobToCart(
@@ -685,7 +705,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         notes: String
     ) {
         val totalMatCost = com.example.util.sumMoney(materials.map { it.totalCost })
-        val unitCost = if (quantity > 0) com.example.util.round2(totalMatCost / quantity) else 0.0
+        val unitCost = if (quantity > 0) {
+            java.math.BigDecimal(totalMatCost.toString())
+                .divide(java.math.BigDecimal(quantity.toString()), 2, java.math.RoundingMode.HALF_UP)
+                .toDouble()
+                .let { if (it == 0.0) 0.0 else it }
+        } else 0.0
         val dummyProduct = ProductEntity(
             id = "custom_" + UUID.randomUUID().toString(),
             name = title,
@@ -705,12 +730,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             notes = notes
         )
         _cart.value = _cart.value + cartItem
+        invalidateSaleAttemptId()
     }
 
     fun updateCartItemMaterials(cartItemId: String, materials: List<CustomJobMaterialInput>) {
         _cart.value = _cart.value.map {
             if (it.id == cartItemId) it.copy(customMaterials = materials) else it
         }
+        invalidateSaleAttemptId()
     }
 
     fun updateCartItemQuantity(productId: String, newQty: Double) {
@@ -728,46 +755,64 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 item.copy(quantity = newQty, customMaterials = scaledMats)
             } else item
         }
+        invalidateSaleAttemptId()
     }
 
     fun updateCartItemPrice(productId: String, newPrice: Double) {
         _cart.value = _cart.value.map {
             if (it.product.id == productId) it.copy(unitPrice = newPrice) else it
         }
+        invalidateSaleAttemptId()
     }
 
     fun updateCartItemDiscount(productId: String, discountAmount: Double) {
         _cart.value = _cart.value.map {
             if (it.product.id == productId) it.copy(discount = discountAmount.coerceAtLeast(0.0)) else it
         }
+        invalidateSaleAttemptId()
     }
 
     fun updateCartItemNotes(productId: String, notes: String) {
         _cart.value = _cart.value.map {
             if (it.product.id == productId) it.copy(notes = notes) else it
         }
+        invalidateSaleAttemptId()
     }
 
     fun removeFromCart(productId: String) {
         _cart.value = _cart.value.filterNot { it.product.id == productId }
+        invalidateSaleAttemptId()
     }
 
     fun clearCart() {
         _cart.value = emptyList()
         _selectedCustomer.value = null
         _posDiscount.value = 0.0
+        invalidateSaleAttemptId()
     }
 
     fun selectCustomer(customer: CustomerEntity?) {
-        _selectedCustomer.value = customer
+        if (_selectedCustomer.value?.id != customer?.id) {
+            _selectedCustomer.value = customer
+            invalidateSaleAttemptId()
+        } else {
+            _selectedCustomer.value = customer
+        }
     }
 
     fun setPosDiscount(discount: Double) {
-        _posDiscount.value = discount.coerceAtLeast(0.0)
+        val normalized = com.example.util.round2(discount.coerceAtLeast(0.0))
+        if (kotlin.math.abs(_posDiscount.value - normalized) > 0.0001) {
+            _posDiscount.value = normalized
+            invalidateSaleAttemptId()
+        }
     }
 
     fun togglePosTax(enabled: Boolean) {
-        _posTaxEnabled.value = enabled
+        if (_posTaxEnabled.value != enabled) {
+            _posTaxEnabled.value = enabled
+            invalidateSaleAttemptId()
+        }
     }
 
     internal fun restoreCart(
@@ -778,8 +823,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         _cart.value = items
         _selectedCustomer.value = customer
-        _posDiscount.value = discount.coerceAtLeast(0.0)
+        _posDiscount.value = com.example.util.round2(discount.coerceAtLeast(0.0))
         _posTaxEnabled.value = taxEnabled
+        invalidateSaleAttemptId()
     }
 
     fun refreshHeldSales() {
@@ -1046,23 +1092,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             showMessage("السلة فارغة!")
             return
         }
+        // Atomic concurrency guard: ignore any overlapping checkout invocation while one is in progress
+        if (!checkoutMutex.tryLock()) {
+            return
+        }
+        _isCheckoutInProgress.value = true
 
         viewModelScope.launch {
             try {
                 val settings = repository.getSettings()
-                val effectiveTaxPercent = if (_posTaxEnabled.value || settings.showTax) settings.defaultTaxPercent else 0.0
-                val totals = com.example.util.calculateInvoiceTotals(
-                    lineGrossAmounts = cartItems.map { com.example.util.calcLineGross(it.unitPrice, it.quantity) },
-                    lineDiscounts = cartItems.map { it.discount },
+                val totals = com.example.util.SaleTotalsCalculator.calculate(
+                    lines = cartItems.map { com.example.util.SaleLineInput(it.unitPrice, it.quantity, it.discount) },
                     invoiceDiscount = _posDiscount.value,
-                    taxPercent = effectiveTaxPercent
+                    posTaxEnabled = _posTaxEnabled.value,
+                    settings = settings,
+                    paidAmount = paidAmount
                 )
                 val grossAmount = totals.grossAmount
                 val totalDiscount = totals.totalDiscount
                 val tax = totals.taxAmount
                 val grandTotal = totals.finalAmount
-                val roundedPaid = com.example.util.round2(paidAmount)
-                val remaining = com.example.util.round2((grandTotal - roundedPaid).coerceAtLeast(0.0))
+                val roundedPaid = totals.paidAmount
+                val remaining = totals.remainingAmount
 
                 val isCustomerCash = _selectedCustomer.value == null || _selectedCustomer.value!!.name.trim().let {
                     it == "عميل نقدي" || it == "عميل نقدي (افتراضي)" || it == "عميل نقدي (عام)" || it == "نقدي"
@@ -1073,7 +1124,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
 
-                val saleId = UUID.randomUUID().toString()
+                // Stable idempotent saleId tied to this cart attempt; reused on retry so insertSaleIgnore rejects duplicates
+                val saleId = getOrCreateSaleAttemptId()
                 val materialsPerItem = mutableMapOf<String, List<CustomJobMaterialInput>>()
                 val saleItems = cartItems.map { item ->
                     val sItemId = UUID.randomUUID().toString()
@@ -1081,9 +1133,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         materialsPerItem[sItemId] = item.customMaterials
                     }
                     val effectiveCost = if (item.itemType == "CUSTOM_JOB" && item.customMaterials.isNotEmpty()) {
-                        if (item.quantity > 0) com.example.util.round2(
-                            com.example.util.sumMoney(item.customMaterials.map { it.totalCost }) / item.quantity
-                        ) else 0.0
+                        if (item.quantity > 0) {
+                            val totalMatCost = com.example.util.sumMoney(item.customMaterials.map { it.totalCost })
+                            java.math.BigDecimal(totalMatCost.toString())
+                                .divide(java.math.BigDecimal(item.quantity.toString()), 2, java.math.RoundingMode.HALF_UP)
+                                .toDouble()
+                                .let { if (it == 0.0) 0.0 else it }
+                        } else 0.0
                     } else if (item.product.buyPrice > 0.0) {
                         com.example.util.round2(item.product.buyPrice)
                     } else {
@@ -1187,6 +1243,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             } catch (e: Exception) {
                 showMessage("حدث خطأ أثناء حفظ الفاتورة: ${e.message}")
+            } finally {
+                _isCheckoutInProgress.value = false
+                if (checkoutMutex.isLocked) {
+                    checkoutMutex.unlock()
+                }
             }
         }
     }

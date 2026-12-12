@@ -106,6 +106,7 @@ fun PosCartPanel(
     val taxEnabled by viewModel.posTaxEnabled.collectAsStateWithLifecycle()
     val storeSettings by viewModel.storeSettings.collectAsStateWithLifecycle()
     val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
+    val isCheckoutInProgress by viewModel.isCheckoutInProgress.collectAsStateWithLifecycle()
     val canViewCost = (currentUser?.hasPermission(Permissions.PRODUCTS_VIEW_COST) == true) && !cashierMode
 
     var showCustomerPicker by remember { mutableStateOf(false) }
@@ -118,11 +119,20 @@ fun PosCartPanel(
     var advancedOptionsExpanded by remember(cashierMode) { mutableStateOf(false) }
     val showAdvancedOptions = !cashierMode || advancedOptionsExpanded
 
-    val lineGrossAmounts = remember(cart) { cart.map { com.example.util.calcLineGross(it.unitPrice, it.quantity) } }
-    val lineDiscounts = remember(cart) { cart.map { it.discount } }
-    val grossAmount = remember(lineGrossAmounts) { com.example.util.sumMoney(lineGrossAmounts) }
-    val itemDiscountsTotal = remember(lineDiscounts) { com.example.util.sumMoney(lineDiscounts) }
-    val preInvoiceDiscountBase = com.example.util.round2((grossAmount - itemDiscountsTotal).coerceAtLeast(0.0))
+    val saleLineInputs = remember(cart) {
+        cart.map { com.example.util.SaleLineInput(it.unitPrice, it.quantity, it.discount) }
+    }
+    val baseTotals = remember(saleLineInputs) {
+        com.example.util.SaleTotalsCalculator.calculateWithRate(
+            lines = saleLineInputs,
+            invoiceDiscount = 0.0,
+            taxEnabled = false,
+            taxPercent = 0.0
+        )
+    }
+    val grossAmount = baseTotals.grossAmount
+    val itemDiscountsTotal = baseTotals.itemDiscounts
+    val preInvoiceDiscountBase = baseTotals.netBeforeTax
     val enteredVal = normalizeArabicDigits(discountInput).toDoubleOrNull() ?: 0.0
     val invoiceDiscount = if (isDiscountPercent) {
         com.example.util.calcPercentAmount(preInvoiceDiscountBase, enteredVal)
@@ -153,14 +163,14 @@ fun PosCartPanel(
         }
     }
 
-    val taxPercent = storeSettings?.defaultTaxPercent ?: 14.0
-    val effectiveTaxEnabled = taxEnabled || (storeSettings?.showTax == true)
-    val invoiceTotals = com.example.util.calculateInvoiceTotals(
-        lineGrossAmounts = lineGrossAmounts,
-        lineDiscounts = lineDiscounts,
+    val invoiceTotals = com.example.util.SaleTotalsCalculator.calculate(
+        lines = saleLineInputs,
         invoiceDiscount = invoiceDiscount,
-        taxPercent = if (effectiveTaxEnabled) taxPercent else 0.0
+        posTaxEnabled = taxEnabled,
+        settings = storeSettings
     )
+    val taxPercent = invoiceTotals.taxPercent
+    val effectiveTaxEnabled = invoiceTotals.taxEnabled
     val totalDiscount = invoiceTotals.totalDiscount
     val netAmount = invoiceTotals.netBeforeTax
     val taxAmount = invoiceTotals.taxAmount
@@ -193,8 +203,15 @@ fun PosCartPanel(
     }
 
     val parsedPaid = normalizeArabicDigits(paidAmountInput).toDoubleOrNull()
-    val paidAmount = com.example.util.round2(parsedPaid ?: if (selectedMethod == "آجل (مديونية)") 0.0 else grandTotal)
-    val remaining = com.example.util.round2((grandTotal - paidAmount).coerceAtLeast(0.0))
+    val paymentTotals = com.example.util.SaleTotalsCalculator.calculate(
+        lines = saleLineInputs,
+        invoiceDiscount = invoiceDiscount,
+        posTaxEnabled = taxEnabled,
+        settings = storeSettings,
+        paidAmount = parsedPaid ?: if (selectedMethod == "آجل (مديونية)") 0.0 else null
+    )
+    val paidAmount = paymentTotals.paidAmount
+    val remaining = paymentTotals.remainingAmount
     val showTenderedSection = selectedMethod != "آجل (مديونية)" && remaining <= 0.001
     val parsedTendered = normalizeArabicDigits(tenderedAmountInput).toDoubleOrNull()
     val recordedTendered = if (showTenderedSection && parsedTendered != null && parsedTendered > 0.0) {
@@ -235,6 +252,7 @@ fun PosCartPanel(
                                     holdCartLabelInput = ""
                                     showHoldCartDialog = true
                                 },
+                                enabled = !isCheckoutInProgress,
                                 shape = RoundedCornerShape(10.dp),
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                                 modifier = Modifier.testTag("hold_cart_button")
@@ -788,6 +806,7 @@ fun PosCartPanel(
                     // Checkout Button
                     Button(
                         onClick = {
+                            if (isCheckoutInProgress) return@Button
                             if (isDeferredWithoutCustomer) {
                                 viewModel.showMessage("لا يمكن البيع الآجل لعميل نقدي. يرجى تسجيل أو تحديد عميل مسجل لتسجيل المتبقي الآجل على حسابه.")
                                 openPickerForDeferred = true
@@ -807,11 +826,19 @@ fun PosCartPanel(
                                 onSuccess = onSuccess
                             )
                         },
-                        enabled = !isDeferredWithoutCustomer,
+                        enabled = !isDeferredWithoutCustomer && !isCheckoutInProgress,
                         modifier = Modifier.fillMaxWidth().height(52.dp).testTag("confirm_checkout_button"),
                         shape = RoundedCornerShape(12.dp)
                     ) {
-                        if (isDeferredWithoutCustomer) {
+                        if (isCheckoutInProgress) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp).testTag("checkout_progress_indicator"),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("جاري حفظ الفاتورة...", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                        } else if (isDeferredWithoutCustomer) {
                             Icon(Icons.Default.Lock, contentDescription = null)
                             Spacer(modifier = Modifier.width(6.dp))
                             Text("سجل عميلاً لحفظ المتبقي كمديونية", fontWeight = FontWeight.Bold, fontSize = 14.sp)
@@ -945,7 +972,9 @@ fun PosCartPanel(
             customer = cust,
             currency = currency,
             actionDescription = "بيع آجل / متبقي في نقطة البيع",
+            isProcessing = isCheckoutInProgress,
             onProceed = {
+                if (isCheckoutInProgress) return@UnreliableCustomerWarningDialog
                 showUnreliableWarning = false
                 viewModel.logUnreliableCustomerProceed(
                     customerId = cust.id,
@@ -961,7 +990,9 @@ fun PosCartPanel(
                     onSuccess = onSuccess
                 )
             },
-            onCancel = { showUnreliableWarning = false }
+            onCancel = {
+                if (!isCheckoutInProgress) showUnreliableWarning = false
+            }
         )
     }
 }

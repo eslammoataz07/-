@@ -385,6 +385,11 @@ fun ExpectedCashDetailsDialog(
     cumSaleRefunds: Double,
     cumPersonalWithdrawals: Double,
     currency: String,
+    cumPurchaseReturnCollects: Double = 0.0,
+    cumCustomerCreditPayouts: Double = 0.0,
+    cumAdjustments: Double = 0.0,
+    cumTransferIn: Double = 0.0,
+    cumTransferOut: Double = 0.0,
     onDismiss: () -> Unit
 ) {
     Dialog(onDismissRequest = onDismiss) {
@@ -454,6 +459,11 @@ fun ExpectedCashDetailsDialog(
                             CashBreakdownRow("تحصيلات ديون من العملاء", "+${formatCurrency(cumCustomerCollections, currency)}", Color(0xFF2E7D32))
                         }
                     }
+                    if (cumPurchaseReturnCollects > 0) {
+                        item {
+                            CashBreakdownRow("تحصيلات مرتجعات المشتريات", "+${formatCurrency(cumPurchaseReturnCollects, currency)}", Color(0xFF2E7D32))
+                        }
+                    }
                     if (cumOtherIncomes > 0) {
                         item {
                             CashBreakdownRow("إيرادات نقدية أخرى", "+${formatCurrency(cumOtherIncomes, currency)}", Color(0xFF2E7D32))
@@ -487,9 +497,40 @@ fun ExpectedCashDetailsDialog(
                             CashBreakdownRow("مرتجعات نقدية مستردة للعملاء", "-${formatCurrency(cumSaleRefunds, currency)}", Color(0xFFD32F2F))
                         }
                     }
+                    if (cumCustomerCreditPayouts > 0) {
+                        item {
+                            CashBreakdownRow("صرف أرصدة دائنة للعملاء", "-${formatCurrency(cumCustomerCreditPayouts, currency)}", Color(0xFFD32F2F))
+                        }
+                    }
                     if (cumPersonalWithdrawals > 0) {
                         item {
                             CashBreakdownRow("سحوبات شخصية لصاحب المشروع", "-${formatCurrency(cumPersonalWithdrawals, currency)}", Color(0xFFE65100))
+                        }
+                    }
+
+                    if (kotlin.math.abs(cumAdjustments) > 0.001) {
+                        item {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text("⚖️ تسويات وإلغاءات (صافي):", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = Color(0xFF455A64))
+                        }
+                        item {
+                            val adjSign = if (cumAdjustments >= 0) "+" else "-"
+                            val adjColor = if (cumAdjustments >= 0) Color(0xFF2E7D32) else Color(0xFFD32F2F)
+                            CashBreakdownRow(
+                                title = "إلغاءات فواتير وتسويات أرصدة",
+                                amount = "$adjSign${formatCurrency(kotlin.math.abs(cumAdjustments), currency)}",
+                                color = adjColor
+                            )
+                        }
+                    }
+
+                    if (cumTransferIn > 0.001 || cumTransferOut > 0.001) {
+                        item {
+                            CashBreakdownRow(
+                                title = "تحويلات داخلية بين الحسابات (مستبعدة — صافيها صفر)",
+                                amount = formatCurrency(cumTransferIn, currency),
+                                color = Color(0xFF546E7A)
+                            )
                         }
                     }
 
@@ -501,7 +542,7 @@ fun ExpectedCashDetailsDialog(
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text(
-                                text = "ملاحظة: هذا الرصيد يحسب النقدية الفعلية فقط، ولا يحسب المبيعات الآجلة أو ديون العملاء كأنها دخلت، ولا يعتبر المخزون كأنه كاش موجود.",
+                                text = "ملاحظة: هذا الرصيد يحسب النقدية الفعلية فقط بما فيها الإلغاءات والتسويات، ويستبعد التحويلات الداخلية بين الحسابات لأن صافيها صفر، ولا يحسب الديون الآجلة أو المخزون ككاش.",
                                 fontSize = 11.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(10.dp)
@@ -522,6 +563,84 @@ fun ExpectedCashDetailsDialog(
             }
         }
     }
+}
+
+@Composable
+fun CashReconciliationReasonDialog(
+    reconciliation: com.example.util.CashReconciliationReport,
+    currency: String,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        modifier = Modifier.testTag("cash_reconciliation_reason_dialog"),
+        title = {
+            Text(
+                text = if (reconciliation.isMatched) "تطابق النقدية ✓" else "سبب الفرق في مطابقة النقدية",
+                fontWeight = FontWeight.Bold
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                CashBreakdownRow(
+                    title = "مجموع أرصدة الحسابات الفعلي الآن",
+                    amount = formatCurrency(reconciliation.actualAccountsBalance, currency),
+                    color = MaterialTheme.colorScheme.primary
+                )
+                CashBreakdownRow(
+                    title = "المفروض يكون معايا (حتى نهاية الفترة)",
+                    amount = formatCurrency(reconciliation.periodExpectedCash, currency),
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                CashBreakdownRow(
+                    title = "المفروض يكون معايا (لكل الحركات حتى الآن)",
+                    amount = formatCurrency(reconciliation.allTimeExpectedCash, currency),
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                val diffSign = if (reconciliation.difference > 0) "+" else if (reconciliation.difference < 0) "-" else ""
+                CashBreakdownRow(
+                    title = "الفرق (الفعلي − المفروض)",
+                    amount = "$diffSign${formatCurrency(kotlin.math.abs(reconciliation.difference), currency)}",
+                    color = if (reconciliation.isMatched) Color(0xFF2E7D32) else Color(0xFFD32F2F)
+                )
+                if (reconciliation.transferIn > 0.001 || reconciliation.transferOut > 0.001) {
+                    CashBreakdownRow(
+                        title = "فحص التحويلات الداخلية (وارد − صادر)",
+                        amount = formatCurrency(reconciliation.transferImbalance, currency),
+                        color = if (kotlin.math.abs(reconciliation.transferImbalance) < 0.005) Color(0xFF2E7D32) else Color(0xFFD32F2F)
+                    )
+                }
+
+                if (reconciliation.isMatched) {
+                    Text(
+                        text = "الرصيد الفعلي لمجموع الحسابات يطابق «المفروض يكون معايا» تماماً بدون أي فرق.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFF2E7D32)
+                    )
+                } else {
+                    reconciliation.reasons.forEach { reason ->
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = Color(0xFFFFF3E0),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "• $reason",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFFBF360C),
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = onDismiss) {
+                Text("حسناً")
+            }
+        }
+    )
 }
 
 @Composable

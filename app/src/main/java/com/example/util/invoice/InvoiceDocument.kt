@@ -119,8 +119,8 @@ data class InvoiceDocument(
             val netBeforeTax = (sale.totalAmount - sale.discountAmount).coerceAtLeast(0.0)
             val computedTaxPct = when {
                 sale.taxAmount > 0.0 && netBeforeTax > 0.0 -> round2((sale.taxAmount / netBeforeTax) * 100.0)
-                sale.taxAmount > 0.0 -> settings?.defaultTaxPercent ?: 14.0
-                settings?.showTax == true -> settings.defaultTaxPercent
+                sale.taxAmount > 0.0 -> com.example.util.SaleTotalsCalculator.resolveTaxPercent(settings)
+                settings?.showTax == true -> com.example.util.SaleTotalsCalculator.resolveTaxPercent(settings)
                 else -> 0.0
             }
             return InvoiceDocument(
@@ -190,7 +190,7 @@ data class InvoiceDocument(
             val netBeforeTax = (purchase.totalAmount - purchase.discountAmount).coerceAtLeast(0.0)
             val computedTaxPct = when {
                 purchase.taxAmount > 0.0 && netBeforeTax > 0.0 -> round2((purchase.taxAmount / netBeforeTax) * 100.0)
-                purchase.taxAmount > 0.0 -> settings?.defaultTaxPercent ?: 14.0
+                purchase.taxAmount > 0.0 -> com.example.util.SaleTotalsCalculator.resolveTaxPercent(settings)
                 else -> 0.0
             }
             return InvoiceDocument(
@@ -233,12 +233,13 @@ data class InvoiceDocument(
                 InvoiceLineItem("صنف تجريبي 2 - حجم عائلي", 1.0, 120.0, 120.0, "SKU-202"),
                 InvoiceLineItem("خدمة تجهيز وتغليف", 1.0, 30.0, 30.0, "SRV-01")
             )
-            val subtotal = 300.0
             val discount = 20.0
-            val net = subtotal - discount
-            val taxPct = if (settings.showTax) settings.defaultTaxPercent else 0.0
-            val taxAmt = if (settings.showTax) round2(net * (taxPct / 100.0)) else 0.0
-            val finalAmt = round2(net + taxAmt)
+            val totals = com.example.util.SaleTotalsCalculator.calculate(
+                lines = sampleItems.map { com.example.util.SaleLineInput(it.unitPrice, it.quantity) },
+                invoiceDiscount = discount,
+                posTaxEnabled = false,
+                settings = settings
+            )
             return InvoiceDocument(
                 type = InvoiceType.SALE,
                 invoiceNumber = 1024L,
@@ -248,13 +249,13 @@ data class InvoiceDocument(
                 partyPhone = "01012345678",
                 userName = "مدير المتجر",
                 items = sampleItems,
-                subtotal = subtotal,
-                discount = discount,
-                taxPercent = taxPct,
-                taxAmount = taxAmt,
-                finalAmount = finalAmt,
-                paidAmount = finalAmt,
-                remainingAmount = 0.0,
+                subtotal = totals.grossAmount,
+                discount = totals.totalDiscount,
+                taxPercent = if (totals.taxEnabled) totals.taxPercent else 0.0,
+                taxAmount = totals.taxAmount,
+                finalAmount = totals.finalAmount,
+                paidAmount = totals.paidAmount,
+                remainingAmount = totals.remainingAmount,
                 paymentMethod = "نقدي",
                 notes = "معاينة تجريبية لشكل الفاتورة",
                 isReprint = true
