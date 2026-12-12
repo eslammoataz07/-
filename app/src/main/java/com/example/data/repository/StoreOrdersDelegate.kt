@@ -41,7 +41,7 @@ internal class StoreOrdersDelegate(
         currentUser: UserEntity?,
         itemMaterials: Map<String, List<CustomJobMaterialInput>> = emptyMap()
     ): OrderEntity = db.withTransaction {
-        repo.requireAuthorizedActor(currentUser, Permissions.ORDERS_MANAGE, "إنشاء طلب جديد")
+        val actor = repo.requireAuthorizedActor(currentUser, Permissions.ORDERS_MANAGE, "إنشاء طلب جديد")
 
         if (items.isEmpty()) {
             throw IllegalArgumentException("لا يمكن إنشاء طلب فارغ بدون أصناف")
@@ -74,7 +74,13 @@ internal class StoreOrdersDelegate(
                 throw IllegalArgumentException("خصم الصنف لا يمكن أن يكون سالباً للصنف ${item.productName}")
             }
             val lineGross = calcLineGross(item.unitPrice, item.quantity)
-            val expectedLineSub = round2((lineGross - round2(item.discount)).coerceAtLeast(0.0))
+            val roundedItemDiscount = round2(item.discount)
+            if (roundedItemDiscount > lineGross + 0.01) {
+                throw IllegalArgumentException(
+                    "خصم الصنف ($roundedItemDiscount) لا يمكن أن يتجاوز إجمالي البند ($lineGross) للصنف ${item.productName}"
+                )
+            }
+            val expectedLineSub = round2((lineGross - roundedItemDiscount).coerceAtLeast(0.0))
             if (kotlin.math.abs(round2(item.subtotal) - expectedLineSub) > 0.01) {
                 throw IllegalArgumentException(
                     "إجمالي السطر (${round2(item.subtotal)}) لا يطابق السعر × الكمية - الخصم ($expectedLineSub) للصنف ${item.productName}"
@@ -89,12 +95,33 @@ internal class StoreOrdersDelegate(
                 "إجمالي الأصناف ($providedItemsTotal) لا يطابق مجموع بنود الطلب ($computedItemsTotal)"
             )
         }
+        if (roundedDiscount > computedItemsTotal + 0.01) {
+            throw IllegalArgumentException(
+                "خصم الطلب ($roundedDiscount) لا يمكن أن يتجاوز مجموع بنود الطلب ($computedItemsTotal)"
+            )
+        }
         val expectedFinal = round2((computedItemsTotal - roundedDiscount + roundedShipping).coerceAtLeast(0.0))
         if (kotlin.math.abs(roundedFinal - expectedFinal) > 0.01) {
             throw IllegalArgumentException(
                 "إجمالي الطلب ($roundedFinal) لا يطابق مجموع الأصناف ($computedItemsTotal) - الخصم ($roundedDiscount) + الشحن ($roundedShipping) = $expectedFinal"
             )
         }
+
+        // Shared permission enforcement: POS_DISCOUNT + POS_BELOW_MIN_PRICE (same rule as POS createSale)
+        repo.enforceDiscountAndMinPricePermissions(
+            actor = actor,
+            lines = items.map {
+                StoreRepository.DiscountValidationLine(
+                    productId = it.productId,
+                    productName = it.productName,
+                    unitPrice = it.unitPrice,
+                    quantity = it.quantity,
+                    lineDiscount = it.discount
+                )
+            },
+            orderOrInvoiceLevelDiscount = roundedDiscount,
+            discountActionLabel = "تطبيق خصم على الطلب"
+        )
 
         val deviceIdx = repo.currentDeviceIndex()
         val maxOrderInRange = db.orderDao().getMaxOrderNumberInRange(

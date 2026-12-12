@@ -46,6 +46,7 @@ import com.example.data.model.OrderEntity
 import com.example.data.model.OrderItemEntity
 import com.example.data.model.OrderItemMaterialEntity
 import com.example.data.model.OrderStatus
+import com.example.data.model.Permissions
 import com.example.data.model.ProductEntity
 import com.example.data.model.SaleItemMaterialEntity
 import com.example.data.model.ShipmentEntity
@@ -55,6 +56,8 @@ import com.example.ui.components.EmptyState
 import com.example.ui.components.StatusBadge
 import com.example.ui.components.UnifiedQuantityStepper
 import com.example.ui.components.dialogMaxWidth
+import com.example.util.OrderDiscountCalculator
+import com.example.util.OrderDiscountMode
 import com.example.util.ShareHelper
 import com.example.util.formatCurrencyAmount
 import com.example.util.invoice.EGYPT_GOVERNORATES
@@ -92,7 +95,9 @@ fun OrdersScreen(
     val activeMaterials by viewModel.activeMaterials.collectAsStateWithLifecycle()
     val customers by viewModel.customers.collectAsStateWithLifecycle()
     val settings by viewModel.storeSettings.collectAsStateWithLifecycle()
+    val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
     val isOrderSaving by viewModel.isOrderSaving.collectAsStateWithLifecycle()
+    val canApplyDiscount = currentUser?.hasPermission(Permissions.POS_DISCOUNT) == true
     val currency = settings?.currencySymbol ?: "ج.م"
 
     var selectedStatusFilter by remember { mutableStateOf<String?>("ALL") }
@@ -238,7 +243,10 @@ fun OrdersScreen(
                                         order.customerPhone,
                                         settings?.defaultCountryCode ?: "+20"
                                     )
-                                    val msg = "مرحباً بك ${order.customerName}! بخصوص طلبك رقم #${com.example.util.InvoiceNumbering.format(order.orderNumber)} من ${settings?.storeName ?: "متجري"}، إجمالي المطلوب: ${order.finalAmount} $currency."
+                                    val discountNote = if (order.discount > 0.005) {
+                                        " (بعد خصم ${formatCurrencyAmount(order.discount)} $currency)"
+                                    } else ""
+                                    val msg = "مرحباً بك ${order.customerName}! بخصوص طلبك رقم #${com.example.util.InvoiceNumbering.format(order.orderNumber)} من ${settings?.storeName ?: "متجري"}$discountNote، إجمالي المطلوب: ${formatCurrencyAmount(order.finalAmount)} $currency."
                                     val url = "https://api.whatsapp.com/send?phone=$clean&text=${URLEncoder.encode(msg, "UTF-8")}"
                                     try {
                                         context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
@@ -275,6 +283,7 @@ fun OrdersScreen(
             customers = customers,
             currency = currency,
             isSaving = isOrderSaving,
+            canApplyDiscount = canApplyDiscount,
             onDismiss = { if (!isOrderSaving) showCreateOrderDialog = false },
             onAddNewCustomer = { newCust ->
                 viewModel.saveCustomer(newCust) {}
@@ -480,7 +489,15 @@ fun OrderRowCard(
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                         color = MaterialTheme.colorScheme.primary
                     )
-                    Text("شامل الشحن: ${order.shippingCost} $currency", style = MaterialTheme.typography.labelSmall)
+                    Text("شامل الشحن: ${formatCurrencyAmount(order.shippingCost)} $currency", style = MaterialTheme.typography.labelSmall)
+                    if (order.discount > 0.005) {
+                        Text(
+                            text = "خصم الطلب: ${formatCurrencyAmount(order.discount)} $currency",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.testTag("order_card_discount_${order.id}")
+                        )
+                    }
                 }
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -571,7 +588,8 @@ fun CreateOrderDialog(
     onConfirm: (OrderEntity, List<OrderItemEntity>) -> Unit,
     materials: List<ProductEntity> = emptyList(),
     onConfirmWithMaterials: ((OrderEntity, List<OrderItemEntity>, Map<String, List<CustomJobMaterialInput>>) -> Unit)? = null,
-    isSaving: Boolean = false
+    isSaving: Boolean = false,
+    canApplyDiscount: Boolean = true
 ) {
     var selectedCustomer by remember { mutableStateOf<CustomerEntity?>(null) }
     var showCustomerPicker by remember { mutableStateOf(false) }
@@ -582,13 +600,40 @@ fun CreateOrderDialog(
     var selectedSource by remember { mutableStateOf("WhatsApp") }
     var selectedPaymentMethod by remember { mutableStateOf("عند الاستلام") }
     var shippingCostInput by remember { mutableStateOf("0") }
+    var orderDiscountInput by remember { mutableStateOf("") }
+    var orderDiscountMode by remember { mutableStateOf(OrderDiscountMode.AMOUNT) }
+    var discountClippedNotice by remember { mutableStateOf<String?>(null) }
     var notes by remember { mutableStateOf("") }
 
     val orderItems = remember { mutableStateListOf<OrderItemEntity>() }
     val customJobMaterialsMap = remember { mutableStateMapOf<String, List<CustomJobMaterialInput>>() }
+    val itemDiscountMeta = remember { mutableStateMapOf<String, Pair<OrderDiscountMode, Double?>>() }
+    var editingDiscountItem by remember { mutableStateOf<OrderItemEntity?>(null) }
     var showProductPicker by remember { mutableStateOf(false) }
     var showAddCustomJobDialog by remember { mutableStateOf(false) }
     var warningUnreliableCustomer by remember { mutableStateOf<CustomerEntity?>(null) }
+
+    val effectiveRawOrderDiscount = if (canApplyDiscount) orderDiscountInput else ""
+    val orderSummary = OrderDiscountCalculator.calculateOrderTotals(
+        items = orderItems.toList(),
+        rawOrderDiscountInput = effectiveRawOrderDiscount,
+        orderDiscountMode = orderDiscountMode,
+        rawShippingInput = shippingCostInput
+    )
+    val itemsTotal = orderSummary.itemsNetTotal
+    val shipping = orderSummary.shippingCost
+    val effectiveOrderDiscount = orderSummary.orderDiscountAmount
+    val grandTotal = orderSummary.finalAmount
+
+    fun formatEditableAmount(amount: Double): String {
+        if (amount <= 0.005) return ""
+        val asLong = amount.toLong()
+        return if (abs(amount - asLong.toDouble()) < 0.005) {
+            asLong.toString()
+        } else {
+            String.format(Locale.US, "%.2f", amount)
+        }
+    }
 
     // Stable idempotent orderId per attempt: reused on retries/double-clicks, regenerated only when form changes
     val attemptFingerprint = remember(
@@ -599,6 +644,8 @@ fun CreateOrderDialog(
         selectedSource,
         selectedPaymentMethod,
         shippingCostInput,
+        effectiveRawOrderDiscount,
+        orderDiscountMode,
         notes,
         orderItems.toList()
     ) {
@@ -610,8 +657,10 @@ fun CreateOrderDialog(
             selectedSource,
             selectedPaymentMethod,
             shippingCostInput,
+            effectiveRawOrderDiscount,
+            orderDiscountMode.name,
             notes,
-            orderItems.joinToString("|") { "${it.id}:${it.quantity}:${it.subtotal}" }
+            orderItems.joinToString("|") { "${it.id}:${it.quantity}:${it.discount}:${it.subtotal}" }
         ).joinToString("#")
     }
     var lastFingerprint by remember { mutableStateOf(attemptFingerprint) }
@@ -623,9 +672,6 @@ fun CreateOrderDialog(
 
     val sources = listOf("WhatsApp", "Facebook", "Instagram", "Phone", "أخرى")
     val paymentMethods = listOf("عند الاستلام", "مدفوع مسبقاً", "آجل")
-    val itemsTotal = remember(orderItems.toList()) { com.example.util.sumMoney(orderItems.map { it.subtotal }) }
-    val shipping = com.example.util.round2(shippingCostInput.toDoubleOrNull() ?: 0.0)
-    val grandTotal = com.example.util.round2(itemsTotal + shipping)
 
     Dialog(onDismissRequest = { if (!isSaving) onDismiss() }) {
         Surface(
@@ -646,7 +692,10 @@ fun CreateOrderDialog(
 
                 Spacer(modifier = Modifier.height(10.dp))
 
-                LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                LazyColumn(
+                    modifier = Modifier.weight(1f).testTag("create_order_form_list"),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     // 1. Customer Selection Card
                     item {
                         val currentCust = selectedCustomer
@@ -861,7 +910,12 @@ fun CreateOrderDialog(
                                                 color = if (isCustom) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary
                                             ) {
                                                 Text(
-                                                    text = if (isCustom) "🛠️ شغل مخصص" else "📦 منتج",
+                                                    text = when (item.itemType) {
+                                                        ItemType.CUSTOM_JOB.name -> "🛠️ شغل مخصص"
+                                                        ItemType.SERVICE.name -> "✨ خدمة"
+                                                        ItemType.MATERIAL.name -> "🧱 خامة"
+                                                        else -> "📦 منتج"
+                                                    },
                                                     fontSize = 9.sp,
                                                     fontWeight = FontWeight.Bold,
                                                     color = Color.White,
@@ -872,17 +926,44 @@ fun CreateOrderDialog(
 
                                         Spacer(modifier = Modifier.height(2.dp))
 
+                                        val discMeta = itemDiscountMeta[item.id]
                                         Text(
                                             text = buildString {
                                                 append("%.2f %s".format(item.unitPrice, currency))
                                                 if (item.discount > 0.0) {
                                                     append(" • خصم: %.2f %s".format(item.discount, currency))
+                                                    if (discMeta?.first == OrderDiscountMode.PERCENT && discMeta.second != null) {
+                                                        append(" (${formatCurrencyAmount(discMeta.second!!)}%)")
+                                                    }
                                                 }
                                                 append(" • الإجمالي: %.2f %s".format(item.subtotal, currency))
                                             },
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.primary
                                         )
+
+                                        if (canApplyDiscount) {
+                                            Spacer(modifier = Modifier.height(4.dp))
+                                            OutlinedButton(
+                                                onClick = { editingDiscountItem = item },
+                                                shape = RoundedCornerShape(8.dp),
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                                modifier = Modifier
+                                                    .heightIn(min = 32.dp)
+                                                    .testTag("order_item_discount_btn_${item.id}")
+                                            ) {
+                                                Icon(
+                                                    Icons.Default.LocalOffer,
+                                                    contentDescription = "خصم على البند",
+                                                    modifier = Modifier.size(14.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Text(
+                                                    text = if (item.discount > 0.0) "تعديل الخصم" else "خصم البند",
+                                                    fontSize = 11.sp
+                                                )
+                                            }
+                                        }
 
                                         if (isCustom) {
                                             Text(
@@ -933,8 +1014,35 @@ fun CreateOrderDialog(
                                         onQuantityChange = { newQ ->
                                             val index = orderItems.indexOf(item)
                                             if (index >= 0) {
-                                                val newSub = com.example.util.calcLineSubtotal(item.unitPrice, newQ, item.discount)
-                                                orderItems[index] = item.copy(quantity = newQ, subtotal = newSub)
+                                                val meta = itemDiscountMeta[item.id]
+                                                val otherItemsNet = com.example.util.sumMoney(
+                                                    orderItems.filterIndexed { i, _ -> i != index }.map { it.subtotal }
+                                                )
+                                                val currentFixedDisc = if (canApplyDiscount && orderDiscountMode == OrderDiscountMode.AMOUNT) {
+                                                    com.example.util.round2(
+                                                        (OrderDiscountCalculator.parseNumberOrNull(orderDiscountInput) ?: 0.0)
+                                                            .coerceAtLeast(0.0)
+                                                    )
+                                                } else {
+                                                    0.0
+                                                }
+                                                val recalc = OrderDiscountCalculator.recalculateItemOnQuantityChange(
+                                                    item = item,
+                                                    newQuantity = newQ,
+                                                    itemDiscountMode = meta?.first ?: OrderDiscountMode.AMOUNT,
+                                                    itemDiscountPercent = meta?.second,
+                                                    otherItemsNetTotal = otherItemsNet,
+                                                    currentFixedOrderDiscount = currentFixedDisc,
+                                                    orderDiscountMode = orderDiscountMode
+                                                )
+                                                orderItems[index] = recalc.updatedItem
+                                                val clippedOrder = recalc.clippedOrderDiscount
+                                                if (clippedOrder != null) {
+                                                    orderDiscountInput = formatEditableAmount(clippedOrder)
+                                                    discountClippedNotice = "تم تقليص خصم الطلب تلقائياً إلى ${formatCurrencyAmount(clippedOrder)} $currency ليتطابق مع مجموع البنود الجديد"
+                                                } else if (recalc.itemDiscountClipped) {
+                                                    discountClippedNotice = "تم تقليص خصم الصنف (${item.productName}) تلقائياً ليتناسب مع الكمية الجديدة"
+                                                }
                                             }
                                         },
                                         unit = "قطعة",
@@ -944,10 +1052,51 @@ fun CreateOrderDialog(
                                         onDelete = {
                                             orderItems.remove(item)
                                             customJobMaterialsMap.remove(item.id)
+                                            itemDiscountMeta.remove(item.id)
+                                            if (canApplyDiscount && orderDiscountMode == OrderDiscountMode.AMOUNT) {
+                                                val remainingNet = com.example.util.sumMoney(orderItems.map { it.subtotal })
+                                                val currentFixed = com.example.util.round2(
+                                                    (OrderDiscountCalculator.parseNumberOrNull(orderDiscountInput) ?: 0.0)
+                                                        .coerceAtLeast(0.0)
+                                                )
+                                                if (currentFixed > remainingNet + 0.005) {
+                                                    orderDiscountInput = formatEditableAmount(remainingNet)
+                                                    discountClippedNotice = "تم تقليص خصم الطلب تلقائياً إلى ${formatCurrencyAmount(remainingNet)} $currency ليتطابق مع مجموع البنود المتبقية"
+                                                }
+                                            }
                                         }
                                     )
                                 }
                             }
+                        }
+                    }
+
+                    if (canApplyDiscount) {
+                        item {
+                            OrderLevelDiscountInputSection(
+                                discountInput = orderDiscountInput,
+                                discountMode = orderDiscountMode,
+                                currency = currency,
+                                computedDiscountAmount = effectiveOrderDiscount,
+                                hasError = !orderSummary.isValid && orderDiscountInput.isNotBlank(),
+                                onDiscountInputChange = {
+                                    orderDiscountInput = it
+                                    discountClippedNotice = null
+                                },
+                                onDiscountModeChange = {
+                                    orderDiscountMode = it
+                                    discountClippedNotice = null
+                                }
+                            )
+                        }
+                    }
+
+                    if (discountClippedNotice != null) {
+                        item {
+                            OrderDiscountClippedBanner(
+                                message = discountClippedNotice!!,
+                                onDismiss = { discountClippedNotice = null }
+                            )
                         }
                     }
 
@@ -956,6 +1105,7 @@ fun CreateOrderDialog(
                             value = shippingCostInput,
                             onValueChange = { shippingCostInput = it },
                             label = { Text("تكلفة الشحن والتوصيل ($currency)") },
+                            isError = !orderSummary.isValid && (OrderDiscountCalculator.parseNumberOrNull(shippingCostInput)?.let { it < 0.0 } == true || (shippingCostInput.isNotBlank() && OrderDiscountCalculator.parseNumberOrNull(shippingCostInput) == null)),
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                             modifier = Modifier.fillMaxWidth().testTag("order_shipping_cost"),
                             singleLine = true
@@ -973,14 +1123,32 @@ fun CreateOrderDialog(
                     }
                 }
 
+                if (!orderSummary.isValid && orderSummary.errorMessage != null) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("order_validation_error")
+                    ) {
+                        Text(
+                            text = orderSummary.errorMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+
                 Spacer(modifier = Modifier.height(10.dp))
                 Divider()
                 Spacer(modifier = Modifier.height(8.dp))
 
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("الإجمالي الكلي للطلب:", fontWeight = FontWeight.Bold)
-                    Text(String.format(Locale.US, "%.2f %s", grandTotal, currency), fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
-                }
+                OrderFinancialSummarySection(
+                    summary = orderSummary,
+                    currency = currency
+                )
 
                 Spacer(modifier = Modifier.height(12.dp))
 
@@ -992,7 +1160,7 @@ fun CreateOrderDialog(
                     ) { Text("إلغاء") }
                     Button(
                         onClick = {
-                            if (isSaving) return@Button
+                            if (isSaving || !orderSummary.isValid) return@Button
                             if (customerName.isNotBlank()) {
                                 val matchedUnreliable = if (selectedCustomer?.isUnreliable == true) {
                                     selectedCustomer
@@ -1023,6 +1191,7 @@ fun CreateOrderDialog(
                                     status = OrderStatus.NEW.name,
                                     itemsTotal = itemsTotal,
                                     shippingCost = shipping,
+                                    discount = effectiveOrderDiscount,
                                     finalAmount = grandTotal,
                                     paymentMethod = selectedPaymentMethod,
                                     paymentStatus = pStatus,
@@ -1035,7 +1204,7 @@ fun CreateOrderDialog(
                                 }
                             }
                         },
-                        enabled = !isSaving && customerName.isNotBlank() && orderItems.isNotEmpty(),
+                        enabled = !isSaving && customerName.isNotBlank() && orderItems.isNotEmpty() && orderSummary.isValid,
                         modifier = Modifier.weight(1.5f).testTag("save_order_button")
                     ) {
                         if (isSaving) {
@@ -1055,6 +1224,41 @@ fun CreateOrderDialog(
         }
     }
 
+    editingDiscountItem?.let { targetItem ->
+        val existingMeta = itemDiscountMeta[targetItem.id]
+        OrderItemDiscountDialog(
+            item = targetItem,
+            initialMode = existingMeta?.first ?: OrderDiscountMode.AMOUNT,
+            initialPercent = existingMeta?.second,
+            currency = currency,
+            onApply = { discAmount, mode, pct ->
+                val idx = orderItems.indexOfFirst { it.id == targetItem.id }
+                if (idx >= 0) {
+                    val newSub = com.example.util.calcLineSubtotal(targetItem.unitPrice, targetItem.quantity, discAmount)
+                    orderItems[idx] = targetItem.copy(discount = discAmount, subtotal = newSub)
+                    if (discAmount > 0.0) {
+                        itemDiscountMeta[targetItem.id] = mode to pct
+                    } else {
+                        itemDiscountMeta.remove(targetItem.id)
+                    }
+                    if (canApplyDiscount && orderDiscountMode == OrderDiscountMode.AMOUNT) {
+                        val updatedNet = com.example.util.sumMoney(orderItems.map { it.subtotal })
+                        val currentFixed = com.example.util.round2(
+                            (OrderDiscountCalculator.parseNumberOrNull(orderDiscountInput) ?: 0.0)
+                                .coerceAtLeast(0.0)
+                        )
+                        if (currentFixed > updatedNet + 0.005) {
+                            orderDiscountInput = formatEditableAmount(updatedNet)
+                            discountClippedNotice = "تم تقليص خصم الطلب تلقائياً إلى ${formatCurrencyAmount(updatedNet)} $currency ليتطابق مع صافي البنود الجديد"
+                        }
+                    }
+                }
+                editingDiscountItem = null
+            },
+            onDismiss = { editingDiscountItem = null }
+        )
+    }
+
     warningUnreliableCustomer?.let { unreliableCust ->
         UnreliableCustomerWarningDialog(
             customer = unreliableCust,
@@ -1062,7 +1266,7 @@ fun CreateOrderDialog(
             actionDescription = "إنشاء طلب أونلاين (${selectedPaymentMethod})",
             isProcessing = isSaving,
             onProceed = {
-                if (isSaving) return@UnreliableCustomerWarningDialog
+                if (isSaving || !orderSummary.isValid) return@UnreliableCustomerWarningDialog
                 warningUnreliableCustomer = null
                 onProceedUnreliable(unreliableCust)
                 val pStatus = if (selectedPaymentMethod == "مدفوع مسبقاً") "PAID" else "UNPAID"
@@ -1076,6 +1280,7 @@ fun CreateOrderDialog(
                     status = OrderStatus.NEW.name,
                     itemsTotal = itemsTotal,
                     shippingCost = shipping,
+                    discount = effectiveOrderDiscount,
                     finalAmount = grandTotal,
                     paymentMethod = selectedPaymentMethod,
                     paymentStatus = pStatus,
@@ -1134,8 +1339,8 @@ fun CreateOrderDialog(
                         buyCost = prod.buyPrice,
                         quantity = 1.0,
                         discount = 0.0,
-                        subtotal = prod.sellPrice,
-                        itemType = ItemType.PRODUCT.name
+                        subtotal = com.example.util.calcLineSubtotal(prod.sellPrice, 1.0, 0.0),
+                        itemType = prod.itemType.ifBlank { ItemType.PRODUCT.name }
                     )
                 )
                 showProductPicker = false
@@ -1153,6 +1358,7 @@ fun CreateOrderDialog(
         AddCustomJobDialog(
             currency = currency,
             materials = activeMaterialsFromProducts,
+            canApplyDiscount = canApplyDiscount,
             onDismiss = { showAddCustomJobDialog = false },
             onConfirm = { customItem ->
                 orderItems.add(customItem)
@@ -1164,6 +1370,9 @@ fun CreateOrderDialog(
                     customJobMaterialsMap[customItem.id] = selectedMats
                 }
                 showAddCustomJobDialog = false
+            },
+            onDiscountMetaSelected = { itemId, mode, pct ->
+                itemDiscountMeta[itemId] = mode to pct
             }
         )
     }
@@ -1179,23 +1388,32 @@ fun AddCustomJobDialog(
     onDismiss: () -> Unit,
     onConfirm: (OrderItemEntity) -> Unit,
     materials: List<ProductEntity> = emptyList(),
-    onConfirmWithMaterials: ((OrderItemEntity, List<CustomJobMaterialInput>) -> Unit)? = null
+    onConfirmWithMaterials: ((OrderItemEntity, List<CustomJobMaterialInput>) -> Unit)? = null,
+    canApplyDiscount: Boolean = true,
+    onDiscountMetaSelected: ((itemId: String, mode: OrderDiscountMode, percent: Double?) -> Unit)? = null
 ) {
     var jobName by remember { mutableStateOf("") }
     var quantityInput by remember { mutableStateOf("1") }
     var unitPriceInput by remember { mutableStateOf("") }
     var discountInput by remember { mutableStateOf("0") }
+    var discountMode by remember { mutableStateOf(OrderDiscountMode.AMOUNT) }
     var costPriceInput by remember { mutableStateOf("") }
     var isCostManuallyEdited by remember { mutableStateOf(false) }
     var notesInput by remember { mutableStateOf("") }
     var usedMaterials by remember { mutableStateOf<List<CustomJobMaterialInput>>(emptyList()) }
     var showAddMaterialDialog by remember { mutableStateOf(false) }
 
-    val qty = quantityInput.toDoubleOrNull() ?: 1.0
-    val unitPrice = unitPriceInput.toDoubleOrNull() ?: 0.0
-    val discount = discountInput.toDoubleOrNull() ?: 0.0
-    val costPrice = costPriceInput.toDoubleOrNull()
-    val calculatedSubtotal = com.example.util.calcLineSubtotal(unitPrice, qty, discount)
+    val qty = OrderDiscountCalculator.parseNumberOrNull(quantityInput) ?: 0.0
+    val unitPrice = OrderDiscountCalculator.parseNumberOrNull(unitPriceInput) ?: 0.0
+    val costPrice = OrderDiscountCalculator.parseNumberOrNull(costPriceInput)
+    val itemDiscountEval = OrderDiscountCalculator.evaluateItemDiscount(
+        unitPrice = unitPrice,
+        quantity = qty,
+        rawDiscountInput = if (canApplyDiscount) discountInput else "",
+        mode = discountMode
+    )
+    val discount = itemDiscountEval.discountAmount
+    val calculatedSubtotal = itemDiscountEval.subtotal
     val totalMaterialsCost = remember(usedMaterials) { calculateCustomJobCostFromMaterials(usedMaterials) }
 
     fun syncAutoCostIfNotManual(mats: List<CustomJobMaterialInput>) {
@@ -1241,7 +1459,7 @@ fun AddCustomJobDialog(
                 Spacer(modifier = Modifier.height(10.dp))
 
                 LazyColumn(
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).testTag("custom_job_form_list"),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     item {
@@ -1380,29 +1598,58 @@ fun AddCustomJobDialog(
                         }
                     }
 
-                    item {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedTextField(
-                                value = discountInput,
-                                onValueChange = { discountInput = it },
-                                label = { Text("الخصم على البند ($currency)") },
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                modifier = Modifier.weight(1f).testTag("custom_job_discount_input"),
-                                singleLine = true
-                            )
-                            OutlinedTextField(
-                                value = costPriceInput,
-                                onValueChange = {
-                                    isCostManuallyEdited = true
-                                    costPriceInput = it
-                                },
-                                label = { Text("تكلفة التنفيذ الفعلية") },
-                                placeholder = { Text("اختياري (للربح)") },
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                modifier = Modifier.weight(1.3f).testTag("custom_job_cost_input"),
-                                singleLine = true
-                            )
+                    if (canApplyDiscount) {
+                        item {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    DiscountModeSegmentedToggle(
+                                        mode = discountMode,
+                                        currency = currency,
+                                        onModeChange = { discountMode = it },
+                                        amountTag = "custom_job_discount_mode_amount",
+                                        percentTag = "custom_job_discount_mode_percent"
+                                    )
+                                    OutlinedTextField(
+                                        value = discountInput,
+                                        onValueChange = { discountInput = it },
+                                        label = {
+                                            Text(if (discountMode == OrderDiscountMode.PERCENT) "خصم البند (%)" else "الخصم على البند ($currency)")
+                                        },
+                                        isError = !itemDiscountEval.isValid,
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        modifier = Modifier.weight(1f).testTag("custom_job_discount_input"),
+                                        singleLine = true
+                                    )
+                                }
+                                if (!itemDiscountEval.isValid && itemDiscountEval.errorMessage != null) {
+                                    Text(
+                                        text = itemDiscountEval.errorMessage,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.testTag("custom_job_discount_error")
+                                    )
+                                }
+                            }
                         }
+                    }
+
+                    item {
+                        OutlinedTextField(
+                            value = costPriceInput,
+                            onValueChange = {
+                                isCostManuallyEdited = true
+                                costPriceInput = it
+                            },
+                            label = { Text("تكلفة التنفيذ الفعلية") },
+                            placeholder = { Text("اختياري (للربح)") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.fillMaxWidth().testTag("custom_job_cost_input"),
+                            singleLine = true
+                        )
                     }
 
                     item {
@@ -1464,7 +1711,7 @@ fun AddCustomJobDialog(
                     }
                     Button(
                         onClick = {
-                            if (jobName.isBlank() || unitPrice <= 0.0) return@Button
+                            if (jobName.isBlank() || unitPrice <= 0.0 || qty <= 0.0 || !itemDiscountEval.isValid) return@Button
                             val resolvedUnitBuyCost = when {
                                 isCostManuallyEdited -> if (costPrice != null && costPrice > 0.0) costPrice else null
                                 usedMaterials.isNotEmpty() -> if (qty > 0.0) com.example.util.round2(totalMaterialsCost / qty) else totalMaterialsCost
@@ -1483,13 +1730,16 @@ fun AddCustomJobDialog(
                                 itemType = ItemType.CUSTOM_JOB.name,
                                 notes = notesInput.trim()
                             )
+                            if (discount > 0.0) {
+                                onDiscountMetaSelected?.invoke(item.id, discountMode, itemDiscountEval.discountPercent)
+                            }
                             if (onConfirmWithMaterials != null) {
                                 onConfirmWithMaterials(item, usedMaterials)
                             } else {
                                 onConfirm(item)
                             }
                         },
-                        enabled = jobName.isNotBlank() && unitPrice > 0.0 && qty > 0.0,
+                        enabled = jobName.isNotBlank() && unitPrice > 0.0 && qty > 0.0 && itemDiscountEval.isValid,
                         modifier = Modifier.weight(1.5f).testTag("confirm_custom_job_btn")
                     ) {
                         Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -1602,7 +1852,12 @@ fun OrderDetailsDialog(
                                             color = if (isCustom) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary
                                         ) {
                                             Text(
-                                                text = if (isCustom) "🛠️ شغل مخصص" else "📦 منتج",
+                                                text = when (item.itemType) {
+                                                    ItemType.CUSTOM_JOB.name -> "🛠️ شغل مخصص"
+                                                    ItemType.SERVICE.name -> "✨ خدمة"
+                                                    ItemType.MATERIAL.name -> "🧱 خامة"
+                                                    else -> "📦 منتج"
+                                                },
                                                 fontSize = 9.sp,
                                                 fontWeight = FontWeight.Bold,
                                                 color = Color.White,
@@ -1692,9 +1947,57 @@ fun OrderDetailsDialog(
                 }
 
                 Spacer(modifier = Modifier.height(8.dp))
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("الإجمالي الكلي (شامل الشحن):", fontWeight = FontWeight.Bold)
-                    Text("%.2f %s".format(order.finalAmount, currency), fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                val detailsItemsGross = if (items.isNotEmpty()) {
+                    com.example.util.sumMoney(items.map { com.example.util.calcLineGross(it.unitPrice, it.quantity) })
+                } else {
+                    order.itemsTotal
+                }
+                val detailsItemsDiscount = com.example.util.sumMoney(items.map { com.example.util.round2(it.discount.coerceAtLeast(0.0)) })
+                val detailsOrderDiscount = com.example.util.round2(order.discount.coerceAtLeast(0.0))
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("مجموع الأصناف:", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("%.2f %s".format(detailsItemsGross, currency), style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                    }
+                    if (detailsItemsDiscount > 0.0) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("خصم الأصناف:", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                            Text(
+                                "-%.2f %s".format(detailsItemsDiscount, currency),
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.testTag("order_details_items_discount")
+                            )
+                        }
+                    }
+                    if (detailsOrderDiscount > 0.0) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("خصم الطلب:", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                            Text(
+                                "-%.2f %s".format(detailsOrderDiscount, currency),
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.testTag("order_details_order_discount")
+                            )
+                        }
+                    }
+                    if (order.shippingCost > 0.0) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("الشحن:", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("+%.2f %s".format(order.shippingCost, currency), style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("الإجمالي الكلي:", fontWeight = FontWeight.Bold)
+                        Text(
+                            "%.2f %s".format(order.finalAmount, currency),
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.testTag("order_details_final_amount")
+                        )
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(10.dp))
@@ -2539,6 +2842,10 @@ fun ShipmentDialog(
                                     explicitTrackingUrl = savedSh.trackingUrl,
                                     companyTemplate = matchingComp?.trackingUrlTemplate
                                 )
+                                val totalOrderDiscount = com.example.util.round2(
+                                    com.example.util.sumMoney(orderItems.map { com.example.util.round2(it.discount.coerceAtLeast(0.0)) }) +
+                                        com.example.util.round2(order.discount.coerceAtLeast(0.0))
+                                )
                                 val waMsg = formatWhatsAppShippingMessage(
                                     template = effectiveSettings.whatsappShippingTemplate,
                                     customerName = order.customerName,
@@ -2547,7 +2854,8 @@ fun ShipmentDialog(
                                     trackingNumber = savedSh.trackingNumber,
                                     codAmount = savedSh.codAmount,
                                     currencySymbol = effectiveSettings.currencySymbol,
-                                    trackingUrl = resolvedUrl
+                                    trackingUrl = resolvedUrl,
+                                    discountAmount = totalOrderDiscount
                                 )
                                 ShareHelper.openWhatsAppChat(
                                     context = context,

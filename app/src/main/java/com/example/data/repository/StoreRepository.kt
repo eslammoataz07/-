@@ -1299,6 +1299,67 @@ class StoreRepository(
         }
     }
 
+    internal data class DiscountValidationLine(
+        val productId: String,
+        val productName: String,
+        val unitPrice: Double,
+        val quantity: Double,
+        val lineDiscount: Double
+    )
+
+    /**
+     * Single shared permission rule for discounts (POS_DISCOUNT) and minimum allowed price
+     * (POS_BELOW_MIN_PRICE) used by both POS sales (createSale) and Online Orders (createOrder).
+     */
+    internal suspend fun enforceDiscountAndMinPricePermissions(
+        actor: UserEntity,
+        lines: List<DiscountValidationLine>,
+        orderOrInvoiceLevelDiscount: Double,
+        discountActionLabel: String
+    ) {
+        val roundedLevelDiscount = round2(orderOrInvoiceLevelDiscount.coerceAtLeast(0.0))
+        val hasAnyDiscount = roundedLevelDiscount > 0.0 || lines.any { round2(it.lineDiscount) > 0.0 }
+        if (hasAnyDiscount) {
+            requirePermission(actor, Permissions.POS_DISCOUNT, discountActionLabel)
+        }
+
+        val lineNetsAfterItemDisc = lines.map { line ->
+            val gross = com.example.util.calcLineGross(line.unitPrice, line.quantity)
+            val lineDisc = round2(line.lineDiscount.coerceAtLeast(0.0)).coerceAtMost(gross)
+            round2((gross - lineDisc).coerceAtLeast(0.0))
+        }
+        val totalNetAfterItemDisc = com.example.util.sumMoney(lineNetsAfterItemDisc)
+
+        for ((index, line) in lines.withIndex()) {
+            if (line.quantity <= 0.0) continue
+            val prod = db.productDao().getProductById(line.productId)
+            if (prod != null && prod.minAllowedPrice > 0.0) {
+                val lineNetAfterItemDisc = lineNetsAfterItemDisc[index]
+                val levelDiscountShareBd = if (roundedLevelDiscount > 0.0 && totalNetAfterItemDisc > 0.0 && lineNetAfterItemDisc > 0.0) {
+                    java.math.BigDecimal(roundedLevelDiscount.toString())
+                        .multiply(java.math.BigDecimal(lineNetAfterItemDisc.toString()))
+                        .divide(java.math.BigDecimal(totalNetAfterItemDisc.toString()), 6, java.math.RoundingMode.HALF_UP)
+                } else {
+                    java.math.BigDecimal.ZERO
+                }
+                val effectiveLineTotalBd = java.math.BigDecimal(lineNetAfterItemDisc.toString())
+                    .subtract(levelDiscountShareBd)
+                    .max(java.math.BigDecimal.ZERO)
+                val effectiveUnitPriceBd = effectiveLineTotalBd
+                    .divide(java.math.BigDecimal(line.quantity.toString()), 4, java.math.RoundingMode.HALF_UP)
+                val minAllowedBd = java.math.BigDecimal(prod.minAllowedPrice.toString())
+                if (effectiveUnitPriceBd.add(java.math.BigDecimal("0.001")) < minAllowedBd) {
+                    val formattedEff = effectiveUnitPriceBd.setScale(2, java.math.RoundingMode.HALF_UP).toPlainString()
+                    requirePermission(
+                        actor,
+                        Permissions.POS_BELOW_MIN_PRICE,
+                        "البيع بأقل من الحد الأدنى للسعر (${prod.minAllowedPrice}) للمنتج ${prod.name} (السعر الفعلي بعد الخصم: $formattedEff)"
+                    )
+                }
+            }
+        }
+    }
+
     suspend fun getOrderBySaleId(saleId: String): OrderEntity? =
         ordersDelegate.getOrderBySaleId(saleId)
 

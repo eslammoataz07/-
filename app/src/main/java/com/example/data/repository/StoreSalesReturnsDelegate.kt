@@ -320,9 +320,6 @@ internal class StoreSalesReturnsDelegate(
         currentUser: UserEntity?
     ): SaleEntity = db.withTransaction {
         val actor = repo.requireAuthorizedActor(currentUser, Permissions.POS_SELL, "إجراء عملية بيع")
-        if (sale.discountAmount > 0.0 || items.any { it.discount > 0.0 }) {
-            repo.requirePermission(actor, Permissions.POS_DISCOUNT, "تطبيق خصم على الفاتورة")
-        }
 
         // Validation: Items & Financial math
         if (items.isEmpty()) {
@@ -363,52 +360,32 @@ internal class StoreSalesReturnsDelegate(
             throw IllegalArgumentException("يجب تحديد الخزينة أو الحساب عند استلام دفعة نقدية")
         }
 
-        // Check Store Settings: Allow Negative Stock (aggregating per item & raw material across the cart)
-        repo.validateStockAvailabilityIfRequired(
-            lines = items.map { StoreRepository.StockCheckLine(it.id, it.productId, it.itemType, it.quantity) },
-            materialsPerItem = materialsPerItem
-        )
-
-        // Check minAllowedPrice against effective unit price AFTER line discount + proportional invoice discount share
-        val lineNetsAfterItemDisc = items.map { item ->
-            val gross = calcLineGross(item.unitPrice, item.quantity)
-            val lineDisc = round2(item.discount.coerceAtLeast(0.0)).coerceAtMost(gross)
-            round2((gross - lineDisc).coerceAtLeast(0.0))
-        }
+        // Shared discount permission (POS_DISCOUNT) and minAllowedPrice (POS_BELOW_MIN_PRICE) check
         val sumItemDiscounts = sumMoney(items.map { item ->
             val gross = calcLineGross(item.unitPrice, item.quantity)
             round2(item.discount.coerceAtLeast(0.0)).coerceAtMost(gross)
         })
         val invoiceLevelDiscount = round2((roundedDiscount - sumItemDiscounts).coerceAtLeast(0.0))
-        val totalNetAfterItemDisc = sumMoney(lineNetsAfterItemDisc)
+        repo.enforceDiscountAndMinPricePermissions(
+            actor = actor,
+            lines = items.map {
+                StoreRepository.DiscountValidationLine(
+                    productId = it.productId,
+                    productName = it.productName,
+                    unitPrice = it.unitPrice,
+                    quantity = it.quantity,
+                    lineDiscount = it.discount
+                )
+            },
+            orderOrInvoiceLevelDiscount = invoiceLevelDiscount,
+            discountActionLabel = "تطبيق خصم على الفاتورة"
+        )
 
-        for ((index, item) in items.withIndex()) {
-            val prod = db.productDao().getProductById(item.productId)
-            if (prod != null && prod.minAllowedPrice > 0.0) {
-                val lineNetAfterItemDisc = lineNetsAfterItemDisc[index]
-                val invoiceDiscountShareBd = if (invoiceLevelDiscount > 0.0 && totalNetAfterItemDisc > 0.0 && lineNetAfterItemDisc > 0.0) {
-                    BigDecimal(invoiceLevelDiscount.toString())
-                        .multiply(BigDecimal(lineNetAfterItemDisc.toString()))
-                        .divide(BigDecimal(totalNetAfterItemDisc.toString()), 6, RoundingMode.HALF_UP)
-                } else {
-                    BigDecimal.ZERO
-                }
-                val effectiveLineTotalBd = BigDecimal(lineNetAfterItemDisc.toString())
-                    .subtract(invoiceDiscountShareBd)
-                    .max(BigDecimal.ZERO)
-                val effectiveUnitPriceBd = effectiveLineTotalBd
-                    .divide(BigDecimal(item.quantity.toString()), 4, RoundingMode.HALF_UP)
-                val minAllowedBd = BigDecimal(prod.minAllowedPrice.toString())
-                if (effectiveUnitPriceBd.add(BigDecimal("0.001")) < minAllowedBd) {
-                    val formattedEff = effectiveUnitPriceBd.setScale(2, RoundingMode.HALF_UP).toPlainString()
-                    repo.requirePermission(
-                        actor,
-                        Permissions.POS_BELOW_MIN_PRICE,
-                        "البيع بأقل من الحد الأدنى للسعر (${prod.minAllowedPrice}) للمنتج ${prod.name} (السعر الفعلي بعد الخصم: $formattedEff)"
-                    )
-                }
-            }
-        }
+        // Check Store Settings: Allow Negative Stock (aggregating per item & raw material across the cart)
+        repo.validateStockAvailabilityIfRequired(
+            lines = items.map { StoreRepository.StockCheckLine(it.id, it.productId, it.itemType, it.quantity) },
+            materialsPerItem = materialsPerItem
+        )
 
         // Check Credit Limit if deferred payment
         val effectiveCustomerId = if (!sale.customerId.isNullOrBlank()) {

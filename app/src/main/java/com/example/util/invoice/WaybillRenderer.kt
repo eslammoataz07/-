@@ -549,6 +549,17 @@ object WaybillRenderer {
         drawLayout(canvas, codLayout, left + 8f * scale, y + 6f * scale)
         y += codBoxH + 5f * scale
 
+        if (doc.totalDiscount > 0.005) {
+            val discPaint = textPaint(if (isCompact58) 9.5f else 10.5f, bold = true)
+            val discLayout = buildStaticLayout(
+                "الخصم المطبق: ${formatMoney(doc.totalDiscount)} ${doc.currencySymbol}",
+                discPaint,
+                contentWidth,
+                Layout.Alignment.ALIGN_CENTER
+            )
+            y += drawLayout(canvas, discLayout, left, y) + 3f * scale
+        }
+
         // 5. Parcel Count, Weight, and Package Flags (هش / فتح الشحنة)
         val metaParts = mutableListOf<String>()
         metaParts.add("عدد الطرود: ${doc.parcelCount}")

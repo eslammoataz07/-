@@ -148,7 +148,8 @@ fun formatWhatsAppShippingMessage(
     trackingNumber: String,
     codAmount: Double,
     currencySymbol: String = "ج.م",
-    trackingUrl: String = ""
+    trackingUrl: String = "",
+    discountAmount: Double = 0.0
 ): String {
     val baseTemplate = template.ifBlank { StoreSettingsEntity.DEFAULT_WHATSAPP_SHIPPING_TEMPLATE }
     val cleanUrl = trackingUrl.trim()
@@ -163,7 +164,7 @@ fun formatWhatsAppShippingMessage(
     } else {
         "${formatCurrencyAmount(codAmount)} $currencySymbol"
     }
-    return filteredLines.joinToString("\n")
+    val rendered = filteredLines.joinToString("\n")
         .replace("{الاسم}", customerName.trim().ifBlank { "عميلنا العزيز" })
         .replace("{رقم_الطلب}", com.example.util.InvoiceNumbering.format(orderNumber))
         .replace("{الشركة}", shippingCompany.trim().ifBlank { "شركة الشحن" })
@@ -171,6 +172,12 @@ fun formatWhatsAppShippingMessage(
         .replace("{المبلغ}", amountText)
         .replace("{رابط_التتبع}", cleanUrl)
         .trim()
+    val roundedDisc = round2(discountAmount.coerceAtLeast(0.0))
+    return if (roundedDisc > 0.0) {
+        "$rendered\nالخصم المطبق: ${formatCurrencyAmount(roundedDisc)} $currencySymbol"
+    } else {
+        rendered
+    }
 }
 
 data class WaybillDocument(
@@ -205,7 +212,8 @@ data class WaybillDocument(
     val items: List<WaybillItem>,
     val qrPayload: String,
     val qrCaption: String,
-    val footerNote: String
+    val footerNote: String,
+    val totalDiscount: Double = 0.0
 ) {
     companion object {
         fun from(
@@ -226,6 +234,8 @@ data class WaybillDocument(
             val cod = shipment?.codAmount ?: defaultCodAmount(order)
             val isPrepaid = cod <= 0.001
             val barcodeVal = trackingNum.ifBlank { com.example.util.InvoiceNumbering.format(order.orderNumber) }
+            val itemsDiscount = com.example.util.sumMoney(items.map { round2(it.discount.coerceAtLeast(0.0)) })
+            val totalDiscount = round2(itemsDiscount + round2(order.discount.coerceAtLeast(0.0)))
 
             val storeWhatsappRaw = storeSettings.whatsapp.ifBlank { storeSettings.phone }.trim()
             val formattedStoreWa = if (storeWhatsappRaw.isNotBlank()) {
@@ -276,7 +286,8 @@ data class WaybillDocument(
                 items = items.map { WaybillItem(name = it.productName, quantity = it.quantity) },
                 qrPayload = qrPayload,
                 qrCaption = qrCaption,
-                footerNote = storeSettings.waybillFooterNote.trim()
+                footerNote = storeSettings.waybillFooterNote.trim(),
+                totalDiscount = totalDiscount
             )
         }
     }
