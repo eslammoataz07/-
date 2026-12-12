@@ -133,7 +133,7 @@ dependencies {
   // implementation(libs.logging.interceptor)
   // implementation(libs.okhttp)
   // implementation(libs.retrofit)
-  implementation(libs.moshi.kotlin)
+  // implementation(libs.moshi.kotlin)
   testImplementation(libs.androidx.compose.ui.test.junit4)
   testImplementation(libs.androidx.core)
   testImplementation(libs.androidx.junit)
@@ -149,7 +149,7 @@ dependencies {
   debugImplementation(libs.androidx.compose.ui.test.manifest)
   debugImplementation(libs.androidx.compose.ui.tooling)
   "ksp"(libs.androidx.room.compiler)
-  "ksp"(libs.moshi.kotlin.codegen)
+  // "ksp"(libs.moshi.kotlin.codegen)
 }
 
 ksp {
