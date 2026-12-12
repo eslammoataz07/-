@@ -593,13 +593,55 @@ fun CreateSaleReturnDialog(
     val selectedItemsToReturn by remember {
         derivedStateOf { items.filter { (returnQuantities[it.id] ?: 0.0) > 0.0 } }
     }
-    val totalRefund by remember {
+    val previewRefundByItemId by remember {
         derivedStateOf {
-            selectedItemsToReturn.sumOf { item ->
-                val qty = returnQuantities[item.id] ?: 0.0
-                qty * item.unitPrice
+            if (selectedItemsToReturn.isEmpty()) {
+                emptyMap()
+            } else {
+                val sumItemsSubtotalBd = java.math.BigDecimal(com.example.util.sumMoney(items.map { it.subtotal }).toString())
+                val saleFinalBd = java.math.BigDecimal(com.example.util.round2(sale.finalAmount).toString())
+                val refunds = LinkedHashMap<String, Double>()
+                for (item in selectedItemsToReturn) {
+                    val qty = returnQuantities[item.id] ?: 0.0
+                    val itemSubBd = java.math.BigDecimal(com.example.util.round2(item.subtotal).toString())
+                    val refund = if (item.quantity > 0.0) {
+                        val portion = itemSubBd.multiply(java.math.BigDecimal(qty.toString()))
+                            .divide(java.math.BigDecimal(item.quantity.toString()), 10, java.math.RoundingMode.HALF_UP)
+                        if (sumItemsSubtotalBd.compareTo(java.math.BigDecimal.ZERO) > 0) {
+                            portion.multiply(saleFinalBd)
+                                .divide(sumItemsSubtotalBd, 2, java.math.RoundingMode.HALF_UP)
+                                .toDouble()
+                        } else {
+                            portion.setScale(2, java.math.RoundingMode.HALF_UP).toDouble()
+                        }
+                    } else 0.0
+                    refunds[item.id] = com.example.util.round2(refund)
+                }
+                val willCompleteFullReturn = items.all { saleItem ->
+                    val priorQty = previouslyReturnedItems.filter {
+                        it.saleItemId == saleItem.id || (it.saleItemId.isBlank() && it.productId == saleItem.productId)
+                    }.sumOf { it.quantity }
+                    val curQty = returnQuantities[saleItem.id] ?: 0.0
+                    priorQty + curQty >= saleItem.quantity - 1e-6
+                }
+                val maxRemainingRefundable = com.example.util.round2((sale.finalAmount - sale.returnedAmount).coerceAtLeast(0.0))
+                val rawTotal = com.example.util.sumMoney(refunds.values)
+                val targetTotal = when {
+                    willCompleteFullReturn -> maxRemainingRefundable
+                    rawTotal > maxRemainingRefundable -> maxRemainingRefundable
+                    else -> rawTotal
+                }
+                val drift = com.example.util.round2(targetTotal - rawTotal)
+                if (drift != 0.0 && refunds.isNotEmpty()) {
+                    val lastKey = refunds.keys.last()
+                    refunds[lastKey] = com.example.util.round2(((refunds[lastKey] ?: 0.0) + drift).coerceAtLeast(0.0))
+                }
+                refunds
             }
         }
+    }
+    val totalRefund by remember {
+        derivedStateOf { com.example.util.sumMoney(previewRefundByItemId.values) }
     }
 
     Dialog(onDismissRequest = onDismiss) {
@@ -642,7 +684,9 @@ fun CreateSaleReturnDialog(
 
                 LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     items(items, key = { it.id }, contentType = { "sale_item" }) { item ->
-                        val returnedSoFar = previouslyReturnedItems.filter { it.productId == item.productId }.sumOf { it.quantity }
+                        val returnedSoFar = previouslyReturnedItems.filter {
+                            it.saleItemId == item.id || (it.saleItemId.isBlank() && it.productId == item.productId)
+                        }.sumOf { it.quantity }
                         val remainingToReturn = (item.quantity - returnedSoFar).coerceAtLeast(0.0)
                         val currentReturnQty = returnQuantities[item.id] ?: 0.0
                         val isSelected = currentReturnQty > 0.0
@@ -694,8 +738,9 @@ fun CreateSaleReturnDialog(
                                 }
                                 if (currentReturnQty > 0.0) {
                                     Spacer(modifier = Modifier.height(4.dp))
+                                    val lineRefundPreview = previewRefundByItemId[item.id] ?: com.example.util.calcLineGross(item.unitPrice, currentReturnQty)
                                     Text(
-                                        text = "المبلغ المردود: %.2f %s".format(currentReturnQty * item.unitPrice, currency),
+                                        text = "المبلغ المردود: %.2f %s".format(lineRefundPreview, currency),
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         color = MaterialTheme.colorScheme.primary
@@ -814,11 +859,12 @@ fun CreateSaleReturnDialog(
                                 val qty = returnQuantities[item.id] ?: 0.0
                                 ReturnItemEntity(
                                     returnId = "",
+                                    saleItemId = item.id,
                                     productId = item.productId,
                                     productName = item.productName,
                                     quantity = qty,
                                     unitPrice = item.unitPrice,
-                                    subtotal = qty * item.unitPrice
+                                    subtotal = previewRefundByItemId[item.id] ?: com.example.util.calcLineGross(item.unitPrice, qty)
                                 )
                             }
                             viewModel.returnSale(sale.id, itemsToReturn, reason.ifBlank { "طلب العميل" }, selectedAccountId, refundMode) {

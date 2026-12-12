@@ -47,6 +47,9 @@ interface UserDao {
 
     @Query("DELETE FROM users")
     suspend fun deleteAllUsers()
+
+    @Query("SELECT * FROM users WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
+    suspend fun getUsersPageAfterId(lastId: String, limit: Int): List<UserEntity>
 }
 
 @Dao
@@ -77,6 +80,12 @@ interface CategoryDao {
 
     @Query("DELETE FROM categories WHERE id = :id")
     suspend fun deleteCategoryById(id: String)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertCategories(categories: List<CategoryEntity>)
+
+    @Query("SELECT * FROM categories WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
+    suspend fun getCategoriesPageAfterId(lastId: String, limit: Int): List<CategoryEntity>
 }
 
 @Dao
@@ -291,7 +300,7 @@ interface CustomerDao {
     @Update
     suspend fun updateCustomer(customer: CustomerEntity)
 
-    @Query("UPDATE customers SET balance = COALESCE(balance, 0.0) + :delta WHERE id = :customerId")
+    @Query("UPDATE customers SET balance = ROUND(COALESCE(balance, 0.0) + :delta, 2) WHERE id = :customerId")
     suspend fun updateCustomerBalance(customerId: String, delta: Double)
 
     @Query("UPDATE customers SET balance = :newBalance WHERE id = :customerId")
@@ -326,6 +335,9 @@ interface CustomerDao {
 
     @Query("DELETE FROM customers WHERE id = :id")
     suspend fun deleteCustomerById(id: String)
+
+    @Query("SELECT * FROM customers WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
+    suspend fun getCustomersPageAfterId(lastId: String, limit: Int): List<CustomerEntity>
 }
 
 @Dao
@@ -354,8 +366,11 @@ interface SupplierDao {
     @Update
     suspend fun updateSupplier(supplier: SupplierEntity)
 
-    @Query("UPDATE suppliers SET balance = balance + :delta WHERE id = :supplierId")
+    @Query("UPDATE suppliers SET balance = ROUND(COALESCE(balance, 0.0) + :delta, 2) WHERE id = :supplierId")
     suspend fun updateSupplierBalance(supplierId: String, delta: Double)
+
+    @Query("UPDATE suppliers SET balance = :newBalance WHERE id = :supplierId")
+    suspend fun setSupplierBalance(supplierId: String, newBalance: Double)
 
     @Delete
     suspend fun deleteSupplier(supplier: SupplierEntity)
@@ -386,6 +401,9 @@ interface SupplierDao {
 
     @Query("DELETE FROM suppliers WHERE id = :id")
     suspend fun deleteSupplierById(id: String)
+
+    @Query("SELECT * FROM suppliers WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
+    suspend fun getSuppliersPageAfterId(lastId: String, limit: Int): List<SupplierEntity>
 }
 
 data class SalesPeriodAggregate(
@@ -845,6 +863,18 @@ interface SaleDao {
 
     @Query("DELETE FROM sale_items")
     suspend fun deleteAllSaleItems()
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertSalesIgnore(sales: List<SaleEntity>): List<Long>
+
+    @Query("SELECT * FROM sales WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
+    suspend fun getSalesPageAfterId(lastId: String, limit: Int): List<SaleEntity>
+
+    @Query("SELECT * FROM sale_items WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
+    suspend fun getSaleItemsPageAfterId(lastId: String, limit: Int): List<SaleItemEntity>
+
+    @Query("SELECT * FROM sale_items WHERE id = :id LIMIT 1")
+    suspend fun getSaleItemById(id: String): SaleItemEntity?
 }
 
 @Dao
@@ -941,6 +971,12 @@ interface PurchaseDao {
 
     @Query("DELETE FROM purchase_items")
     suspend fun deleteAllPurchaseItems()
+
+    @Query("SELECT * FROM purchases WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
+    suspend fun getPurchasesPageAfterId(lastId: String, limit: Int): List<PurchaseEntity>
+
+    @Query("SELECT * FROM purchase_items WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
+    suspend fun getPurchaseItemsPageAfterId(lastId: String, limit: Int): List<PurchaseItemEntity>
 }
 
 data class ReturnsPeriodSummary(
@@ -1115,6 +1151,15 @@ interface ReturnDao {
 
     @Query("DELETE FROM return_items")
     suspend fun deleteAllReturnItems()
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertReturnsIgnore(returns: List<ReturnEntity>): List<Long>
+
+    @Query("SELECT * FROM returns WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
+    suspend fun getReturnsPageAfterId(lastId: String, limit: Int): List<ReturnEntity>
+
+    @Query("SELECT * FROM return_items WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
+    suspend fun getReturnItemsPageAfterId(lastId: String, limit: Int): List<ReturnItemEntity>
 }
 
 data class TransactionTypeTotal(
@@ -1158,7 +1203,7 @@ interface AccountDao {
     @Update
     suspend fun updateAccount(account: AccountEntity)
 
-    @Query("UPDATE accounts SET balance = balance + :delta WHERE id = :accountId")
+    @Query("UPDATE accounts SET balance = ROUND(COALESCE(balance, 0.0) + :delta, 2) WHERE id = :accountId")
     suspend fun adjustAccountBalance(accountId: String, delta: Double)
 
     @Delete
@@ -1316,6 +1361,15 @@ interface AccountDao {
 
     @Query("DELETE FROM accounts WHERE id = :id")
     suspend fun deleteAccountById(id: String)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAccounts(accounts: List<AccountEntity>)
+
+    @Query("SELECT * FROM accounts WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
+    suspend fun getAccountsPageAfterId(lastId: String, limit: Int): List<AccountEntity>
+
+    @Query("SELECT * FROM financial_transactions WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
+    suspend fun getTransactionsPageAfterId(lastId: String, limit: Int): List<FinancialTransactionEntity>
 }
 
 @Dao
@@ -1412,6 +1466,9 @@ interface ExpenseDao {
 
     @Query("DELETE FROM expenses")
     suspend fun deleteAllExpenses()
+
+    @Query("SELECT * FROM expenses WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
+    suspend fun getExpensesPageAfterId(lastId: String, limit: Int): List<ExpenseEntity>
 }
 
 @Dao
@@ -1477,6 +1534,9 @@ interface IncomeDao {
 
     @Query("DELETE FROM incomes")
     suspend fun deleteAllIncomes()
+
+    @Query("SELECT * FROM incomes WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
+    suspend fun getIncomesPageAfterId(lastId: String, limit: Int): List<IncomeEntity>
 }
 
 @Dao
@@ -1501,6 +1561,9 @@ interface StockMovementDao {
 
     @Query("DELETE FROM stock_movements")
     suspend fun deleteAllStockMovements()
+
+    @Query("SELECT * FROM stock_movements WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
+    suspend fun getMovementsPageAfterId(lastId: String, limit: Int): List<StockMovementEntity>
 }
 
 @Dao
@@ -1531,6 +1594,15 @@ interface InventoryCountDao {
 
     @Query("DELETE FROM inventory_count_items")
     suspend fun deleteAllInventoryCountItems()
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertCounts(counts: List<InventoryCountEntity>)
+
+    @Query("SELECT * FROM inventory_counts WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
+    suspend fun getCountsPageAfterId(lastId: String, limit: Int): List<InventoryCountEntity>
+
+    @Query("SELECT * FROM inventory_count_items WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
+    suspend fun getCountItemsPageAfterId(lastId: String, limit: Int): List<InventoryCountItemEntity>
 }
 
 @Dao
@@ -1558,6 +1630,9 @@ interface AuditLogDao {
 
     @Query("DELETE FROM audit_logs")
     suspend fun deleteAllAuditLogs()
+
+    @Query("SELECT * FROM audit_logs WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
+    suspend fun getLogsPageAfterId(lastId: String, limit: Int): List<AuditLogEntity>
 }
 
 @Dao
@@ -1657,6 +1732,15 @@ interface OrderDao {
 
     @Query("DELETE FROM order_items")
     suspend fun deleteAllOrderItems()
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertOrders(orders: List<OrderEntity>)
+
+    @Query("SELECT * FROM orders WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
+    suspend fun getOrdersPageAfterId(lastId: String, limit: Int): List<OrderEntity>
+
+    @Query("SELECT * FROM order_items WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
+    suspend fun getOrderItemsPageAfterId(lastId: String, limit: Int): List<OrderItemEntity>
 }
 
 @Dao
@@ -1693,6 +1777,9 @@ interface ServiceRecipeItemDao {
 
     @Query("DELETE FROM service_recipe_items WHERE id = :id")
     suspend fun deleteRecipeItemById(id: String)
+
+    @Query("SELECT * FROM service_recipe_items WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
+    suspend fun getRecipeItemsPageAfterId(lastId: String, limit: Int): List<ServiceRecipeItemEntity>
 }
 
 @Dao
@@ -1714,6 +1801,9 @@ interface SaleItemMaterialDao {
 
     @Query("DELETE FROM sale_item_materials")
     suspend fun deleteAll()
+
+    @Query("SELECT * FROM sale_item_materials WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
+    suspend fun getMaterialsPageAfterId(lastId: String, limit: Int): List<SaleItemMaterialEntity>
 }
 
 @Dao
@@ -1744,6 +1834,9 @@ interface CustomerLedgerDao {
 
     @Query("DELETE FROM customer_ledger")
     suspend fun deleteAll()
+
+    @Query("SELECT * FROM customer_ledger WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
+    suspend fun getEntriesPageAfterId(lastId: String, limit: Int): List<CustomerLedgerEntryEntity>
 }
 
 @Dao
@@ -1774,6 +1867,9 @@ interface SupplierLedgerDao {
 
     @Query("DELETE FROM supplier_ledger")
     suspend fun deleteAll()
+
+    @Query("SELECT * FROM supplier_ledger WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
+    suspend fun getEntriesPageAfterId(lastId: String, limit: Int): List<SupplierLedgerEntryEntity>
 }
 
 @Dao
@@ -1819,6 +1915,12 @@ interface ShipmentDao {
 
     @Query("DELETE FROM order_shipments")
     suspend fun deleteAllShipments()
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertShipmentsIgnore(shipments: List<ShipmentEntity>): List<Long>
+
+    @Query("SELECT * FROM order_shipments WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
+    suspend fun getShipmentsPageAfterId(lastId: String, limit: Int): List<ShipmentEntity>
 }
 
 @Dao
@@ -1849,6 +1951,9 @@ interface OrderItemMaterialDao {
 
     @Query("DELETE FROM order_item_materials")
     suspend fun deleteAll()
+
+    @Query("SELECT * FROM order_item_materials WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
+    suspend fun getMaterialsPageAfterId(lastId: String, limit: Int): List<OrderItemMaterialEntity>
 }
 
 @Dao
@@ -1954,6 +2059,9 @@ interface NoteDao {
 
     @Upsert
     suspend fun upsertNote(note: NoteEntity)
+
+    @Query("SELECT * FROM notes WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
+    suspend fun getNotesPageAfterId(lastId: String, limit: Int): List<NoteEntity>
 }
 
 @Dao

@@ -447,7 +447,7 @@ fun PosScreen(
 
                     // Bottom Cart Summary Bar (Hidden in EXPANDED since PosCartPanel is permanently visible alongside)
                     if (!isExpanded) {
-                        val cartTotal = remember(cart) { cart.sumOf { it.subtotal } }
+                        val cartTotal = remember(cart) { com.example.util.sumMoney(cart.map { it.subtotal }) }
                         val cartCount = remember(cart) { cart.sumOf { it.quantity } }
                         Surface(
                             shape = RoundedCornerShape(16.dp),

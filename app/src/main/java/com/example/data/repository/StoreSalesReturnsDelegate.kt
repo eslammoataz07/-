@@ -4,8 +4,12 @@ import androidx.room.withTransaction
 import com.example.data.local.AppDatabase
 import com.example.data.model.*
 import com.example.util.InvoiceNumbering
+import com.example.util.calcLineGross
 import com.example.util.round2
+import com.example.util.sumMoney
 import kotlinx.coroutines.flow.first
+import java.math.BigDecimal
+import java.math.RoundingMode
 
 /**
  * Internal domain delegate for Sales, Purchases, Returns, and Void operations
@@ -258,16 +262,17 @@ internal class StoreSalesReturnsDelegate(
 
     suspend fun deleteExpenseSafe(expense: ExpenseEntity, currentUser: UserEntity?) = db.withTransaction {
         repo.requireAuthorizedActor(currentUser, Permissions.EXPENSES_MANAGE, "حذف مصروف")
+        val roundedAmount = round2(expense.amount)
         db.expenseDao().deleteExpense(expense)
         // Reverse account deduction
-        db.accountDao().adjustAccountBalance(expense.accountId, expense.amount)
+        db.accountDao().adjustAccountBalance(expense.accountId, roundedAmount)
         db.accountDao().insertTransaction(
             FinancialTransactionEntity(
                 accountId = expense.accountId,
                 type = TransactionType.ADJUSTMENT.name,
-                amount = expense.amount,
+                amount = roundedAmount,
                 category = "حذف مصروف",
-                notes = "عكس مصروف محذوف: ${expense.category} - ${expense.amount} ج.م",
+                notes = "عكس مصروف محذوف: ${expense.category} - $roundedAmount ج.م",
                 userId = currentUser?.id ?: ""
             )
         )
@@ -276,23 +281,24 @@ internal class StoreSalesReturnsDelegate(
                 userId = currentUser?.id ?: "",
                 userName = currentUser?.fullName ?: "النظام",
                 action = "حذف مصروف",
-                details = "${expense.category}: ${expense.amount} ج.م"
+                details = "${expense.category}: $roundedAmount ج.م"
             )
         )
     }
 
     suspend fun deleteIncomeSafe(income: IncomeEntity, currentUser: UserEntity?) = db.withTransaction {
         repo.requireAuthorizedActor(currentUser, Permissions.EXPENSES_MANAGE, "حذف إيراد")
+        val roundedAmount = round2(income.amount)
         db.incomeDao().deleteIncome(income)
         // Reverse account addition
-        db.accountDao().adjustAccountBalance(income.accountId, -income.amount)
+        db.accountDao().adjustAccountBalance(income.accountId, -roundedAmount)
         db.accountDao().insertTransaction(
             FinancialTransactionEntity(
                 accountId = income.accountId,
                 type = TransactionType.ADJUSTMENT.name,
-                amount = -income.amount,
+                amount = -roundedAmount,
                 category = "حذف إيراد",
-                notes = "عكس إيراد محذوف: ${income.source} - ${income.amount} ج.م",
+                notes = "عكس إيراد محذوف: ${income.source} - $roundedAmount ج.م",
                 userId = currentUser?.id ?: ""
             )
         )
@@ -301,7 +307,7 @@ internal class StoreSalesReturnsDelegate(
                 userId = currentUser?.id ?: "",
                 userName = currentUser?.fullName ?: "النظام",
                 action = "حذف إيراد",
-                details = "${income.source}: ${income.amount} ج.م"
+                details = "${income.source}: $roundedAmount ج.م"
             )
         )
     }
@@ -330,16 +336,20 @@ internal class StoreSalesReturnsDelegate(
                 throw IllegalArgumentException("سعر الوحدة للصنف (${item.productName}) لا يمكن أن يكون سالباً")
             }
         }
-        val itemsGrossSum = round2(items.sumOf { round2(it.quantity * it.unitPrice) })
-        val expectedPreTax = round2(itemsGrossSum - sale.discountAmount)
-        val actualPreTax = round2(sale.finalAmount - sale.taxAmount)
+        val itemsGrossSum = sumMoney(items.map { calcLineGross(it.unitPrice, it.quantity) })
+        val roundedDiscount = round2(sale.discountAmount)
+        val roundedTax = round2(sale.taxAmount)
+        val roundedPaid = round2(sale.paidAmount)
+        val roundedRemaining = round2(sale.remainingAmount)
+        val roundedFinal = round2(sale.finalAmount)
+        val roundedTotalAmount = if (sale.totalAmount > 0.0) round2(sale.totalAmount) else itemsGrossSum
+
+        val expectedPreTax = round2(itemsGrossSum - roundedDiscount)
+        val actualPreTax = round2(roundedFinal - roundedTax)
         if (kotlin.math.abs(expectedPreTax - actualPreTax) > 0.01) {
             throw IllegalArgumentException("إجمالي الأصناف بعد الخصم ($expectedPreTax) لا يطابق الإجمالي قبل الضريبة ($actualPreTax)")
         }
 
-        val roundedPaid = round2(sale.paidAmount)
-        val roundedRemaining = round2(sale.remainingAmount)
-        val roundedFinal = round2(sale.finalAmount)
         if (roundedPaid < 0.0 || roundedRemaining < 0.0) {
             throw IllegalArgumentException("المبالغ المدفوعة أو المتبقية لا يمكن أن تكون سالبة")
         }
@@ -399,6 +409,9 @@ internal class StoreSalesReturnsDelegate(
         val finalSale = sale.copy(
             invoiceNumber = nextInvoiceNumber,
             customerId = effectiveCustomerId,
+            totalAmount = roundedTotalAmount,
+            discountAmount = roundedDiscount,
+            taxAmount = roundedTax,
             paidAmount = roundedPaid,
             remainingAmount = roundedRemaining,
             paidAtSale = roundedPaid,
@@ -415,7 +428,12 @@ internal class StoreSalesReturnsDelegate(
         val updatedItems = mutableListOf<SaleItemEntity>()
         val materialsToInsert = mutableListOf<SaleItemMaterialEntity>()
 
-        for (item in items) {
+        for (rawItem in items) {
+            val item = rawItem.copy(
+                discount = round2(rawItem.discount),
+                subtotal = round2(rawItem.subtotal),
+                buyCost = round2(rawItem.buyCost)
+            )
             when (item.itemType) {
                 ItemType.PRODUCT.name -> {
                     db.productDao().adjustStock(item.productId, -item.quantity)
@@ -459,8 +477,8 @@ internal class StoreSalesReturnsDelegate(
                                 )
                             )
                             val unitCost = if (mat.unitCost > 0) mat.unitCost else (updatedMat?.buyPrice ?: 0.0)
-                            val cost = consumed * unitCost
-                            totalMaterialCost += cost
+                            val cost = calcLineGross(unitCost, consumed)
+                            totalMaterialCost = round2(totalMaterialCost + cost)
                             materialsToInsert.add(
                                 SaleItemMaterialEntity(
                                     saleId = finalSale.id,
@@ -495,8 +513,8 @@ internal class StoreSalesReturnsDelegate(
                                 )
                             )
                             val unitCost = updatedMat?.buyPrice ?: 0.0
-                            val cost = consumed * unitCost
-                            totalMaterialCost += cost
+                            val cost = calcLineGross(unitCost, consumed)
+                            totalMaterialCost = round2(totalMaterialCost + cost)
                             materialsToInsert.add(
                                 SaleItemMaterialEntity(
                                     saleId = finalSale.id,
@@ -511,7 +529,7 @@ internal class StoreSalesReturnsDelegate(
                             )
                         }
                     }
-                    val unitBuyCost = if (item.quantity > 0) totalMaterialCost / item.quantity else 0.0
+                    val unitBuyCost = if (item.quantity > 0) round2(totalMaterialCost / item.quantity) else 0.0
                     updatedItems.add(item.copy(buyCost = unitBuyCost))
                 }
                 "CUSTOM_JOB" -> {
@@ -536,8 +554,8 @@ internal class StoreSalesReturnsDelegate(
                             )
                         )
                         val unitCost = if (mat.unitCost > 0) mat.unitCost else (updatedMat?.buyPrice ?: 0.0)
-                        val cost = consumed * unitCost
-                        totalMaterialCost += cost
+                        val cost = calcLineGross(unitCost, consumed)
+                        totalMaterialCost = round2(totalMaterialCost + cost)
                         materialsToInsert.add(
                             SaleItemMaterialEntity(
                                 saleId = finalSale.id,
@@ -551,7 +569,7 @@ internal class StoreSalesReturnsDelegate(
                             )
                         )
                     }
-                    val unitBuyCost = if (item.quantity > 0) totalMaterialCost / item.quantity else 0.0
+                    val unitBuyCost = if (item.quantity > 0) round2(totalMaterialCost / item.quantity) else 0.0
                     updatedItems.add(item.copy(buyCost = unitBuyCost))
                 }
                 ItemType.MATERIAL.name -> {
@@ -571,7 +589,7 @@ internal class StoreSalesReturnsDelegate(
                             userId = currentUser?.id ?: ""
                         )
                     )
-                    val matBuyCost = updatedMat?.buyPrice ?: item.buyCost
+                    val matBuyCost = round2(updatedMat?.buyPrice ?: item.buyCost)
                     updatedItems.add(item.copy(buyCost = matBuyCost))
                 }
                 else -> {
@@ -682,8 +700,15 @@ internal class StoreSalesReturnsDelegate(
             InvoiceNumbering.normalRangeEnd(deviceIdx)
         )
         val nextNumber = InvoiceNumbering.nextNumber(deviceIdx, maxPurchInRange, 5000L)
+        val normalizedItems = items.map { item ->
+            item.copy(subtotal = round2(item.subtotal))
+        }
         val finalPurchase = purchase.copy(
             invoiceNumber = nextNumber,
+            totalAmount = round2(purchase.totalAmount),
+            discountAmount = round2(purchase.discountAmount),
+            taxAmount = round2(purchase.taxAmount),
+            shippingCost = round2(purchase.shippingCost),
             paidAmount = roundedPaid,
             remainingAmount = roundedRemaining,
             finalAmount = roundedFinal,
@@ -691,10 +716,10 @@ internal class StoreSalesReturnsDelegate(
             userName = currentUser?.fullName ?: "مسؤول المشتريات"
         )
         db.purchaseDao().insertPurchase(finalPurchase)
-        db.purchaseDao().insertPurchaseItems(items)
+        db.purchaseDao().insertPurchaseItems(normalizedItems)
 
         // Increase inventory and record stock movements
-        for (item in items) {
+        for (item in normalizedItems) {
             val existingProd = db.productDao().getProductById(item.productId)
             val oldStock = existingProd?.currentStock ?: 0.0
             val oldCost = existingProd?.buyPrice ?: 0.0
@@ -702,9 +727,12 @@ internal class StoreSalesReturnsDelegate(
             val updatedProd = db.productDao().getProductById(item.productId)
             if (updatedProd != null) {
                 val newAvgCost = if (oldStock > 0.0 && (oldStock + item.quantity) > 0.0) {
-                    round2(((oldStock * oldCost) + (item.quantity * item.unitBuyPrice)) / (oldStock + item.quantity))
+                    val numerator = BigDecimal(oldStock.toString()).multiply(BigDecimal(oldCost.toString()))
+                        .add(BigDecimal(item.quantity.toString()).multiply(BigDecimal(item.unitBuyPrice.toString())))
+                    val denominator = BigDecimal(oldStock.toString()).add(BigDecimal(item.quantity.toString()))
+                    numerator.divide(denominator, 2, RoundingMode.HALF_UP).toDouble()
                 } else {
-                    item.unitBuyPrice
+                    round2(item.unitBuyPrice)
                 }
                 db.productDao().updateProduct(updatedProd.copy(buyPrice = newAvgCost))
             }
@@ -794,7 +822,12 @@ internal class StoreSalesReturnsDelegate(
         }
 
         val saleItems = db.saleDao().getItemsForSaleSync(saleId)
-        val sumItemsSubtotal = saleItems.sumOf { it.subtotal }
+        val priorReturnedItems = db.returnDao().getReturnedItemsForInvoice(saleId)
+        val sumItemsSubtotalBd = saleItems.fold(BigDecimal.ZERO) { acc, sItem ->
+            acc.add(BigDecimal(round2(sItem.subtotal).toString()))
+        }
+        val saleFinalBd = BigDecimal(round2(sale.finalAmount).toString())
+        val saleTaxBd = BigDecimal(round2(sale.taxAmount).toString())
 
         // First aggregate requested quantities per saleItem.id to prevent duplicate lines exceeding returnable qty
         val requestedQtyBySaleItemId = linkedMapOf<String, Double>()
@@ -805,6 +838,12 @@ internal class StoreSalesReturnsDelegate(
                 throw IllegalStateException("الكمية المرتجعة يجب أن تكون أكبر من الصفر للصنف ${saleItem.productName}")
             }
             requestedQtyBySaleItemId[saleItem.id] = (requestedQtyBySaleItemId[saleItem.id] ?: 0.0) + item.quantity
+        }
+        val alreadyReturnedQtyBySaleItemId = mutableMapOf<String, Double>()
+        for (sItem in saleItems) {
+            alreadyReturnedQtyBySaleItemId[sItem.id] = priorReturnedItems
+                .filter { it.saleItemId == sItem.id || (it.saleItemId.isBlank() && it.productId == sItem.productId) }
+                .sumOf { it.quantity }
         }
         for ((sItemId, totalRequestedQty) in requestedQtyBySaleItemId) {
             val saleItem = saleItems.first { it.id == sItemId }
@@ -818,7 +857,14 @@ internal class StoreSalesReturnsDelegate(
             }
         }
 
-        // Process each return item and calculate exact proportional refund
+        // Determine if this return completes returning ALL remaining items of the invoice
+        val willCompleteFullReturn = saleItems.all { sItem ->
+            val priorQty = alreadyReturnedQtyBySaleItemId[sItem.id] ?: 0.0
+            val nowQty = requestedQtyBySaleItemId[sItem.id] ?: 0.0
+            (priorQty + nowQty) >= sItem.quantity - 0.0001
+        }
+
+        // Process each return item and calculate exact proportional refund with BigDecimal HALF_UP
         val deviceIdx = repo.currentDeviceIndex()
         val nextReturnNo = repo.allocateNextFreeReturnNumber(deviceIdx)
         val processedItems = mutableListOf<ReturnItemEntity>()
@@ -827,26 +873,89 @@ internal class StoreSalesReturnsDelegate(
             val saleItem = saleItems.find { it.id == item.saleItemId || (item.saleItemId.isBlank() && it.productId == item.productId) }
                 ?: throw IllegalArgumentException("الصنف ${item.productName} غير موجود بهذه الفاتورة")
 
-            val itemRatio = if (saleItem.quantity > 0) (item.quantity / saleItem.quantity) else 0.0
-            val itemSubtotalPortion = saleItem.subtotal * itemRatio
-            val refund = round2(itemSubtotalPortion * (if (sumItemsSubtotal > 0) (sale.finalAmount / sumItemsSubtotal) else 1.0))
-            val taxPortion = if (sale.finalAmount > 0) round2(refund * sale.taxAmount / sale.finalAmount) else 0.0
-            val netUnitPrice = if (item.quantity > 0) round2((refund - taxPortion) / item.quantity) else 0.0
+            val itemSubBd = BigDecimal(round2(saleItem.subtotal).toString())
+            val reqQtyBd = BigDecimal(item.quantity.toString())
+            val origQtyBd = BigDecimal(saleItem.quantity.toString())
+
+            val refundBd = if (saleItem.quantity > 0.0) {
+                val portion = itemSubBd.multiply(reqQtyBd)
+                    .divide(origQtyBd, 10, RoundingMode.HALF_UP)
+                if (sumItemsSubtotalBd.compareTo(BigDecimal.ZERO) > 0) {
+                    portion.multiply(saleFinalBd).divide(sumItemsSubtotalBd, 2, RoundingMode.HALF_UP)
+                } else {
+                    portion.setScale(2, RoundingMode.HALF_UP)
+                }
+            } else {
+                BigDecimal.ZERO
+            }
+            val taxPortionBd = if (saleFinalBd.compareTo(BigDecimal.ZERO) > 0) {
+                refundBd.multiply(saleTaxBd).divide(saleFinalBd, 2, RoundingMode.HALF_UP)
+            } else {
+                BigDecimal.ZERO
+            }
+            val refund = round2(refundBd.toDouble())
+            val taxPortion = round2(taxPortionBd.toDouble())
+            val netUnitPrice = if (item.quantity > 0.0) {
+                refundBd.subtract(taxPortionBd).divide(reqQtyBd, 2, RoundingMode.HALF_UP).toDouble()
+            } else 0.0
 
             processedItems.add(
                 item.copy(
                     saleItemId = saleItem.id,
                     itemType = saleItem.itemType,
-                    unitCost = saleItem.buyCost,
+                    unitCost = round2(saleItem.buyCost),
                     unitPrice = saleItem.unitPrice,
                     subtotal = refund,
-                    netUnitPrice = netUnitPrice,
+                    netUnitPrice = round2(netUnitPrice),
                     taxPortion = taxPortion
                 )
             )
         }
 
-        val totalRefund = round2(processedItems.sumOf { it.subtotal })
+        // Reconcile residual rounding pennies so:
+        // 1) Cumulative returned amount NEVER exceeds sale.finalAmount.
+        // 2) Returning all remaining items (single or multi-step) reconciles total refund and tax to exact 0.00 diff.
+        if (processedItems.isNotEmpty()) {
+            val maxRemainingRefundable = round2((sale.finalAmount - sale.returnedAmount).coerceAtLeast(0.0))
+            val priorReturnedTax = sumMoney(priorReturnedItems.map { it.taxPortion })
+            val maxRemainingTax = round2((sale.taxAmount - priorReturnedTax).coerceAtLeast(0.0))
+
+            val rawTotalRefund = sumMoney(processedItems.map { it.subtotal })
+            val rawTotalTax = sumMoney(processedItems.map { it.taxPortion })
+
+            val targetTotalRefund = when {
+                willCompleteFullReturn -> maxRemainingRefundable
+                rawTotalRefund > maxRemainingRefundable -> maxRemainingRefundable
+                else -> rawTotalRefund
+            }
+            val targetTotalTax = when {
+                willCompleteFullReturn -> maxRemainingTax
+                rawTotalTax > maxRemainingTax -> maxRemainingTax
+                else -> rawTotalTax
+            }
+
+            val refundDrift = round2(targetTotalRefund - rawTotalRefund)
+            val taxDrift = round2(targetTotalTax - rawTotalTax)
+            if (refundDrift != 0.0 || taxDrift != 0.0) {
+                val lastIdx = processedItems.lastIndex
+                val last = processedItems[lastIdx]
+                val adjustedRefund = round2((last.subtotal + refundDrift).coerceAtLeast(0.0))
+                val adjustedTax = round2((last.taxPortion + taxDrift).coerceIn(0.0, adjustedRefund))
+                val adjustedNetUnitPrice = if (last.quantity > 0.0) {
+                    BigDecimal(adjustedRefund.toString())
+                        .subtract(BigDecimal(adjustedTax.toString()))
+                        .divide(BigDecimal(last.quantity.toString()), 2, RoundingMode.HALF_UP)
+                        .toDouble()
+                } else 0.0
+                processedItems[lastIdx] = last.copy(
+                    subtotal = adjustedRefund,
+                    taxPortion = adjustedTax,
+                    netUnitPrice = round2(adjustedNetUnitPrice)
+                )
+            }
+        }
+
+        val totalRefund = sumMoney(processedItems.map { it.subtotal })
 
         val defaultAcc = db.accountDao().getAllAccounts().first().firstOrNull { it.isDefault }
             ?: db.accountDao().getAllAccounts().first().firstOrNull()

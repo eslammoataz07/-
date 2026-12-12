@@ -45,9 +45,11 @@ data class HeldSaleRecord(
 
     val approximateTotal: Double
         get() {
-            val linesNet = lines.sumOf { (it.unitPrice * it.quantity) - it.discount }
-            val net = (linesNet - posDiscount).coerceAtLeast(0.0)
-            return round(net * 100.0) / 100.0
+            val linesNet = com.example.util.sumMoney(
+                lines.map { com.example.util.calcLineSubtotal(it.unitPrice, it.quantity, it.discount) }
+            )
+            val net = (linesNet - com.example.util.round2(posDiscount)).coerceAtLeast(0.0)
+            return com.example.util.round2(net)
         }
 
     fun toSummary(resolvedCustomerName: String? = null): HeldSaleSummary {

@@ -684,8 +684,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         materials: List<CustomJobMaterialInput>,
         notes: String
     ) {
-        val totalMatCost = materials.sumOf { it.totalCost }
-        val unitCost = if (quantity > 0) totalMatCost / quantity else 0.0
+        val totalMatCost = com.example.util.sumMoney(materials.map { it.totalCost })
+        val unitCost = if (quantity > 0) com.example.util.round2(totalMatCost / quantity) else 0.0
         val dummyProduct = ProductEntity(
             id = "custom_" + UUID.randomUUID().toString(),
             name = title,
@@ -925,8 +925,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val snap = line.customProductSnapshot
                 val title = line.customJobTitle.ifBlank { snap?.name ?: line.productName.ifBlank { "شغل مخصص" } }
                 val desc = line.customJobDescription.ifBlank { snap?.description ?: "" }
-                val totalMatCost = line.customMaterials.sumOf { it.totalCost }
-                val buyPrice = snap?.buyPrice ?: if (line.quantity > 0) totalMatCost / line.quantity else 0.0
+                val totalMatCost = com.example.util.sumMoney(line.customMaterials.map { it.totalCost })
+                val buyPrice = snap?.buyPrice ?: if (line.quantity > 0) com.example.util.round2(totalMatCost / line.quantity) else 0.0
                 val tempProduct = ProductEntity(
                     id = "custom_" + UUID.randomUUID().toString(),
                     name = title,
@@ -953,8 +953,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (dbProd == null || !dbProd.isActive || dbProd.itemType == ItemType.MATERIAL.name) {
                     droppedItemNames.add(line.productName.ifBlank { dbProd?.name ?: line.productId })
                 } else {
-                    val heldPriceRounded = kotlin.math.round(line.unitPrice * 100.0) / 100.0
-                    val currentPriceRounded = kotlin.math.round(dbProd.sellPrice * 100.0) / 100.0
+                    val heldPriceRounded = com.example.util.round2(line.unitPrice)
+                    val currentPriceRounded = com.example.util.round2(dbProd.sellPrice)
                     if (kotlin.math.abs(heldPriceRounded - currentPriceRounded) > 0.001) {
                         priceChanges.add(
                             HeldPriceChange(
@@ -1049,18 +1049,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch {
             try {
-                val grossAmount = cartItems.sumOf { it.unitPrice * it.quantity }
-                val itemDiscounts = cartItems.sumOf { it.discount }
-                val invoiceDiscount = _posDiscount.value
-                val totalDiscount = itemDiscounts + invoiceDiscount
-                val netAmount = (grossAmount - totalDiscount).coerceAtLeast(0.0)
-
                 val settings = repository.getSettings()
-                val tax = if (_posTaxEnabled.value || settings.showTax) {
-                    (netAmount * (settings.defaultTaxPercent / 100.0))
-                } else 0.0
-                val grandTotal = (netAmount + tax).coerceAtLeast(0.0)
-                val remaining = (grandTotal - paidAmount).coerceAtLeast(0.0)
+                val effectiveTaxPercent = if (_posTaxEnabled.value || settings.showTax) settings.defaultTaxPercent else 0.0
+                val totals = com.example.util.calculateInvoiceTotals(
+                    lineGrossAmounts = cartItems.map { com.example.util.calcLineGross(it.unitPrice, it.quantity) },
+                    lineDiscounts = cartItems.map { it.discount },
+                    invoiceDiscount = _posDiscount.value,
+                    taxPercent = effectiveTaxPercent
+                )
+                val grossAmount = totals.grossAmount
+                val totalDiscount = totals.totalDiscount
+                val tax = totals.taxAmount
+                val grandTotal = totals.finalAmount
+                val roundedPaid = com.example.util.round2(paidAmount)
+                val remaining = com.example.util.round2((grandTotal - roundedPaid).coerceAtLeast(0.0))
 
                 val isCustomerCash = _selectedCustomer.value == null || _selectedCustomer.value!!.name.trim().let {
                     it == "عميل نقدي" || it == "عميل نقدي (افتراضي)" || it == "عميل نقدي (عام)" || it == "نقدي"
@@ -1079,9 +1081,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         materialsPerItem[sItemId] = item.customMaterials
                     }
                     val effectiveCost = if (item.itemType == "CUSTOM_JOB" && item.customMaterials.isNotEmpty()) {
-                        if (item.quantity > 0) item.customMaterials.sumOf { it.totalCost } / item.quantity else 0.0
+                        if (item.quantity > 0) com.example.util.round2(
+                            com.example.util.sumMoney(item.customMaterials.map { it.totalCost }) / item.quantity
+                        ) else 0.0
                     } else if (item.product.buyPrice > 0.0) {
-                        item.product.buyPrice
+                        com.example.util.round2(item.product.buyPrice)
                     } else {
                         0.0
                     }
@@ -1094,7 +1098,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         unitPrice = item.unitPrice,
                         buyCost = effectiveCost,
                         quantity = item.quantity,
-                        discount = item.discount,
+                        discount = com.example.util.round2(item.discount),
                         subtotal = item.subtotal,
                         itemType = item.itemType,
                         notes = if (item.itemType == "CUSTOM_JOB") item.customJobDescription else item.notes
@@ -1102,7 +1106,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 val effectivePaymentMethod = if (remaining > 0.001) {
-                    if (paidAmount <= 0.001) "آجل (مديونية)" else "$paymentMethod (متبقي آجل)"
+                    if (roundedPaid <= 0.001) "آجل (مديونية)" else "$paymentMethod (متبقي آجل)"
                 } else {
                     paymentMethod
                 }
@@ -1118,10 +1122,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     discountAmount = totalDiscount,
                     taxAmount = tax,
                     finalAmount = grandTotal,
-                    paidAmount = paidAmount,
+                    paidAmount = roundedPaid,
                     remainingAmount = remaining,
-                    paidAtSale = com.example.util.round2(paidAmount),
-                    creditAtSale = com.example.util.round2(remaining),
+                    paidAtSale = roundedPaid,
+                    creditAtSale = remaining,
                     paymentMethod = effectivePaymentMethod,
                     accountId = accountId,
                     notes = notes
@@ -1234,7 +1238,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch {
             try {
-                val subtotal = items.sumOf { it.subtotal }
+                val subtotal = com.example.util.sumMoney(items.map { it.subtotal })
                 val purchaseId = UUID.randomUUID().toString()
                 val purchaseItems = items.map { item ->
                     PurchaseItemEntity(
@@ -1247,14 +1251,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
 
-                val remaining = (subtotal - paidAmount).coerceAtLeast(0.0)
+                val roundedPaid = com.example.util.round2(paidAmount)
+                val remaining = com.example.util.round2((subtotal - roundedPaid).coerceAtLeast(0.0))
                 val purchase = PurchaseEntity(
                     id = purchaseId,
                     supplierId = _selectedSupplier.value?.id,
                     supplierName = _selectedSupplier.value?.name ?: "مورد عام",
                     totalAmount = subtotal,
                     finalAmount = subtotal,
-                    paidAmount = paidAmount,
+                    paidAmount = roundedPaid,
                     remainingAmount = remaining,
                     paymentMethod = paymentMethod,
                     accountId = accountId,

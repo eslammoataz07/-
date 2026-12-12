@@ -4,6 +4,7 @@ import androidx.room.withTransaction
 import com.example.data.local.AppDatabase
 import com.example.data.model.*
 import com.example.util.InvoiceNumbering
+import com.example.util.calcLineGross
 import com.example.util.round2
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -36,19 +37,25 @@ internal class StoreOrdersDelegate(
             InvoiceNumbering.normalRangeEnd(deviceIdx)
         )
         val nextOrderNumber = InvoiceNumbering.nextNumber(deviceIdx, maxOrderInRange, 2000L)
-        val finalOrder = order.copy(orderNumber = nextOrderNumber)
+        val finalOrder = order.copy(
+            orderNumber = nextOrderNumber,
+            itemsTotal = round2(order.itemsTotal),
+            shippingCost = round2(order.shippingCost),
+            discount = round2(order.discount),
+            finalAmount = round2(order.finalAmount)
+        )
         db.orderDao().insertOrder(finalOrder)
         val orderMaterialsToInsert = mutableListOf<OrderItemMaterialEntity>()
         val itemsWithId = items.map { item ->
             val mats = itemMaterials[item.id].orEmpty()
-            var resolvedBuyCost = item.buyCost
+            var resolvedBuyCost = item.buyCost?.let(::round2)
             if (mats.isNotEmpty()) {
                 var totalMatCost = 0.0
                 for (m in mats) {
                     val matProd = db.productDao().getProductById(m.materialId)
                     val unitCost = if (m.unitCost > 0.0) m.unitCost else (matProd?.buyPrice ?: 0.0)
-                    val totalCost = round2(m.quantity * unitCost)
-                    totalMatCost += totalCost
+                    val totalCost = calcLineGross(unitCost, m.quantity)
+                    totalMatCost = round2(totalMatCost + totalCost)
                     orderMaterialsToInsert.add(
                         OrderItemMaterialEntity(
                             orderId = finalOrder.id,
@@ -66,7 +73,12 @@ internal class StoreOrdersDelegate(
                     resolvedBuyCost = if (item.quantity > 0.0) round2(totalMatCost / item.quantity) else round2(totalMatCost)
                 }
             }
-            item.copy(orderId = finalOrder.id, buyCost = resolvedBuyCost)
+            item.copy(
+                orderId = finalOrder.id,
+                discount = round2(item.discount),
+                subtotal = round2(item.subtotal),
+                buyCost = resolvedBuyCost
+            )
         }
         db.orderDao().insertOrderItems(itemsWithId)
         if (orderMaterialsToInsert.isNotEmpty()) {
@@ -155,8 +167,11 @@ internal class StoreOrdersDelegate(
                     order.paymentMethod == "مدفوع مسبقاً" ||
                     order.paymentMethod != "آجل")
 
-            val paidAmount = if (isPaid) order.finalAmount else 0.0
-            val remainingAmount = if (isPaid) 0.0 else order.finalAmount
+            val roundedOrderFinal = round2(order.finalAmount)
+            val roundedOrderItemsTotal = round2(order.itemsTotal)
+            val roundedOrderDiscount = round2(order.discount)
+            val roundedOrderPaid = if (isPaid) roundedOrderFinal else 0.0
+            val roundedOrderRemaining = if (isPaid) 0.0 else roundedOrderFinal
             val effectivePaymentMethod = if (isCredit) "آجل" else order.paymentMethod
             orderPaymentStatus = if (isPaid) "PAID" else "UNPAID"
 
@@ -169,7 +184,7 @@ internal class StoreOrdersDelegate(
                 }
             }
             var targetCustomerId = order.customerId ?: matchedCustomer?.id
-            if (targetCustomerId == null && remainingAmount > 0 && order.customerName.isNotBlank() && order.customerName != "عميل نقدي") {
+            if (targetCustomerId == null && roundedOrderRemaining > 0 && order.customerName.isNotBlank() && order.customerName != "عميل نقدي") {
                 val newCust = CustomerEntity(
                     name = order.customerName.trim(),
                     phone = order.customerPhone.trim(),
@@ -183,15 +198,13 @@ internal class StoreOrdersDelegate(
 
             val deviceIdx = repo.currentDeviceIndex()
             val nextInv = repo.allocateNextFreeSaleNumber(deviceIdx)
-            val roundedOrderPaid = round2(paidAmount)
-            val roundedOrderRemaining = round2(remainingAmount)
             val sale = SaleEntity(
                 invoiceNumber = nextInv,
                 customerId = targetCustomerId,
                 customerName = order.customerName,
-                totalAmount = order.itemsTotal,
-                discountAmount = order.discount,
-                finalAmount = order.finalAmount,
+                totalAmount = roundedOrderItemsTotal,
+                discountAmount = roundedOrderDiscount,
+                finalAmount = roundedOrderFinal,
                 paidAmount = roundedOrderPaid,
                 remainingAmount = roundedOrderRemaining,
                 paidAtSale = roundedOrderPaid,
@@ -239,8 +252,9 @@ internal class StoreOrdersDelegate(
                                     userId = currentUser?.id ?: ""
                                 )
                             )
-                            val c = consumed * (updatedMat?.buyPrice ?: 0.0)
-                            recipeCost += c
+                            val matUnitCost = updatedMat?.buyPrice ?: 0.0
+                            val c = calcLineGross(matUnitCost, consumed)
+                            recipeCost = round2(recipeCost + c)
                             materialsToInsert.add(
                                 SaleItemMaterialEntity(
                                     saleId = sale.id,
@@ -248,13 +262,13 @@ internal class StoreOrdersDelegate(
                                     materialId = r.materialId,
                                     materialName = r.materialName,
                                     quantityConsumed = consumed,
-                                    unitCost = updatedMat?.buyPrice ?: 0.0,
+                                    unitCost = matUnitCost,
                                     totalCost = c,
                                     unit = r.unit
                                 )
                             )
                         }
-                        if (item.quantity > 0) unitCost = recipeCost / item.quantity
+                        if (item.quantity > 0) unitCost = round2(recipeCost / item.quantity)
                     }
                     ItemType.PRODUCT.name -> {
                         db.productDao().adjustStock(item.productId, -item.quantity)
@@ -313,8 +327,8 @@ internal class StoreOrdersDelegate(
                                 )
                             )
                             val matUnitCost = if (mat.unitCost > 0) mat.unitCost else (updatedMat?.buyPrice ?: 0.0)
-                            val cost = consumed * matUnitCost
-                            totalMaterialCost += cost
+                            val cost = calcLineGross(matUnitCost, consumed)
+                            totalMaterialCost = round2(totalMaterialCost + cost)
                             materialsToInsert.add(
                                 SaleItemMaterialEntity(
                                     saleId = sale.id,
@@ -328,13 +342,13 @@ internal class StoreOrdersDelegate(
                                 )
                             )
                         }
-                        val matUnitCostAvg = if (item.quantity > 0) totalMaterialCost / item.quantity else 0.0
-                        unitCost = if (item.buyCost != null && item.buyCost > 0.0 && kotlin.math.abs(item.buyCost - round2(matUnitCostAvg)) > 0.01) {
-                            item.buyCost
+                        val matUnitCostAvg = if (item.quantity > 0) round2(totalMaterialCost / item.quantity) else 0.0
+                        unitCost = if (item.buyCost != null && item.buyCost > 0.0 && kotlin.math.abs(item.buyCost - matUnitCostAvg) > 0.01) {
+                            round2(item.buyCost)
                         } else if (specified.isNotEmpty()) {
                             matUnitCostAvg
                         } else {
-                            item.buyCost ?: 0.0
+                            round2(item.buyCost ?: 0.0)
                         }
                     }
                     else -> {
@@ -348,10 +362,10 @@ internal class StoreOrdersDelegate(
                     productId = item.productId,
                     productName = item.productName,
                     unitPrice = item.unitPrice,
-                    buyCost = unitCost,
+                    buyCost = round2(unitCost),
                     quantity = item.quantity,
-                    discount = item.discount,
-                    subtotal = item.subtotal,
+                    discount = round2(item.discount),
+                    subtotal = round2(item.subtotal),
                     itemType = type,
                     notes = item.notes
                 )
@@ -361,13 +375,13 @@ internal class StoreOrdersDelegate(
                 db.saleItemMaterialDao().insertMaterials(materialsToInsert)
             }
 
-            if (paidAmount > 0 && defaultAcc != null) {
-                db.accountDao().adjustAccountBalance(defaultAcc.id, paidAmount)
+            if (roundedOrderPaid > 0 && defaultAcc != null) {
+                db.accountDao().adjustAccountBalance(defaultAcc.id, roundedOrderPaid)
                 db.accountDao().insertTransaction(
                     FinancialTransactionEntity(
                         accountId = defaultAcc.id,
                         type = TransactionType.SALE_PAYMENT.name,
-                        amount = paidAmount,
+                        amount = roundedOrderPaid,
                         referenceId = sale.id,
                         referenceNumber = "ORD-${order.orderNumber}",
                         category = "مبيعات أونلاين",
@@ -378,11 +392,11 @@ internal class StoreOrdersDelegate(
             }
 
             // If customer exists and remaining > 0, post Customer Debt into Customer Ledger
-            if (targetCustomerId != null && remainingAmount > 0) {
+            if (targetCustomerId != null && roundedOrderRemaining > 0) {
                 repo.postCustomerEntry(
                     customerId = targetCustomerId,
                     type = CustomerLedgerType.SALE.name,
-                    debit = remainingAmount,
+                    debit = roundedOrderRemaining,
                     credit = 0.0,
                     refId = sale.id,
                     refNumber = "INV-$nextInv",

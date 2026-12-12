@@ -9,6 +9,7 @@ import com.example.util.round2
 import com.example.util.SecurityUtils
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.withLock
 import java.util.UUID
 import kotlin.math.abs
@@ -98,17 +99,22 @@ class StoreRepository(
     val consumedMaterials: Flow<List<SaleItemMaterialEntity>> = db.saleItemMaterialDao().getAllConsumedMaterials()
 
     // Aggregates
-    val totalInventoryCost: Flow<Double?> = db.productDao().getTotalInventoryCostValue()
-    val totalInventoryRetail: Flow<Double?> = db.productDao().getTotalInventoryRetailValue()
-    val inventoryTotals: Flow<com.example.data.local.dao.InventoryTotals> = db.productDao().getInventoryTotals()
-    val totalCustomerDebt: Flow<Double?> = db.customerDao().getTotalCustomerDebt()
-    val receivablesTotal: Flow<Double> = db.customerDao().getReceivablesTotal()
-    val customerCreditsTotal: Flow<Double> = db.customerDao().getCustomerCreditsTotal()
-    val totalSupplierDebt: Flow<Double?> = db.supplierDao().getTotalSupplierDebt()
-    val payablesTotal: Flow<Double> = db.supplierDao().getPayablesTotal()
-    val supplierAdvancesTotal: Flow<Double> = db.supplierDao().getSupplierAdvancesTotal()
-    val totalAccountsBalance: Flow<Double?> = db.accountDao().getTotalAccountsBalance()
-    val totalBalance: Flow<Double> = db.accountDao().getTotalBalance()
+    val totalInventoryCost: Flow<Double?> = db.productDao().getTotalInventoryCostValue().map { it?.let(::round2) }
+    val totalInventoryRetail: Flow<Double?> = db.productDao().getTotalInventoryRetailValue().map { it?.let(::round2) }
+    val inventoryTotals: Flow<com.example.data.local.dao.InventoryTotals> = db.productDao().getInventoryTotals().map {
+        it.copy(
+            costTotal = round2(it.costTotal),
+            retailTotal = round2(it.retailTotal)
+        )
+    }
+    val totalCustomerDebt: Flow<Double?> = db.customerDao().getTotalCustomerDebt().map { it?.let(::round2) }
+    val receivablesTotal: Flow<Double> = db.customerDao().getReceivablesTotal().map { round2(it) }
+    val customerCreditsTotal: Flow<Double> = db.customerDao().getCustomerCreditsTotal().map { round2(it) }
+    val totalSupplierDebt: Flow<Double?> = db.supplierDao().getTotalSupplierDebt().map { it?.let(::round2) }
+    val payablesTotal: Flow<Double> = db.supplierDao().getPayablesTotal().map { round2(it) }
+    val supplierAdvancesTotal: Flow<Double> = db.supplierDao().getSupplierAdvancesTotal().map { round2(it) }
+    val totalAccountsBalance: Flow<Double?> = db.accountDao().getTotalAccountsBalance().map { it?.let(::round2) }
+    val totalBalance: Flow<Double> = db.accountDao().getTotalBalance().map { round2(it) }
     val allTransactions: Flow<List<FinancialTransactionEntity>> = db.accountDao().getAllTransactions()
     val recentSales: Flow<List<SaleEntity>> = db.saleDao().getRecentSales(4)
     val totalSalesCount: Flow<Int> = db.saleDao().getTotalSalesCountFlow()
@@ -870,7 +876,7 @@ class StoreRepository(
             notes = notes
         )
         db.supplierLedgerDao().insertEntry(entry)
-        db.supplierDao().updateSupplierBalance(supplierId, roundedDebit - roundedCredit)
+        db.supplierDao().setSupplierBalance(supplierId, newBalance)
         return entry
     }
 
@@ -891,29 +897,30 @@ class StoreRepository(
         val existingCustomers = db.customerDao().getAllCustomersList()
         DuplicateGuard.validateCustomerPhoneUniqueness(customer, existingCustomers, isDeactivatingOnly = false)
         val actor = validActor
-        db.customerDao().insertCustomer(customer)
-        if (customer.isUnreliable) {
+        val normalizedCustomer = customer.copy(balance = round2(customer.balance))
+        db.customerDao().insertCustomer(normalizedCustomer)
+        if (normalizedCustomer.isUnreliable) {
             db.auditLogDao().insertLog(
                 AuditLogEntity(
                     userId = actor.id,
                     userName = actor.fullName,
                     action = "وسم عميل غير ملتزم",
-                    details = "تم تحديد العميل «${customer.name}» كعميل غير ملتزم" +
-                            if (customer.unreliableReason.isNotBlank()) " - السبب: ${customer.unreliableReason}" else ""
+                    details = "تم تحديد العميل «${normalizedCustomer.name}» كعميل غير ملتزم" +
+                            if (normalizedCustomer.unreliableReason.isNotBlank()) " - السبب: ${normalizedCustomer.unreliableReason}" else ""
                 )
             )
         }
-        if (customer.balance != 0.0) {
-            val debit = if (customer.balance > 0) customer.balance else 0.0
-            val credit = if (customer.balance < 0) -customer.balance else 0.0
+        if (normalizedCustomer.balance != 0.0) {
+            val debit = if (normalizedCustomer.balance > 0) normalizedCustomer.balance else 0.0
+            val credit = if (normalizedCustomer.balance < 0) round2(-normalizedCustomer.balance) else 0.0
             db.customerLedgerDao().insertEntry(
                 CustomerLedgerEntryEntity(
-                    customerId = customer.id,
+                    customerId = normalizedCustomer.id,
                     type = CustomerLedgerType.OPENING.name,
                     refNumber = "OPENING",
                     debit = debit,
                     credit = credit,
-                    runningBalance = customer.balance,
+                    runningBalance = normalizedCustomer.balance,
                     userId = actor.id,
                     notes = "رصيد افتتاحي عند إنشاء العميل"
                 )
@@ -968,18 +975,19 @@ class StoreRepository(
             return@withTransaction
         }
         val actor = requireAuthorizedActor(currentUser, Permissions.SUPPLIERS_MANAGE, "إضافة مورد")
-        db.supplierDao().insertSupplier(supplier)
-        if (supplier.balance != 0.0) {
-            val debit = if (supplier.balance > 0) supplier.balance else 0.0
-            val credit = if (supplier.balance < 0) -supplier.balance else 0.0
+        val normalizedSupplier = supplier.copy(balance = round2(supplier.balance))
+        db.supplierDao().insertSupplier(normalizedSupplier)
+        if (normalizedSupplier.balance != 0.0) {
+            val debit = if (normalizedSupplier.balance > 0) normalizedSupplier.balance else 0.0
+            val credit = if (normalizedSupplier.balance < 0) round2(-normalizedSupplier.balance) else 0.0
             db.supplierLedgerDao().insertEntry(
                 SupplierLedgerEntryEntity(
-                    supplierId = supplier.id,
+                    supplierId = normalizedSupplier.id,
                     type = SupplierLedgerType.OPENING.name,
                     refNumber = "OPENING",
                     debit = debit,
                     credit = credit,
-                    runningBalance = supplier.balance,
+                    runningBalance = normalizedSupplier.balance,
                     userId = actor.id,
                     notes = "رصيد افتتاحي عند إنشاء المورد"
                 )

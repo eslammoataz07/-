@@ -589,9 +589,9 @@ fun CreateOrderDialog(
 
     val sources = listOf("WhatsApp", "Facebook", "Instagram", "Phone", "أخرى")
     val paymentMethods = listOf("عند الاستلام", "مدفوع مسبقاً", "آجل")
-    val itemsTotal = remember(orderItems.toList()) { orderItems.sumOf { it.subtotal } }
-    val shipping = shippingCostInput.toDoubleOrNull() ?: 0.0
-    val grandTotal = itemsTotal + shipping
+    val itemsTotal = remember(orderItems.toList()) { com.example.util.sumMoney(orderItems.map { it.subtotal }) }
+    val shipping = com.example.util.round2(shippingCostInput.toDoubleOrNull() ?: 0.0)
+    val grandTotal = com.example.util.round2(itemsTotal + shipping)
 
     Dialog(onDismissRequest = onDismiss) {
         Surface(
@@ -899,7 +899,7 @@ fun CreateOrderDialog(
                                         onQuantityChange = { newQ ->
                                             val index = orderItems.indexOf(item)
                                             if (index >= 0) {
-                                                val newSub = (newQ * item.unitPrice - item.discount).coerceAtLeast(0.0)
+                                                val newSub = com.example.util.calcLineSubtotal(item.unitPrice, newQ, item.discount)
                                                 orderItems[index] = item.copy(quantity = newQ, subtotal = newSub)
                                             }
                                         },
@@ -1111,7 +1111,7 @@ fun CreateOrderDialog(
 }
 
 fun calculateCustomJobCostFromMaterials(materials: List<CustomJobMaterialInput>): Double {
-    return com.example.util.round2(materials.sumOf { it.quantity * it.unitCost })
+    return com.example.util.sumMoney(materials.map { com.example.util.calcLineGross(it.unitCost, it.quantity) })
 }
 
 @Composable
@@ -1136,7 +1136,7 @@ fun AddCustomJobDialog(
     val unitPrice = unitPriceInput.toDoubleOrNull() ?: 0.0
     val discount = discountInput.toDoubleOrNull() ?: 0.0
     val costPrice = costPriceInput.toDoubleOrNull()
-    val calculatedSubtotal = (qty * unitPrice - discount).coerceAtLeast(0.0)
+    val calculatedSubtotal = com.example.util.calcLineSubtotal(unitPrice, qty, discount)
     val totalMaterialsCost = remember(usedMaterials) { calculateCustomJobCostFromMaterials(usedMaterials) }
 
     fun syncAutoCostIfNotManual(mats: List<CustomJobMaterialInput>) {

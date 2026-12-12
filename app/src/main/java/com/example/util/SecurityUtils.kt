@@ -144,6 +144,8 @@ object SecurityUtils {
 
     fun generateBackupSaltBytes(): ByteArray = generateRandomBytes(BACKUP_SALT_BYTES)
 
+    fun generateBackupSalt(): ByteArray = generateBackupSaltBytes()
+
     fun deriveBackupKey(
         password: String,
         salt: ByteArray,

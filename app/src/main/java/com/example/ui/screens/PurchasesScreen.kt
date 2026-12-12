@@ -296,7 +296,7 @@ fun NewPurchaseForm(
     onOpenBarcodeScanner: () -> Unit,
     onSuccess: () -> Unit
 ) {
-    val subtotal = remember(purchaseCart) { purchaseCart.sumOf { it.subtotal } }
+    val subtotal = remember(purchaseCart) { com.example.util.sumMoney(purchaseCart.map { it.subtotal }) }
     var paidAmountInput by remember { mutableStateOf(if (subtotal > 0) String.format(Locale.US, "%.2f", subtotal) else "") }
     var selectedAccountId by remember { mutableStateOf(accounts.firstOrNull { it.isDefault }?.id ?: accounts.firstOrNull()?.id) }
     var paymentMethod by remember { mutableStateOf("نقدي") }
@@ -306,8 +306,8 @@ fun NewPurchaseForm(
         paidAmountInput = String.format(Locale.US, "%.2f", subtotal)
     }
 
-    val paidAmount = paidAmountInput.toDoubleOrNull() ?: subtotal
-    val remaining = (subtotal - paidAmount).coerceAtLeast(0.0)
+    val paidAmount = com.example.util.round2(paidAmountInput.toDoubleOrNull() ?: subtotal)
+    val remaining = com.example.util.round2((subtotal - paidAmount).coerceAtLeast(0.0))
 
     Column(
         modifier = Modifier

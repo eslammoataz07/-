@@ -180,7 +180,7 @@ fun suggestCashAmounts(total: Double): List<Double> {
     val candidates = mutableListOf<Double>()
     for (step in steps) {
         val roundedUp = ceil(total / step) * step
-        val candidate = round(roundedUp * 100.0) / 100.0
+        val candidate = com.example.util.round2(roundedUp)
         if (candidate > total + 0.001 && candidates.none { abs(it - candidate) < 0.001 }) {
             candidates.add(candidate)
         }
@@ -193,5 +193,5 @@ fun suggestCashAmounts(total: Double): List<Double> {
  * Positive or zero means change to return to the customer; negative means amount still short.
  */
 fun calculateChangeDue(total: Double, tendered: Double): Double {
-    return round((tendered - total) * 100.0) / 100.0
+    return com.example.util.round2(com.example.util.round2(tendered) - com.example.util.round2(total))
 }

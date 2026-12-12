@@ -36,15 +36,15 @@ data class CartItem(
     val customMaterials: List<CustomJobMaterialInput> = emptyList(),
     val notes: String = ""
 ) {
-    val subtotal: Double get() = (unitPrice * quantity) - discount
+    val subtotal: Double get() = com.example.util.calcLineSubtotal(unitPrice, quantity, discount)
     val displayName: String get() = if (itemType == "CUSTOM_JOB" && customJobTitle.isNotBlank()) customJobTitle else product.name
     val totalCost: Double get() {
         return when (itemType) {
-            ItemType.PRODUCT.name -> product.buyPrice * quantity
-            "CUSTOM_JOB" -> customMaterials.sumOf { it.totalCost }
+            ItemType.PRODUCT.name -> com.example.util.calcLineGross(product.buyPrice, quantity)
+            "CUSTOM_JOB" -> com.example.util.sumMoney(customMaterials.map { it.totalCost })
             ItemType.SERVICE.name -> {
-                if (customMaterials.isNotEmpty()) customMaterials.sumOf { it.totalCost }
-                else product.buyPrice * quantity
+                if (customMaterials.isNotEmpty()) com.example.util.sumMoney(customMaterials.map { it.totalCost })
+                else com.example.util.calcLineGross(product.buyPrice, quantity)
             }
             else -> 0.0
         }
@@ -52,12 +52,12 @@ data class CartItem(
     val hasKnownCost: Boolean get() {
         return when (itemType) {
             ItemType.PRODUCT.name -> product.buyPrice > 0.0
-            ItemType.SERVICE.name -> customMaterials.isNotEmpty() && customMaterials.sumOf { it.totalCost } > 0.0
-            "CUSTOM_JOB" -> customMaterials.isNotEmpty() && customMaterials.sumOf { it.totalCost } > 0.0
+            ItemType.SERVICE.name -> customMaterials.isNotEmpty() && com.example.util.sumMoney(customMaterials.map { it.totalCost }) > 0.0
+            "CUSTOM_JOB" -> customMaterials.isNotEmpty() && com.example.util.sumMoney(customMaterials.map { it.totalCost }) > 0.0
             else -> false
         }
     }
-    val profit: Double get() = subtotal - totalCost
+    val profit: Double get() = com.example.util.round2(subtotal - totalCost)
 }
 
 data class PurchaseCartItem(
@@ -65,7 +65,7 @@ data class PurchaseCartItem(
     val quantity: Double = 1.0,
     val unitBuyPrice: Double = product.buyPrice
 ) {
-    val subtotal: Double get() = unitBuyPrice * quantity
+    val subtotal: Double get() = com.example.util.calcLineGross(unitBuyPrice, quantity)
 }
 
 data class CapitalSnapshot(

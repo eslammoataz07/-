@@ -1513,4 +1513,73 @@ object BackupHelper {
         FileOutputStream(file).use { it.write(sb.toString().toByteArray(Charsets.UTF_8)) }
         file
     }
+
+    fun isBackupStreamEncrypted(openStream: () -> java.io.InputStream): Boolean =
+        BackupCryptoStream.sniffEncryptedStream(openStream)
+
+    suspend fun exportBackupToFileStreaming(
+        db: AppDatabase,
+        outputFile: File,
+        compressGzip: Boolean = true,
+        backupPassword: String? = null,
+        derivedKey: ByteArray? = null,
+        salt: ByteArray? = null,
+        iterations: Int = SecurityUtils.BACKUP_PBKDF2_ITERATIONS,
+        chunkSize: Int = BackupCryptoStream.DEFAULT_CHUNK_SIZE,
+        minFreeBytes: Long = StreamingBackupEngine.DEFAULT_MIN_FREE_BYTES,
+        acquireMutex: Boolean = true,
+        isCancelled: () -> Boolean = { false },
+        onProgress: (BackupProgress) -> Unit = {}
+    ): StreamingBackupResult = StreamingBackupEngine.exportBackupToFileStreaming(
+        db = db,
+        outputFile = outputFile,
+        compressGzip = compressGzip,
+        backupPassword = backupPassword,
+        derivedKey = derivedKey,
+        salt = salt,
+        iterations = iterations,
+        chunkSize = chunkSize,
+        minFreeBytes = minFreeBytes,
+        acquireMutex = acquireMutex,
+        isCancelled = isCancelled,
+        onProgress = onProgress
+    )
+
+    suspend fun verifyBackupStream(
+        openStream: () -> java.io.InputStream,
+        backupPassword: String? = null,
+        derivedKey: ByteArray? = null,
+        expectedJsonSha256: String? = null,
+        requireCoreTables: Boolean = true,
+        isCancelled: () -> Boolean = { false },
+        onProgress: (BackupProgress) -> Unit = {}
+    ): StreamingVerifyResult = StreamingBackupEngine.verifyBackupStream(
+        openStream = openStream,
+        backupPassword = backupPassword,
+        derivedKey = derivedKey,
+        expectedJsonSha256 = expectedJsonSha256,
+        requireCoreTables = requireCoreTables,
+        isCancelled = isCancelled,
+        onProgress = onProgress
+    )
+
+    suspend fun restoreBackupFromStream(
+        db: AppDatabase,
+        openStream: () -> java.io.InputStream,
+        context: Context? = null,
+        backupPassword: String? = null,
+        derivedKey: ByteArray? = null,
+        acquireMutex: Boolean = true,
+        isCancelled: () -> Boolean = { false },
+        onProgress: (BackupProgress) -> Unit = {}
+    ): RestoreOutcome = StreamingBackupEngine.restoreBackupFromStream(
+        db = db,
+        openStream = openStream,
+        context = context,
+        backupPassword = backupPassword,
+        derivedKey = derivedKey,
+        acquireMutex = acquireMutex,
+        isCancelled = isCancelled,
+        onProgress = onProgress
+    )
 }

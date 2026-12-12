@@ -104,6 +104,7 @@ fun PosCartPanel(
     val selectedCustomer by viewModel.selectedCustomer.collectAsStateWithLifecycle()
     val discount by viewModel.posDiscount.collectAsStateWithLifecycle()
     val taxEnabled by viewModel.posTaxEnabled.collectAsStateWithLifecycle()
+    val storeSettings by viewModel.storeSettings.collectAsStateWithLifecycle()
     val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
     val canViewCost = (currentUser?.hasPermission(Permissions.PRODUCTS_VIEW_COST) == true) && !cashierMode
 
@@ -117,22 +118,25 @@ fun PosCartPanel(
     var advancedOptionsExpanded by remember(cashierMode) { mutableStateOf(false) }
     val showAdvancedOptions = !cashierMode || advancedOptionsExpanded
 
-    val grossAmount = remember(cart) { cart.sumOf { it.unitPrice * it.quantity } }
-    val itemDiscountsTotal = remember(cart) { cart.sumOf { it.discount } }
+    val lineGrossAmounts = remember(cart) { cart.map { com.example.util.calcLineGross(it.unitPrice, it.quantity) } }
+    val lineDiscounts = remember(cart) { cart.map { it.discount } }
+    val grossAmount = remember(lineGrossAmounts) { com.example.util.sumMoney(lineGrossAmounts) }
+    val itemDiscountsTotal = remember(lineDiscounts) { com.example.util.sumMoney(lineDiscounts) }
+    val preInvoiceDiscountBase = com.example.util.round2((grossAmount - itemDiscountsTotal).coerceAtLeast(0.0))
     val enteredVal = normalizeArabicDigits(discountInput).toDoubleOrNull() ?: 0.0
     val invoiceDiscount = if (isDiscountPercent) {
-        ((grossAmount - itemDiscountsTotal).coerceAtLeast(0.0) * (enteredVal / 100.0))
+        com.example.util.calcPercentAmount(preInvoiceDiscountBase, enteredVal)
     } else {
-        enteredVal
+        com.example.util.round2(enteredVal)
     }
 
     // Synchronize discountInput and isDiscountPercent when viewModel.posDiscount changes externally (e.g. resume/hold/clear)
     LaunchedEffect(discount) {
         val curVal = normalizeArabicDigits(discountInput).toDoubleOrNull() ?: 0.0
         val curComputed = if (isDiscountPercent) {
-            ((grossAmount - itemDiscountsTotal).coerceAtLeast(0.0) * (curVal / 100.0))
+            com.example.util.calcPercentAmount(preInvoiceDiscountBase, curVal)
         } else {
-            curVal
+            com.example.util.round2(curVal)
         }
         if (kotlin.math.abs(curComputed - discount) > 0.005) {
             isDiscountPercent = false
@@ -149,10 +153,18 @@ fun PosCartPanel(
         }
     }
 
-    val totalDiscount = itemDiscountsTotal + invoiceDiscount
-    val netAmount = (grossAmount - totalDiscount).coerceAtLeast(0.0)
-    val taxAmount = if (taxEnabled) netAmount * 0.14 else 0.0
-    val grandTotal = (netAmount + taxAmount).coerceAtLeast(0.0)
+    val taxPercent = storeSettings?.defaultTaxPercent ?: 14.0
+    val effectiveTaxEnabled = taxEnabled || (storeSettings?.showTax == true)
+    val invoiceTotals = com.example.util.calculateInvoiceTotals(
+        lineGrossAmounts = lineGrossAmounts,
+        lineDiscounts = lineDiscounts,
+        invoiceDiscount = invoiceDiscount,
+        taxPercent = if (effectiveTaxEnabled) taxPercent else 0.0
+    )
+    val totalDiscount = invoiceTotals.totalDiscount
+    val netAmount = invoiceTotals.netBeforeTax
+    val taxAmount = invoiceTotals.taxAmount
+    val grandTotal = invoiceTotals.finalAmount
 
     val isCurrentCustomerCash = isCashCustomer(selectedCustomer)
     val paymentMethods = listOf("نقدي", "فيزا / بطاقة", "محفظة إلكترونية", "تحويل بنكي", "آجل (مديونية)")
@@ -181,8 +193,8 @@ fun PosCartPanel(
     }
 
     val parsedPaid = normalizeArabicDigits(paidAmountInput).toDoubleOrNull()
-    val paidAmount = parsedPaid ?: if (selectedMethod == "آجل (مديونية)") 0.0 else grandTotal
-    val remaining = (grandTotal - paidAmount).coerceAtLeast(0.0)
+    val paidAmount = com.example.util.round2(parsedPaid ?: if (selectedMethod == "آجل (مديونية)") 0.0 else grandTotal)
+    val remaining = com.example.util.round2((grandTotal - paidAmount).coerceAtLeast(0.0))
     val showTenderedSection = selectedMethod != "آجل (مديونية)" && remaining <= 0.001
     val parsedTendered = normalizeArabicDigits(tenderedAmountInput).toDoubleOrNull()
     val recordedTendered = if (showTenderedSection && parsedTendered != null && parsedTendered > 0.0) {
@@ -397,7 +409,7 @@ fun PosCartPanel(
                                                     color = if (!isDiscountPercent) MaterialTheme.colorScheme.primary else Color.Transparent,
                                                     modifier = Modifier.clickable {
                                                         isDiscountPercent = false
-                                                        val newDisc = normalizeArabicDigits(discountInput).toDoubleOrNull() ?: 0.0
+                                                        val newDisc = com.example.util.round2(normalizeArabicDigits(discountInput).toDoubleOrNull() ?: 0.0)
                                                         viewModel.setPosDiscount(newDisc)
                                                     }
                                                 ) {
@@ -415,7 +427,7 @@ fun PosCartPanel(
                                                     modifier = Modifier.clickable {
                                                         isDiscountPercent = true
                                                         val entered = normalizeArabicDigits(discountInput).toDoubleOrNull() ?: 0.0
-                                                        val newDisc = ((grossAmount - itemDiscountsTotal).coerceAtLeast(0.0) * (entered / 100.0))
+                                                        val newDisc = com.example.util.calcPercentAmount(preInvoiceDiscountBase, entered)
                                                         viewModel.setPosDiscount(newDisc)
                                                     }
                                                 ) {
@@ -436,9 +448,9 @@ fun PosCartPanel(
                                                 discountInput = newText
                                                 val entered = normalizeArabicDigits(newText).toDoubleOrNull() ?: 0.0
                                                 val computed = if (isDiscountPercent) {
-                                                    ((grossAmount - itemDiscountsTotal).coerceAtLeast(0.0) * (entered / 100.0))
+                                                    com.example.util.calcPercentAmount(preInvoiceDiscountBase, entered)
                                                 } else {
-                                                    entered
+                                                    com.example.util.round2(entered)
                                                 }
                                                 viewModel.setPosDiscount(computed)
                                             },
@@ -473,14 +485,14 @@ fun PosCartPanel(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 FilterChip(
-                                    selected = taxEnabled,
+                                    selected = effectiveTaxEnabled,
                                     onClick = { viewModel.togglePosTax(!taxEnabled) },
-                                    label = { Text("تطبيق الضريبة (14%)", fontSize = 12.sp) },
+                                    label = { Text("تطبيق الضريبة (${com.example.util.formatCurrencyAmount(taxPercent)}%)", fontSize = 12.sp) },
                                     modifier = Modifier
                                         .heightIn(min = dimens.chipHeight)
                                         .testTag("pos_tax_toggle")
                                 )
-                                if (taxEnabled) {
+                                if (effectiveTaxEnabled) {
                                     Text(
                                         text = String.format(Locale.US, "+%.2f %s", taxAmount, currency),
                                         fontWeight = FontWeight.SemiBold,
@@ -1183,7 +1195,7 @@ fun CartItemRow(
     if (showItemDiscountDialog) {
         var inputVal by remember { mutableStateOf(if (item.discount > 0) item.discount.toString() else "") }
         var isPercent by remember { mutableStateOf(false) }
-        val itemTotal = item.unitPrice * item.quantity
+        val itemTotal = com.example.util.calcLineGross(item.unitPrice, item.quantity)
 
         AlertDialog(
             onDismissRequest = { showItemDiscountDialog = false },
@@ -1247,9 +1259,9 @@ fun CartItemRow(
                     onClick = {
                         val num = inputVal.toDoubleOrNull() ?: 0.0
                         val finalD = if (isPercent) {
-                            (itemTotal * (num / 100.0)).coerceIn(0.0, itemTotal)
+                            com.example.util.calcPercentAmount(itemTotal, num).coerceIn(0.0, itemTotal)
                         } else {
-                            num.coerceIn(0.0, itemTotal)
+                            com.example.util.round2(num).coerceIn(0.0, itemTotal)
                         }
                         onDiscountChange(finalD)
                         showItemDiscountDialog = false

@@ -405,7 +405,7 @@ data class CustomJobMaterialInput(
     val unitCost: Double,
     val unit: String = ""
 ) {
-    val totalCost: Double get() = quantity * unitCost
+    val totalCost: Double get() = com.example.util.calcLineGross(unitCost, quantity)
 }
 
 @Entity(tableName = "customers")
