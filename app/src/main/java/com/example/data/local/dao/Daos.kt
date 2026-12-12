@@ -1697,6 +1697,9 @@ interface OrderDao {
     @Query("SELECT * FROM orders WHERE id = :id LIMIT 1")
     suspend fun getOrderById(id: String): OrderEntity?
 
+    @Query("SELECT * FROM orders WHERE saleId = :saleId LIMIT 1")
+    suspend fun getOrderBySaleId(saleId: String): OrderEntity?
+
     @Query("SELECT MAX(orderNumber) FROM orders")
     suspend fun getMaxOrderNumber(): Long?
 
@@ -1705,6 +1708,9 @@ interface OrderDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertOrder(order: OrderEntity): Long
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertOrderIgnore(order: OrderEntity): Long
 
     @Update
     suspend fun updateOrder(order: OrderEntity)

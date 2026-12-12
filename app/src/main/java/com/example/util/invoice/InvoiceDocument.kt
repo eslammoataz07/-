@@ -116,13 +116,14 @@ data class InvoiceDocument(
             val prefix = (settings?.invoicePrefix ?: "INV-").trim()
             val formattedNum = com.example.util.InvoiceNumbering.format(sale.invoiceNumber)
             val formattedNo = if (prefix.isNotEmpty()) "$prefix$formattedNum" else formattedNum
-            val netBeforeTax = (sale.totalAmount - sale.discountAmount).coerceAtLeast(0.0)
+            val netBeforeTax = round2((sale.totalAmount - sale.discountAmount).coerceAtLeast(0.0))
             val computedTaxPct = when {
                 sale.taxAmount > 0.0 && netBeforeTax > 0.0 -> round2((sale.taxAmount / netBeforeTax) * 100.0)
                 sale.taxAmount > 0.0 -> com.example.util.SaleTotalsCalculator.resolveTaxPercent(settings)
                 settings?.showTax == true -> com.example.util.SaleTotalsCalculator.resolveTaxPercent(settings)
                 else -> 0.0
             }
+            val derivedShipping = round2((sale.finalAmount - netBeforeTax - sale.taxAmount).coerceAtLeast(0.0))
             return InvoiceDocument(
                 type = InvoiceType.SALE,
                 invoiceNumber = sale.invoiceNumber,
@@ -145,7 +146,7 @@ data class InvoiceDocument(
                 discount = sale.discountAmount,
                 taxPercent = computedTaxPct,
                 taxAmount = sale.taxAmount,
-                shippingCost = 0.0,
+                shippingCost = derivedShipping,
                 finalAmount = sale.finalAmount,
                 paidAmount = sale.paidAmount,
                 remainingAmount = sale.remainingAmount,

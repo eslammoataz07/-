@@ -150,6 +150,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _isCheckoutInProgress = MutableStateFlow(false)
     val isCheckoutInProgress: StateFlow<Boolean> = _isCheckoutInProgress.asStateFlow()
 
+    // Sale Return concurrency guard
+    private val returnMutex = Mutex()
+    private val _isReturnInProgress = MutableStateFlow(false)
+    val isReturnInProgress: StateFlow<Boolean> = _isReturnInProgress.asStateFlow()
+
+    // Order Creation concurrency guard
+    private val orderCreateMutex = Mutex()
+    private val _isOrderSaving = MutableStateFlow(false)
+    val isOrderSaving: StateFlow<Boolean> = _isOrderSaving.asStateFlow()
+
     private val saleAttemptLock = Any()
     @Volatile
     private var currentSaleAttemptId: String? = null
@@ -1651,6 +1661,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         refundMode: String = "AUTO",
         onSuccess: () -> Unit
     ) {
+        if (!returnMutex.tryLock()) {
+            return
+        }
+        _isReturnInProgress.value = true
         viewModelScope.launch {
             try {
                 repository.createSaleReturn(saleId, itemsToReturn, reason, refundAccountId, currentUser.value, refundMode)
@@ -1658,12 +1672,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 onSuccess()
             } catch (e: Exception) {
                 showMessage("فشل إنشاء المرتجع: ${e.message}")
+            } finally {
+                _isReturnInProgress.value = false
+                if (returnMutex.isLocked) {
+                    returnMutex.unlock()
+                }
             }
         }
     }
 
     suspend fun getReturnedItemsForSale(saleId: String): List<ReturnItemEntity> =
         repository.getReturnedItemsForSale(saleId)
+
+    suspend fun getOrderBySaleId(saleId: String): OrderEntity? =
+        repository.getOrderBySaleId(saleId)
 
     // Expenses & Income
     fun addExpense(category: String, amount: Double, accountId: String, notes: String, onSuccess: () -> Unit) {
@@ -2698,6 +2720,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         itemMaterials: Map<String, List<CustomJobMaterialInput>> = emptyMap(),
         onSuccess: () -> Unit
     ) {
+        if (!orderCreateMutex.tryLock()) {
+            return
+        }
+        _isOrderSaving.value = true
         viewModelScope.launch {
             try {
                 val created = repository.createOrder(order, items, currentUser.value, itemMaterials)
@@ -2705,6 +2731,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 onSuccess()
             } catch (e: Exception) {
                 showMessage("حدث خطأ أثناء حفظ الطلب: ${e.message}")
+            } finally {
+                _isOrderSaving.value = false
+                if (orderCreateMutex.isLocked) {
+                    orderCreateMutex.unlock()
+                }
             }
         }
     }

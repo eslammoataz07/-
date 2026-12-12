@@ -17,7 +17,18 @@ internal class StoreOrdersDelegate(
     private val db: AppDatabase,
     private val repo: StoreRepository
 ) {
+    companion object {
+        val ALLOWED_ORDER_PAYMENT_METHODS: Set<String> = setOf(
+            "عند الاستلام",
+            "مدفوع مسبقاً",
+            "آجل",
+            "CASH",
+            "CREDIT"
+        )
+    }
+
     suspend fun getOrderById(id: String) = db.orderDao().getOrderById(id)
+    suspend fun getOrderBySaleId(saleId: String) = db.orderDao().getOrderBySaleId(saleId)
     suspend fun getOrderItems(orderId: String) = db.orderDao().getItemsForOrderSync(orderId)
     suspend fun getOrderItemMaterials(orderId: String): List<OrderItemMaterialEntity> =
         db.orderItemMaterialDao().getMaterialsForOrder(orderId)
@@ -31,6 +42,60 @@ internal class StoreOrdersDelegate(
         itemMaterials: Map<String, List<CustomJobMaterialInput>> = emptyMap()
     ): OrderEntity = db.withTransaction {
         repo.requireAuthorizedActor(currentUser, Permissions.ORDERS_MANAGE, "إنشاء طلب جديد")
+
+        if (items.isEmpty()) {
+            throw IllegalArgumentException("لا يمكن إنشاء طلب فارغ بدون أصناف")
+        }
+        if (order.paymentMethod.trim() !in ALLOWED_ORDER_PAYMENT_METHODS) {
+            throw IllegalArgumentException("طريقة الدفع غير صالحة للطلب: ${order.paymentMethod}")
+        }
+
+        val roundedShipping = round2(order.shippingCost)
+        val roundedDiscount = round2(order.discount)
+        val roundedFinal = round2(order.finalAmount)
+        if (roundedShipping < 0.0) {
+            throw IllegalArgumentException("تكلفة الشحن لا يمكن أن تكون سالبة")
+        }
+        if (roundedDiscount < 0.0) {
+            throw IllegalArgumentException("قيمة خصم الطلب لا يمكن أن تكون سالبة")
+        }
+        if (roundedFinal < 0.0) {
+            throw IllegalArgumentException("إجمالي الطلب لا يمكن أن يكون سالباً")
+        }
+
+        for (item in items) {
+            if (item.quantity <= 0.0) {
+                throw IllegalArgumentException("الكمية يجب أن تكون أكبر من الصفر للصنف ${item.productName}")
+            }
+            if (item.unitPrice < 0.0) {
+                throw IllegalArgumentException("سعر الصنف لا يمكن أن يكون سالباً للصنف ${item.productName}")
+            }
+            if (item.discount < 0.0) {
+                throw IllegalArgumentException("خصم الصنف لا يمكن أن يكون سالباً للصنف ${item.productName}")
+            }
+            val lineGross = calcLineGross(item.unitPrice, item.quantity)
+            val expectedLineSub = round2((lineGross - round2(item.discount)).coerceAtLeast(0.0))
+            if (kotlin.math.abs(round2(item.subtotal) - expectedLineSub) > 0.01) {
+                throw IllegalArgumentException(
+                    "إجمالي السطر (${round2(item.subtotal)}) لا يطابق السعر × الكمية - الخصم ($expectedLineSub) للصنف ${item.productName}"
+                )
+            }
+        }
+
+        val computedItemsTotal = com.example.util.sumMoney(items.map { it.subtotal })
+        val providedItemsTotal = round2(order.itemsTotal)
+        if (providedItemsTotal != 0.0 && kotlin.math.abs(providedItemsTotal - computedItemsTotal) > 0.01) {
+            throw IllegalArgumentException(
+                "إجمالي الأصناف ($providedItemsTotal) لا يطابق مجموع بنود الطلب ($computedItemsTotal)"
+            )
+        }
+        val expectedFinal = round2((computedItemsTotal - roundedDiscount + roundedShipping).coerceAtLeast(0.0))
+        if (kotlin.math.abs(roundedFinal - expectedFinal) > 0.01) {
+            throw IllegalArgumentException(
+                "إجمالي الطلب ($roundedFinal) لا يطابق مجموع الأصناف ($computedItemsTotal) - الخصم ($roundedDiscount) + الشحن ($roundedShipping) = $expectedFinal"
+            )
+        }
+
         val deviceIdx = repo.currentDeviceIndex()
         val maxOrderInRange = db.orderDao().getMaxOrderNumberInRange(
             InvoiceNumbering.rangeStart(deviceIdx),
@@ -39,12 +104,21 @@ internal class StoreOrdersDelegate(
         val nextOrderNumber = InvoiceNumbering.nextNumber(deviceIdx, maxOrderInRange, 2000L)
         val finalOrder = order.copy(
             orderNumber = nextOrderNumber,
-            itemsTotal = round2(order.itemsTotal),
-            shippingCost = round2(order.shippingCost),
-            discount = round2(order.discount),
-            finalAmount = round2(order.finalAmount)
+            itemsTotal = computedItemsTotal,
+            shippingCost = roundedShipping,
+            discount = roundedDiscount,
+            finalAmount = roundedFinal,
+            paymentMethod = order.paymentMethod.trim()
         )
-        db.orderDao().insertOrder(finalOrder)
+        val insertedOrderRow = db.orderDao().insertOrderIgnore(finalOrder)
+        if (insertedOrderRow == -1L) {
+            val existingSameId = db.orderDao().getOrderById(finalOrder.id)
+            if (existingSameId != null) {
+                throw IllegalStateException("تم حفظ هذا الطلب مسبقاً برقم #${existingSameId.orderNumber}")
+            }
+            throw IllegalStateException("تعذر حفظ الطلب بسبب تضارب المعرّف، يرجى المحاولة مرة أخرى")
+        }
+
         val orderMaterialsToInsert = mutableListOf<OrderItemMaterialEntity>()
         val itemsWithId = items.map { item ->
             val mats = itemMaterials[item.id].orEmpty()
@@ -123,6 +197,7 @@ internal class StoreOrdersDelegate(
 
         var linkedSaleId = order.saleId
         var orderPaymentStatus = order.paymentStatus
+        var resolvedCustomerId: String? = order.customerId
 
         // When order is marked as DELIVERED, automatically convert to Sale if not already done
         if (newStatus == OrderStatus.DELIVERED && linkedSaleId == null) {
@@ -168,33 +243,71 @@ internal class StoreOrdersDelegate(
                     order.paymentMethod != "آجل")
 
             val roundedOrderFinal = round2(order.finalAmount)
-            val roundedOrderItemsTotal = round2(order.itemsTotal)
             val roundedOrderDiscount = round2(order.discount)
             val roundedOrderPaid = if (isPaid) roundedOrderFinal else 0.0
             val roundedOrderRemaining = if (isPaid) 0.0 else roundedOrderFinal
             val effectivePaymentMethod = if (isCredit) "آجل" else order.paymentMethod
             orderPaymentStatus = if (isPaid) "PAID" else "UNPAID"
 
+            // Strict customer linking: NEVER match by name for debt.
+            // 1) order.customerId first
+            // 2) normalized phone (digits + country code) ONLY on a unique match
+            val defaultCountryCode = db.storeSettingsDao().getSettings()?.defaultCountryCode ?: "20"
             val customersList = db.customerDao().getAllCustomers().first()
-            val matchedCustomer = if (!order.customerId.isNullOrBlank()) {
-                customersList.find { it.id == order.customerId }
+            var targetCustomerId: String? = null
+            if (!order.customerId.isNullOrBlank()) {
+                val matchedById = customersList.find { it.id == order.customerId }
+                if (matchedById != null) {
+                    targetCustomerId = matchedById.id
+                } else if (isCredit) {
+                    throw IllegalStateException("العميل المحدد في الطلب غير موجود. يرجى تحديد عميل مسجل قبل تسليم الطلب الآجل.")
+                }
             } else {
-                customersList.find {
-                    (order.customerPhone.isNotBlank() && it.phone == order.customerPhone) || it.name == order.customerName
+                val normalizedOrderPhone = com.example.util.DuplicateGuard.normalizePhoneWithCountryCode(
+                    order.customerPhone,
+                    defaultCountryCode
+                )
+                if (normalizedOrderPhone.isNotEmpty()) {
+                    val phoneMatches = customersList.filter {
+                        com.example.util.DuplicateGuard.normalizePhoneWithCountryCode(it.phone, defaultCountryCode) == normalizedOrderPhone
+                    }
+                    when {
+                        phoneMatches.size == 1 -> {
+                            targetCustomerId = phoneMatches.first().id
+                        }
+                        phoneMatches.size > 1 -> {
+                            throw IllegalStateException(
+                                "يوجد أكثر من عميل مسجل بنفس رقم الهاتف (${order.customerPhone}). يرجى تحديد العميل الصحيح في الطلب قبل التسليم."
+                            )
+                        }
+                        else -> {
+                            // No customer matches normalized phone
+                            if (isCredit) {
+                                throw IllegalStateException(
+                                    "لا يوجد عميل مسجل مطابق لرقم الهاتف (${order.customerPhone}) لهذا الطلب الآجل. يرجى تحديد عميل مسجل أولاً."
+                                )
+                            }
+                        }
+                    }
+                } else if (isCredit) {
+                    throw IllegalStateException(
+                        "لا يمكن تسليم طلب آجل بدون تحديد عميل مسجل. يرجى تحديد العميل أولاً."
+                    )
                 }
             }
-            var targetCustomerId = order.customerId ?: matchedCustomer?.id
-            if (targetCustomerId == null && roundedOrderRemaining > 0 && order.customerName.isNotBlank() && order.customerName != "عميل نقدي") {
-                val newCust = CustomerEntity(
-                    name = order.customerName.trim(),
-                    phone = order.customerPhone.trim(),
-                    address = order.address.trim(),
-                    notes = "عميل طلب أونلاين #${order.orderNumber}",
-                    balance = 0.0
-                )
-                db.customerDao().insertCustomer(newCust)
-                targetCustomerId = newCust.id
-            }
+            resolvedCustomerId = targetCustomerId ?: order.customerId
+
+            // Unify SaleEntity totalAmount & discountAmount with POS convention:
+            // totalAmount = gross sum before line discounts; discountAmount = line discounts + order discount.
+            // finalAmount, paidAmount, remainingAmount remain unchanged.
+            val saleTotalGross = com.example.util.sumMoney(items.map { calcLineGross(it.unitPrice, it.quantity) })
+            val itemsLineDiscountSum = com.example.util.sumMoney(
+                items.map { item ->
+                    val gross = calcLineGross(item.unitPrice, item.quantity)
+                    round2(item.discount.coerceAtLeast(0.0)).coerceAtMost(gross)
+                }
+            )
+            val saleTotalDiscount = round2(itemsLineDiscountSum + roundedOrderDiscount)
 
             val deviceIdx = repo.currentDeviceIndex()
             val nextInv = repo.allocateNextFreeSaleNumber(deviceIdx)
@@ -202,8 +315,8 @@ internal class StoreOrdersDelegate(
                 invoiceNumber = nextInv,
                 customerId = targetCustomerId,
                 customerName = order.customerName,
-                totalAmount = roundedOrderItemsTotal,
-                discountAmount = roundedOrderDiscount,
+                totalAmount = saleTotalGross,
+                discountAmount = saleTotalDiscount,
                 finalAmount = roundedOrderFinal,
                 paidAmount = roundedOrderPaid,
                 remainingAmount = roundedOrderRemaining,
@@ -409,6 +522,7 @@ internal class StoreOrdersDelegate(
         }
 
         val updatedOrder = order.copy(
+            customerId = resolvedCustomerId,
             status = newStatus.name,
             paymentStatus = orderPaymentStatus,
             saleId = linkedSaleId,

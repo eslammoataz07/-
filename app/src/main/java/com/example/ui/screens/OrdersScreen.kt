@@ -92,6 +92,7 @@ fun OrdersScreen(
     val activeMaterials by viewModel.activeMaterials.collectAsStateWithLifecycle()
     val customers by viewModel.customers.collectAsStateWithLifecycle()
     val settings by viewModel.storeSettings.collectAsStateWithLifecycle()
+    val isOrderSaving by viewModel.isOrderSaving.collectAsStateWithLifecycle()
     val currency = settings?.currencySymbol ?: "ج.م"
 
     var selectedStatusFilter by remember { mutableStateOf<String?>("ALL") }
@@ -273,7 +274,8 @@ fun OrdersScreen(
             materials = activeMaterials,
             customers = customers,
             currency = currency,
-            onDismiss = { showCreateOrderDialog = false },
+            isSaving = isOrderSaving,
+            onDismiss = { if (!isOrderSaving) showCreateOrderDialog = false },
             onAddNewCustomer = { newCust ->
                 viewModel.saveCustomer(newCust) {}
             },
@@ -568,7 +570,8 @@ fun CreateOrderDialog(
     onProceedUnreliable: (CustomerEntity) -> Unit = {},
     onConfirm: (OrderEntity, List<OrderItemEntity>) -> Unit,
     materials: List<ProductEntity> = emptyList(),
-    onConfirmWithMaterials: ((OrderEntity, List<OrderItemEntity>, Map<String, List<CustomJobMaterialInput>>) -> Unit)? = null
+    onConfirmWithMaterials: ((OrderEntity, List<OrderItemEntity>, Map<String, List<CustomJobMaterialInput>>) -> Unit)? = null,
+    isSaving: Boolean = false
 ) {
     var selectedCustomer by remember { mutableStateOf<CustomerEntity?>(null) }
     var showCustomerPicker by remember { mutableStateOf(false) }
@@ -587,13 +590,44 @@ fun CreateOrderDialog(
     var showAddCustomJobDialog by remember { mutableStateOf(false) }
     var warningUnreliableCustomer by remember { mutableStateOf<CustomerEntity?>(null) }
 
+    // Stable idempotent orderId per attempt: reused on retries/double-clicks, regenerated only when form changes
+    val attemptFingerprint = remember(
+        selectedCustomer?.id,
+        customerName,
+        customerPhone,
+        address,
+        selectedSource,
+        selectedPaymentMethod,
+        shippingCostInput,
+        notes,
+        orderItems.toList()
+    ) {
+        listOf(
+            selectedCustomer?.id.orEmpty(),
+            customerName,
+            customerPhone,
+            address,
+            selectedSource,
+            selectedPaymentMethod,
+            shippingCostInput,
+            notes,
+            orderItems.joinToString("|") { "${it.id}:${it.quantity}:${it.subtotal}" }
+        ).joinToString("#")
+    }
+    var lastFingerprint by remember { mutableStateOf(attemptFingerprint) }
+    var orderAttemptId by remember { mutableStateOf(UUID.randomUUID().toString()) }
+    if (attemptFingerprint != lastFingerprint) {
+        lastFingerprint = attemptFingerprint
+        orderAttemptId = UUID.randomUUID().toString()
+    }
+
     val sources = listOf("WhatsApp", "Facebook", "Instagram", "Phone", "أخرى")
     val paymentMethods = listOf("عند الاستلام", "مدفوع مسبقاً", "آجل")
     val itemsTotal = remember(orderItems.toList()) { com.example.util.sumMoney(orderItems.map { it.subtotal }) }
     val shipping = com.example.util.round2(shippingCostInput.toDoubleOrNull() ?: 0.0)
     val grandTotal = com.example.util.round2(itemsTotal + shipping)
 
-    Dialog(onDismissRequest = onDismiss) {
+    Dialog(onDismissRequest = { if (!isSaving) onDismiss() }) {
         Surface(
             shape = RoundedCornerShape(18.dp),
             modifier = Modifier.fillMaxWidth().dialogMaxWidth().fillMaxHeight(0.94f)
@@ -605,7 +639,7 @@ fun CreateOrderDialog(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text("تسجيل طلب أونلاين جديد", style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold))
-                    IconButton(onClick = onDismiss) {
+                    IconButton(onClick = { if (!isSaving) onDismiss() }, enabled = !isSaving) {
                         Icon(Icons.Default.Close, contentDescription = "إلغاء")
                     }
                 }
@@ -951,14 +985,25 @@ fun CreateOrderDialog(
                 Spacer(modifier = Modifier.height(12.dp))
 
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = onDismiss, modifier = Modifier.weight(1f)) { Text("إلغاء") }
+                    OutlinedButton(
+                        onClick = onDismiss,
+                        enabled = !isSaving,
+                        modifier = Modifier.weight(1f)
+                    ) { Text("إلغاء") }
                     Button(
                         onClick = {
+                            if (isSaving) return@Button
                             if (customerName.isNotBlank()) {
                                 val matchedUnreliable = if (selectedCustomer?.isUnreliable == true) {
                                     selectedCustomer
                                 } else if (customerPhone.trim().isNotBlank()) {
-                                    customers.find { it.isUnreliable && it.phone.trim() == customerPhone.trim() }
+                                    val normInput = com.example.util.DuplicateGuard.normalizePhoneWithCountryCode(customerPhone)
+                                    customers.find {
+                                        it.isUnreliable && (
+                                            it.phone.trim() == customerPhone.trim() ||
+                                            (normInput.isNotEmpty() && com.example.util.DuplicateGuard.normalizePhoneWithCountryCode(it.phone) == normInput)
+                                        )
+                                    }
                                 } else {
                                     null
                                 }
@@ -969,6 +1014,7 @@ fun CreateOrderDialog(
                                 }
                                 val pStatus = if (selectedPaymentMethod == "مدفوع مسبقاً") "PAID" else "UNPAID"
                                 val order = OrderEntity(
+                                    id = orderAttemptId,
                                     customerId = selectedCustomer?.id,
                                     customerName = customerName.trim(),
                                     customerPhone = customerPhone.trim(),
@@ -989,10 +1035,20 @@ fun CreateOrderDialog(
                                 }
                             }
                         },
-                        enabled = customerName.isNotBlank() && orderItems.isNotEmpty(),
+                        enabled = !isSaving && customerName.isNotBlank() && orderItems.isNotEmpty(),
                         modifier = Modifier.weight(1.5f).testTag("save_order_button")
                     ) {
-                        Text("حفظ الطلب")
+                        if (isSaving) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("جاري الحفظ...")
+                        } else {
+                            Text("حفظ الطلب")
+                        }
                     }
                 }
             }
@@ -1004,11 +1060,14 @@ fun CreateOrderDialog(
             customer = unreliableCust,
             currency = currency,
             actionDescription = "إنشاء طلب أونلاين (${selectedPaymentMethod})",
+            isProcessing = isSaving,
             onProceed = {
+                if (isSaving) return@UnreliableCustomerWarningDialog
                 warningUnreliableCustomer = null
                 onProceedUnreliable(unreliableCust)
                 val pStatus = if (selectedPaymentMethod == "مدفوع مسبقاً") "PAID" else "UNPAID"
                 val order = OrderEntity(
+                    id = orderAttemptId,
                     customerId = selectedCustomer?.id,
                     customerName = customerName.trim(),
                     customerPhone = customerPhone.trim(),
@@ -1028,7 +1087,7 @@ fun CreateOrderDialog(
                     onConfirm(order, orderItems.toList())
                 }
             },
-            onCancel = { warningUnreliableCustomer = null }
+            onCancel = { if (!isSaving) warningUnreliableCustomer = null }
         )
     }
 

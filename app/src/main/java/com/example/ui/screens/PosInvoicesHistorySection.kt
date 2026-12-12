@@ -572,6 +572,7 @@ fun CreateSaleReturnDialog(
 ) {
     val accounts by viewModel.accounts.collectAsStateWithLifecycle()
     val activeCustomers by viewModel.activeCustomers.collectAsStateWithLifecycle()
+    val isReturnInProgress by viewModel.isReturnInProgress.collectAsStateWithLifecycle()
     val customer = remember(activeCustomers, sale.customerId) {
         activeCustomers.find { it.id == sale.customerId }
     }
@@ -580,8 +581,10 @@ fun CreateSaleReturnDialog(
     var refundMode by remember { mutableStateOf("AUTO") }
 
     var previouslyReturnedItems by remember { mutableStateOf<List<ReturnItemEntity>>(emptyList()) }
+    var linkedOrder by remember { mutableStateOf<OrderEntity?>(null) }
     LaunchedEffect(sale.id) {
         previouslyReturnedItems = viewModel.getReturnedItemsForSale(sale.id)
+        linkedOrder = viewModel.getOrderBySaleId(sale.id)
     }
 
     val returnQuantities = remember {
@@ -593,58 +596,40 @@ fun CreateSaleReturnDialog(
     val selectedItemsToReturn by remember {
         derivedStateOf { items.filter { (returnQuantities[it.id] ?: 0.0) > 0.0 } }
     }
+    val returnCalcResult by remember {
+        derivedStateOf {
+            runCatching {
+                com.example.util.SaleReturnCalculator.calculate(
+                    sale = sale,
+                    saleItems = items,
+                    priorReturnedItems = previouslyReturnedItems,
+                    requestedLines = selectedItemsToReturn.map { item ->
+                        com.example.util.ReturnLineInput(
+                            saleItemId = item.id,
+                            requestedQuantity = returnQuantities[item.id] ?: 0.0
+                        )
+                    },
+                    linkedOrder = linkedOrder,
+                    shippingPolicy = com.example.util.SaleReturnCalculator.DEFAULT_SHIPPING_POLICY
+                )
+            }.getOrNull()
+        }
+    }
     val previewRefundByItemId by remember {
         derivedStateOf {
-            if (selectedItemsToReturn.isEmpty()) {
-                emptyMap()
-            } else {
-                val sumItemsSubtotalBd = java.math.BigDecimal(com.example.util.sumMoney(items.map { it.subtotal }).toString())
-                val saleFinalBd = java.math.BigDecimal(com.example.util.round2(sale.finalAmount).toString())
-                val refunds = LinkedHashMap<String, Double>()
-                for (item in selectedItemsToReturn) {
-                    val qty = returnQuantities[item.id] ?: 0.0
-                    val itemSubBd = java.math.BigDecimal(com.example.util.round2(item.subtotal).toString())
-                    val refund = if (item.quantity > 0.0) {
-                        val portion = itemSubBd.multiply(java.math.BigDecimal(qty.toString()))
-                            .divide(java.math.BigDecimal(item.quantity.toString()), 10, java.math.RoundingMode.HALF_UP)
-                        if (sumItemsSubtotalBd.compareTo(java.math.BigDecimal.ZERO) > 0) {
-                            portion.multiply(saleFinalBd)
-                                .divide(sumItemsSubtotalBd, 2, java.math.RoundingMode.HALF_UP)
-                                .toDouble()
-                        } else {
-                            portion.setScale(2, java.math.RoundingMode.HALF_UP).toDouble()
-                        }
-                    } else 0.0
-                    refunds[item.id] = com.example.util.round2(refund)
-                }
-                val willCompleteFullReturn = items.all { saleItem ->
-                    val priorQty = previouslyReturnedItems.filter {
-                        it.saleItemId == saleItem.id || (it.saleItemId.isBlank() && it.productId == saleItem.productId)
-                    }.sumOf { it.quantity }
-                    val curQty = returnQuantities[saleItem.id] ?: 0.0
-                    priorQty + curQty >= saleItem.quantity - 1e-6
-                }
-                val maxRemainingRefundable = com.example.util.round2((sale.finalAmount - sale.returnedAmount).coerceAtLeast(0.0))
-                val rawTotal = com.example.util.sumMoney(refunds.values)
-                val targetTotal = when {
-                    willCompleteFullReturn -> maxRemainingRefundable
-                    rawTotal > maxRemainingRefundable -> maxRemainingRefundable
-                    else -> rawTotal
-                }
-                val drift = com.example.util.round2(targetTotal - rawTotal)
-                if (drift != 0.0 && refunds.isNotEmpty()) {
-                    val lastKey = refunds.keys.last()
-                    refunds[lastKey] = com.example.util.round2(((refunds[lastKey] ?: 0.0) + drift).coerceAtLeast(0.0))
-                }
-                refunds
-            }
+            returnCalcResult?.lines?.associate { it.saleItemId to it.refundAmount }.orEmpty()
         }
     }
     val totalRefund by remember {
-        derivedStateOf { com.example.util.sumMoney(previewRefundByItemId.values) }
+        derivedStateOf { returnCalcResult?.totalRefund ?: 0.0 }
     }
+    val shippingAmount = remember(sale, items, linkedOrder) {
+        com.example.util.SaleReturnCalculator.resolveShippingAmount(sale, items, linkedOrder)
+    }
+    val willCompleteFullReturn = returnCalcResult?.willCompleteFullReturn == true
+    val shippingRefundedInThisReturn = returnCalcResult?.shippingRefundedInThisReturn ?: 0.0
 
-    Dialog(onDismissRequest = onDismiss) {
+    Dialog(onDismissRequest = { if (!isReturnInProgress) onDismiss() }) {
         Surface(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth().dialogMaxWidth().fillMaxHeight(0.85f)) {
             Column(modifier = Modifier.padding(18.dp)) {
                 Row(
@@ -656,7 +641,9 @@ fun CreateSaleReturnDialog(
                         Text("عمل مرتجع للفاتورة #${com.example.util.InvoiceNumbering.format(sale.invoiceNumber)}", style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold))
                         Text("حدد الكميات المراد إرجاعها للمخزون ورد قيمتها", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, contentDescription = null) }
+                    IconButton(onClick = { if (!isReturnInProgress) onDismiss() }, enabled = !isReturnInProgress) {
+                        Icon(Icons.Default.Close, contentDescription = "إغلاق")
+                    }
                 }
 
                 if (sale.remainingAmount > 0) {
@@ -675,6 +662,37 @@ fun CreateSaleReturnDialog(
                                 text = "الفاتورة عليها متبقي قدره ${String.format(Locale.US, "%.2f %s", sale.remainingAmount, currency)}. سيتم خصم المرتجع أولاً لتخفيض مديونية العميل بدون كسر رصيده أو سحب كاش غير مدفوع.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = Color(0xFFE65100)
+                            )
+                        }
+                    }
+                }
+
+                if (shippingAmount > 0.001) {
+                    Surface(
+                        color = if (willCompleteFullReturn) Color(0xFFE8F5E9) else Color(0xFFE3F2FD),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp).testTag("sale_return_shipping_banner")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                Icons.Default.LocalShipping,
+                                contentDescription = null,
+                                tint = if (willCompleteFullReturn) Color(0xFF2E7D32) else Color(0xFF1565C0),
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            val shippingMessage = if (willCompleteFullReturn) {
+                                "تكلفة الشحن بالفاتورة: ${String.format(Locale.US, "%.2f %s", shippingAmount, currency)} — مشمولة في الاسترجاع (إرجاع كامل الفاتورة)."
+                            } else {
+                                "تكلفة الشحن بالفاتورة: ${String.format(Locale.US, "%.2f %s", shippingAmount, currency)} — لا تُرد في المرتجع الجزئي وتُرد فقط عند إرجاع كل الأصناف."
+                            }
+                            Text(
+                                text = shippingMessage,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (willCompleteFullReturn) Color(0xFF1B5E20) else Color(0xFF0D47A1)
                             )
                         }
                     }
@@ -724,7 +742,9 @@ fun CreateSaleReturnDialog(
                                         UnifiedQuantityStepper(
                                             quantity = currentReturnQty,
                                             onQuantityChange = { newQ ->
-                                                returnQuantities[item.id] = newQ.coerceIn(0.0, remainingToReturn)
+                                                if (!isReturnInProgress) {
+                                                    returnQuantities[item.id] = newQ.coerceIn(0.0, remainingToReturn)
+                                                }
                                             },
                                             unit = "قطعة",
                                             title = "كمية المرتجع: ${item.productName}",
@@ -755,6 +775,7 @@ fun CreateSaleReturnDialog(
                         OutlinedTextField(
                             value = reason,
                             onValueChange = { reason = it },
+                            enabled = !isReturnInProgress,
                             label = { Text("سبب المرتجع أو ملاحظة (اختياري)") },
                             placeholder = { Text("مثال: عيب مصنعي أو استبدال") },
                             modifier = Modifier.fillMaxWidth(),
@@ -770,7 +791,8 @@ fun CreateSaleReturnDialog(
                                 items(accounts, key = { it.id }, contentType = { "account" }) { acc ->
                                     FilterChip(
                                         selected = selectedAccountId == acc.id,
-                                        onClick = { selectedAccountId = acc.id },
+                                        onClick = { if (!isReturnInProgress) selectedAccountId = acc.id },
+                                        enabled = !isReturnInProgress,
                                         label = { Text(acc.name) }
                                     )
                                 }
@@ -818,19 +840,22 @@ fun CreateSaleReturnDialog(
                                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                         FilterChip(
                                             selected = refundMode == "CASH",
-                                            onClick = { refundMode = "CASH" },
+                                            onClick = { if (!isReturnInProgress) refundMode = "CASH" },
+                                            enabled = !isReturnInProgress,
                                             label = { Text("رد نقدي للعميل", fontSize = 11.sp) }
                                         )
                                         if (customer.balance > 0.001) {
                                             FilterChip(
                                                 selected = refundMode == "DEBT_OFFSET",
-                                                onClick = { refundMode = "DEBT_OFFSET" },
+                                                onClick = { if (!isReturnInProgress) refundMode = "DEBT_OFFSET" },
+                                                enabled = !isReturnInProgress,
                                                 label = { Text("خصم من المديونية", fontSize = 11.sp) }
                                             )
                                         }
                                         FilterChip(
                                             selected = refundMode == "CUSTOMER_CREDIT",
-                                            onClick = { refundMode = "CUSTOMER_CREDIT" },
+                                            onClick = { if (!isReturnInProgress) refundMode = "CUSTOMER_CREDIT" },
+                                            enabled = !isReturnInProgress,
                                             label = { Text("رصيد دائن للعميل", fontSize = 11.sp) }
                                         )
                                     }
@@ -844,17 +869,42 @@ fun CreateSaleReturnDialog(
                 Divider()
                 Spacer(modifier = Modifier.height(8.dp))
 
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("إجمالي المبلغ المسترجع:", fontWeight = FontWeight.Bold)
-                    Text("%.2f %s".format(totalRefund, currency), fontWeight = FontWeight.Bold, color = Color(0xFFE65100))
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (shippingAmount > 0.001) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text(
+                                text = if (shippingRefundedInThisReturn > 0.0) "الشحن المشمول في المرتجع:" else "الشحن (غير مسترد جزئياً):",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = "%.2f %s".format(shippingRefundedInThisReturn, currency),
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (shippingRefundedInThisReturn > 0.0) Color(0xFF2E7D32) else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth().testTag("sale_return_expected_refund_row"),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("مبلغ الاسترجاع المتوقع:", fontWeight = FontWeight.Bold)
+                        Text("%.2f %s".format(totalRefund, currency), fontWeight = FontWeight.Bold, color = Color(0xFFE65100))
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(10.dp))
 
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = onDismiss, modifier = Modifier.weight(1f)) { Text("إلغاء") }
+                    OutlinedButton(
+                        onClick = onDismiss,
+                        enabled = !isReturnInProgress,
+                        modifier = Modifier.weight(1f)
+                    ) { Text("إلغاء") }
                     Button(
                         onClick = {
+                            if (isReturnInProgress) return@Button
                             val itemsToReturn = selectedItemsToReturn.map { item ->
                                 val qty = returnQuantities[item.id] ?: 0.0
                                 ReturnItemEntity(
@@ -871,11 +921,21 @@ fun CreateSaleReturnDialog(
                                 onSuccess()
                             }
                         },
-                        enabled = totalRefund > 0,
-                        modifier = Modifier.weight(1.5f),
+                        enabled = totalRefund > 0 && !isReturnInProgress,
+                        modifier = Modifier.weight(1.5f).testTag("confirm_sale_return_button"),
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE65100))
                     ) {
-                        Text("تأكيد المرتجع")
+                        if (isReturnInProgress) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("جاري الحفظ...")
+                        } else {
+                            Text("تأكيد المرتجع")
+                        }
                     }
                 }
             }

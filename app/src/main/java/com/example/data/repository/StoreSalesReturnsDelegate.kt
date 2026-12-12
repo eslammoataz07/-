@@ -881,9 +881,13 @@ internal class StoreSalesReturnsDelegate(
         refundAccountId: String?,
         currentUser: UserEntity?,
         refundMode: String = "AUTO", // "AUTO", "CASH", "DEBT_OFFSET", "CUSTOMER_CREDIT"
-        restoreConsumedMaterials: Boolean = false
+        restoreConsumedMaterials: Boolean = false,
+        shippingPolicy: com.example.util.ReturnShippingPolicy = com.example.util.SaleReturnCalculator.DEFAULT_SHIPPING_POLICY
     ) = db.withTransaction {
         repo.requireAuthorizedActor(currentUser, Permissions.SALES_RETURN, "إجراء مرتجع مبيعات")
+        if (itemsToReturn.isEmpty()) {
+            throw IllegalArgumentException("يجب تحديد صنف واحد على الأقل لعمل المرتجع")
+        }
         val sale = db.saleDao().getSaleById(saleId) ?: throw IllegalArgumentException("الفاتورة غير موجودة")
         if (sale.status == SaleStatus.RETURNED.name) {
             throw IllegalStateException("الفاتورة تم إرجاعها بالكامل مسبقاً، ولا يمكن عمل مرتجع لها مرة أخرى")
@@ -892,29 +896,31 @@ internal class StoreSalesReturnsDelegate(
             throw IllegalStateException("الفاتورة ملغاة ولا يمكن عمل مرتجع لها")
         }
 
+        val allowedItemTypes = setOf(
+            ItemType.PRODUCT.name,
+            ItemType.MATERIAL.name,
+            ItemType.SERVICE.name,
+            ItemType.CUSTOM_JOB.name
+        )
+
         val saleItems = db.saleDao().getItemsForSaleSync(saleId)
         val priorReturnedItems = db.returnDao().getReturnedItemsForInvoice(saleId)
-        val sumItemsSubtotalBd = saleItems.fold(BigDecimal.ZERO) { acc, sItem ->
-            acc.add(BigDecimal(round2(sItem.subtotal).toString()))
-        }
-        val saleFinalBd = BigDecimal(round2(sale.finalAmount).toString())
-        val saleTaxBd = BigDecimal(round2(sale.taxAmount).toString())
+        val linkedOrder = db.orderDao().getOrderBySaleId(saleId)
 
-        // First aggregate requested quantities per saleItem.id to prevent duplicate lines exceeding returnable qty
+        // First resolve sale items, validate itemType & quantities, and aggregate per saleItem.id
+        val resolvedPairs = mutableListOf<Pair<ReturnItemEntity, SaleItemEntity>>()
         val requestedQtyBySaleItemId = linkedMapOf<String, Double>()
         for (item in itemsToReturn) {
             val saleItem = saleItems.find { it.id == item.saleItemId || (item.saleItemId.isBlank() && it.productId == item.productId) }
                 ?: throw IllegalArgumentException("الصنف ${item.productName} غير موجود بهذه الفاتورة")
+            if (saleItem.itemType !in allowedItemTypes) {
+                throw IllegalArgumentException("نوع الصنف غير معروف ولا يمكن إرجاعه: ${saleItem.itemType}")
+            }
             if (item.quantity <= 0.0001) {
                 throw IllegalStateException("الكمية المرتجعة يجب أن تكون أكبر من الصفر للصنف ${saleItem.productName}")
             }
             requestedQtyBySaleItemId[saleItem.id] = (requestedQtyBySaleItemId[saleItem.id] ?: 0.0) + item.quantity
-        }
-        val alreadyReturnedQtyBySaleItemId = mutableMapOf<String, Double>()
-        for (sItem in saleItems) {
-            alreadyReturnedQtyBySaleItemId[sItem.id] = priorReturnedItems
-                .filter { it.saleItemId == sItem.id || (it.saleItemId.isBlank() && it.productId == sItem.productId) }
-                .sumOf { it.quantity }
+            resolvedPairs.add(item to saleItem)
         }
         for ((sItemId, totalRequestedQty) in requestedQtyBySaleItemId) {
             val saleItem = saleItems.first { it.id == sItemId }
@@ -928,109 +934,39 @@ internal class StoreSalesReturnsDelegate(
             }
         }
 
-        // Determine if this return completes returning ALL remaining items of the invoice
-        val willCompleteFullReturn = saleItems.all { sItem ->
-            val priorQty = alreadyReturnedQtyBySaleItemId[sItem.id] ?: 0.0
-            val nowQty = requestedQtyBySaleItemId[sItem.id] ?: 0.0
-            (priorQty + nowQty) >= sItem.quantity - 0.0001
-        }
-
-        // Process each return item and calculate exact proportional refund with BigDecimal HALF_UP
-        val deviceIdx = repo.currentDeviceIndex()
-        val nextReturnNo = repo.allocateNextFreeReturnNumber(deviceIdx)
-        val processedItems = mutableListOf<ReturnItemEntity>()
-
-        for (item in itemsToReturn) {
-            val saleItem = saleItems.find { it.id == item.saleItemId || (item.saleItemId.isBlank() && it.productId == item.productId) }
-                ?: throw IllegalArgumentException("الصنف ${item.productName} غير موجود بهذه الفاتورة")
-
-            val itemSubBd = BigDecimal(round2(saleItem.subtotal).toString())
-            val reqQtyBd = BigDecimal(item.quantity.toString())
-            val origQtyBd = BigDecimal(saleItem.quantity.toString())
-
-            val refundBd = if (saleItem.quantity > 0.0) {
-                val portion = itemSubBd.multiply(reqQtyBd)
-                    .divide(origQtyBd, 10, RoundingMode.HALF_UP)
-                if (sumItemsSubtotalBd.compareTo(BigDecimal.ZERO) > 0) {
-                    portion.multiply(saleFinalBd).divide(sumItemsSubtotalBd, 2, RoundingMode.HALF_UP)
-                } else {
-                    portion.setScale(2, RoundingMode.HALF_UP)
-                }
-            } else {
-                BigDecimal.ZERO
-            }
-            val taxPortionBd = if (saleFinalBd.compareTo(BigDecimal.ZERO) > 0) {
-                refundBd.multiply(saleTaxBd).divide(saleFinalBd, 2, RoundingMode.HALF_UP)
-            } else {
-                BigDecimal.ZERO
-            }
-            val refund = round2(refundBd.toDouble())
-            val taxPortion = round2(taxPortionBd.toDouble())
-            val netUnitPrice = if (item.quantity > 0.0) {
-                refundBd.subtract(taxPortionBd).divide(reqQtyBd, 2, RoundingMode.HALF_UP).toDouble()
-            } else 0.0
-
-            processedItems.add(
-                item.copy(
+        // Calculate exact line refunds, tax portions, residual penny reconciliation, cap check & shipping policy
+        val calculation = com.example.util.SaleReturnCalculator.calculate(
+            sale = sale,
+            saleItems = saleItems,
+            priorReturnedItems = priorReturnedItems,
+            requestedLines = resolvedPairs.map { (reqItem, saleItem) ->
+                com.example.util.ReturnLineInput(
                     saleItemId = saleItem.id,
-                    itemType = saleItem.itemType,
-                    unitCost = round2(saleItem.buyCost),
-                    unitPrice = saleItem.unitPrice,
-                    subtotal = refund,
-                    netUnitPrice = round2(netUnitPrice),
-                    taxPortion = taxPortion
+                    requestedQuantity = reqItem.quantity
                 )
+            },
+            linkedOrder = linkedOrder,
+            shippingPolicy = shippingPolicy
+        )
+
+        val processedItems = resolvedPairs.mapIndexed { idx, (item, saleItem) ->
+            val calcLine = calculation.lines[idx]
+            item.copy(
+                saleItemId = saleItem.id,
+                itemType = saleItem.itemType,
+                unitCost = round2(saleItem.buyCost),
+                unitPrice = saleItem.unitPrice,
+                subtotal = calcLine.refundAmount,
+                netUnitPrice = calcLine.netUnitPrice,
+                taxPortion = calcLine.taxPortion
             )
         }
 
-        // Reconcile residual rounding pennies so:
-        // 1) Cumulative returned amount NEVER exceeds sale.finalAmount.
-        // 2) Returning all remaining items (single or multi-step) reconciles total refund and tax to exact 0.00 diff.
-        if (processedItems.isNotEmpty()) {
-            val maxRemainingRefundable = round2((sale.finalAmount - sale.returnedAmount).coerceAtLeast(0.0))
-            val priorReturnedTax = sumMoney(priorReturnedItems.map { it.taxPortion })
-            val maxRemainingTax = round2((sale.taxAmount - priorReturnedTax).coerceAtLeast(0.0))
-
-            val rawTotalRefund = sumMoney(processedItems.map { it.subtotal })
-            val rawTotalTax = sumMoney(processedItems.map { it.taxPortion })
-
-            val targetTotalRefund = when {
-                willCompleteFullReturn -> maxRemainingRefundable
-                rawTotalRefund > maxRemainingRefundable -> maxRemainingRefundable
-                else -> rawTotalRefund
-            }
-            val targetTotalTax = when {
-                willCompleteFullReturn -> maxRemainingTax
-                rawTotalTax > maxRemainingTax -> maxRemainingTax
-                else -> rawTotalTax
-            }
-
-            val refundDrift = round2(targetTotalRefund - rawTotalRefund)
-            val taxDrift = round2(targetTotalTax - rawTotalTax)
-            if (refundDrift != 0.0 || taxDrift != 0.0) {
-                val lastIdx = processedItems.lastIndex
-                val last = processedItems[lastIdx]
-                val adjustedRefund = round2((last.subtotal + refundDrift).coerceAtLeast(0.0))
-                val adjustedTax = round2((last.taxPortion + taxDrift).coerceIn(0.0, adjustedRefund))
-                val adjustedNetUnitPrice = if (last.quantity > 0.0) {
-                    BigDecimal(adjustedRefund.toString())
-                        .subtract(BigDecimal(adjustedTax.toString()))
-                        .divide(BigDecimal(last.quantity.toString()), 2, RoundingMode.HALF_UP)
-                        .toDouble()
-                } else 0.0
-                processedItems[lastIdx] = last.copy(
-                    subtotal = adjustedRefund,
-                    taxPortion = adjustedTax,
-                    netUnitPrice = round2(adjustedNetUnitPrice)
-                )
-            }
+        val totalRefund = calculation.totalRefund
+        val maxRemainingRefundable = round2((sale.finalAmount - sale.returnedAmount).coerceAtLeast(0.0))
+        if (totalRefund > maxRemainingRefundable + 0.0001) {
+            throw IllegalStateException("إجمالي مبلغ المرتجع ($totalRefund) يتجاوز الحد الأقصى المتبقي للاسترجاع ($maxRemainingRefundable)")
         }
-
-        val totalRefund = sumMoney(processedItems.map { it.subtotal })
-
-        val defaultAcc = db.accountDao().getAllAccounts().first().firstOrNull { it.isDefault }
-            ?: db.accountDao().getAllAccounts().first().firstOrNull()
-        val effectiveAccountId = refundAccountId ?: sale.accountId ?: defaultAcc?.id
 
         val customer = if (!sale.customerId.isNullOrBlank()) {
             db.customerDao().getCustomerById(sale.customerId)
@@ -1065,6 +1001,27 @@ internal class StoreSalesReturnsDelegate(
             }
         }
 
+        // Strict cash refund account validation BEFORE any DB writes
+        val effectiveAccountId: String? = if (cashToCustomer > 0.0) {
+            if (!refundAccountId.isNullOrBlank()) {
+                val explicitAccount = db.accountDao().getAccountById(refundAccountId)
+                    ?: throw IllegalStateException("حساب الخزينة المحدد للرد النقدي غير موجود أو غير صالح، ولم يتم تسجيل المرتجع")
+                explicitAccount.id
+            } else {
+                val saleAccount = sale.accountId?.takeIf { it.isNotBlank() }?.let { db.accountDao().getAccountById(it) }
+                val allAccounts = db.accountDao().getAllAccounts().first()
+                val fallbackAccount = saleAccount
+                    ?: allAccounts.firstOrNull { it.isDefault }
+                    ?: allAccounts.firstOrNull()
+                    ?: throw IllegalStateException("لا يوجد حساب خزينة صالح للرد النقدي بقيمة $cashToCustomer ج.م، يرجى إنشاء أو تحديد خزينة أولاً")
+                fallbackAccount.id
+            }
+        } else {
+            null
+        }
+
+        val deviceIdx = repo.currentDeviceIndex()
+        val nextReturnNo = repo.allocateNextFreeReturnNumber(deviceIdx)
         val totalDebtDeducted = round2(thisDebtDeducted + priorDebtDeducted)
 
         // Post ledger entries
@@ -1155,31 +1112,39 @@ internal class StoreSalesReturnsDelegate(
         val itemsWithReturnId = processedItems.map { it.copy(returnId = returnEntity.id) }
         db.returnDao().insertReturnItems(itemsWithReturnId)
 
-        // Restore stock to inventory: PRODUCT items only
+        // Restore stock to inventory: PRODUCT and MATERIAL items (mirroring createSale)
         for (item in itemsWithReturnId) {
-            if (item.itemType == ItemType.PRODUCT.name) {
-                db.productDao().adjustStock(item.productId, item.quantity)
-                val updated = db.productDao().getProductById(item.productId)
-                db.stockMovementDao().insertMovement(
-                    StockMovementEntity(
-                        productId = item.productId,
-                        productName = item.productName,
-                        type = StockMovementType.SALE_RETURN.name,
-                        quantityChange = item.quantity,
-                        remainingStockAfter = updated?.currentStock ?: 0.0,
-                        referenceId = returnEntity.id,
-                        referenceNumber = "RET-$nextReturnNo",
-                        notes = "مرتجع مبيعات فاتورة #${sale.invoiceNumber} - السبب: $reason",
-                        userId = currentUser?.id ?: ""
+            when (item.itemType) {
+                ItemType.PRODUCT.name, ItemType.MATERIAL.name -> {
+                    db.productDao().adjustStock(item.productId, item.quantity)
+                    val updated = db.productDao().getProductById(item.productId)
+                    db.stockMovementDao().insertMovement(
+                        StockMovementEntity(
+                            productId = item.productId,
+                            productName = item.productName,
+                            type = StockMovementType.SALE_RETURN.name,
+                            quantityChange = item.quantity,
+                            remainingStockAfter = updated?.currentStock ?: 0.0,
+                            referenceId = returnEntity.id,
+                            referenceNumber = "RET-$nextReturnNo",
+                            notes = "مرتجع مبيعات فاتورة #${sale.invoiceNumber} - السبب: $reason",
+                            userId = currentUser?.id ?: ""
+                        )
                     )
-                )
+                }
+                ItemType.SERVICE.name, ItemType.CUSTOM_JOB.name -> {
+                    // Handled below if restoreConsumedMaterials is enabled
+                }
+                else -> {
+                    throw IllegalArgumentException("نوع الصنف غير معروف ولا يمكن إرجاعه: ${item.itemType}")
+                }
             }
         }
 
         // Optional restore consumed materials
         if (restoreConsumedMaterials) {
             for (item in itemsWithReturnId) {
-                if (item.itemType == ItemType.SERVICE.name || item.itemType == "CUSTOM_JOB") {
+                if (item.itemType == ItemType.SERVICE.name || item.itemType == ItemType.CUSTOM_JOB.name) {
                     val originalSaleItem = saleItems.find { it.id == item.saleItemId }
                     if (originalSaleItem != null && originalSaleItem.quantity > 0) {
                         val ratio = item.quantity / originalSaleItem.quantity

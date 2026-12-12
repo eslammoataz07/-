@@ -1052,7 +1052,8 @@ class StoreRepository(
         refundAccountId: String?,
         currentUser: UserEntity?,
         refundMode: String = "AUTO",
-        restoreConsumedMaterials: Boolean = false
+        restoreConsumedMaterials: Boolean = false,
+        shippingPolicy: com.example.util.ReturnShippingPolicy = com.example.util.SaleReturnCalculator.DEFAULT_SHIPPING_POLICY
     ) = salesReturnsDelegate.createSaleReturn(
         saleId = saleId,
         itemsToReturn = itemsToReturn,
@@ -1060,7 +1061,8 @@ class StoreRepository(
         refundAccountId = refundAccountId,
         currentUser = currentUser,
         refundMode = refundMode,
-        restoreConsumedMaterials = restoreConsumedMaterials
+        restoreConsumedMaterials = restoreConsumedMaterials,
+        shippingPolicy = shippingPolicy
     )
 
     // Finance, Ledger, Transfers, Expenses & Incomes (delegated to StoreFinanceLedgerDelegate)
@@ -1296,6 +1298,9 @@ class StoreRepository(
             }
         }
     }
+
+    suspend fun getOrderBySaleId(saleId: String): OrderEntity? =
+        ordersDelegate.getOrderBySaleId(saleId)
 
     suspend fun createOrder(
         order: OrderEntity,
