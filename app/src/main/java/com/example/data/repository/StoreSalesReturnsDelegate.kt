@@ -404,11 +404,15 @@ internal class StoreSalesReturnsDelegate(
         }
 
         var creditLimitOverrideDetails: String? = null
+        var resolvedCustomerEntity: CustomerEntity? = null
+        if (!effectiveCustomerId.isNullOrBlank()) {
+            resolvedCustomerEntity = db.customerDao().getCustomerById(effectiveCustomerId)
+        }
         if (roundedRemaining > 0) {
             if (effectiveCustomerId.isNullOrBlank()) {
                 throw IllegalStateException("البيع بالآجل يتطلب تحديد عميل مسجل")
             }
-            val customer = db.customerDao().getCustomerById(effectiveCustomerId)
+            val customer = resolvedCustomerEntity
             val isUserAdmin = actor.role == UserRole.ADMIN.name
             if (customer != null && customer.creditLimit > 0.0 && round2(customer.balance + roundedRemaining) > round2(customer.creditLimit)) {
                 if (!isUserAdmin) {
@@ -425,6 +429,11 @@ internal class StoreSalesReturnsDelegate(
             }
         }
 
+        val computedDueDate = sale.dueDate ?: com.example.util.CustomerAccountUtils.computeDueDate(
+            createdAt = sale.createdAt,
+            creditDays = resolvedCustomerEntity?.creditDays ?: 0,
+            remainingAmount = roundedRemaining
+        )
         val deviceIdx = repo.currentDeviceIndex()
         val nextInvoiceNumber = repo.allocateNextFreeSaleNumber(deviceIdx)
         val finalSale = sale.copy(
@@ -438,6 +447,7 @@ internal class StoreSalesReturnsDelegate(
             paidAtSale = roundedPaid,
             creditAtSale = roundedRemaining,
             finalAmount = roundedFinal,
+            dueDate = computedDueDate,
             userId = currentUser?.id ?: "",
             userName = currentUser?.fullName ?: "مسؤول المبيعات"
         )

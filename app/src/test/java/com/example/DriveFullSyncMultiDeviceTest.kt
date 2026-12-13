@@ -962,7 +962,7 @@ class DriveFullSyncMultiDeviceTest {
 
         val upgradedDb = Room.databaseBuilder(app, AppDatabase::class.java, dbName)
             .allowMainThreadQueries()
-            .addMigrations(AppDatabase.MIGRATION_17_18, AppDatabase.MIGRATION_18_19)
+            .addMigrations(AppDatabase.MIGRATION_17_18, AppDatabase.MIGRATION_18_19, AppDatabase.MIGRATION_19_20)
             .addCallback(AppDatabase.SYNC_TRIGGERS_CALLBACK)
             .build()
 

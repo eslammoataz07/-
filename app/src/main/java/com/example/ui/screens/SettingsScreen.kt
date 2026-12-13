@@ -139,6 +139,7 @@ fun SettingsScreen(
     var taxNumber by remember(initial) { mutableStateOf(initial.taxNumber) }
     var currencySymbol by remember(initial) { mutableStateOf(initial.currencySymbol) }
     var defaultCountryCode by remember(initial) { mutableStateOf(initial.defaultCountryCode) }
+    var paymentReminderTemplate by remember(initial) { mutableStateOf(initial.whatsappPaymentReminderTemplate) }
     var showTax by remember(initial) { mutableStateOf(initial.showTax) }
     var defaultTaxPercent by remember(initial) { mutableStateOf(initial.defaultTaxPercent.toString()) }
     var printDraft by remember(initial) { mutableStateOf(PrintSettingsDraft.fromSettings(initial)) }
@@ -150,6 +151,7 @@ fun SettingsScreen(
         taxNumber != savedBaseline.taxNumber ||
         currencySymbol != savedBaseline.currencySymbol ||
         defaultCountryCode != savedBaseline.defaultCountryCode ||
+        paymentReminderTemplate != savedBaseline.whatsappPaymentReminderTemplate ||
         showTax != savedBaseline.showTax ||
         defaultTaxPercent != savedBaseline.defaultTaxPercent.toString()
 
@@ -170,11 +172,15 @@ fun SettingsScreen(
         }
         val cleanCode = validation.normalizedWithPlus
         val parsedTax = defaultTaxPercent.toDoubleOrNull() ?: 14.0
+        val cleanTemplate = paymentReminderTemplate.trim().ifBlank {
+            com.example.data.model.StoreSettingsEntity.DEFAULT_WHATSAPP_PAYMENT_REMINDER_TEMPLATE
+        }
         val withStore = initial.copy(
             storeName = storeName.trim(),
             phone = phone.trim(),
             whatsapp = whatsapp.trim(),
             defaultCountryCode = cleanCode,
+            whatsappPaymentReminderTemplate = cleanTemplate,
             address = address.trim(),
             taxNumber = taxNumber.trim(),
             currencySymbol = currencySymbol.trim(),
@@ -187,6 +193,7 @@ fun SettingsScreen(
         phone = updated.phone
         whatsapp = updated.whatsapp
         defaultCountryCode = updated.defaultCountryCode
+        paymentReminderTemplate = updated.whatsappPaymentReminderTemplate
         address = updated.address
         taxNumber = updated.taxNumber
         currencySymbol = updated.currencySymbol
@@ -204,6 +211,7 @@ fun SettingsScreen(
         taxNumber = savedBaseline.taxNumber
         currencySymbol = savedBaseline.currencySymbol
         defaultCountryCode = savedBaseline.defaultCountryCode
+        paymentReminderTemplate = savedBaseline.whatsappPaymentReminderTemplate
         showTax = savedBaseline.showTax
         defaultTaxPercent = savedBaseline.defaultTaxPercent.toString()
         printDraft = PrintSettingsDraft.fromSettings(savedBaseline)
@@ -637,6 +645,32 @@ fun SettingsScreen(
                                             lineHeight = 16.sp,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
+                                    }
+                                }
+                            }
+
+                            item {
+                                Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    OutlinedTextField(
+                                        value = paymentReminderTemplate,
+                                        onValueChange = { paymentReminderTemplate = it },
+                                        label = { Text("قالب رسالة تذكير الدفع (واتساب)") },
+                                        supportingText = {
+                                            Text("المتغيرات المتاحة: {الاسم}، {المبلغ}، {العملة}، {المتجر}، {أقدم_فاتورة}")
+                                        },
+                                        minLines = 3,
+                                        maxLines = 5,
+                                        modifier = Modifier.fillMaxWidth().testTag("whatsapp_payment_reminder_template_input")
+                                    )
+                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                                        TextButton(
+                                            onClick = {
+                                                paymentReminderTemplate = com.example.data.model.StoreSettingsEntity.DEFAULT_WHATSAPP_PAYMENT_REMINDER_TEMPLATE
+                                            },
+                                            modifier = Modifier.testTag("reset_payment_reminder_template_btn")
+                                        ) {
+                                            Text("استعادة الافتراضي")
+                                        }
                                     }
                                 }
                             }
@@ -1444,6 +1478,9 @@ fun SettingsScreen(
                             phone = phone.trim(),
                             whatsapp = whatsapp.trim(),
                             defaultCountryCode = defaultCountryCode.trim().ifBlank { "+20" },
+                            whatsappPaymentReminderTemplate = paymentReminderTemplate.trim().ifBlank {
+                                com.example.data.model.StoreSettingsEntity.DEFAULT_WHATSAPP_PAYMENT_REMINDER_TEMPLATE
+                            },
                             address = address.trim(),
                             taxNumber = taxNumber.trim(),
                             currencySymbol = currencySymbol.trim().ifBlank { "ج.م" },

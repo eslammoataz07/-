@@ -419,6 +419,7 @@ data class CustomerEntity(
     val notes: String = "",
     val balance: Double = 0.0, // Positive = owes us, Negative = advance payment
     val creditLimit: Double = 0.0,
+    val creditDays: Int = 0, // فترة السماح بالأيام (0 = بدون تاريخ استحقاق)
     val isUnreliable: Boolean = false,
     val unreliableReason: String = "",
     val isActive: Boolean = true,
@@ -458,7 +459,8 @@ enum class SaleStatus {
         androidx.room.Index(value = ["createdAt"]),
         androidx.room.Index(value = ["status", "createdAt"]),
         androidx.room.Index(value = ["customerId", "createdAt"]),
-        androidx.room.Index(value = ["userId"])
+        androidx.room.Index(value = ["userId"]),
+        androidx.room.Index(value = ["customerId", "status", "remainingAmount"])
     ]
 )
 data class SaleEntity(
@@ -484,7 +486,8 @@ data class SaleEntity(
     val notes: String = "",
     val userId: String = "",
     val userName: String = "",
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    val dueDate: Long? = null // تاريخ الاستحقاق للفواتير الآجلة (null = بدون موعد استحقاق محدد)
 ) {
     val netFinalAmount: Double get() = com.example.util.round2(finalAmount - returnedAmount)
     val effectiveRemaining: Double get() = com.example.util.round2(maxOf(0.0, remainingAmount - debtOffsetAmount))
@@ -850,6 +853,7 @@ data class StoreSettingsEntity(
     val waybillShowLogo: Boolean = true,
     val waybillFooterNote: String = "",
     val whatsappShippingTemplate: String = DEFAULT_WHATSAPP_SHIPPING_TEMPLATE,
+    val whatsappPaymentReminderTemplate: String = DEFAULT_WHATSAPP_PAYMENT_REMINDER_TEMPLATE,
     val updatedAt: Long = System.currentTimeMillis(),
     val deviceId: String? = null
 ) {
@@ -859,6 +863,9 @@ data class StoreSettingsEntity(
 
         const val DEFAULT_WHATSAPP_SHIPPING_TEMPLATE: String =
             "مرحباً {الاسم}، تم شحن طلبك رقم #{رقم_الطلب} عبر شركة {الشركة}.\nرقم التتبع: {التتبع}\nالمبلغ المطلوب عند الاستلام: {المبلغ}\nرابط التتبع: {رابط_التتبع}"
+
+        const val DEFAULT_WHATSAPP_PAYMENT_REMINDER_TEMPLATE: String =
+            "مرحباً {الاسم}، نود تذكيركم بوجود رصيد مستحق بقيمة {المبلغ} {العملة} لدى {المتجر}{أقدم_فاتورة}. نشكركم على حسن تعاونكم."
     }
 }
 
@@ -876,7 +883,8 @@ enum class OrderStatus {
     indices = [
         androidx.room.Index(value = ["status", "createdAt"]),
         androidx.room.Index(value = ["createdAt"]),
-        androidx.room.Index(value = ["orderNumber"])
+        androidx.room.Index(value = ["orderNumber"]),
+        androidx.room.Index(value = ["customerId"])
     ]
 )
 data class OrderEntity(
@@ -897,7 +905,8 @@ data class OrderEntity(
     val notes: String = "",
     val saleId: String? = null,
     val createdAt: Long = System.currentTimeMillis(),
-    val deliveredAt: Long? = null
+    val deliveredAt: Long? = null,
+    val updatedAt: Long = createdAt
 )
 
 @Entity(
@@ -984,7 +993,8 @@ enum class CustomerLedgerType {
     indices = [
         androidx.room.Index(value = ["customerId"]),
         androidx.room.Index(value = ["date"]),
-        androidx.room.Index(value = ["customerId", "date"])
+        androidx.room.Index(value = ["customerId", "date"]),
+        androidx.room.Index(value = ["customerId", "refNumber"])
     ]
 )
 data class CustomerLedgerEntryEntity(

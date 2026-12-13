@@ -832,7 +832,11 @@ class SyncLocalApplier(
             }
 
             SyncTableRegistry.TABLE_ORDER_SHIPMENTS -> {
-                applyShipmentWithUniqueConflictCheck(line, payload, isSnapshot)
+                val outcome = applyShipmentWithUniqueConflictCheck(line, payload, isSnapshot)
+                if (outcome.applied) {
+                    payload.optString("orderId", "").takeIf { it.isNotBlank() }?.let { affected.orderIds.add(it) }
+                }
+                outcome
             }
 
             SyncTableRegistry.TABLE_INVENTORY_COUNTS -> {
@@ -863,7 +867,16 @@ class SyncLocalApplier(
                 when (decoded.eventType) {
                     SyncEventEntity.TYPE_SALE_VOID -> affected.saleIds.add(decoded.targetId)
                     SyncEventEntity.TYPE_PURCHASE_VOID -> affected.purchaseIds.add(decoded.targetId)
-                    SyncEventEntity.TYPE_ORDER_STATUS -> affected.orderIds.add(decoded.targetId)
+                    SyncEventEntity.TYPE_ORDER_STATUS,
+                    SyncEventEntity.TYPE_ORDER_EDIT -> affected.orderIds.add(decoded.targetId)
+                    SyncEventEntity.TYPE_CUSTOMER_MERGE -> {
+                        affected.customerIds.add(decoded.targetId)
+                        runCatching {
+                            val obj = JSONObject(decoded.payloadJson)
+                            val targetCustId = obj.optString("targetCustomerId", "")
+                            if (targetCustId.isNotBlank()) affected.customerIds.add(targetCustId)
+                        }
+                    }
                 }
                 SingleLineOutcome(true)
             }

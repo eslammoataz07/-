@@ -2137,10 +2137,18 @@ fun ReportsScreen(
 
     // 8. Customer Debts Dialog (لي عند العملاء)
     if (showCustomerDebtsDialog) {
+        val openSalesForAging by remember(viewModel) {
+            viewModel.getAllOpenCreditSalesForAging()
+        }.collectAsStateWithLifecycle(initialValue = emptyList())
+        val agingSummary = remember(openSalesForAging) {
+            com.example.util.CustomerAccountUtils.computeDebtAging(openSalesForAging)
+        }
+        val activeSettings = settings ?: com.example.data.model.StoreSettingsEntity()
+
         Dialog(onDismissRequest = { showCustomerDebtsDialog = false }) {
             Surface(
                 shape = RoundedCornerShape(18.dp),
-                modifier = Modifier.fillMaxWidth().dialogMaxWidth().fillMaxHeight(0.75f)
+                modifier = Modifier.fillMaxWidth().dialogMaxWidth().fillMaxHeight(0.80f)
             ) {
                 Column(modifier = Modifier.padding(18.dp)) {
                     Row(
@@ -2157,6 +2165,37 @@ fun ReportsScreen(
                         }
                     }
 
+                    if (agingSummary.items.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text("أعمار الديون (الفواتير المفتوحة):", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(
+                                Triple("0-30 ي", agingSummary.bucket0To30, Color(0xFF2E7D32)),
+                                Triple("31-60 ي", agingSummary.bucket31To60, Color(0xFFF57C00)),
+                                Triple("61-90 ي", agingSummary.bucket61To90, Color(0xFFE65100)),
+                                Triple("+90 ي", agingSummary.bucketOver90, Color(0xFFC62828))
+                            ).forEach { (label, amount, col) ->
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = col.copy(alpha = 0.12f),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Column(modifier = Modifier.padding(6.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                                        Text(label, fontSize = 10.sp, fontWeight = FontWeight.Bold, color = col)
+                                        Text(
+                                            text = "%.0f".format(java.util.Locale.US, amount),
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = col,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     Spacer(modifier = Modifier.height(10.dp))
 
                     if (customersWithDebt.isEmpty()) {
@@ -2166,6 +2205,10 @@ fun ReportsScreen(
                     } else {
                         LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             items(customersWithDebt, key = { it.id }, contentType = { "customer_debt" }) { cust ->
+                                val oldestSale = remember(openSalesForAging, cust.id) {
+                                    openSalesForAging.filter { it.customerId == cust.id }
+                                        .minByOrNull { it.dueDate ?: it.createdAt }
+                                }
                                 Card(
                                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
                                 ) {
@@ -2174,18 +2217,54 @@ fun ReportsScreen(
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Column {
+                                        Column(modifier = Modifier.weight(1f)) {
                                             Text(cust.name, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                                             if (cust.phone.isNotBlank()) {
                                                 Text(cust.phone, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                             }
                                         }
-                                        Text(
-                                            text = formatCurrency(cust.balance, currency),
-                                            fontWeight = FontWeight.Bold,
-                                            color = Color(0xFF0288D1),
-                                            fontSize = 14.sp
-                                        )
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            Text(
+                                                text = formatCurrency(cust.balance, currency),
+                                                fontWeight = FontWeight.Bold,
+                                                color = Color(0xFF0288D1),
+                                                fontSize = 14.sp
+                                            )
+                                            if (cust.phone.isNotBlank()) {
+                                                IconButton(
+                                                    onClick = {
+                                                        val overdueDays = oldestSale?.let {
+                                                            com.example.util.CustomerAccountUtils.daysOverdue(it)
+                                                        } ?: 0
+                                                        val msg = com.example.util.CustomerAccountUtils.formatPaymentReminderMessage(
+                                                            template = activeSettings.whatsappPaymentReminderTemplate,
+                                                            customerName = cust.name,
+                                                            dueAmount = cust.balance,
+                                                            currency = currency,
+                                                            storeName = activeSettings.storeName,
+                                                            oldestOverdueInvoiceNumber = oldestSale?.invoiceNumber,
+                                                            oldestOverdueDays = overdueDays
+                                                        )
+                                                        com.example.util.WhatsAppLauncher.openChat(
+                                                            context = context,
+                                                            rawPhone = cust.phone,
+                                                            message = msg,
+                                                            defaultCountryCode = activeSettings.defaultCountryCode,
+                                                            allowEmptyPhone = false,
+                                                            onError = { viewModel.showMessage(it) }
+                                                        )
+                                                    },
+                                                    modifier = Modifier.size(36.dp).testTag("report_debt_reminder_${cust.id}")
+                                                ) {
+                                                    Icon(
+                                                        Icons.Default.Send,
+                                                        contentDescription = "تذكير بالدفع",
+                                                        tint = Color(0xFF1B5E20),
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }

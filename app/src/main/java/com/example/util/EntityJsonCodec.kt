@@ -288,6 +288,7 @@ object EntityJsonCodec {
         putIfAllowed("notes", c.notes, excludedFields)
         putIfAllowed("balance", c.balance, excludedFields)
         putIfAllowed("creditLimit", c.creditLimit, excludedFields)
+        putIfAllowed("creditDays", c.creditDays, excludedFields)
         putIfAllowed("isUnreliable", c.isUnreliable, excludedFields)
         putIfAllowed("unreliableReason", c.unreliableReason, excludedFields)
         putIfAllowed("isActive", c.isActive, excludedFields)
@@ -317,6 +318,7 @@ object EntityJsonCodec {
                 obj.optDoubleSafe("balance", existing?.balance ?: 0.0)
             },
             creditLimit = obj.optDoubleSafe("creditLimit", existing?.creditLimit ?: 0.0),
+            creditDays = obj.optInt("creditDays", existing?.creditDays ?: 0).coerceAtLeast(0),
             isUnreliable = obj.optBoolean("isUnreliable", existing?.isUnreliable ?: false),
             unreliableReason = obj.optString("unreliableReason", existing?.unreliableReason ?: ""),
             isActive = obj.optBoolean("isActive", existing?.isActive ?: true),
@@ -613,6 +615,7 @@ object EntityJsonCodec {
         putIfAllowed("waybillShowLogo", s.waybillShowLogo, excludedFields)
         putIfAllowed("waybillFooterNote", s.waybillFooterNote, excludedFields)
         putIfAllowed("whatsappShippingTemplate", s.whatsappShippingTemplate, excludedFields)
+        putIfAllowed("whatsappPaymentReminderTemplate", s.whatsappPaymentReminderTemplate, excludedFields)
         putIfAllowed("updatedAt", s.updatedAt, excludedFields)
         putIfAllowed("deviceId", s.deviceId, excludedFields)
     }
@@ -686,6 +689,7 @@ object EntityJsonCodec {
             waybillShowLogo = bool("waybillShowLogo", defaults.waybillShowLogo, existing?.waybillShowLogo),
             waybillFooterNote = str("waybillFooterNote", defaults.waybillFooterNote, existing?.waybillFooterNote),
             whatsappShippingTemplate = str("whatsappShippingTemplate", defaults.whatsappShippingTemplate, existing?.whatsappShippingTemplate),
+            whatsappPaymentReminderTemplate = str("whatsappPaymentReminderTemplate", defaults.whatsappPaymentReminderTemplate, existing?.whatsappPaymentReminderTemplate),
             updatedAt = if ("updatedAt" in excludedFields && existing != null) existing.updatedAt else obj.optLong("updatedAt", existing?.updatedAt ?: defaults.updatedAt),
             deviceId = if ("deviceId" in excludedFields) existing?.deviceId else if (obj.has("deviceId")) obj.optNullableString("deviceId") else existing?.deviceId
         )

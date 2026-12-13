@@ -227,6 +227,70 @@ class LedgerRecomputer(private val db: AppDatabase) {
         var ordersUpdated = 0
         var conflictsDetected = 0
 
+        // 0. Apply deterministic CUSTOMER_MERGE events so offline entries on merged customers remap cleanly
+        val mergeEvents = db.syncDao().getEventsByType(SyncEventEntity.TYPE_CUSTOMER_MERGE)
+        if (mergeEvents.isNotEmpty()) {
+            val directMap = linkedMapOf<String, Pair<String, String>>() // sourceId -> (targetId, targetName)
+            for (ev in mergeEvents.sortedWith(compareBy<SyncEventEntity> { it.hlc }.thenBy { it.createdAt }.thenBy { it.id })) {
+                runCatching {
+                    val p = JSONObject(ev.payloadJson)
+                    val src = ev.targetId.trim()
+                    val dst = p.optString("targetCustomerId", "").trim()
+                    val dstName = p.optString("targetCustomerName", "").trim()
+                    if (src.isNotBlank() && dst.isNotBlank() && src != dst) {
+                        directMap[src] = dst to dstName
+                    }
+                }
+            }
+            fun resolveRoot(id: String): Pair<String, String>? {
+                var cur = id
+                var lastName = ""
+                val visited = mutableSetOf(cur)
+                while (true) {
+                    val next = directMap[cur] ?: break
+                    if (!visited.add(next.first)) break
+                    cur = next.first
+                    if (next.second.isNotBlank()) lastName = next.second
+                }
+                return if (cur == id) null else cur to lastName
+            }
+            for ((srcId, _) in directMap) {
+                val resolved = resolveRoot(srcId) ?: continue
+                val (targetId, fallbackName) = resolved
+                val targetCustomer = db.customerDao().getCustomerById(targetId)
+                val targetName = targetCustomer?.name?.takeIf { it.isNotBlank() } ?: fallbackName
+                sqliteDb.execSQL(
+                    "UPDATE sales SET customerId = ?, customerName = CASE WHEN ? != '' THEN ? ELSE customerName END WHERE customerId = ?",
+                    arrayOf<Any>(targetId, targetName, targetName, srcId)
+                )
+                sqliteDb.execSQL(
+                    "UPDATE returns SET entityId = ?, entityName = CASE WHEN ? != '' THEN ? ELSE entityName END WHERE entityId = ? AND type = 'SALE_RETURN'",
+                    arrayOf<Any>(targetId, targetName, targetName, srcId)
+                )
+                sqliteDb.execSQL(
+                    "UPDATE orders SET customerId = ? WHERE customerId = ?",
+                    arrayOf<Any>(targetId, srcId)
+                )
+                sqliteDb.execSQL(
+                    "UPDATE customer_ledger SET customerId = ? WHERE customerId = ?",
+                    arrayOf<Any>(targetId, srcId)
+                )
+                sqliteDb.execSQL(
+                    "UPDATE financial_transactions SET referenceId = ? WHERE referenceId = ? AND type IN ('CUSTOMER_PAYMENT', 'CUSTOMER_CREDIT_PAYOUT', 'ADJUSTMENT')",
+                    arrayOf<Any>(targetId, srcId)
+                )
+                sqliteDb.execSQL(
+                    "UPDATE customers SET isActive = 0, balance = 0.0 WHERE id = ?",
+                    arrayOf<Any>(srcId)
+                )
+                affected.customerIds.add(srcId)
+                affected.customerIds.add(targetId)
+                sqliteDb.query("SELECT id FROM sales WHERE customerId = ?", arrayOf(targetId)).use { c ->
+                    while (c.moveToNext()) affected.saleIds.add(c.getString(0))
+                }
+            }
+        }
+
         // 1. Products currentStock & stock_movements.remainingStockAfter
         for (productId in affected.productIds) {
             val product = db.productDao().getProductById(productId) ?: continue
@@ -514,16 +578,35 @@ class LedgerRecomputer(private val db: AppDatabase) {
         }
 
         for ((customerId, custSales) in salesByCustomer) {
-            // Total customer payments from customer_ledger
-            var totalPayments = 0.0
+            // Recompute per-invoice direct payments (minus voided payment entries) + unallocated FIFO pool
+            val directPaidBySaleId = mutableMapOf<String, Double>()
+            var unallocatedPool = 0.0
             sqliteDb.query(
-                "SELECT COALESCE(SUM(credit), 0.0) FROM customer_ledger WHERE customerId = ? AND type = ?",
-                arrayOf(customerId, CustomerLedgerType.PAYMENT.name)
+                """
+                SELECT type, refId, refNumber, debit, credit
+                FROM customer_ledger
+                WHERE customerId = ?
+                  AND (type = ? OR (type = ? AND refNumber LIKE 'VOID-RCP-%'))
+                ORDER BY date ASC, id ASC
+                """.trimIndent(),
+                arrayOf(customerId, CustomerLedgerType.PAYMENT.name, CustomerLedgerType.VOID.name)
             ).use { c ->
-                if (c.moveToFirst()) totalPayments = round2(c.getDouble(0))
+                while (c.moveToNext()) {
+                    val entryType = c.getString(0)
+                    val refId = if (c.isNull(1)) null else c.getString(1)?.takeIf { it.isNotBlank() }
+                    val debit = round2(c.getDouble(3))
+                    val credit = round2(c.getDouble(4))
+                    val delta = if (entryType == CustomerLedgerType.PAYMENT.name) credit else -debit
+                    if (refId != null) {
+                        directPaidBySaleId[refId] = round2((directPaidBySaleId[refId] ?: 0.0) + delta)
+                    } else {
+                        unallocatedPool = round2(unallocatedPool + delta)
+                    }
+                }
             }
+            if (unallocatedPool < 0.0) unallocatedPool = 0.0
 
-            // Recompute FIFO across ALL sales of this customer sorted deterministically
+            // Recompute deterministically across ALL sales of this customer sorted by createdAt ASC, id ASC
             val allCustomerSales = mutableListOf<SaleEntity>()
             sqliteDb.query(
                 "SELECT id FROM sales WHERE customerId = ? ORDER BY createdAt ASC, id ASC",
@@ -534,19 +617,21 @@ class LedgerRecomputer(private val db: AppDatabase) {
                 }
             }
 
-            var remainingPool = totalPayments
+            var remainingPool = unallocatedPool
             for (sale in allCustomerSales) {
                 val isVoided = sale.id in voidedSaleIds
                 val saleReturns = db.returnDao().getReturnsForInvoice(sale.id)
                 val debtOffset = round2(saleReturns.sumOf { it.debtOffset })
                 val baseCredit = if (sale.paidAtSale > 0.0 || sale.creditAtSale > 0.0) sale.creditAtSale else sale.remainingAmount
                 val allocatable = if (!isVoided) round2(maxOf(0.0, baseCredit - debtOffset)) else 0.0
-                val payForThis = if (remainingPool > 0.0001 && allocatable > 0.0001) {
-                    minOf(allocatable, remainingPool).also { remainingPool = round2(remainingPool - it) }
+                val directForThis = if (!isVoided) round2((directPaidBySaleId[sale.id] ?: 0.0).coerceIn(0.0, allocatable)) else 0.0
+                val remainingAllocatable = round2(maxOf(0.0, allocatable - directForThis))
+                val fifoForThis = if (remainingPool > 0.0001 && remainingAllocatable > 0.0001) {
+                    minOf(remainingAllocatable, remainingPool).also { remainingPool = round2(remainingPool - it) }
                 } else {
                     0.0
                 }
-                recomputeSingleSale(sale, payForThis)
+                recomputeSingleSale(sale, round2(directForThis + fifoForThis))
             }
         }
 
@@ -564,36 +649,207 @@ class LedgerRecomputer(private val db: AppDatabase) {
             purchasesUpdated++
         }
 
-        // 7. Orders status/paymentStatus/deliveredAt/saleId from latest HLC ORDER_STATUS event
+        // 7. Orders: ORDER_STATUS + ORDER_EDIT resolution with conflict detection
+        // Rule:
+        // - If any ORDER_STATUS moved the order out of NEW (or saleId != null / shipment exists),
+        //   status ALWAYS wins over ORDER_EDIT (restoring pre-edit baseline if needed so both devices
+        //   converge identically, and logging TYPE_ORDER_EDIT_STATUS_CONFLICT).
+        // - If order remains NEW and ORDER_EDIT events exist, latest HLC wins atomically (whole-order header+items+materials),
+        //   and if >1 device emitted ORDER_EDIT events, logs TYPE_ORDER_CONCURRENT_EDIT in sync_conflicts.
         for (orderId in affected.orderIds) {
             val order = db.orderDao().getOrderById(orderId) ?: continue
-            val events = db.syncDao().getEventsForTarget(orderId, SyncEventEntity.TYPE_ORDER_STATUS)
-            if (events.isEmpty()) continue
-            val latest = events.maxWithOrNull { a, b ->
+            val statusEvents = db.syncDao().getEventsForTarget(orderId, SyncEventEntity.TYPE_ORDER_STATUS)
+            val editEvents = db.syncDao().getEventsForTarget(orderId, SyncEventEntity.TYPE_ORDER_EDIT)
+            if (statusEvents.isEmpty() && editEvents.isEmpty()) continue
+
+            val eventComparator = Comparator<SyncEventEntity> { a, b ->
                 val hlcCmp = HlcTimestamp.compareEncoded(a.hlc, b.hlc)
                 if (hlcCmp != 0) hlcCmp else {
                     val tCmp = a.createdAt.compareTo(b.createdAt)
                     if (tCmp != 0) tCmp else a.id.compareTo(b.id)
                 }
-            } ?: continue
-            try {
-                val payload = JSONObject(latest.payloadJson)
-                val status = payload.optString("status", order.status)
-                val paymentStatus = payload.optString("paymentStatus", order.paymentStatus)
-                val deliveredAt: Long? = if (payload.has("deliveredAt") && !payload.isNull("deliveredAt")) {
-                    payload.optLong("deliveredAt")
-                } else order.deliveredAt
-                val saleId: String? = if (payload.has("saleId") && !payload.isNull("saleId")) {
-                    payload.optString("saleId").takeIf { it.isNotBlank() }
-                } else order.saleId
+            }
+            fun latestByHlc(list: List<SyncEventEntity>): SyncEventEntity? = list.maxWithOrNull(eventComparator)
+            fun earliestByHlc(list: List<SyncEventEntity>): SyncEventEntity? = list.minWithOrNull(eventComparator)
 
+            var effectiveStatus = order.status
+            var effectivePaymentStatus = order.paymentStatus
+            var effectiveDeliveredAt = order.deliveredAt
+            var effectiveSaleId = order.saleId
+
+            val nonNewStatusEvents = statusEvents.filter { ev ->
+                runCatching { JSONObject(ev.payloadJson).optString("status") }.getOrNull() != OrderStatus.NEW.name
+            }
+            val latestStatus = latestByHlc(nonNewStatusEvents) ?: latestByHlc(statusEvents)
+            if (latestStatus != null) {
+                runCatching {
+                    val payload = JSONObject(latestStatus.payloadJson)
+                    effectiveStatus = payload.optString("status", effectiveStatus)
+                    effectivePaymentStatus = payload.optString("paymentStatus", effectivePaymentStatus)
+                    effectiveDeliveredAt = if (payload.has("deliveredAt") && !payload.isNull("deliveredAt")) {
+                        payload.optLong("deliveredAt")
+                    } else effectiveDeliveredAt
+                    effectiveSaleId = if (payload.has("saleId") && !payload.isNull("saleId")) {
+                        payload.optString("saleId").takeIf { it.isNotBlank() }
+                    } else effectiveSaleId
+                }
+            }
+
+            val hasShipment = db.shipmentDao().getShipmentForOrder(orderId) != null
+            val isStillEditable = effectiveStatus == OrderStatus.NEW.name && effectiveSaleId == null && !hasShipment
+
+            suspend fun applyOrderSnapshotFromJson(
+                orderObj: JSONObject,
+                itemsArr: org.json.JSONArray,
+                matsArr: org.json.JSONArray?,
+                preservePaymentStatusFromSnapshot: Boolean
+            ) {
+                val decodedOrder = FullSyncCodec.decodeOrder(orderObj).copy(
+                    id = orderId,
+                    orderNumber = order.orderNumber,
+                    createdAt = order.createdAt,
+                    status = effectiveStatus,
+                    saleId = effectiveSaleId,
+                    deliveredAt = effectiveDeliveredAt
+                )
+                val appliedPaymentStatus = if (preservePaymentStatusFromSnapshot) {
+                    decodedOrder.paymentStatus
+                } else {
+                    effectivePaymentStatus
+                }
+                sqliteDb.execSQL(
+                    """
+                    UPDATE orders
+                    SET customerId = ?, customerName = ?, customerPhone = ?, address = ?,
+                        source = ?, itemsTotal = ?, shippingCost = ?, discount = ?, finalAmount = ?,
+                        paymentMethod = ?, paymentStatus = ?, notes = ?, updatedAt = ?
+                    WHERE id = ?
+                    """.trimIndent(),
+                    arrayOf<Any?>(
+                        decodedOrder.customerId,
+                        decodedOrder.customerName,
+                        decodedOrder.customerPhone,
+                        decodedOrder.address,
+                        decodedOrder.source,
+                        decodedOrder.itemsTotal,
+                        decodedOrder.shippingCost,
+                        decodedOrder.discount,
+                        decodedOrder.finalAmount,
+                        decodedOrder.paymentMethod,
+                        appliedPaymentStatus,
+                        decodedOrder.notes,
+                        decodedOrder.updatedAt,
+                        orderId
+                    )
+                )
+                if (preservePaymentStatusFromSnapshot) {
+                    effectivePaymentStatus = decodedOrder.paymentStatus
+                }
+                sqliteDb.execSQL("DELETE FROM order_item_materials WHERE orderId = ?", arrayOf<Any>(orderId))
+                sqliteDb.execSQL("DELETE FROM order_items WHERE orderId = ?", arrayOf<Any>(orderId))
+                val newItems = mutableListOf<OrderItemEntity>()
+                for (i in 0 until itemsArr.length()) {
+                    newItems.add(FullSyncCodec.decodeOrderItem(itemsArr.getJSONObject(i)).copy(orderId = orderId))
+                }
+                if (newItems.isNotEmpty()) {
+                    db.orderDao().insertOrderItems(newItems)
+                }
+                if (matsArr != null && matsArr.length() > 0) {
+                    val newMats = mutableListOf<OrderItemMaterialEntity>()
+                    for (i in 0 until matsArr.length()) {
+                        newMats.add(FullSyncCodec.decodeOrderItemMaterial(matsArr.getJSONObject(i)).copy(orderId = orderId))
+                    }
+                    if (newMats.isNotEmpty()) {
+                        db.orderItemMaterialDao().insertMaterials(newMats)
+                    }
+                }
+                ordersUpdated++
+            }
+
+            if (editEvents.isNotEmpty()) {
+                if (!isStillEditable) {
+                    // Status/shipment/invoice wins over concurrent edit — restore pre-edit baseline so all devices converge identically
+                    val earliestEdit = earliestByHlc(editEvents)
+                    if (earliestEdit != null) {
+                        runCatching {
+                            val payload = JSONObject(earliestEdit.payloadJson)
+                            val baseOrderObj = payload.optJSONObject("baseOrder")
+                            val baseItemsArr = payload.optJSONArray("baseItems")
+                            val baseMatsArr = payload.optJSONArray("baseMaterials")
+                            if (baseOrderObj != null && baseItemsArr != null) {
+                                applyOrderSnapshotFromJson(
+                                    orderObj = baseOrderObj,
+                                    itemsArr = baseItemsArr,
+                                    matsArr = baseMatsArr,
+                                    preservePaymentStatusFromSnapshot = (latestStatus == null)
+                                )
+                            }
+                        }
+                    }
+                    val conflictId = "${SyncConflictEntity.TYPE_ORDER_EDIT_STATUS_CONFLICT}:$orderId"
+                    val reasonLabel = when {
+                        effectiveSaleId != null -> "تم إصدار فاتورة للطلب"
+                        hasShipment -> "تم إنشاء بوليصة شحن للطلب"
+                        else -> "تغيّرت حالة الطلب إلى «$effectiveStatus»"
+                    }
+                    db.syncDao().upsertConflict(
+                        SyncConflictEntity(
+                            id = conflictId,
+                            type = SyncConflictEntity.TYPE_ORDER_EDIT_STATUS_CONFLICT,
+                            entityType = SyncTableRegistry.TABLE_ORDERS,
+                            entityId = orderId,
+                            titleAr = "تعارض تعديل طلب #${com.example.util.InvoiceNumbering.format(order.orderNumber)}",
+                            detailsAr = "$reasonLabel على جهاز آخر أثناء وجود تعديل متزامن؛ تم اعتماد الحالة وتجاهل التعديل.",
+                            createdAt = now,
+                            resolved = false
+                        )
+                    )
+                    conflictsDetected++
+                } else {
+                    val winningEdit = latestByHlc(editEvents)
+                    if (winningEdit != null) {
+                        runCatching {
+                            val payload = JSONObject(winningEdit.payloadJson)
+                            val orderObj = payload.optJSONObject("order")
+                            val itemsArr = payload.optJSONArray("items")
+                            val matsArr = payload.optJSONArray("materials")
+                            if (orderObj != null && itemsArr != null) {
+                                applyOrderSnapshotFromJson(
+                                    orderObj = orderObj,
+                                    itemsArr = itemsArr,
+                                    matsArr = matsArr,
+                                    preservePaymentStatusFromSnapshot = true
+                                )
+                            }
+                        }
+                    }
+
+                    val distinctEditDevices = editEvents.mapNotNull { it.deviceId?.takeIf(String::isNotBlank) }.toSet()
+                    if (distinctEditDevices.size > 1) {
+                        val conflictId = "${SyncConflictEntity.TYPE_ORDER_CONCURRENT_EDIT}:$orderId"
+                        db.syncDao().upsertConflict(
+                            SyncConflictEntity(
+                                id = conflictId,
+                                type = SyncConflictEntity.TYPE_ORDER_CONCURRENT_EDIT,
+                                entityType = SyncTableRegistry.TABLE_ORDERS,
+                                entityId = orderId,
+                                titleAr = "تعديل متزامن على طلب #${com.example.util.InvoiceNumbering.format(order.orderNumber)}",
+                                detailsAr = "تم تعديل الطلب من أكثر من جهاز في نفس الوقت؛ تم اعتماد أحدث نسخة كاملة (البنود والإجماليات معاً) للحفاظ على الاتساق.",
+                                createdAt = now,
+                                resolved = false
+                            )
+                        )
+                        conflictsDetected++
+                    }
+                }
+            }
+
+            if (latestStatus != null) {
                 sqliteDb.execSQL(
                     "UPDATE orders SET status = ?, paymentStatus = ?, deliveredAt = ?, saleId = ? WHERE id = ?",
-                    arrayOf<Any?>(status, paymentStatus, deliveredAt, saleId, orderId)
+                    arrayOf<Any?>(effectiveStatus, effectivePaymentStatus, effectiveDeliveredAt, effectiveSaleId, orderId)
                 )
                 ordersUpdated++
-            } catch (_: Exception) {
-                // Ignore malformed event payload
             }
         }
 

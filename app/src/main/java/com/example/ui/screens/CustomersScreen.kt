@@ -11,6 +11,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -74,17 +75,31 @@ fun CustomersScreen(
     var selectedActiveFilter by rememberSaveable { mutableStateOf("ACTIVE") } // ACTIVE (default: نشط), ALL (الكل), INACTIVE (معطل)
     var onlyDebtors by rememberSaveable { mutableStateOf(false) }
     var onlyUnreliable by rememberSaveable { mutableStateOf(false) }
+    var selectedProfileCustomerId by rememberSaveable { mutableStateOf<String?>(null) }
     var customerToEdit by remember { mutableStateOf<CustomerEntity?>(null) }
     var isNewCustomer by remember { mutableStateOf(false) }
     var showCustomerDialog by remember { mutableStateOf(false) }
     var customerForPayment by remember { mutableStateOf<CustomerEntity?>(null) }
+    var preselectedSaleForPayment by remember { mutableStateOf<SaleEntity?>(null) }
     var customerForCreditPayout by remember { mutableStateOf<CustomerEntity?>(null) }
     var customerForBalanceAdjustment by remember { mutableStateOf<CustomerEntity?>(null) }
     var customerForStatement by remember { mutableStateOf<CustomerEntity?>(null) }
+    var generatedReceipt by remember { mutableStateOf<com.example.data.repository.CustomerPaymentReceipt?>(null) }
+    var receiptToVoid by remember { mutableStateOf<com.example.data.repository.CustomerPaymentReceipt?>(null) }
+    var showDebtAgingDialog by remember { mutableStateOf(false) }
+    var showMergeDuplicatesDialog by remember { mutableStateOf(false) }
 
     val coroutineScope = rememberCoroutineScope()
     var customerToDeleteSafely by remember { mutableStateOf<CustomerEntity?>(null) }
     var customerBlockedFromDelete by remember { mutableStateOf<CustomerEntity?>(null) }
+
+    val overdueSummaries by remember(viewModel) {
+        viewModel.getCustomerOverdueSummaries()
+    }.collectAsStateWithLifecycle(initialValue = emptyList())
+    val overdueByCustomerId = remember(overdueSummaries) {
+        overdueSummaries.associateBy { it.customerId }
+    }
+    val activeSettings = settings ?: com.example.data.model.StoreSettingsEntity()
 
     val filteredCustomers = remember(customers, search, selectedActiveFilter, onlyDebtors, onlyUnreliable) {
         filterCustomers(customers, search, selectedActiveFilter, onlyDebtors, onlyUnreliable)
@@ -103,6 +118,37 @@ fun CustomersScreen(
     val unreliableCount = remember(statusMatchedCustomers) { statusMatchedCustomers.count { it.isUnreliable } }
     val hiddenInactiveDebtorsCount = remember(customers) { customers.count { !it.isActive && isDebtor(it) } }
 
+    val profileCustomer = remember(customers, selectedProfileCustomerId) {
+        selectedProfileCustomerId?.let { id -> customers.firstOrNull { it.id == id } }
+    }
+
+    if (profileCustomer != null) {
+        CustomerProfileScreen(
+            customer = profileCustomer,
+            viewModel = viewModel,
+            accounts = accounts,
+            settings = activeSettings,
+            canCollect = canCollect,
+            canAdjustBalance = canAdjustBalance,
+            canManageCustomers = canManageCustomers,
+            onEditCustomer = { cust ->
+                customerToEdit = cust
+                isNewCustomer = false
+                showCustomerDialog = true
+            },
+            onRequestCollectPayment = { cust, sale ->
+                customerForPayment = cust
+                preselectedSaleForPayment = sale
+            },
+            onRequestPayoutCredit = { cust ->
+                customerForCreditPayout = cust
+            },
+            onRequestAdjustBalance = { cust ->
+                customerForBalanceAdjustment = cust
+            },
+            onBack = { selectedProfileCustomerId = null }
+        )
+    } else {
     Scaffold(
         topBar = {
             TopAppBar(
@@ -110,6 +156,22 @@ fun CustomersScreen(
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "رجوع")
+                    }
+                },
+                actions = {
+                    IconButton(
+                        onClick = { showDebtAgingDialog = true },
+                        modifier = Modifier.testTag("customers_debt_aging_btn")
+                    ) {
+                        Icon(Icons.Default.Assessment, contentDescription = "أعمار الديون")
+                    }
+                    if (canManageCustomers) {
+                        IconButton(
+                            onClick = { showMergeDuplicatesDialog = true },
+                            modifier = Modifier.testTag("customers_merge_duplicates_btn")
+                        ) {
+                            Icon(Icons.Default.MergeType, contentDescription = "دمج العملاء المكررين")
+                        }
                     }
                 }
             )
@@ -298,12 +360,16 @@ fun CustomersScreen(
                     modifier = Modifier.weight(1f)
                 ) {
                     items(filteredCustomers, key = { it.id }, contentType = { "customer" }) { customer ->
+                        val overdueInfo = overdueByCustomerId[customer.id]
+                        val overdueDays = com.example.util.CustomerAccountUtils.daysOverdueFromDueDate(overdueInfo?.oldestDueDate)
                         CustomerRowCard(
                             customer = customer,
                             currency = currency,
                             canCollect = canCollect,
                             canAdjustBalance = canAdjustBalance,
                             isPendingSync = customer.id in pendingCustomerIds,
+                            overdueDays = overdueDays,
+                            onOpenProfile = { selectedProfileCustomerId = customer.id },
                             onEdit = {
                                 customerToEdit = customer
                                 isNewCustomer = false
@@ -320,10 +386,15 @@ fun CustomersScreen(
                                     }
                                 }
                             },
-                            onPayment = { if (canCollect) customerForPayment = customer },
+                            onPayment = {
+                                if (canCollect) {
+                                    customerForPayment = customer
+                                    preselectedSaleForPayment = null
+                                }
+                            },
                             onPayoutCredit = { if (canCollect) customerForCreditPayout = customer },
                             onAdjustBalance = { if (canAdjustBalance) customerForBalanceAdjustment = customer },
-                            onStatement = { customerForStatement = customer },
+                            onStatement = { selectedProfileCustomerId = customer.id },
                             onWhatsApp = {
                                 com.example.util.WhatsAppLauncher.openChat(
                                     context = context,
@@ -338,6 +409,7 @@ fun CustomersScreen(
                 }
             }
         }
+    }
     }
 
     // Dialog 1: Customer Blocked From Delete because of History
@@ -419,16 +491,111 @@ fun CustomersScreen(
         )
     }
 
-    // Record Payment Dialog (تحصيل مديونية)
+    // Record Payment Dialog (تحصيل مديونية + إيصال رسمي)
     customerForPayment?.let { customer ->
+        val openInvoicesForPayment by remember(customer.id) {
+            viewModel.getOpenInvoicesForCustomerFlow(customer.id, 30)
+        }.collectAsStateWithLifecycle(initialValue = emptyList())
         CustomerPaymentDialog(
             customer = customer,
             accounts = accounts,
             currency = currency,
-            onDismiss = { customerForPayment = null },
-            onConfirm = { amount, accountId, notes ->
-                viewModel.recordCustomerPayment(customer.id, amount, accountId, notes)
+            openInvoices = openInvoicesForPayment,
+            preselectedSaleId = preselectedSaleForPayment?.id,
+            onDismiss = {
                 customerForPayment = null
+                preselectedSaleForPayment = null
+            },
+            onConfirmWithDetails = { amount, accountId, notes, paymentMethod, paymentDateMillis, targetSaleId ->
+                viewModel.recordCustomerPaymentWithReceipt(
+                    customerId = customer.id,
+                    amount = amount,
+                    accountId = accountId,
+                    notes = notes,
+                    paymentMethod = paymentMethod,
+                    paymentDate = paymentDateMillis,
+                    targetSaleId = targetSaleId
+                ) { receipt ->
+                    customerForPayment = null
+                    preselectedSaleForPayment = null
+                    generatedReceipt = receipt
+                }
+            }
+        )
+    }
+
+    // Payment Receipt Dialog (إيصال التحصيل الرسمي)
+    generatedReceipt?.let { receipt ->
+        CustomerPaymentReceiptDialog(
+            receipt = receipt,
+            settings = activeSettings,
+            canVoid = canAdjustBalance,
+            onDismiss = { generatedReceipt = null },
+            onVoidRequested = { receiptToVoid = receipt },
+            onMessage = { viewModel.showMessage(it) }
+        )
+    }
+
+    // Void Payment Reason Dialog
+    receiptToVoid?.let { receipt ->
+        VoidPaymentReasonDialog(
+            receiptNumber = receipt.receiptNumber,
+            totalAmount = receipt.totalAmount,
+            currency = currency,
+            onDismiss = { receiptToVoid = null },
+            onConfirm = { reason ->
+                viewModel.voidCustomerPayment(receipt.receiptNumber, reason) {
+                    receiptToVoid = null
+                    generatedReceipt = null
+                }
+            }
+        )
+    }
+
+    // Debt Aging Dialog
+    if (showDebtAgingDialog) {
+        val allOpenSales by remember(viewModel) {
+            viewModel.getAllOpenCreditSalesForAging()
+        }.collectAsStateWithLifecycle(initialValue = emptyList())
+        val customersById = remember(customers) { customers.associateBy { it.id } }
+        DebtAgingDialog(
+            openSales = allOpenSales,
+            customersById = customersById,
+            settings = activeSettings,
+            onDismiss = { showDebtAgingDialog = false },
+            onSendReminder = { cust, sale, overdueDays ->
+                val msg = com.example.util.CustomerAccountUtils.formatPaymentReminderMessage(
+                    template = activeSettings.whatsappPaymentReminderTemplate,
+                    customerName = cust.name,
+                    dueAmount = cust.balance,
+                    currency = currency,
+                    storeName = activeSettings.storeName,
+                    oldestOverdueInvoiceNumber = sale.invoiceNumber,
+                    oldestOverdueDays = overdueDays
+                )
+                com.example.util.WhatsAppLauncher.openChat(
+                    context = context,
+                    rawPhone = cust.phone,
+                    message = msg,
+                    defaultCountryCode = activeSettings.defaultCountryCode,
+                    allowEmptyPhone = false,
+                    onError = { viewModel.showMessage(it) }
+                )
+            }
+        )
+    }
+
+    // Merge Duplicate Customers Dialog
+    if (showMergeDuplicatesDialog) {
+        DuplicateCustomersMergeDialog(
+            customers = customers,
+            defaultCountryCode = activeSettings.defaultCountryCode,
+            currency = currency,
+            onDismiss = { showMergeDuplicatesDialog = false },
+            onMerge = { sourceId, targetId, adminPin ->
+                viewModel.mergeDuplicateCustomers(sourceId, targetId, adminPin) {
+                    showMergeDuplicatesDialog = false
+                }
             }
         )
     }
@@ -480,6 +647,8 @@ fun CustomerRowCard(
     canCollect: Boolean = true,
     canAdjustBalance: Boolean = true,
     isPendingSync: Boolean = false,
+    overdueDays: Int = 0,
+    onOpenProfile: () -> Unit = {},
     onEdit: () -> Unit,
     onToggleActive: () -> Unit,
     onDelete: () -> Unit,
@@ -493,7 +662,10 @@ fun CustomerRowCard(
         shape = RoundedCornerShape(14.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-        modifier = Modifier.fillMaxWidth().testTag("customer_card_${customer.id}")
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onOpenProfile() }
+            .testTag("customer_card_${customer.id}")
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
             Row(
@@ -508,6 +680,10 @@ fun CustomerRowCard(
                             style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                             color = if (customer.isActive) MaterialTheme.colorScheme.onSurface else Color.Gray
                         )
+                        if (overdueDays > 0) {
+                            Spacer(modifier = Modifier.width(6.dp))
+                            StatusBadge(text = "متأخر $overdueDays يوم", color = MaterialTheme.colorScheme.error)
+                        }
                         if (customer.isUnreliable) {
                             Spacer(modifier = Modifier.width(6.dp))
                             StatusBadge(text = "⚠️ غير ملتزم", color = Color(0xFFD97706))
@@ -714,12 +890,17 @@ fun CustomerFormDialog(
     var address by remember { mutableStateOf(customer.address) }
     var initialBalance by remember { mutableStateOf(if (customer.balance != 0.0) customer.balance.toString() else "0") }
     var creditLimit by remember { mutableStateOf(if (customer.creditLimit > 0) customer.creditLimit.toString() else "5000") }
+    var creditDays by remember { mutableStateOf(if (customer.creditDays > 0) customer.creditDays.toString() else "0") }
     var isUnreliable by remember { mutableStateOf(customer.isUnreliable) }
     var unreliableReason by remember { mutableStateOf(customer.unreliableReason) }
 
     Dialog(onDismissRequest = onDismiss) {
         Surface(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth().dialogMaxWidth()) {
-            Column(modifier = Modifier.padding(18.dp)) {
+            Column(
+                modifier = Modifier
+                    .padding(18.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
                 Text(
                     text = if (isNew) "إضافة عميل جديد" else "تعديل بيانات العميل",
                     style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold)
@@ -776,14 +957,25 @@ fun CustomerFormDialog(
 
                 Spacer(modifier = Modifier.height(8.dp))
 
-                OutlinedTextField(
-                    value = creditLimit,
-                    onValueChange = { creditLimit = it },
-                    label = { Text("الحد الائتماني الأقصى") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true
-                )
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = creditLimit,
+                        onValueChange = { creditLimit = it },
+                        label = { Text("الحد الائتماني") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(1f),
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = creditDays,
+                        onValueChange = { creditDays = it },
+                        label = { Text("فترة السماح (أيام)") },
+                        placeholder = { Text("0") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(1f).testTag("customer_credit_days_input"),
+                        singleLine = true
+                    )
+                }
 
                 Spacer(modifier = Modifier.height(8.dp))
 
@@ -827,12 +1019,16 @@ fun CustomerFormDialog(
                     Button(
                         onClick = {
                             if (name.isBlank()) return@Button
+                            val parsedCreditLimit = com.example.util.PhoneNumberFormatter.normalizeArabicDigits(creditLimit).toDoubleOrNull() ?: 5000.0
+                            val parsedCreditDays = (com.example.util.PhoneNumberFormatter.normalizeArabicDigits(creditDays).toIntOrNull() ?: 0).coerceAtLeast(0)
+                            val parsedInitBal = com.example.util.PhoneNumberFormatter.normalizeArabicDigits(initialBalance).toDoubleOrNull() ?: customer.balance
                             val updated = customer.copy(
                                 name = name.trim(),
                                 phone = phone.trim(),
                                 address = address.trim(),
-                                balance = initialBalance.toDoubleOrNull() ?: customer.balance,
-                                creditLimit = creditLimit.toDoubleOrNull() ?: 5000.0,
+                                balance = parsedInitBal,
+                                creditLimit = parsedCreditLimit,
+                                creditDays = parsedCreditDays,
                                 isUnreliable = isUnreliable,
                                 unreliableReason = if (isUnreliable) unreliableReason.trim() else ""
                             )
@@ -956,18 +1152,40 @@ fun CustomerPaymentDialog(
     customer: CustomerEntity,
     accounts: List<AccountEntity>,
     currency: String,
+    openInvoices: List<SaleEntity> = emptyList(),
+    preselectedSaleId: String? = null,
     onDismiss: () -> Unit,
-    onConfirm: (amount: Double, accountId: String, notes: String) -> Unit
+    onConfirm: ((amount: Double, accountId: String, notes: String) -> Unit)? = null,
+    onConfirmWithDetails: ((amount: Double, accountId: String, notes: String, paymentMethod: String, paymentDateMillis: Long, targetSaleId: String?) -> Unit)? = null
 ) {
-    var amountInput by remember { mutableStateOf(customer.balance.toString()) }
+    val preselectedSale = remember(openInvoices, preselectedSaleId) {
+        preselectedSaleId?.let { id -> openInvoices.firstOrNull { it.id == id } }
+    }
+    val initialAmount = remember(customer.id, preselectedSale?.id) {
+        val defaultAmt = preselectedSale?.let {
+            com.example.util.CustomerAccountUtils.effectiveOpenRemaining(it)
+        } ?: maxOf(0.0, customer.balance)
+        if (defaultAmt > 0.005) String.format(Locale.US, "%.2f", round2(defaultAmt)) else ""
+    }
+    var amountInput by remember(customer.id, preselectedSale?.id) { mutableStateOf(initialAmount) }
     var selectedAccountId by remember { mutableStateOf(accounts.firstOrNull { it.isDefault }?.id ?: accounts.firstOrNull()?.id ?: "") }
+    var paymentMethod by remember { mutableStateOf("نقدي") }
+    var selectedDateOffsetDays by remember { mutableIntStateOf(0) } // 0=اليوم، 1=أمس، 2=قبل يومين
+    var selectedSaleId by remember(preselectedSaleId) { mutableStateOf(preselectedSaleId) }
     var notes by remember { mutableStateOf("سداد دفعة من الحساب") }
+
+    val paymentMethods = remember { listOf("نقدي", "تحويل بنكي", "فودافون كاش", "إنستاباي", "شيك") }
+    val dateOptions = remember { listOf(0 to "اليوم", 1 to "أمس", 2 to "قبل يومين") }
 
     Dialog(onDismissRequest = onDismiss) {
         Surface(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth().dialogMaxWidth()) {
-            Column(modifier = Modifier.padding(18.dp)) {
+            Column(
+                modifier = Modifier
+                    .padding(18.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
                 Text("تحصيل دفعة من العميل: ${customer.name}", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold))
-                Text("إجمالي المديونية الحالية: %.2f %s".format(customer.balance, currency), color = Color.Red, style = MaterialTheme.typography.bodySmall)
+                Text("إجمالي المديونية الحالية: %.2f %s".format(Locale.US, customer.balance, currency), color = Color.Red, style = MaterialTheme.typography.bodySmall)
 
                 Spacer(modifier = Modifier.height(12.dp))
 
@@ -975,7 +1193,7 @@ fun CustomerPaymentDialog(
                     value = amountInput,
                     onValueChange = { amountInput = it },
                     label = { Text("المبلغ المحصل ($currency)") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     modifier = Modifier.fillMaxWidth().testTag("payment_amount_input"),
                     singleLine = true
                 )
@@ -989,6 +1207,57 @@ fun CustomerPaymentDialog(
                             onClick = { selectedAccountId = acc.id },
                             label = { Text(acc.name) }
                         )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
+                Text("طريقة الدفع:", style = MaterialTheme.typography.labelMedium)
+                androidx.compose.foundation.lazy.LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(vertical = 4.dp)) {
+                    items(paymentMethods) { method ->
+                        FilterChip(
+                            selected = paymentMethod == method,
+                            onClick = { paymentMethod = method },
+                            label = { Text(method, fontSize = 12.sp) }
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
+                Text("تاريخ التحصيل:", style = MaterialTheme.typography.labelMedium)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(vertical = 4.dp)) {
+                    dateOptions.forEach { (daysAgo, label) ->
+                        FilterChip(
+                            selected = selectedDateOffsetDays == daysAgo,
+                            onClick = { selectedDateOffsetDays = daysAgo },
+                            label = { Text(label, fontSize = 12.sp) }
+                        )
+                    }
+                }
+
+                if (openInvoices.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text("توزيع الدفعة على الفواتير:", style = MaterialTheme.typography.labelMedium)
+                    androidx.compose.foundation.lazy.LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(vertical = 4.dp)) {
+                        item(key = "auto_fifo") {
+                            FilterChip(
+                                selected = selectedSaleId == null,
+                                onClick = { selectedSaleId = null },
+                                label = { Text("تلقائي (الأقدم أولاً)", fontSize = 11.sp) }
+                            )
+                        }
+                        items(openInvoices, key = { it.id }) { sale ->
+                            val openRem = com.example.util.CustomerAccountUtils.effectiveOpenRemaining(sale)
+                            FilterChip(
+                                selected = selectedSaleId == sale.id,
+                                onClick = { selectedSaleId = sale.id },
+                                label = {
+                                    Text(
+                                        "#${com.example.util.InvoiceNumbering.format(sale.invoiceNumber)} (%.0f)".format(Locale.US, openRem),
+                                        fontSize = 11.sp
+                                    )
+                                }
+                            )
+                        }
                     }
                 }
 
@@ -1006,9 +1275,14 @@ fun CustomerPaymentDialog(
                     OutlinedButton(onClick = onDismiss, modifier = Modifier.weight(1f)) { Text("إلغاء") }
                     Button(
                         onClick = {
-                            val amount = amountInput.toDoubleOrNull() ?: 0.0
+                            val amount = com.example.util.PhoneNumberFormatter.normalizeArabicDigits(amountInput).toDoubleOrNull() ?: 0.0
                             if (amount > 0 && selectedAccountId.isNotBlank()) {
-                                onConfirm(amount, selectedAccountId, notes)
+                                val dateMillis = System.currentTimeMillis() - (selectedDateOffsetDays * 24L * 60L * 60L * 1000L)
+                                if (onConfirmWithDetails != null) {
+                                    onConfirmWithDetails(amount, selectedAccountId, notes, paymentMethod, dateMillis, selectedSaleId)
+                                } else {
+                                    onConfirm?.invoke(amount, selectedAccountId, notes)
+                                }
                             }
                         },
                         modifier = Modifier.weight(1.5f).testTag("confirm_payment_button")

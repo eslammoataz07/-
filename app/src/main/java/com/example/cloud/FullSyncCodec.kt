@@ -88,6 +88,7 @@ object FullSyncCodec {
         put("userId", s.userId)
         put("userName", s.userName)
         put("createdAt", s.createdAt)
+        put("dueDate", s.dueDate ?: JSONObject.NULL)
     }
 
     fun decodeSale(obj: JSONObject): SaleEntity {
@@ -118,7 +119,8 @@ object FullSyncCodec {
             notes = obj.optString("notes", ""),
             userId = obj.optString("userId", ""),
             userName = obj.optString("userName", ""),
-            createdAt = obj.optLong("createdAt", System.currentTimeMillis())
+            createdAt = obj.optLong("createdAt", System.currentTimeMillis()),
+            dueDate = obj.optNullableLong("dueDate")
         )
     }
 
@@ -510,28 +512,33 @@ object FullSyncCodec {
         put("saleId", o.saleId ?: JSONObject.NULL)
         put("createdAt", o.createdAt)
         put("deliveredAt", o.deliveredAt ?: JSONObject.NULL)
+        put("updatedAt", o.updatedAt)
     }
 
-    fun decodeOrder(obj: JSONObject): OrderEntity = OrderEntity(
-        id = obj.getString("id"),
-        orderNumber = obj.optLong("orderNumber", 0L),
-        customerId = obj.optNullableString("customerId"),
-        customerName = obj.optString("customerName", ""),
-        customerPhone = obj.optString("customerPhone", ""),
-        address = obj.optString("address", ""),
-        source = obj.optString("source", "WhatsApp"),
-        status = obj.optString("status", OrderStatus.NEW.name),
-        itemsTotal = obj.optDoubleSafe("itemsTotal"),
-        shippingCost = obj.optDoubleSafe("shippingCost"),
-        discount = obj.optDoubleSafe("discount"),
-        finalAmount = obj.optDoubleSafe("finalAmount"),
-        paymentMethod = obj.optString("paymentMethod", "عند الاستلام"),
-        paymentStatus = obj.optString("paymentStatus", "UNPAID"),
-        notes = obj.optString("notes", ""),
-        saleId = obj.optNullableString("saleId"),
-        createdAt = obj.optLong("createdAt", System.currentTimeMillis()),
-        deliveredAt = obj.optNullableLong("deliveredAt")
-    )
+    fun decodeOrder(obj: JSONObject): OrderEntity {
+        val createdAt = obj.optLong("createdAt", System.currentTimeMillis())
+        return OrderEntity(
+            id = obj.getString("id"),
+            orderNumber = obj.optLong("orderNumber", 0L),
+            customerId = obj.optNullableString("customerId"),
+            customerName = obj.optString("customerName", ""),
+            customerPhone = obj.optString("customerPhone", ""),
+            address = obj.optString("address", ""),
+            source = obj.optString("source", "WhatsApp"),
+            status = obj.optString("status", OrderStatus.NEW.name),
+            itemsTotal = obj.optDoubleSafe("itemsTotal"),
+            shippingCost = obj.optDoubleSafe("shippingCost"),
+            discount = obj.optDoubleSafe("discount"),
+            finalAmount = obj.optDoubleSafe("finalAmount"),
+            paymentMethod = obj.optString("paymentMethod", "عند الاستلام"),
+            paymentStatus = obj.optString("paymentStatus", "UNPAID"),
+            notes = obj.optString("notes", ""),
+            saleId = obj.optNullableString("saleId"),
+            createdAt = createdAt,
+            deliveredAt = obj.optNullableLong("deliveredAt"),
+            updatedAt = obj.optLong("updatedAt", createdAt)
+        )
+    }
 
     fun encodeOrderItem(i: OrderItemEntity): JSONObject = JSONObject().apply {
         put("id", i.id)

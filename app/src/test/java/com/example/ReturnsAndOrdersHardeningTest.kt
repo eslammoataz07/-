@@ -766,22 +766,21 @@ class ReturnsAndOrdersHardeningTest {
         )
         db.customerDao().insertCustomer(custA)
 
-        // 1) Same NAME, different phone, no customerId, credit order -> MUST FAIL (never match by name!)
-        val ordByName = repo.createOrder(
-            order = OrderEntity(
-                id = "ord_link_name_only",
-                customerId = null,
-                customerName = "محمد أحمد",
-                customerPhone = "01599998888",
-                itemsTotal = 100.0,
-                finalAmount = 100.0,
-                paymentMethod = "آجل",
-                paymentStatus = "UNPAID"
-            ),
-            items = listOf(
-                OrderItemEntity(id = "oi_ln1", orderId = "ord_link_name_only", productId = prod.id, productName = prod.name, unitPrice = 100.0, quantity = 1.0, subtotal = 100.0)
-            ),
-            currentUser = admin
+        // 1) Legacy unlinked credit order with same NAME, different phone, no customerId -> delivery MUST FAIL (never match by name!)
+        val ordByName = OrderEntity(
+            id = "ord_link_name_only",
+            orderNumber = 2001L,
+            customerId = null,
+            customerName = "محمد أحمد",
+            customerPhone = "01599998888",
+            itemsTotal = 100.0,
+            finalAmount = 100.0,
+            paymentMethod = "آجل",
+            paymentStatus = "UNPAID"
+        )
+        db.orderDao().insertOrder(ordByName)
+        db.orderDao().insertOrderItems(
+            listOf(OrderItemEntity(id = "oi_ln1", orderId = "ord_link_name_only", productId = prod.id, productName = prod.name, unitPrice = 100.0, quantity = 1.0, subtotal = 100.0))
         )
         var nameMatchErr: Throwable? = null
         try {
@@ -844,21 +843,21 @@ class ReturnsAndOrdersHardeningTest {
         db.customerDao().insertCustomer(custDup1)
         db.customerDao().insertCustomer(custDup2)
 
-        val ordAmbiguous = repo.createOrder(
-            order = OrderEntity(
-                id = "ord_link_ambiguous",
-                customerId = null,
-                customerName = "عميل مكرر 1",
-                customerPhone = "00201255556666",
-                itemsTotal = 100.0,
-                finalAmount = 100.0,
-                paymentMethod = "آجل",
-                paymentStatus = "UNPAID"
-            ),
-            items = listOf(
-                OrderItemEntity(id = "oi_ln4", orderId = "ord_link_ambiguous", productId = prod.id, productName = prod.name, unitPrice = 100.0, quantity = 1.0, subtotal = 100.0)
-            ),
-            currentUser = admin
+        // Legacy unlinked order with ambiguous phone (2 customers share same normalized phone) -> delivery MUST THROW clear error!
+        val ordAmbiguous = OrderEntity(
+            id = "ord_link_ambiguous",
+            orderNumber = 2004L,
+            customerId = null,
+            customerName = "عميل مكرر 1",
+            customerPhone = "00201255556666",
+            itemsTotal = 100.0,
+            finalAmount = 100.0,
+            paymentMethod = "آجل",
+            paymentStatus = "UNPAID"
+        )
+        db.orderDao().insertOrder(ordAmbiguous)
+        db.orderDao().insertOrderItems(
+            listOf(OrderItemEntity(id = "oi_ln4", orderId = "ord_link_ambiguous", productId = prod.id, productName = prod.name, unitPrice = 100.0, quantity = 1.0, subtotal = 100.0))
         )
         var ambiguousErr: Throwable? = null
         try {

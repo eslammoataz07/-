@@ -315,8 +315,8 @@ class PerformanceMigrationCrashAndHealthTest {
 
                 // 300 orders + 200 stock_movements + 200 audit_logs to verify newly paged queries
                 val ordStmt = sqlDb.compileStatement(
-                    "INSERT INTO orders (id, orderNumber, customerId, customerName, customerPhone, address, source, status, itemsTotal, shippingCost, discount, finalAmount, paymentMethod, paymentStatus, notes, saleId, createdAt, deliveredAt) " +
-                        "VALUES (?, ?, NULL, ?, ?, 'القاهرة', 'WhatsApp', ?, 250.0, 20.0, 0.0, 270.0, 'نقدي', 'UNPAID', '', NULL, ?, NULL)"
+                    "INSERT INTO orders (id, orderNumber, customerId, customerName, customerPhone, address, source, status, itemsTotal, shippingCost, discount, finalAmount, paymentMethod, paymentStatus, notes, saleId, createdAt, deliveredAt, updatedAt) " +
+                        "VALUES (?, ?, NULL, ?, ?, 'القاهرة', 'WhatsApp', ?, 250.0, 20.0, 0.0, 270.0, 'نقدي', 'UNPAID', '', NULL, ?, NULL, ?)"
                 )
                 val ordStatuses = arrayOf("NEW", "PREPARING", "SHIPPED", "DELIVERED", "CANCELLED")
                 for (o in 0 until 300) {
@@ -328,6 +328,7 @@ class PerformanceMigrationCrashAndHealthTest {
                     ordStmt.bindString(4, "0100000${o.toString().padStart(4, '0')}")
                     ordStmt.bindString(5, ordStatuses[o % ordStatuses.size])
                     ordStmt.bindLong(6, ts)
+                    ordStmt.bindLong(7, ts)
                     ordStmt.executeInsert()
                 }
                 ordStmt.close()

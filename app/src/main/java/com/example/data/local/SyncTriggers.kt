@@ -17,7 +17,7 @@ import com.example.data.model.SyncStateEntity
  */
 object SyncTriggers {
 
-    const val TRIGGERS_VERSION = "4"
+    const val TRIGGERS_VERSION = "5"
 
     private const val NOW_MS_EXPR =
         "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)"
@@ -57,7 +57,7 @@ object SyncTriggers {
             tableName = "customers",
             trackedUpdateColumns = listOf(
                 "name", "phone", "whatsapp", "email", "address", "notes",
-                "creditLimit", "isUnreliable", "unreliableReason", "isActive", "createdAt"
+                "creditLimit", "creditDays", "isUnreliable", "unreliableReason", "isActive", "createdAt"
             ),
             hasAggregatedColumns = true // excludes balance
         ),
@@ -98,7 +98,8 @@ object SyncTriggers {
                 "showPartyDetails", "showItemCodes", "showInvoiceBarcode", "showReprintLabel",
                 "printFontScale", "showStoreAddress", "showStorePhone", "showTaxNumber",
                 "showCommercialReg", "shippingCompaniesJson", "waybillPaperSize",
-                "waybillShowLogo", "waybillFooterNote", "whatsappShippingTemplate"
+                "waybillShowLogo", "waybillFooterNote", "whatsappShippingTemplate",
+                "whatsappPaymentReminderTemplate"
             ),
             hasAggregatedColumns = true // excludes activeUserId, sampleDataLoaded
         ),

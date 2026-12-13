@@ -8,6 +8,32 @@ import com.example.util.sumMoney
 import kotlinx.coroutines.flow.first
 import java.util.UUID
 
+data class CustomerPaymentAllocation(
+    val saleId: String,
+    val invoiceNumber: Long,
+    val amountApplied: Double,
+    val invoiceRemainingAfter: Double
+)
+
+data class CustomerPaymentReceipt(
+    val receiptNumber: String,
+    val date: Long,
+    val customerId: String,
+    val customerName: String,
+    val customerPhone: String,
+    val accountId: String,
+    val accountName: String,
+    val paymentMethod: String,
+    val totalAmount: Double,
+    val excessCreditAmount: Double,
+    val balanceBefore: Double,
+    val balanceAfter: Double,
+    val allocations: List<CustomerPaymentAllocation>,
+    val notes: String,
+    val userName: String,
+    val isVoided: Boolean = false
+)
+
 /**
  * Internal domain delegate for Treasury Accounts, Customer/Supplier Payments,
  * Personal Withdrawals/Deposits, Transfers, Expenses/Incomes, and Reconciliation.
@@ -16,6 +42,30 @@ internal class StoreFinanceLedgerDelegate(
     private val db: AppDatabase,
     private val repo: StoreRepository
 ) {
+    private suspend fun allocateNextReceiptNumber(deviceIdx: Int): String {
+        val existingRefs = db.customerLedgerDao().getPaymentReceiptRefNumbers()
+        val existingSet = existingRefs.toHashSet()
+        val rangeStart = com.example.util.InvoiceNumbering.rangeStart(deviceIdx)
+        val normalRangeEnd = com.example.util.InvoiceNumbering.normalRangeEnd(deviceIdx)
+        val rangeLimit = com.example.util.InvoiceNumbering.rangeEnd(deviceIdx)
+        val maxInRange = existingRefs
+            .asSequence()
+            .mapNotNull { ref ->
+                val raw = ref.removePrefix("RCP-")
+                com.example.util.InvoiceNumbering.parse(raw)
+            }
+            .filter { it in rangeStart..normalRangeEnd }
+            .maxOrNull()
+        var candidate = com.example.util.InvoiceNumbering.nextNumber(deviceIdx, maxInRange, 3000L)
+        while ("RCP-${com.example.util.InvoiceNumbering.format(candidate)}" in existingSet) {
+            candidate++
+            if (candidate > rangeLimit) {
+                throw IllegalStateException("نفدت أرقام إيصالات التحصيل المتاحة لنطاق الجهاز #$deviceIdx")
+            }
+        }
+        return "RCP-${com.example.util.InvoiceNumbering.format(candidate)}"
+    }
+
     suspend fun payoutCustomerCredit(
         customerId: String,
         amount: Double,
@@ -26,6 +76,9 @@ internal class StoreFinanceLedgerDelegate(
         repo.requireAuthorizedActor(currentUser, Permissions.CUSTOMERS_COLLECT, "صرف رصيد للعميل")
         val roundedAmount = round2(amount)
         require(roundedAmount > 0) { "مبلغ الصرف يجب أن يكون أكبر من الصفر" }
+        require(accountId.isNotBlank()) { "يجب تحديد الخزينة أو الحساب" }
+        db.accountDao().getAccountById(accountId)
+            ?: throw IllegalArgumentException("الخزينة أو الحساب المحدد غير موجود")
         val customer = db.customerDao().getCustomerById(customerId)
             ?: throw IllegalArgumentException("العميل غير موجود")
         val availableCredit = if (customer.balance < 0) round2(-customer.balance) else 0.0
@@ -99,47 +152,130 @@ internal class StoreFinanceLedgerDelegate(
         )
     }
 
-    // Customer Debt Payment (FIFO distribution across open invoices)
+    // Customer Debt Payment (backward-compatible wrapper delegating to full receipt flow)
     suspend fun recordCustomerPayment(
         customerId: String,
         amount: Double,
         accountId: String,
         notes: String,
         currentUser: UserEntity?
-    ) = db.withTransaction {
-        repo.requireAuthorizedActor(currentUser, Permissions.CUSTOMERS_COLLECT, "تحصيل دفعة من العميل")
+    ) {
+        recordCustomerPaymentWithReceipt(
+            customerId = customerId,
+            amount = amount,
+            accountId = accountId,
+            notes = notes,
+            currentUser = currentUser
+        )
+    }
+
+    /**
+     * Collects a customer payment inside a single Room transaction:
+     * - Validates permission, account existence, positive amount, and non-future paymentDate.
+     * - Allocates a cross-device unique receipt number `RCP-...` using InvoiceNumbering.
+     * - Pays targetSaleId first (if provided), then open invoices FIFO, posting one PAYMENT ledger
+     *   entry per invoice (`refId = sale.id`, `refNumber = receiptNo`) plus one for excess credit (`refId = null`).
+     * - Records one `CUSTOMER_PAYMENT` financial transaction with `referenceNumber = receiptNo`.
+     */
+    suspend fun recordCustomerPaymentWithReceipt(
+        customerId: String,
+        amount: Double,
+        accountId: String,
+        notes: String,
+        currentUser: UserEntity?,
+        paymentDate: Long = System.currentTimeMillis(),
+        paymentMethod: String = "",
+        targetSaleId: String? = null
+    ): CustomerPaymentReceipt = db.withTransaction {
+        val actor = repo.requireAuthorizedActor(currentUser, Permissions.CUSTOMERS_COLLECT, "تحصيل دفعة من العميل")
         val roundedAmount = round2(amount)
-        require(roundedAmount > 0) { "مبلغ التحصيل يجب أن يكون أكبر من الصفر" }
+        require(roundedAmount > 0.0) { "مبلغ التحصيل يجب أن يكون أكبر من الصفر" }
+        require(accountId.isNotBlank()) { "يجب تحديد الخزينة أو الحساب للتحصيل" }
+        val account = db.accountDao().getAccountById(accountId)
+            ?: throw IllegalArgumentException("الخزينة أو الحساب المحدد غير موجود")
+        val now = System.currentTimeMillis()
+        if (paymentDate > now + 60_000L) {
+            throw IllegalArgumentException("لا يمكن تسجيل دفعة تحصيل بتاريخ مستقبلي")
+        }
         val customer = db.customerDao().getCustomerById(customerId)
             ?: throw IllegalArgumentException("العميل غير موجود")
 
-        // 1. Distribute payment FIFO across open invoices for this customer
-        var remainingToDistribute = roundedAmount
-        val openInvoices = db.saleDao().getOpenInvoicesForCustomer(customerId)
+        val balanceBefore = round2(customer.balance)
+        val receiptNumber = allocateNextReceiptNumber(repo.currentDeviceIndex())
+        val effectiveMethod = paymentMethod.trim().ifBlank { account.name }
+        val cleanNotes = notes.trim()
 
-        for (sale in openInvoices) {
+        // Build ordered open invoices list (targetSaleId first if specified, then FIFO)
+        val openInvoices = db.saleDao().getOpenInvoicesForCustomer(customerId)
+        val orderedInvoices: List<SaleEntity> = if (!targetSaleId.isNullOrBlank()) {
+            val targetSale = openInvoices.firstOrNull { it.id == targetSaleId }
+                ?: throw IllegalArgumentException("الفاتورة المحددة غير مفتوحة أو لا تخص هذا العميل")
+            listOf(targetSale) + openInvoices.filter { it.id != targetSaleId }
+        } else {
+            openInvoices
+        }
+
+        var remainingToDistribute = roundedAmount
+        val allocations = mutableListOf<CustomerPaymentAllocation>()
+        val methodSuffix = if (effectiveMethod.isNotBlank()) " ($effectiveMethod)" else ""
+        val noteSuffix = if (cleanNotes.isNotBlank()) " - $cleanNotes" else ""
+
+        for (sale in orderedInvoices) {
             if (remainingToDistribute <= 0.0001) break
             val unpaidInvoiceRemaining = round2(maxOf(0.0, sale.remainingAmount - sale.debtOffsetAmount))
-            if (unpaidInvoiceRemaining > 0) {
+            if (unpaidInvoiceRemaining > 0.0001) {
                 val payForThis = round2(minOf(unpaidInvoiceRemaining, remainingToDistribute))
                 val newPaid = round2(sale.paidAmount + payForThis)
                 val newRemaining = round2(maxOf(0.0, sale.remainingAmount - payForThis))
+                val remainingAfter = round2(maxOf(0.0, newRemaining - sale.debtOffsetAmount))
                 db.saleDao().updateSale(sale.copy(paidAmount = newPaid, remainingAmount = newRemaining))
+
+                val invNumFormatted = com.example.util.InvoiceNumbering.format(sale.invoiceNumber)
+                repo.postCustomerEntry(
+                    customerId = customerId,
+                    type = CustomerLedgerType.PAYMENT.name,
+                    debit = 0.0,
+                    credit = payForThis,
+                    refId = sale.id,
+                    refNumber = receiptNumber,
+                    userId = actor.id,
+                    notes = "سداد فاتورة #$invNumFormatted$methodSuffix$noteSuffix",
+                    date = paymentDate
+                )
+                allocations.add(
+                    CustomerPaymentAllocation(
+                        saleId = sale.id,
+                        invoiceNumber = sale.invoiceNumber,
+                        amountApplied = payForThis,
+                        invoiceRemainingAfter = remainingAfter
+                    )
+                )
                 remainingToDistribute = round2(remainingToDistribute - payForThis)
             }
         }
 
-        // 2. Post payment entry to ledger (excess over debt naturally creates store credit)
-        repo.postCustomerEntry(
-            customerId = customerId,
-            type = CustomerLedgerType.PAYMENT.name,
-            debit = 0.0,
-            credit = roundedAmount,
-            userId = currentUser?.id ?: "",
-            notes = "سداد دفعة من العميل: $notes"
-        )
+        val excessCredit = if (remainingToDistribute > 0.005) round2(remainingToDistribute) else 0.0
+        if (excessCredit > 0.0) {
+            repo.postCustomerEntry(
+                customerId = customerId,
+                type = CustomerLedgerType.PAYMENT.name,
+                debit = 0.0,
+                credit = excessCredit,
+                refId = null,
+                refNumber = receiptNumber,
+                userId = actor.id,
+                notes = if (allocations.isEmpty()) {
+                    "سداد دفعة من العميل$methodSuffix$noteSuffix"
+                } else {
+                    "رصيد دائن زائد من إيصال $receiptNumber$methodSuffix$noteSuffix"
+                },
+                date = paymentDate
+            )
+        }
 
-        // 3. Receive cash into treasury account
+        val balanceAfter = round2(db.customerDao().getCustomerById(customerId)?.balance ?: (balanceBefore - roundedAmount))
+
+        // Receive cash into treasury account (single transaction linked by receiptNumber)
         db.accountDao().adjustAccountBalance(accountId, roundedAmount)
         db.accountDao().insertTransaction(
             FinancialTransactionEntity(
@@ -147,19 +283,218 @@ internal class StoreFinanceLedgerDelegate(
                 type = TransactionType.CUSTOMER_PAYMENT.name,
                 amount = roundedAmount,
                 referenceId = customerId,
-                referenceNumber = "PAY-CUST",
+                referenceNumber = receiptNumber,
                 category = "تحصيل مديونية",
-                notes = "تحصيل دفعة من العميل ${customer.name}: $notes",
-                userId = currentUser?.id ?: ""
+                notes = "تحصيل إيصال $receiptNumber من العميل ${customer.name}$methodSuffix$noteSuffix",
+                date = paymentDate,
+                userId = actor.id
             )
         )
 
+        val allocSummary = if (allocations.isNotEmpty()) {
+            " | فواتير: " + allocations.joinToString("، ") { "#${com.example.util.InvoiceNumbering.format(it.invoiceNumber)} (${it.amountApplied})" }
+        } else ""
         db.auditLogDao().insertLog(
             AuditLogEntity(
-                userId = currentUser?.id ?: "",
-                userName = currentUser?.fullName ?: "النظام",
+                userId = actor.id,
+                userName = actor.fullName,
                 action = "تحصيل من عميل",
-                details = "تحصيل $roundedAmount ج.م من ${customer.name}"
+                details = "إيصال $receiptNumber: تحصيل $roundedAmount ج.م من ${customer.name} إلى ${account.name}$allocSummary"
+            )
+        )
+
+        CustomerPaymentReceipt(
+            receiptNumber = receiptNumber,
+            date = paymentDate,
+            customerId = customer.id,
+            customerName = customer.name,
+            customerPhone = customer.phone,
+            accountId = account.id,
+            accountName = account.name,
+            paymentMethod = effectiveMethod,
+            totalAmount = roundedAmount,
+            excessCreditAmount = excessCredit,
+            balanceBefore = balanceBefore,
+            balanceAfter = balanceAfter,
+            allocations = allocations,
+            notes = cleanNotes,
+            userName = actor.fullName,
+            isVoided = false
+        )
+    }
+
+    /**
+     * Reconstructs a [CustomerPaymentReceipt] by receiptNumber from persisted ledger & treasury records.
+     */
+    suspend fun getReceiptByNumber(receiptNumber: String): CustomerPaymentReceipt? {
+        val cleanRef = receiptNumber.trim()
+        if (cleanRef.isEmpty()) return null
+        val entries = db.customerLedgerDao().getEntriesByRefNumber(cleanRef)
+            .filter { it.type == CustomerLedgerType.PAYMENT.name }
+        if (entries.isEmpty()) return null
+
+        val customerId = entries.first().customerId
+        val customer = db.customerDao().getCustomerById(customerId)
+        val totalAmount = sumMoney(entries.map { it.credit })
+        val excessCredit = sumMoney(entries.filter { it.refId.isNullOrBlank() }.map { it.credit })
+        val firstEntry = entries.first()
+        val lastEntry = entries.last()
+        val balanceAfter = round2(lastEntry.runningBalance)
+        val balanceBefore = round2(balanceAfter + totalAmount)
+
+        val tx = db.accountDao().getTransactionByTypeAndRef(TransactionType.CUSTOMER_PAYMENT.name, cleanRef)
+        val account = tx?.accountId?.let { db.accountDao().getAccountById(it) }
+        val user = firstEntry.userId.takeIf { it.isNotBlank() }?.let { db.userDao().getUserById(it) }
+        val isVoided = db.customerLedgerDao().getEntriesByRefNumber("VOID-$cleanRef")
+            .any { it.type == CustomerLedgerType.VOID.name }
+
+        val allocations = entries.filter { !it.refId.isNullOrBlank() }.mapNotNull { entry ->
+            val sale = entry.refId?.let { db.saleDao().getSaleById(it) }
+            if (sale != null) {
+                CustomerPaymentAllocation(
+                    saleId = sale.id,
+                    invoiceNumber = sale.invoiceNumber,
+                    amountApplied = round2(entry.credit),
+                    invoiceRemainingAfter = round2(maxOf(0.0, sale.remainingAmount - sale.debtOffsetAmount))
+                )
+            } else null
+        }
+
+        return CustomerPaymentReceipt(
+            receiptNumber = cleanRef,
+            date = firstEntry.date,
+            customerId = customerId,
+            customerName = customer?.name ?: "عميل",
+            customerPhone = customer?.phone ?: "",
+            accountId = account?.id ?: tx?.accountId.orEmpty(),
+            accountName = account?.name ?: "الخزينة",
+            paymentMethod = account?.name ?: "",
+            totalAmount = totalAmount,
+            excessCreditAmount = excessCredit,
+            balanceBefore = balanceBefore,
+            balanceAfter = balanceAfter,
+            allocations = allocations,
+            notes = firstEntry.notes,
+            userName = user?.fullName ?: "النظام",
+            isVoided = isVoided
+        )
+    }
+
+    /**
+     * Atomically voids a customer payment receipt:
+     * - Requires `CUSTOMERS_ADJUST_BALANCE` permission and a non-blank reason.
+     * - Idempotent: rejects if already voided.
+     * - Prevents treasury account from going negative unless actor is ADMIN.
+     * - Restores `paidAmount`/`remainingAmount` on all invoices paid by this receipt.
+     * - Posts reversing `VOID` ledger entries mirroring each original entry (`refNumber = "VOID-$receiptNumber"`).
+     * - Reverses treasury via `adjustAccountBalance(accountId, -total)` + signed `ADJUSTMENT(-total)` transaction.
+     */
+    suspend fun voidCustomerPayment(
+        receiptNumber: String,
+        reason: String,
+        currentUser: UserEntity?
+    ) = db.withTransaction {
+        val actor = repo.requireAuthorizedActor(
+            currentUser,
+            Permissions.CUSTOMERS_ADJUST_BALANCE,
+            "إلغاء دفعة تحصيل عميل"
+        )
+        val cleanReceipt = receiptNumber.trim()
+        require(cleanReceipt.isNotEmpty()) { "رقم إيصال التحصيل مطلوب" }
+        val cleanReason = reason.trim()
+        require(cleanReason.isNotEmpty()) { "سبب إلغاء دفعة التحصيل إجباري" }
+
+        val originalEntries = db.customerLedgerDao().getEntriesByRefNumber(cleanReceipt)
+            .filter { it.type == CustomerLedgerType.PAYMENT.name }
+        if (originalEntries.isEmpty()) {
+            throw IllegalArgumentException("لم يتم العثور على إيصال التحصيل ($cleanReceipt)")
+        }
+
+        val voidRef = "VOID-$cleanReceipt"
+        val existingVoids = db.customerLedgerDao().getEntriesByRefNumber(voidRef)
+            .filter { it.type == CustomerLedgerType.VOID.name }
+        if (existingVoids.isNotEmpty()) {
+            throw IllegalStateException("تم إلغاء إيصال التحصيل ($cleanReceipt) مسبقاً")
+        }
+
+        val customerId = originalEntries.first().customerId
+        val customer = db.customerDao().getCustomerById(customerId)
+            ?: throw IllegalArgumentException("العميل المرتبط بالإيصال غير موجود")
+        val totalAmount = sumMoney(originalEntries.map { it.credit })
+        require(totalAmount > 0.0) { "قيمة الإيصال غير صالحة للإلغاء" }
+
+        val originalTx = db.accountDao().getTransactionByTypeAndRef(
+            TransactionType.CUSTOMER_PAYMENT.name,
+            cleanReceipt
+        )
+        if (originalTx != null && originalTx.accountId.isNotBlank()) {
+            val account = db.accountDao().getAccountById(originalTx.accountId)
+            if (account != null && round2(account.balance - totalAmount) < -0.005) {
+                if (actor.role != UserRole.ADMIN.name) {
+                    throw IllegalStateException(
+                        "لا يمكن إلغاء الدفعة لأن رصيد الخزينة (${account.name}: ${round2(account.balance)} ج.م) سيصبح سالباً. يتطلب صلاحية المدير العام."
+                    )
+                }
+            }
+        }
+
+        // 1. Restore paidAmount & remainingAmount on each affected invoice
+        for (entry in originalEntries) {
+            val saleId = entry.refId?.takeIf { it.isNotBlank() } ?: continue
+            val sale = db.saleDao().getSaleById(saleId) ?: continue
+            if (sale.status == SaleStatus.VOIDED.name) continue
+            val amountToRestore = round2(entry.credit)
+            val restoredPaid = round2(maxOf(0.0, sale.paidAmount - amountToRestore))
+            val restoredRemaining = round2(minOf(sale.finalAmount, sale.remainingAmount + amountToRestore))
+            db.saleDao().updateSale(
+                sale.copy(
+                    paidAmount = restoredPaid,
+                    remainingAmount = restoredRemaining
+                )
+            )
+        }
+
+        // 2. Post reversing VOID ledger entries mirroring each original entry
+        val now = System.currentTimeMillis()
+        for (entry in originalEntries) {
+            repo.postCustomerEntry(
+                customerId = customerId,
+                type = CustomerLedgerType.VOID.name,
+                debit = round2(entry.credit),
+                credit = 0.0,
+                refId = entry.refId,
+                refNumber = voidRef,
+                userId = actor.id,
+                notes = "إلغاء إيصال تحصيل $cleanReceipt: $cleanReason",
+                date = now
+            )
+        }
+
+        // 3. Reverse treasury with signed negative ADJUSTMENT (keeps ProjectCashCalculator & LedgerRecomputer exact)
+        if (originalTx != null && originalTx.accountId.isNotBlank()) {
+            db.accountDao().adjustAccountBalance(originalTx.accountId, -totalAmount)
+            db.accountDao().insertTransaction(
+                FinancialTransactionEntity(
+                    accountId = originalTx.accountId,
+                    type = TransactionType.ADJUSTMENT.name,
+                    amount = -totalAmount,
+                    referenceId = customerId,
+                    referenceNumber = voidRef,
+                    category = "إلغاء تحصيل عميل",
+                    notes = "عكس إلغاء إيصال تحصيل $cleanReceipt للعميل ${customer.name} - السبب: $cleanReason",
+                    date = now,
+                    userId = actor.id
+                )
+            )
+        }
+
+        // 4. Audit log
+        db.auditLogDao().insertLog(
+            AuditLogEntity(
+                userId = actor.id,
+                userName = actor.fullName,
+                action = "إلغاء دفعة تحصيل عميل",
+                details = "إلغاء إيصال $cleanReceipt بمبلغ $totalAmount ج.م للعميل ${customer.name} - السبب: $cleanReason"
             )
         )
     }

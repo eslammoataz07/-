@@ -9,6 +9,13 @@ import com.example.util.round2
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 
+data class OrderSaveOutcome(
+    val order: OrderEntity,
+    val autoCreatedCustomer: CustomerEntity? = null,
+    val linkedExistingCustomer: CustomerEntity? = null,
+    val customerNotice: String? = null
+)
+
 /**
  * Internal domain delegate for Orders and Order Shipments extracted from StoreRepository.
  * Preserves all transaction boundaries, permission checks, stock validation, and audit logs.
@@ -27,6 +34,13 @@ internal class StoreOrdersDelegate(
         )
     }
 
+    internal data class ResolvedOrderCustomer(
+        val customerId: String?,
+        val autoCreatedCustomer: CustomerEntity? = null,
+        val linkedExistingCustomer: CustomerEntity? = null,
+        val notice: String? = null
+    )
+
     suspend fun getOrderById(id: String) = db.orderDao().getOrderById(id)
     suspend fun getOrderBySaleId(saleId: String) = db.orderDao().getOrderBySaleId(saleId)
     suspend fun getOrderItems(orderId: String) = db.orderDao().getItemsForOrderSync(orderId)
@@ -35,13 +49,130 @@ internal class StoreOrdersDelegate(
     fun getOrderItemMaterialsFlow(orderId: String): Flow<List<OrderItemMaterialEntity>> =
         db.orderItemMaterialDao().getMaterialsForOrderFlow(orderId)
 
+    /**
+     * Resolves or auto-creates a customer inside the active order Room transaction.
+     * Rules:
+     * 1) If order.customerId points to an existing customer, keep the link without modifying that customer.
+     * 2) Otherwise normalize phone with unified PhoneNumberFormatter + store defaultCountryCode.
+     *    - Blank/invalid phone: no customer created, order still saved with an informational notice.
+     *    - 1 phone match: link to that existing customer without modifying their record.
+     *    - >1 phone matches: pick the most recently active customer and return a warning notice.
+     *    - 0 matches: create new CustomerEntity in the same transaction, link order.customerId, log in audit_logs.
+     *    NEVER match by name alone.
+     */
+    internal suspend fun resolveOrCreateCustomerForOrder(
+        order: OrderEntity,
+        orderNumber: Long,
+        actor: UserEntity
+    ): ResolvedOrderCustomer {
+        val explicitCustomerId = order.customerId?.trim().takeIf { !it.isNullOrEmpty() }
+        if (explicitCustomerId != null) {
+            val existing = db.customerDao().getCustomerById(explicitCustomerId)
+            if (existing != null) {
+                return ResolvedOrderCustomer(
+                    customerId = existing.id,
+                    linkedExistingCustomer = existing
+                )
+            }
+        }
+
+        val defaultCountryCode = db.storeSettingsDao().getSettings()?.defaultCountryCode
+            ?: com.example.util.PhoneNumberFormatter.DEFAULT_COUNTRY_CODE
+        val formattedPhone = com.example.util.PhoneNumberFormatter.formatForWhatsApp(
+            rawPhone = order.customerPhone,
+            defaultCountryCode = defaultCountryCode
+        )
+        if (formattedPhone == null) {
+            return ResolvedOrderCustomer(
+                customerId = null,
+                notice = "لم يُسجَّل العميل لأن رقم الهاتف غير مُدخل أو غير صالح"
+            )
+        }
+
+        val allCustomers = db.customerDao().getAllCustomersList()
+        val matches = allCustomers.filter { c ->
+            val normPhone = com.example.util.PhoneNumberFormatter.formatForWhatsApp(c.phone, defaultCountryCode)
+                ?: com.example.util.DuplicateGuard.normalizePhoneWithCountryCode(c.phone, defaultCountryCode).takeIf { it.isNotEmpty() }
+            if (normPhone != null) {
+                normPhone == formattedPhone
+            } else {
+                val normWa = com.example.util.PhoneNumberFormatter.formatForWhatsApp(c.whatsapp, defaultCountryCode)
+                    ?: com.example.util.DuplicateGuard.normalizePhoneWithCountryCode(c.whatsapp, defaultCountryCode).takeIf { it.isNotEmpty() }
+                normWa == formattedPhone
+            }
+        }
+
+        return when {
+            matches.size == 1 -> {
+                val existing = matches.first()
+                ResolvedOrderCustomer(
+                    customerId = existing.id,
+                    linkedExistingCustomer = existing
+                )
+            }
+            matches.size > 1 -> {
+                val picked = matches.sortedWith(
+                    compareByDescending<CustomerEntity> { it.isActive }
+                        .thenByDescending { it.updatedAt }
+                        .thenByDescending { it.createdAt }
+                ).first()
+                ResolvedOrderCustomer(
+                    customerId = picked.id,
+                    linkedExistingCustomer = picked,
+                    notice = "وُجد أكثر من عميل بنفس الرقم؛ تم ربط الطلب بالأحدث نشاطاً (${picked.name})"
+                )
+            }
+            else -> {
+                val formattedOrderNum = InvoiceNumbering.format(orderNumber)
+                val trimmedPhone = order.customerPhone.trim()
+                val resolvedName = order.customerName.trim().ifBlank { trimmedPhone }
+                val newCustomer = CustomerEntity(
+                    name = resolvedName,
+                    phone = trimmedPhone,
+                    whatsapp = trimmedPhone,
+                    address = order.address.trim(),
+                    notes = "أُنشئ تلقائيًا من طلب أونلاين #$formattedOrderNum",
+                    balance = 0.0,
+                    isActive = true
+                )
+                db.customerDao().insertCustomer(newCustomer)
+                db.auditLogDao().insertLog(
+                    AuditLogEntity(
+                        userId = actor.id,
+                        userName = actor.fullName,
+                        action = "تسجيل عميل تلقائي من طلب",
+                        details = "تم تسجيل العميل «${newCustomer.name}» (${newCustomer.phone}) تلقائياً من الطلب #$formattedOrderNum"
+                    )
+                )
+                ResolvedOrderCustomer(
+                    customerId = newCustomer.id,
+                    autoCreatedCustomer = newCustomer,
+                    notice = "تم تسجيل العميل «${newCustomer.name}» تلقائيًا في قائمة العملاء"
+                )
+            }
+        }
+    }
+
     suspend fun createOrder(
         order: OrderEntity,
         items: List<OrderItemEntity>,
         currentUser: UserEntity?,
         itemMaterials: Map<String, List<CustomJobMaterialInput>> = emptyMap()
-    ): OrderEntity = db.withTransaction {
+    ): OrderEntity = createOrderWithOutcome(order, items, currentUser, itemMaterials).order
+
+    suspend fun createOrderWithOutcome(
+        order: OrderEntity,
+        items: List<OrderItemEntity>,
+        currentUser: UserEntity?,
+        itemMaterials: Map<String, List<CustomJobMaterialInput>> = emptyMap()
+    ): OrderSaveOutcome = db.withTransaction {
         val actor = repo.requireAuthorizedActor(currentUser, Permissions.ORDERS_MANAGE, "إنشاء طلب جديد")
+
+        // Idempotency guard FIRST so retries / double-clicks with the same order.id never create duplicate customers
+        val existingByOrderId = db.orderDao().getOrderById(order.id)
+        if (existingByOrderId != null) {
+            throw IllegalStateException("تم حفظ هذا الطلب مسبقاً برقم #${existingByOrderId.orderNumber}")
+        }
 
         if (items.isEmpty()) {
             throw IllegalArgumentException("لا يمكن إنشاء طلب فارغ بدون أصناف")
@@ -129,8 +260,13 @@ internal class StoreOrdersDelegate(
             InvoiceNumbering.normalRangeEnd(deviceIdx)
         )
         val nextOrderNumber = InvoiceNumbering.nextNumber(deviceIdx, maxOrderInRange, 2000L)
+
+        // Resolve existing customer or auto-register new customer atomically within this transaction
+        val resolvedCustomer = resolveOrCreateCustomerForOrder(order, nextOrderNumber, actor)
+
         val finalOrder = order.copy(
             orderNumber = nextOrderNumber,
+            customerId = resolvedCustomer.customerId,
             itemsTotal = computedItemsTotal,
             shippingCost = roundedShipping,
             discount = roundedDiscount,
@@ -193,7 +329,328 @@ internal class StoreOrdersDelegate(
                 details = "طلب #${finalOrder.orderNumber} للعميل ${finalOrder.customerName} بقيمة ${finalOrder.finalAmount} ج.م"
             )
         )
-        finalOrder
+        OrderSaveOutcome(
+            order = finalOrder,
+            autoCreatedCustomer = resolvedCustomer.autoCreatedCustomer,
+            linkedExistingCustomer = resolvedCustomer.linkedExistingCustomer,
+            customerNotice = resolvedCustomer.notice
+        )
+    }
+
+    suspend fun updateOrder(
+        orderId: String,
+        updatedOrder: OrderEntity,
+        items: List<OrderItemEntity>,
+        currentUser: UserEntity?,
+        itemMaterials: Map<String, List<CustomJobMaterialInput>> = emptyMap()
+    ): OrderEntity = updateOrderWithOutcome(orderId, updatedOrder, items, currentUser, itemMaterials).order
+
+    suspend fun updateOrderWithOutcome(
+        orderId: String,
+        updatedOrder: OrderEntity,
+        items: List<OrderItemEntity>,
+        currentUser: UserEntity?,
+        itemMaterials: Map<String, List<CustomJobMaterialInput>> = emptyMap()
+    ): OrderSaveOutcome = db.withTransaction {
+        val actor = repo.requireAuthorizedActor(currentUser, Permissions.ORDERS_MANAGE, "تعديل طلب أونلاين")
+
+        val existing = db.orderDao().getOrderById(orderId)
+            ?: throw IllegalStateException("الطلب غير موجود")
+        val existingItems = db.orderDao().getItemsForOrderSync(orderId)
+        val existingMaterials = db.orderItemMaterialDao().getMaterialsForOrder(orderId)
+        val existingShipment = db.shipmentDao().getShipmentForOrder(orderId)
+
+        if (existing.status != OrderStatus.NEW.name) {
+            throw IllegalStateException("تغيّرت حالة الطلب، لا يمكن تعديله")
+        }
+        if (existing.saleId != null) {
+            throw IllegalStateException("تم تحويل الطلب إلى فاتورة بالفعل، لا يمكن تعديله")
+        }
+        if (existingShipment != null) {
+            throw IllegalStateException("الطلب مرتبط ببوليصة شحن، لا يمكن تعديله")
+        }
+
+        if (items.isEmpty()) {
+            throw IllegalArgumentException("لا يمكن حفظ طلب فارغ بدون أصناف")
+        }
+        val trimmedPaymentMethod = updatedOrder.paymentMethod.trim()
+        if (trimmedPaymentMethod !in ALLOWED_ORDER_PAYMENT_METHODS) {
+            throw IllegalArgumentException("طريقة الدفع غير صالحة للطلب: ${updatedOrder.paymentMethod}")
+        }
+
+        val roundedShipping = round2(updatedOrder.shippingCost)
+        val roundedDiscount = round2(updatedOrder.discount)
+        val roundedFinal = round2(updatedOrder.finalAmount)
+        if (roundedShipping < 0.0) {
+            throw IllegalArgumentException("تكلفة الشحن لا يمكن أن تكون سالبة")
+        }
+        if (roundedDiscount < 0.0) {
+            throw IllegalArgumentException("قيمة خصم الطلب لا يمكن أن تكون سالبة")
+        }
+        if (roundedFinal < 0.0) {
+            throw IllegalArgumentException("إجمالي الطلب لا يمكن أن يكون سالباً")
+        }
+
+        for (item in items) {
+            if (item.quantity <= 0.0) {
+                throw IllegalArgumentException("الكمية يجب أن تكون أكبر من الصفر للصنف ${item.productName}")
+            }
+            if (item.unitPrice < 0.0) {
+                throw IllegalArgumentException("سعر الصنف لا يمكن أن يكون سالباً للصنف ${item.productName}")
+            }
+            if (item.discount < 0.0) {
+                throw IllegalArgumentException("خصم الصنف لا يمكن أن يكون سالباً للصنف ${item.productName}")
+            }
+            val lineGross = calcLineGross(item.unitPrice, item.quantity)
+            val roundedItemDiscount = round2(item.discount)
+            if (roundedItemDiscount > lineGross + 0.01) {
+                throw IllegalArgumentException(
+                    "خصم الصنف ($roundedItemDiscount) لا يمكن أن يتجاوز إجمالي البند ($lineGross) للصنف ${item.productName}"
+                )
+            }
+            val expectedLineSub = round2((lineGross - roundedItemDiscount).coerceAtLeast(0.0))
+            if (kotlin.math.abs(round2(item.subtotal) - expectedLineSub) > 0.01) {
+                throw IllegalArgumentException(
+                    "إجمالي السطر (${round2(item.subtotal)}) لا يطابق السعر × الكمية - الخصم ($expectedLineSub) للصنف ${item.productName}"
+                )
+            }
+        }
+
+        val computedItemsTotal = com.example.util.sumMoney(items.map { it.subtotal })
+        val providedItemsTotal = round2(updatedOrder.itemsTotal)
+        if (providedItemsTotal != 0.0 && kotlin.math.abs(providedItemsTotal - computedItemsTotal) > 0.01) {
+            throw IllegalArgumentException(
+                "إجمالي الأصناف ($providedItemsTotal) لا يطابق مجموع بنود الطلب ($computedItemsTotal)"
+            )
+        }
+        if (roundedDiscount > computedItemsTotal + 0.01) {
+            throw IllegalArgumentException(
+                "خصم الطلب ($roundedDiscount) لا يمكن أن يتجاوز مجموع بنود الطلب ($computedItemsTotal)"
+            )
+        }
+        val expectedFinal = round2((computedItemsTotal - roundedDiscount + roundedShipping).coerceAtLeast(0.0))
+        if (kotlin.math.abs(roundedFinal - expectedFinal) > 0.01) {
+            throw IllegalArgumentException(
+                "إجمالي الطلب ($roundedFinal) لا يطابق مجموع الأصناف ($computedItemsTotal) - الخصم ($roundedDiscount) + الشحن ($roundedShipping) = $expectedFinal"
+            )
+        }
+
+        // Enforce identical discount & min-price permissions as createOrder / POS createSale
+        repo.enforceDiscountAndMinPricePermissions(
+            actor = actor,
+            lines = items.map {
+                StoreRepository.DiscountValidationLine(
+                    productId = it.productId,
+                    productName = it.productName,
+                    unitPrice = it.unitPrice,
+                    quantity = it.quantity,
+                    lineDiscount = it.discount
+                )
+            },
+            orderOrInvoiceLevelDiscount = roundedDiscount,
+            discountActionLabel = "تطبيق خصم عند تعديل الطلب"
+        )
+
+        val orderMaterialsToInsert = mutableListOf<OrderItemMaterialEntity>()
+        val itemsWithId = items.map { item ->
+            val mats = itemMaterials[item.id].orEmpty()
+            var resolvedBuyCost = item.buyCost?.let(::round2)
+            if (mats.isNotEmpty()) {
+                var totalMatCost = 0.0
+                for (m in mats) {
+                    val matProd = db.productDao().getProductById(m.materialId)
+                    val unitCost = if (m.unitCost > 0.0) m.unitCost else (matProd?.buyPrice ?: 0.0)
+                    val totalCost = calcLineGross(unitCost, m.quantity)
+                    totalMatCost = round2(totalMatCost + totalCost)
+                    orderMaterialsToInsert.add(
+                        OrderItemMaterialEntity(
+                            orderId = orderId,
+                            orderItemId = item.id,
+                            materialId = m.materialId,
+                            materialName = m.materialName.ifBlank { matProd?.name ?: "" },
+                            quantity = m.quantity,
+                            unitCost = unitCost,
+                            totalCost = totalCost,
+                            unit = m.unit.ifBlank { matProd?.unit ?: "" }
+                        )
+                    )
+                }
+                if (resolvedBuyCost == null || resolvedBuyCost <= 0.0) {
+                    resolvedBuyCost = if (item.quantity > 0.0) round2(totalMatCost / item.quantity) else round2(totalMatCost)
+                }
+            }
+            item.copy(
+                orderId = orderId,
+                discount = round2(item.discount),
+                subtotal = round2(item.subtotal),
+                buyCost = resolvedBuyCost
+            )
+        }
+
+        // No-op detection: if nothing changed at all, skip DB write, SyncEvent, and AuditLog
+        val normalizedNewCustomerId = updatedOrder.customerId?.trim()?.takeIf { it.isNotEmpty() }
+        val normalizedExistingCustomerId = existing.customerId?.trim()?.takeIf { it.isNotEmpty() }
+        val headerUnchanged = normalizedNewCustomerId == normalizedExistingCustomerId &&
+            updatedOrder.customerName.trim() == existing.customerName.trim() &&
+            updatedOrder.customerPhone.trim() == existing.customerPhone.trim() &&
+            updatedOrder.address.trim() == existing.address.trim() &&
+            updatedOrder.source.trim() == existing.source.trim() &&
+            trimmedPaymentMethod == existing.paymentMethod.trim() &&
+            updatedOrder.paymentStatus == existing.paymentStatus &&
+            kotlin.math.abs(roundedShipping - round2(existing.shippingCost)) <= 0.005 &&
+            kotlin.math.abs(roundedDiscount - round2(existing.discount)) <= 0.005 &&
+            kotlin.math.abs(computedItemsTotal - round2(existing.itemsTotal)) <= 0.005 &&
+            kotlin.math.abs(roundedFinal - round2(existing.finalAmount)) <= 0.005 &&
+            updatedOrder.notes.trim() == existing.notes.trim()
+
+        fun normalizeItemKey(it: OrderItemEntity): String = listOf(
+            it.id,
+            it.productId.orEmpty(),
+            it.productName.trim(),
+            it.itemType,
+            String.format(java.util.Locale.US, "%.4f", it.quantity),
+            String.format(java.util.Locale.US, "%.2f", round2(it.unitPrice)),
+            String.format(java.util.Locale.US, "%.2f", round2(it.discount)),
+            String.format(java.util.Locale.US, "%.2f", round2(it.subtotal)),
+            it.buyCost?.let { c -> String.format(java.util.Locale.US, "%.2f", round2(c)) }.orEmpty(),
+            it.notes.trim()
+        ).joinToString("|")
+
+        fun normalizeMatKey(m: OrderItemMaterialEntity): String = listOf(
+            m.orderItemId,
+            m.materialId,
+            m.materialName.trim(),
+            String.format(java.util.Locale.US, "%.4f", m.quantity),
+            String.format(java.util.Locale.US, "%.2f", round2(m.unitCost)),
+            String.format(java.util.Locale.US, "%.2f", round2(m.totalCost)),
+            m.unit.trim()
+        ).joinToString("|")
+
+        val itemsUnchanged = existingItems.map(::normalizeItemKey).sorted() ==
+            itemsWithId.map(::normalizeItemKey).sorted()
+        val materialsUnchanged = existingMaterials.map(::normalizeMatKey).sorted() ==
+            orderMaterialsToInsert.map(::normalizeMatKey).sorted()
+
+        if (headerUnchanged && itemsUnchanged && materialsUnchanged) {
+            return@withTransaction OrderSaveOutcome(order = existing)
+        }
+
+        // Resolve existing customer or auto-register new customer (Part 1 rule) BEFORE suppressing triggers
+        val resolvedCustomer = resolveOrCreateCustomerForOrder(
+            order = updatedOrder.copy(orderNumber = existing.orderNumber),
+            orderNumber = existing.orderNumber,
+            actor = actor
+        )
+
+        val now = System.currentTimeMillis()
+        val nextUpdatedAt = maxOf(now, existing.updatedAt + 1L)
+        val finalOrder = existing.copy(
+            customerId = resolvedCustomer.customerId,
+            customerName = updatedOrder.customerName.trim(),
+            customerPhone = updatedOrder.customerPhone.trim(),
+            address = updatedOrder.address.trim(),
+            source = updatedOrder.source.trim().ifBlank { existing.source },
+            itemsTotal = computedItemsTotal,
+            shippingCost = roundedShipping,
+            discount = roundedDiscount,
+            finalAmount = roundedFinal,
+            paymentMethod = trimmedPaymentMethod,
+            paymentStatus = updatedOrder.paymentStatus,
+            notes = updatedOrder.notes.trim(),
+            updatedAt = nextUpdatedAt
+        )
+
+        // Mutate order + items + materials while suppressing per-row outbox/status triggers;
+        // the entire edit is synced atomically via a single TYPE_ORDER_EDIT SyncEventEntity below.
+        db.syncDao().setApplyingRemote(true)
+        try {
+            db.orderDao().updateOrder(finalOrder)
+            db.orderItemMaterialDao().deleteMaterialsForOrder(orderId)
+            db.orderDao().deleteOrderItemsForOrder(orderId)
+            db.orderDao().insertOrderItems(itemsWithId)
+            if (orderMaterialsToInsert.isNotEmpty()) {
+                db.orderItemMaterialDao().insertMaterials(orderMaterialsToInsert)
+            }
+        } finally {
+            db.syncDao().setApplyingRemote(false)
+        }
+
+        // Emit atomic ORDER_EDIT sync event with both AFTER snapshot and BEFORE baseline (for deterministic conflict rollback)
+        val deviceId = db.syncDao().getStateValue(SyncStateEntity.KEY_DEVICE_ID)
+            ?.takeIf { it.isNotBlank() } ?: "local"
+        val hlc = com.example.cloud.HybridLogicalClock(deviceId).also { clock ->
+            clock.restore(db.syncDao().getStateValue(SyncStateEntity.KEY_HLC_LAST))
+        }.tick().encode()
+        db.syncDao().putState(SyncStateEntity(SyncStateEntity.KEY_HLC_LAST, hlc))
+
+        val payloadJson = org.json.JSONObject().apply {
+            put("order", com.example.cloud.FullSyncCodec.encodeOrder(finalOrder))
+            put("items", org.json.JSONArray().apply {
+                itemsWithId.forEach { put(com.example.cloud.FullSyncCodec.encodeOrderItem(it)) }
+            })
+            put("materials", org.json.JSONArray().apply {
+                orderMaterialsToInsert.forEach { put(com.example.cloud.FullSyncCodec.encodeOrderItemMaterial(it)) }
+            })
+            put("baseOrder", com.example.cloud.FullSyncCodec.encodeOrder(existing))
+            put("baseItems", org.json.JSONArray().apply {
+                existingItems.forEach { put(com.example.cloud.FullSyncCodec.encodeOrderItem(it)) }
+            })
+            put("baseMaterials", org.json.JSONArray().apply {
+                existingMaterials.forEach { put(com.example.cloud.FullSyncCodec.encodeOrderItemMaterial(it)) }
+            })
+        }.toString()
+
+        db.syncDao().insertEventIgnore(
+            SyncEventEntity(
+                id = java.util.UUID.randomUUID().toString(),
+                eventType = SyncEventEntity.TYPE_ORDER_EDIT,
+                targetId = orderId,
+                payloadJson = payloadJson,
+                hlc = hlc,
+                deviceId = deviceId,
+                createdAt = now
+            )
+        )
+
+        // Detailed audit log summarizing changes and before/after totals
+        val changedParts = mutableListOf<String>()
+        if (existing.customerName != finalOrder.customerName || existing.customerPhone != finalOrder.customerPhone) {
+            changedParts.add("العميل: ${existing.customerName} ← ${finalOrder.customerName}")
+        }
+        if (existing.address != finalOrder.address) {
+            changedParts.add("العنوان")
+        }
+        if (existing.paymentMethod != finalOrder.paymentMethod) {
+            changedParts.add("الدفع: ${existing.paymentMethod} ← ${finalOrder.paymentMethod}")
+        }
+        if (kotlin.math.abs(existing.shippingCost - finalOrder.shippingCost) > 0.005) {
+            changedParts.add("الشحن: ${round2(existing.shippingCost)} ← ${round2(finalOrder.shippingCost)}")
+        }
+        if (kotlin.math.abs(existing.discount - finalOrder.discount) > 0.005) {
+            changedParts.add("الخصم: ${round2(existing.discount)} ← ${round2(finalOrder.discount)}")
+        }
+        if (!itemsUnchanged) {
+            changedParts.add("الأصناف: ${existingItems.size} ← ${itemsWithId.size}")
+        }
+        if (existing.notes != finalOrder.notes) {
+            changedParts.add("الملاحظات")
+        }
+        val summarySuffix = if (changedParts.isNotEmpty()) " | التعديلات: ${changedParts.joinToString("، ")}" else ""
+        db.auditLogDao().insertLog(
+            AuditLogEntity(
+                userId = actor.id,
+                userName = actor.fullName,
+                action = "تعديل طلب أونلاين",
+                details = "طلب #${InvoiceNumbering.format(finalOrder.orderNumber)} • الإجمالي: ${round2(existing.finalAmount)} ← ${round2(finalOrder.finalAmount)} ج.م$summarySuffix"
+            )
+        )
+
+        OrderSaveOutcome(
+            order = finalOrder,
+            autoCreatedCustomer = resolvedCustomer.autoCreatedCustomer,
+            linkedExistingCustomer = resolvedCustomer.linkedExistingCustomer,
+            customerNotice = resolvedCustomer.notice
+        )
     }
 
     suspend fun updateOrderStatus(
@@ -220,11 +677,12 @@ internal class StoreOrdersDelegate(
             throw IllegalStateException("لا يمكن تغيير حالة طلب مسلَّم أو إلغاؤه بعد إصدار فاتورة البيع. الإرجاع يتم عبر شاشة المرتجعات فقط.")
         }
 
-        repo.requireAuthorizedActor(currentUser, Permissions.ORDERS_MANAGE, "تحديث حالة الطلب")
+        val actor = repo.requireAuthorizedActor(currentUser, Permissions.ORDERS_MANAGE, "تحديث حالة الطلب")
 
         var linkedSaleId = order.saleId
         var orderPaymentStatus = order.paymentStatus
         var resolvedCustomerId: String? = order.customerId
+        var creditLimitOverrideDetails: String? = null
 
         // When order is marked as DELIVERED, automatically convert to Sale if not already done
         if (newStatus == OrderStatus.DELIVERED && linkedSaleId == null) {
@@ -323,6 +781,26 @@ internal class StoreOrdersDelegate(
                 }
             }
             resolvedCustomerId = targetCustomerId ?: order.customerId
+            val targetCustomerEntity = targetCustomerId?.let { id -> customersList.find { it.id == id } }
+
+            // Enforce customer credit limit on deferred online order delivery (mirrors POS createSale)
+            if (roundedOrderRemaining > 0.0 && targetCustomerEntity != null &&
+                targetCustomerEntity.creditLimit > 0.0 &&
+                round2(targetCustomerEntity.balance + roundedOrderRemaining) > round2(targetCustomerEntity.creditLimit)
+            ) {
+                val isUserAdmin = actor.role == UserRole.ADMIN.name
+                if (!isUserAdmin) {
+                    throw IllegalStateException("تجاوز الحد الائتماني للعميل (${targetCustomerEntity.creditLimit} ج.م)")
+                } else {
+                    val projectedBalance = round2(targetCustomerEntity.balance + roundedOrderRemaining)
+                    creditLimitOverrideDetails =
+                        "تجاوز المدير (${actor.fullName}) الحد الائتماني للعميل «${targetCustomerEntity.name}» عند تسليم الطلب #${order.orderNumber} - " +
+                        "الحد الائتماني: ${round2(targetCustomerEntity.creditLimit)} ج.م، " +
+                        "الرصيد السابق: ${round2(targetCustomerEntity.balance)} ج.م، " +
+                        "مبلغ الآجل: $roundedOrderRemaining ج.م، " +
+                        "الرصيد بعد الطلب: $projectedBalance ج.م"
+                }
+            }
 
             // Unify SaleEntity totalAmount & discountAmount with POS convention:
             // totalAmount = gross sum before line discounts; discountAmount = line discounts + order discount.
@@ -336,6 +814,12 @@ internal class StoreOrdersDelegate(
             )
             val saleTotalDiscount = round2(itemsLineDiscountSum + roundedOrderDiscount)
 
+            val saleCreatedAt = System.currentTimeMillis()
+            val computedDueDate = com.example.util.CustomerAccountUtils.computeDueDate(
+                createdAt = saleCreatedAt,
+                creditDays = targetCustomerEntity?.creditDays ?: 0,
+                remainingAmount = roundedOrderRemaining
+            )
             val deviceIdx = repo.currentDeviceIndex()
             val nextInv = repo.allocateNextFreeSaleNumber(deviceIdx)
             val sale = SaleEntity(
@@ -351,6 +835,8 @@ internal class StoreOrdersDelegate(
                 creditAtSale = roundedOrderRemaining,
                 paymentMethod = effectivePaymentMethod,
                 accountId = if (roundedOrderPaid > 0) defaultAcc?.id else null,
+                createdAt = saleCreatedAt,
+                dueDate = computedDueDate,
                 notes = "تسليم طلب أونلاين #${order.orderNumber} (${order.source}) - طريقة الدفع: $effectivePaymentMethod",
                 userId = currentUser?.id ?: "",
                 userName = currentUser?.fullName ?: "مسؤول المبيعات"
@@ -564,6 +1050,16 @@ internal class StoreOrdersDelegate(
                 details = "طلب #${order.orderNumber} أصبحت حالته: ${newStatus.name}"
             )
         )
+        creditLimitOverrideDetails?.let { overrideMsg ->
+            db.auditLogDao().insertLog(
+                AuditLogEntity(
+                    userId = actor.id,
+                    userName = actor.fullName,
+                    action = "تجاوز الحد الائتماني",
+                    details = overrideMsg
+                )
+            )
+        }
     }
 
     suspend fun getShipmentForOrder(orderId: String): ShipmentEntity? =

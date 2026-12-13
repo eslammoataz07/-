@@ -338,7 +338,90 @@ interface CustomerDao {
 
     @Query("SELECT * FROM customers WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
     suspend fun getCustomersPageAfterId(lastId: String, limit: Int): List<CustomerEntity>
+
+    @Query("SELECT COUNT(*) FROM orders WHERE customerId = :customerId")
+    suspend fun getOrderCountForCustomer(customerId: String): Int
+
+    @Query("SELECT COUNT(*) FROM customer_ledger WHERE customerId = :customerId")
+    suspend fun getLedgerCountForCustomer(customerId: String): Int
+
+    @Query("""
+        SELECT
+            (SELECT COUNT(*) FROM sales WHERE customerId = :customerId AND status != 'VOIDED') AS salesCount,
+            (SELECT COUNT(*) FROM sales WHERE customerId = :customerId AND status IN ('COMPLETED', 'PARTIALLY_RETURNED') AND (remainingAmount - debtOffsetAmount) > 0.001) AS openInvoicesCount,
+            (SELECT COUNT(*) FROM sales WHERE customerId = :customerId AND status IN ('COMPLETED', 'PARTIALLY_RETURNED') AND (remainingAmount - debtOffsetAmount) > 0.001 AND dueDate IS NOT NULL AND dueDate < :nowMs) AS overdueInvoicesCount,
+            (SELECT COALESCE(SUM(remainingAmount - debtOffsetAmount), 0.0) FROM sales WHERE customerId = :customerId AND status IN ('COMPLETED', 'PARTIALLY_RETURNED') AND (remainingAmount - debtOffsetAmount) > 0.001 AND dueDate IS NOT NULL AND dueDate < :nowMs) AS overdueAmount,
+            (SELECT COALESCE(SUM(finalAmount), 0.0) FROM sales WHERE customerId = :customerId AND status != 'VOIDED') AS totalSalesAmount,
+            (SELECT COALESCE(SUM(credit), 0.0) FROM customer_ledger WHERE customerId = :customerId AND type = 'PAYMENT')
+                - (SELECT COALESCE(SUM(debit), 0.0) FROM customer_ledger WHERE customerId = :customerId AND type = 'VOID' AND refNumber LIKE 'VOID-RCP-%') AS totalPaymentsAmount,
+            (SELECT COUNT(*) FROM orders WHERE customerId = :customerId) AS ordersCount,
+            (SELECT COUNT(*) FROM returns WHERE entityId = :customerId) AS returnsCount,
+            (SELECT COUNT(*) FROM customer_ledger WHERE customerId = :customerId) AS ledgerCount,
+            (SELECT MIN(dueDate) FROM sales WHERE customerId = :customerId AND status IN ('COMPLETED', 'PARTIALLY_RETURNED') AND (remainingAmount - debtOffsetAmount) > 0.001 AND dueDate IS NOT NULL AND dueDate < :nowMs) AS oldestOverdueDueDate
+    """)
+    suspend fun getCustomerProfileAggregate(customerId: String, nowMs: Long): CustomerProfileAggregate
+
+    @Query("""
+        SELECT
+            customerId AS customerId,
+            COUNT(*) AS overdueCount,
+            COALESCE(SUM(remainingAmount - debtOffsetAmount), 0.0) AS overdueAmount,
+            MIN(dueDate) AS oldestDueDate
+        FROM sales
+        WHERE customerId IS NOT NULL
+          AND customerId != ''
+          AND status IN ('COMPLETED', 'PARTIALLY_RETURNED')
+          AND (remainingAmount - debtOffsetAmount) > 0.001
+          AND dueDate IS NOT NULL
+          AND dueDate < :nowMs
+        GROUP BY customerId
+    """)
+    fun getCustomerOverdueSummaries(nowMs: Long): Flow<List<CustomerOverdueSummary>>
+
+    @Query("UPDATE sales SET customerId = :targetCustomerId, customerName = :targetCustomerName WHERE customerId = :sourceCustomerId")
+    suspend fun relinkSalesCustomer(sourceCustomerId: String, targetCustomerId: String, targetCustomerName: String)
+
+    @Query("UPDATE returns SET entityId = :targetCustomerId, entityName = :targetCustomerName WHERE entityId = :sourceCustomerId")
+    suspend fun relinkReturnsCustomer(sourceCustomerId: String, targetCustomerId: String, targetCustomerName: String)
+
+    @Query("UPDATE orders SET customerId = :targetCustomerId WHERE customerId = :sourceCustomerId")
+    suspend fun relinkOrdersCustomer(sourceCustomerId: String, targetCustomerId: String)
+
+    @Query("UPDATE customer_ledger SET customerId = :targetCustomerId WHERE customerId = :sourceCustomerId")
+    suspend fun relinkLedgerCustomer(sourceCustomerId: String, targetCustomerId: String)
+
+    @Query("UPDATE financial_transactions SET referenceId = :targetCustomerId WHERE referenceId = :sourceCustomerId AND type IN ('CUSTOMER_PAYMENT', 'CUSTOMER_CREDIT_PAYOUT', 'ADJUSTMENT')")
+    suspend fun relinkTransactionsCustomer(sourceCustomerId: String, targetCustomerId: String)
 }
+
+data class CustomerProfileAggregate(
+    val salesCount: Int = 0,
+    val openInvoicesCount: Int = 0,
+    val overdueInvoicesCount: Int = 0,
+    val overdueAmount: Double = 0.0,
+    val totalSalesAmount: Double = 0.0,
+    val totalPaymentsAmount: Double = 0.0,
+    val ordersCount: Int = 0,
+    val returnsCount: Int = 0,
+    val ledgerCount: Int = 0,
+    val oldestOverdueDueDate: Long? = null
+)
+
+data class CustomerOverdueSummary(
+    val customerId: String,
+    val overdueCount: Int,
+    val overdueAmount: Double,
+    val oldestDueDate: Long
+)
+
+data class CustomerReceiptRow(
+    val refNumber: String,
+    val date: Long,
+    val totalAmount: Double,
+    val entriesCount: Int,
+    val notes: String,
+    val isVoided: Int
+)
 
 @Dao
 interface SupplierDao {
@@ -614,6 +697,21 @@ interface SaleDao {
 
     @Query("SELECT * FROM sales WHERE customerId = :customerId AND status IN ('COMPLETED', 'PARTIALLY_RETURNED') AND (remainingAmount - debtOffsetAmount) > 0.001 ORDER BY createdAt ASC")
     suspend fun getOpenInvoicesForCustomer(customerId: String): List<SaleEntity>
+
+    @Query("SELECT * FROM sales WHERE customerId = :customerId AND status IN ('COMPLETED', 'PARTIALLY_RETURNED') AND (remainingAmount - debtOffsetAmount) > 0.001 ORDER BY CASE WHEN dueDate IS NOT NULL THEN dueDate ELSE createdAt END ASC LIMIT :limit")
+    fun getOpenInvoicesForCustomerFlow(customerId: String, limit: Int): Flow<List<SaleEntity>>
+
+    @Query("SELECT * FROM sales WHERE customerId = :customerId AND status IN ('COMPLETED', 'PARTIALLY_RETURNED') AND (remainingAmount - debtOffsetAmount) > 0.001 ORDER BY createdAt ASC LIMIT :limit OFFSET :offset")
+    suspend fun getOpenInvoicesForCustomerPaged(customerId: String, limit: Int, offset: Int): List<SaleEntity>
+
+    @Query("SELECT * FROM sales WHERE customerId = :customerId ORDER BY createdAt DESC LIMIT :limit OFFSET :offset")
+    fun getSalesByCustomerPaged(customerId: String, limit: Int, offset: Int = 0): Flow<List<SaleEntity>>
+
+    @Query("SELECT * FROM sales WHERE status IN ('COMPLETED', 'PARTIALLY_RETURNED') AND (remainingAmount - debtOffsetAmount) > 0.001 ORDER BY COALESCE(dueDate, createdAt) ASC")
+    fun getAllOpenCreditSalesForAging(): Flow<List<SaleEntity>>
+
+    @Query("SELECT * FROM sales WHERE status IN ('COMPLETED', 'PARTIALLY_RETURNED') AND (remainingAmount - debtOffsetAmount) > 0.001 ORDER BY COALESCE(dueDate, createdAt) ASC")
+    suspend fun getAllOpenCreditSalesForAgingSync(): List<SaleEntity>
 
     @Query("SELECT COUNT(*) FROM sales WHERE userId = :userId")
     suspend fun getSalesCountByUser(userId: String): Int
@@ -1158,6 +1256,9 @@ interface ReturnDao {
     @Query("SELECT * FROM returns WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
     suspend fun getReturnsPageAfterId(lastId: String, limit: Int): List<ReturnEntity>
 
+    @Query("SELECT * FROM returns WHERE entityId = :customerId ORDER BY createdAt DESC LIMIT :limit")
+    fun getReturnsForCustomerPaged(customerId: String, limit: Int): Flow<List<ReturnEntity>>
+
     @Query("SELECT * FROM return_items WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
     suspend fun getReturnItemsPageAfterId(lastId: String, limit: Int): List<ReturnItemEntity>
 }
@@ -1337,6 +1438,9 @@ interface AccountDao {
 
     @Query("SELECT * FROM financial_transactions WHERE type = :type AND referenceId = :referenceId ORDER BY date DESC LIMIT 1")
     suspend fun getTransactionByReference(type: String, referenceId: String): FinancialTransactionEntity?
+
+    @Query("SELECT * FROM financial_transactions WHERE type = :type AND referenceNumber = :refNumber ORDER BY date DESC LIMIT 1")
+    suspend fun getTransactionByTypeAndRef(type: String, refNumber: String): FinancialTransactionEntity?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertTransaction(transaction: FinancialTransactionEntity)
@@ -1745,6 +1849,15 @@ interface OrderDao {
     @Query("SELECT * FROM orders WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
     suspend fun getOrdersPageAfterId(lastId: String, limit: Int): List<OrderEntity>
 
+    @Query("SELECT * FROM orders WHERE customerId = :customerId ORDER BY createdAt DESC LIMIT :limit")
+    fun getOrdersByCustomerPaged(customerId: String, limit: Int): Flow<List<OrderEntity>>
+
+    @Query("DELETE FROM order_items WHERE orderId = :orderId")
+    suspend fun deleteOrderItemsForOrder(orderId: String)
+
+    @Query("DELETE FROM order_items WHERE id IN (:ids)")
+    suspend fun deleteOrderItemsByIds(ids: List<String>)
+
     @Query("SELECT * FROM order_items WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
     suspend fun getOrderItemsPageAfterId(lastId: String, limit: Int): List<OrderItemEntity>
 }
@@ -1840,6 +1953,47 @@ interface CustomerLedgerDao {
 
     @Query("DELETE FROM customer_ledger")
     suspend fun deleteAll()
+
+    @Query("SELECT * FROM customer_ledger WHERE customerId = :customerId ORDER BY date DESC, id DESC LIMIT :limit OFFSET :offset")
+    suspend fun getLedgerForCustomerPaged(customerId: String, limit: Int, offset: Int): List<CustomerLedgerEntryEntity>
+
+    @Query("SELECT * FROM customer_ledger WHERE customerId = :customerId ORDER BY date ASC, id ASC LIMIT :limit OFFSET :offset")
+    suspend fun getLedgerForCustomerAscPaged(customerId: String, limit: Int, offset: Int): List<CustomerLedgerEntryEntity>
+
+    @Query("SELECT * FROM customer_ledger WHERE customerId = :customerId ORDER BY date DESC, id DESC LIMIT :limit")
+    fun getLedgerForCustomerRecentFlow(customerId: String, limit: Int): Flow<List<CustomerLedgerEntryEntity>>
+
+    @Query("SELECT * FROM customer_ledger WHERE refNumber = :refNumber ORDER BY date ASC, id ASC")
+    suspend fun getEntriesByRefNumber(refNumber: String): List<CustomerLedgerEntryEntity>
+
+    @Query("SELECT DISTINCT refNumber FROM customer_ledger WHERE refNumber LIKE 'RCP-%'")
+    suspend fun getPaymentReceiptRefNumbers(): List<String>
+
+    @Query("""
+        SELECT
+            cl.refNumber AS refNumber,
+            MIN(cl.date) AS date,
+            COALESCE(SUM(cl.credit), 0.0) AS totalAmount,
+            COUNT(*) AS entriesCount,
+            MIN(cl.notes) AS notes,
+            CASE WHEN EXISTS (
+                SELECT 1 FROM customer_ledger v
+                WHERE v.customerId = :customerId
+                  AND v.type = 'VOID'
+                  AND v.refNumber = ('VOID-' || cl.refNumber)
+            ) THEN 1 ELSE 0 END AS isVoided
+        FROM customer_ledger cl
+        WHERE cl.customerId = :customerId
+          AND cl.type = 'PAYMENT'
+          AND cl.refNumber LIKE 'RCP-%'
+        GROUP BY cl.refNumber
+        ORDER BY MIN(cl.date) DESC
+        LIMIT :limit
+    """)
+    fun getCustomerReceiptsPaged(customerId: String, limit: Int): Flow<List<CustomerReceiptRow>>
+
+    @Query("UPDATE customer_ledger SET runningBalance = :runningBalance WHERE id = :id")
+    suspend fun updateRunningBalance(id: String, runningBalance: Double)
 
     @Query("SELECT * FROM customer_ledger WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
     suspend fun getEntriesPageAfterId(lastId: String, limit: Int): List<CustomerLedgerEntryEntity>

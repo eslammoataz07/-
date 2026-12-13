@@ -7,9 +7,11 @@ import android.graphics.Bitmap
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -98,12 +100,17 @@ fun OrdersScreen(
     val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
     val isOrderSaving by viewModel.isOrderSaving.collectAsStateWithLifecycle()
     val canApplyDiscount = currentUser?.hasPermission(Permissions.POS_DISCOUNT) == true
+    val canManageOrders = currentUser?.hasPermission(Permissions.ORDERS_MANAGE) == true
     val currency = settings?.currencySymbol ?: "ج.م"
+    val scope = rememberCoroutineScope()
 
     var selectedStatusFilter by remember { mutableStateOf<String?>("ALL") }
     var searchQuery by remember { mutableStateOf("") }
     var ordersLimit by remember { mutableIntStateOf(50) }
     var showCreateOrderDialog by remember { mutableStateOf(false) }
+    var editingOrderPayload by remember {
+        mutableStateOf<Triple<OrderEntity, List<OrderItemEntity>, Map<String, List<CustomJobMaterialInput>>>?>(null)
+    }
     var viewingOrder by remember { mutableStateOf<OrderEntity?>(null) }
     var shipmentDialogOrder by remember { mutableStateOf<OrderEntity?>(null) }
     var promptWaybillForOrder by remember { mutableStateOf<OrderEntity?>(null) }
@@ -220,7 +227,27 @@ fun OrdersScreen(
                             currency = currency,
                             isUnreliable = matchedCustomer?.isUnreliable == true,
                             hasShipment = hasShipment,
+                            canManageOrders = canManageOrders,
                             onClick = { viewingOrder = order },
+                            onEditOrder = {
+                                scope.launch {
+                                    val items = viewModel.getOrderItems(order.id)
+                                    val matsMap = viewModel.getOrderItemMaterials(order.id)
+                                        .groupBy { it.orderItemId }
+                                        .mapValues { (_, list) ->
+                                            list.map { m ->
+                                                CustomJobMaterialInput(
+                                                    materialId = m.materialId,
+                                                    materialName = m.materialName,
+                                                    quantity = m.quantity,
+                                                    unitCost = m.unitCost,
+                                                    unit = m.unit
+                                                )
+                                            }
+                                        }
+                                    editingOrderPayload = Triple(order, items, matsMap)
+                                }
+                            },
                             onStatusChange = { newStatus ->
                                 if (order.status == OrderStatus.PREPARING.name &&
                                     newStatus == OrderStatus.SHIPPED &&
@@ -304,6 +331,42 @@ fun OrdersScreen(
         )
     }
 
+    editingOrderPayload?.let { (orderToEdit, existingItems, existingMats) ->
+        CreateOrderDialog(
+            products = products.filter { it.isActive },
+            materials = activeMaterials,
+            customers = customers,
+            currency = currency,
+            isSaving = isOrderSaving,
+            canApplyDiscount = canApplyDiscount,
+            editingOrder = orderToEdit,
+            initialItems = existingItems,
+            initialMaterials = existingMats,
+            onDismiss = { if (!isOrderSaving) editingOrderPayload = null },
+            onAddNewCustomer = { newCust ->
+                viewModel.saveCustomer(newCust) {}
+            },
+            onProceedUnreliable = { cust ->
+                viewModel.logUnreliableCustomerProceed(
+                    customerId = cust.id,
+                    customerName = cust.name,
+                    contextAction = "ORDER_EDIT"
+                )
+            },
+            onConfirm = { updatedOrder, items ->
+                viewModel.updateOrder(orderToEdit.id, updatedOrder, items) {
+                    editingOrderPayload = null
+                }
+            },
+            onConfirmWithMaterials = { updatedOrder, items, itemMaterials ->
+                viewModel.updateOrder(orderToEdit.id, updatedOrder, items, itemMaterials) {
+                    editingOrderPayload = null
+                }
+            },
+            defaultCountryCode = settings?.defaultCountryCode ?: com.example.util.PhoneNumberFormatter.DEFAULT_COUNTRY_CODE
+        )
+    }
+
     viewingOrder?.let { order ->
         OrderDetailsDialog(
             order = order,
@@ -373,29 +436,42 @@ fun OrdersScreen(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun OrderRowCard(
     order: OrderEntity,
     currency: String,
     isUnreliable: Boolean = false,
     hasShipment: Boolean = false,
+    canManageOrders: Boolean = false,
     onClick: () -> Unit,
     onStatusChange: (OrderStatus) -> Unit,
     onWhatsApp: () -> Unit,
-    onWaybill: () -> Unit = {}
+    onWaybill: () -> Unit = {},
+    onEditOrder: (() -> Unit)? = null
 ) {
     val df = remember { SimpleDateFormat("yyyy/MM/dd hh:mm a", Locale.getDefault()) }
+    var showLongPressMenu by remember { mutableStateOf(false) }
+    val canEditOrder = order.status == OrderStatus.NEW.name &&
+        order.saleId == null &&
+        !hasShipment &&
+        canManageOrders &&
+        onEditOrder != null
 
-    Card(
-        shape = RoundedCornerShape(14.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable { onClick() }
-            .testTag("order_card_${order.id}")
-    ) {
-        Column(modifier = Modifier.padding(14.dp)) {
+    Box(modifier = Modifier.fillMaxWidth()) {
+        Card(
+            shape = RoundedCornerShape(14.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .combinedClickable(
+                    onClick = { onClick() },
+                    onLongClick = { showLongPressMenu = true }
+                )
+                .testTag("order_card_${order.id}")
+        ) {
+            Column(modifier = Modifier.padding(14.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -569,6 +645,43 @@ fun OrderRowCard(
                     }
                 }
             }
+            }
+        }
+
+        DropdownMenu(
+            expanded = showLongPressMenu,
+            onDismissRequest = { showLongPressMenu = false },
+            modifier = Modifier.testTag("order_long_press_menu_${order.id}")
+        ) {
+            DropdownMenuItem(
+                text = { Text("تفاصيل الطلب") },
+                leadingIcon = { Icon(Icons.Default.Visibility, contentDescription = null) },
+                onClick = {
+                    showLongPressMenu = false
+                    onClick()
+                },
+                modifier = Modifier.testTag("order_menu_details_${order.id}")
+            )
+            if (canEditOrder) {
+                DropdownMenuItem(
+                    text = { Text("تعديل الطلب", fontWeight = FontWeight.SemiBold) },
+                    leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
+                    onClick = {
+                        showLongPressMenu = false
+                        onEditOrder?.invoke()
+                    },
+                    modifier = Modifier.testTag("order_menu_edit_${order.id}")
+                )
+            }
+            DropdownMenuItem(
+                text = { Text("واتساب العميل") },
+                leadingIcon = { Icon(Icons.Default.Send, contentDescription = null, tint = Color(0xFF25D366)) },
+                onClick = {
+                    showLongPressMenu = false
+                    onWhatsApp()
+                },
+                modifier = Modifier.testTag("order_menu_whatsapp_${order.id}")
+            )
         }
     }
 }
@@ -586,25 +699,55 @@ fun CreateOrderDialog(
     onConfirmWithMaterials: ((OrderEntity, List<OrderItemEntity>, Map<String, List<CustomJobMaterialInput>>) -> Unit)? = null,
     isSaving: Boolean = false,
     canApplyDiscount: Boolean = true,
-    defaultCountryCode: String = com.example.util.PhoneNumberFormatter.DEFAULT_COUNTRY_CODE
+    defaultCountryCode: String = com.example.util.PhoneNumberFormatter.DEFAULT_COUNTRY_CODE,
+    editingOrder: OrderEntity? = null,
+    initialItems: List<OrderItemEntity> = emptyList(),
+    initialMaterials: Map<String, List<CustomJobMaterialInput>> = emptyMap()
 ) {
-    var selectedCustomer by remember { mutableStateOf<CustomerEntity?>(null) }
+    val isEditMode = editingOrder != null
+    fun formatEditableAmount(amount: Double): String {
+        if (amount <= 0.005) return ""
+        val asLong = amount.toLong()
+        return if (abs(amount - asLong.toDouble()) < 0.005) {
+            asLong.toString()
+        } else {
+            String.format(Locale.US, "%.2f", amount)
+        }
+    }
+
+    var selectedCustomer by remember(editingOrder?.id) {
+        mutableStateOf(
+            editingOrder?.customerId?.let { cid -> customers.find { it.id == cid } }
+        )
+    }
     var showCustomerPicker by remember { mutableStateOf(false) }
 
-    var customerName by remember { mutableStateOf("") }
-    var customerPhone by remember { mutableStateOf("") }
-    var address by remember { mutableStateOf("") }
-    var selectedSource by remember { mutableStateOf("WhatsApp") }
-    var selectedPaymentMethod by remember { mutableStateOf("عند الاستلام") }
-    var shippingCostInput by remember { mutableStateOf("0") }
-    var orderDiscountInput by remember { mutableStateOf("") }
-    var orderDiscountMode by remember { mutableStateOf(OrderDiscountMode.AMOUNT) }
+    var customerName by remember(editingOrder?.id) { mutableStateOf(editingOrder?.customerName ?: "") }
+    var customerPhone by remember(editingOrder?.id) { mutableStateOf(editingOrder?.customerPhone ?: "") }
+    var address by remember(editingOrder?.id) { mutableStateOf(editingOrder?.address ?: "") }
+    var selectedSource by remember(editingOrder?.id) {
+        mutableStateOf(editingOrder?.source?.ifBlank { "WhatsApp" } ?: "WhatsApp")
+    }
+    var selectedPaymentMethod by remember(editingOrder?.id) {
+        mutableStateOf(editingOrder?.paymentMethod?.ifBlank { "عند الاستلام" } ?: "عند الاستلام")
+    }
+    var shippingCostInput by remember(editingOrder?.id) {
+        mutableStateOf(editingOrder?.let { formatEditableAmount(it.shippingCost).ifBlank { "0" } } ?: "0")
+    }
+    var orderDiscountInput by remember(editingOrder?.id) {
+        mutableStateOf(editingOrder?.let { formatEditableAmount(it.discount) } ?: "")
+    }
+    var orderDiscountMode by remember(editingOrder?.id) { mutableStateOf(OrderDiscountMode.AMOUNT) }
     var discountClippedNotice by remember { mutableStateOf<String?>(null) }
-    var notes by remember { mutableStateOf("") }
+    var notes by remember(editingOrder?.id) { mutableStateOf(editingOrder?.notes ?: "") }
 
-    val orderItems = remember { mutableStateListOf<OrderItemEntity>() }
-    val customJobMaterialsMap = remember { mutableStateMapOf<String, List<CustomJobMaterialInput>>() }
-    val itemDiscountMeta = remember { mutableStateMapOf<String, Pair<OrderDiscountMode, Double?>>() }
+    val orderItems = remember(editingOrder?.id) {
+        mutableStateListOf<OrderItemEntity>().apply { addAll(initialItems) }
+    }
+    val customJobMaterialsMap = remember(editingOrder?.id) {
+        mutableStateMapOf<String, List<CustomJobMaterialInput>>().apply { putAll(initialMaterials) }
+    }
+    val itemDiscountMeta = remember(editingOrder?.id) { mutableStateMapOf<String, Pair<OrderDiscountMode, Double?>>() }
     var editingDiscountItem by remember { mutableStateOf<OrderItemEntity?>(null) }
     var showProductPicker by remember { mutableStateOf(false) }
     var showAddCustomJobDialog by remember { mutableStateOf(false) }
@@ -622,17 +765,7 @@ fun CreateOrderDialog(
     val effectiveOrderDiscount = orderSummary.orderDiscountAmount
     val grandTotal = orderSummary.finalAmount
 
-    fun formatEditableAmount(amount: Double): String {
-        if (amount <= 0.005) return ""
-        val asLong = amount.toLong()
-        return if (abs(amount - asLong.toDouble()) < 0.005) {
-            asLong.toString()
-        } else {
-            String.format(Locale.US, "%.2f", amount)
-        }
-    }
-
-    // Stable idempotent orderId per attempt: reused on retries/double-clicks, regenerated only when form changes
+    // Stable idempotent orderId per attempt (or fixed existing order.id in edit mode)
     val attemptFingerprint = remember(
         selectedCustomer?.id,
         customerName,
@@ -661,8 +794,10 @@ fun CreateOrderDialog(
         ).joinToString("#")
     }
     var lastFingerprint by remember { mutableStateOf(attemptFingerprint) }
-    var orderAttemptId by remember { mutableStateOf(UUID.randomUUID().toString()) }
-    if (attemptFingerprint != lastFingerprint) {
+    var orderAttemptId by remember(editingOrder?.id) {
+        mutableStateOf(editingOrder?.id ?: UUID.randomUUID().toString())
+    }
+    if (!isEditMode && attemptFingerprint != lastFingerprint) {
         lastFingerprint = attemptFingerprint
         orderAttemptId = UUID.randomUUID().toString()
     }
@@ -681,7 +816,15 @@ fun CreateOrderDialog(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("تسجيل طلب أونلاين جديد", style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold))
+                    Text(
+                        text = if (isEditMode) {
+                            "تعديل الطلب #${com.example.util.InvoiceNumbering.format(editingOrder!!.orderNumber)}"
+                        } else {
+                            "تسجيل طلب أونلاين جديد"
+                        },
+                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                        modifier = Modifier.testTag("order_dialog_title")
+                    )
                     IconButton(onClick = { if (!isSaving) onDismiss() }, enabled = !isSaving) {
                         Icon(Icons.Default.Close, contentDescription = "إلغاء")
                     }
@@ -805,6 +948,57 @@ fun CreateOrderDialog(
                             defaultCountryCode = defaultCountryCode,
                             previewTestTag = "order_phone_preview"
                         )
+                        if (selectedCustomer == null) {
+                            val formatted = remember(customerPhone, defaultCountryCode) {
+                                com.example.util.PhoneNumberFormatter.formatForWhatsApp(customerPhone, defaultCountryCode)
+                            }
+                            val matchedExisting = remember(formatted, customers, defaultCountryCode) {
+                                if (formatted == null) null
+                                else customers.filter { c ->
+                                    val norm = com.example.util.PhoneNumberFormatter.formatForWhatsApp(c.phone, defaultCountryCode)
+                                        ?: com.example.util.DuplicateGuard.normalizePhoneWithCountryCode(c.phone, defaultCountryCode).takeIf { it.isNotEmpty() }
+                                    norm == formatted
+                                }.sortedWith(
+                                    compareByDescending<CustomerEntity> { it.isActive }
+                                        .thenByDescending { it.updatedAt }
+                                        .thenByDescending { it.createdAt }
+                                ).firstOrNull()
+                            }
+                            val (statusText, statusColor) = when {
+                                formatted == null && customerPhone.isBlank() ->
+                                    "لن يُسجَّل عميل تلقائيًا بدون رقم هاتف صالح" to MaterialTheme.colorScheme.onSurfaceVariant
+                                formatted == null ->
+                                    "لم يُسجَّل العميل تلقائيًا لأن رقم الهاتف غير صالح" to MaterialTheme.colorScheme.error
+                                matchedExisting != null ->
+                                    "سيُربط بالعميل: ${matchedExisting.name}" to Color(0xFF2E7D32)
+                                else ->
+                                    "سيُسجَّل العميل تلقائيًا في قائمة العملاء عند الحفظ" to MaterialTheme.colorScheme.primary
+                            }
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Icon(
+                                    imageVector = when {
+                                        formatted == null -> Icons.Default.Info
+                                        matchedExisting != null -> Icons.Default.Link
+                                        else -> Icons.Default.PersonAdd
+                                    },
+                                    contentDescription = null,
+                                    tint = statusColor,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = statusText,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = statusColor,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.testTag("order_customer_auto_register_hint")
+                                )
+                            }
+                        }
                     }
 
                     item {
@@ -1184,22 +1378,39 @@ fun CreateOrderDialog(
                                     return@Button
                                 }
                                 val pStatus = if (selectedPaymentMethod == "مدفوع مسبقاً") "PAID" else "UNPAID"
-                                val order = OrderEntity(
-                                    id = orderAttemptId,
-                                    customerId = selectedCustomer?.id,
-                                    customerName = customerName.trim(),
-                                    customerPhone = customerPhone.trim(),
-                                    address = address.trim(),
-                                    source = selectedSource,
-                                    status = OrderStatus.NEW.name,
-                                    itemsTotal = itemsTotal,
-                                    shippingCost = shipping,
-                                    discount = effectiveOrderDiscount,
-                                    finalAmount = grandTotal,
-                                    paymentMethod = selectedPaymentMethod,
-                                    paymentStatus = pStatus,
-                                    notes = notes.trim()
-                                )
+                                val order = if (editingOrder != null) {
+                                    editingOrder.copy(
+                                        customerId = selectedCustomer?.id,
+                                        customerName = customerName.trim(),
+                                        customerPhone = customerPhone.trim(),
+                                        address = address.trim(),
+                                        source = selectedSource,
+                                        itemsTotal = itemsTotal,
+                                        shippingCost = shipping,
+                                        discount = effectiveOrderDiscount,
+                                        finalAmount = grandTotal,
+                                        paymentMethod = selectedPaymentMethod,
+                                        paymentStatus = pStatus,
+                                        notes = notes.trim()
+                                    )
+                                } else {
+                                    OrderEntity(
+                                        id = orderAttemptId,
+                                        customerId = selectedCustomer?.id,
+                                        customerName = customerName.trim(),
+                                        customerPhone = customerPhone.trim(),
+                                        address = address.trim(),
+                                        source = selectedSource,
+                                        status = OrderStatus.NEW.name,
+                                        itemsTotal = itemsTotal,
+                                        shippingCost = shipping,
+                                        discount = effectiveOrderDiscount,
+                                        finalAmount = grandTotal,
+                                        paymentMethod = selectedPaymentMethod,
+                                        paymentStatus = pStatus,
+                                        notes = notes.trim()
+                                    )
+                                }
                                 if (onConfirmWithMaterials != null) {
                                     onConfirmWithMaterials(order, orderItems.toList(), customJobMaterialsMap.toMap())
                                 } else {
@@ -1219,7 +1430,7 @@ fun CreateOrderDialog(
                             Spacer(modifier = Modifier.width(8.dp))
                             Text("جاري الحفظ...")
                         } else {
-                            Text("حفظ الطلب")
+                            Text(if (isEditMode) "حفظ التعديلات" else "حفظ الطلب")
                         }
                     }
                 }
@@ -1266,29 +1477,46 @@ fun CreateOrderDialog(
         UnreliableCustomerWarningDialog(
             customer = unreliableCust,
             currency = currency,
-            actionDescription = "إنشاء طلب أونلاين (${selectedPaymentMethod})",
+            actionDescription = if (isEditMode) "تعديل طلب أونلاين (${selectedPaymentMethod})" else "إنشاء طلب أونلاين (${selectedPaymentMethod})",
             isProcessing = isSaving,
             onProceed = {
                 if (isSaving || !orderSummary.isValid) return@UnreliableCustomerWarningDialog
                 warningUnreliableCustomer = null
                 onProceedUnreliable(unreliableCust)
                 val pStatus = if (selectedPaymentMethod == "مدفوع مسبقاً") "PAID" else "UNPAID"
-                val order = OrderEntity(
-                    id = orderAttemptId,
-                    customerId = selectedCustomer?.id,
-                    customerName = customerName.trim(),
-                    customerPhone = customerPhone.trim(),
-                    address = address.trim(),
-                    source = selectedSource,
-                    status = OrderStatus.NEW.name,
-                    itemsTotal = itemsTotal,
-                    shippingCost = shipping,
-                    discount = effectiveOrderDiscount,
-                    finalAmount = grandTotal,
-                    paymentMethod = selectedPaymentMethod,
-                    paymentStatus = pStatus,
-                    notes = notes.trim()
-                )
+                val order = if (editingOrder != null) {
+                    editingOrder.copy(
+                        customerId = selectedCustomer?.id,
+                        customerName = customerName.trim(),
+                        customerPhone = customerPhone.trim(),
+                        address = address.trim(),
+                        source = selectedSource,
+                        itemsTotal = itemsTotal,
+                        shippingCost = shipping,
+                        discount = effectiveOrderDiscount,
+                        finalAmount = grandTotal,
+                        paymentMethod = selectedPaymentMethod,
+                        paymentStatus = pStatus,
+                        notes = notes.trim()
+                    )
+                } else {
+                    OrderEntity(
+                        id = orderAttemptId,
+                        customerId = selectedCustomer?.id,
+                        customerName = customerName.trim(),
+                        customerPhone = customerPhone.trim(),
+                        address = address.trim(),
+                        source = selectedSource,
+                        status = OrderStatus.NEW.name,
+                        itemsTotal = itemsTotal,
+                        shippingCost = shipping,
+                        discount = effectiveOrderDiscount,
+                        finalAmount = grandTotal,
+                        paymentMethod = selectedPaymentMethod,
+                        paymentStatus = pStatus,
+                        notes = notes.trim()
+                    )
+                }
                 if (onConfirmWithMaterials != null) {
                     onConfirmWithMaterials(order, orderItems.toList(), customJobMaterialsMap.toMap())
                 } else {

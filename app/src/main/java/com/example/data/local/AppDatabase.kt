@@ -77,7 +77,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun syncDao(): SyncDao
 
     companion object {
-        const val CURRENT_DB_VERSION = 19
+        const val CURRENT_DB_VERSION = 20
 
         @Volatile
         private var INSTANCE: AppDatabase? = null
@@ -642,6 +642,23 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_19_20 = object : Migration(19, 20) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                val defaultReminderEscaped = StoreSettingsEntity.DEFAULT_WHATSAPP_PAYMENT_REMINDER_TEMPLATE.replace("'", "''")
+                db.execSQL("ALTER TABLE `customers` ADD COLUMN `creditDays` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `sales` ADD COLUMN `dueDate` INTEGER")
+                db.execSQL(
+                    "ALTER TABLE `store_settings` ADD COLUMN `whatsappPaymentReminderTemplate` TEXT NOT NULL DEFAULT '$defaultReminderEscaped'"
+                )
+                db.execSQL("ALTER TABLE `orders` ADD COLUMN `updatedAt` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("UPDATE `orders` SET `updatedAt` = `createdAt` WHERE `updatedAt` = 0")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_orders_customerId` ON `orders` (`customerId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_customer_ledger_customerId_refNumber` ON `customer_ledger` (`customerId`, `refNumber`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_sales_customerId_status_remainingAmount` ON `sales` (`customerId`, `status`, `remainingAmount`)")
+                SyncTriggers.installAll(db, forceReinstall = true)
+            }
+        }
+
         val SYNC_TRIGGERS_CALLBACK = object : Callback() {
             override fun onOpen(db: SupportSQLiteDatabase) {
                 super.onOpen(db)
@@ -674,7 +691,8 @@ abstract class AppDatabase : RoomDatabase() {
                     MIGRATION_15_16,
                     MIGRATION_16_17,
                     MIGRATION_17_18,
-                    MIGRATION_18_19
+                    MIGRATION_18_19,
+                    MIGRATION_19_20
                 )
                 .addCallback(SYNC_TRIGGERS_CALLBACK)
                 .build()

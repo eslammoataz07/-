@@ -91,6 +91,8 @@ data class SyncEventEntity(
         const val TYPE_SALE_VOID = "SALE_VOID"
         const val TYPE_PURCHASE_VOID = "PURCHASE_VOID"
         const val TYPE_ORDER_STATUS = "ORDER_STATUS"
+        const val TYPE_CUSTOMER_MERGE = "CUSTOMER_MERGE"
+        const val TYPE_ORDER_EDIT = "ORDER_EDIT"
     }
 }
 
@@ -124,5 +126,7 @@ data class SyncConflictEntity(
         const val TYPE_UNIQUE_NUMBER_CONFLICT = "UNIQUE_NUMBER_CONFLICT"
         const val TYPE_SHIPMENT_CONFLICT = "SHIPMENT_CONFLICT"
         const val TYPE_DELETE_UPDATE_CONFLICT = "DELETE_UPDATE_CONFLICT"
+        const val TYPE_ORDER_EDIT_STATUS_CONFLICT = "ORDER_EDIT_STATUS_CONFLICT"
+        const val TYPE_ORDER_CONCURRENT_EDIT = "ORDER_CONCURRENT_EDIT"
     }
 }

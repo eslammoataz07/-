@@ -183,6 +183,7 @@ object BackupHelper {
                 put("userId", s.userId)
                 put("userName", s.userName)
                 put("createdAt", s.createdAt)
+                put("dueDate", s.dueDate ?: JSONObject.NULL)
             }
             salesArray.put(obj)
         }
@@ -412,6 +413,7 @@ object BackupHelper {
                 put("saleId", o.saleId ?: JSONObject.NULL)
                 put("createdAt", o.createdAt)
                 put("deliveredAt", o.deliveredAt ?: JSONObject.NULL)
+                put("updatedAt", o.updatedAt)
             }
             ordArray.put(obj)
         }
@@ -902,7 +904,8 @@ object BackupHelper {
                             notes = obj.optString("notes", ""),
                             userId = obj.optString("userId", ""),
                             userName = obj.optString("userName", ""),
-                            createdAt = obj.optLong("createdAt", System.currentTimeMillis())
+                            createdAt = obj.optLong("createdAt", System.currentTimeMillis()),
+                            dueDate = if (obj.has("dueDate") && !obj.isNull("dueDate")) obj.optLong("dueDate") else null
                         )
                         db.saleDao().insertSaleIgnore(sale)
                     }
@@ -1183,7 +1186,8 @@ object BackupHelper {
                             notes = obj.optString("notes", ""),
                             saleId = if (obj.has("saleId") && !obj.isNull("saleId")) obj.getString("saleId") else null,
                             createdAt = obj.optLong("createdAt", System.currentTimeMillis()),
-                            deliveredAt = if (obj.has("deliveredAt") && !obj.isNull("deliveredAt")) obj.getLong("deliveredAt") else null
+                            deliveredAt = if (obj.has("deliveredAt") && !obj.isNull("deliveredAt")) obj.getLong("deliveredAt") else null,
+                            updatedAt = obj.optLong("updatedAt", obj.optLong("createdAt", System.currentTimeMillis()))
                         )
                         db.orderDao().insertOrder(ord)
                     }

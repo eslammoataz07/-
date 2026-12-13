@@ -789,11 +789,11 @@ class StoreRepository(
 
     suspend fun customerHasHistory(customerId: String): Boolean {
         val cust = db.customerDao().getCustomerById(customerId) ?: return false
-        if (cust.balance != 0.0) return true
+        if (abs(round2(cust.balance)) > 0.005) return true
         if (db.customerDao().getSaleCountForCustomer(customerId) > 0) return true
         if (db.customerDao().getReturnCountForCustomer(customerId) > 0) return true
-        val orders = db.orderDao().getAllOrders().first()
-        if (orders.any { (cust.phone.isNotBlank() && it.customerPhone == cust.phone) || it.customerName == cust.name }) return true
+        if (db.customerDao().getOrderCountForCustomer(customerId) > 0) return true
+        if (db.customerDao().getLedgerCountForCustomer(customerId) > 0) return true
         return false
     }
 
@@ -963,9 +963,179 @@ class StoreRepository(
         }
     }
 
-    suspend fun deleteCustomer(customer: CustomerEntity, currentUser: UserEntity?) {
-        requireAuthorizedActor(currentUser, Permissions.CUSTOMERS_COLLECT, "حذف عميل")
-        db.customerDao().deleteCustomer(customer)
+    suspend fun deleteCustomer(customer: CustomerEntity, currentUser: UserEntity?) = db.withTransaction {
+        val actor = requireAuthorizedActor(currentUser, Permissions.CUSTOMERS_MANAGE, "حذف عميل")
+        val fresh = db.customerDao().getCustomerById(customer.id) ?: return@withTransaction
+
+        val reasons = mutableListOf<String>()
+        if (abs(round2(fresh.balance)) > 0.005) {
+            reasons.add("رصيد غير صفري (${round2(fresh.balance)} ج.م)")
+        }
+        val salesCount = db.customerDao().getSaleCountForCustomer(fresh.id)
+        if (salesCount > 0) reasons.add("$salesCount فاتورة مبيعات")
+        val returnsCount = db.customerDao().getReturnCountForCustomer(fresh.id)
+        if (returnsCount > 0) reasons.add("$returnsCount مرتجع")
+        val ordersCount = db.customerDao().getOrderCountForCustomer(fresh.id)
+        if (ordersCount > 0) reasons.add("$ordersCount طلب أونلاين")
+        val ledgerCount = db.customerDao().getLedgerCountForCustomer(fresh.id)
+        if (ledgerCount > 0) reasons.add("$ledgerCount قيد في كشف الحساب")
+
+        if (reasons.isNotEmpty()) {
+            throw IllegalStateException(
+                "لا يمكن حذف العميل «${fresh.name}» لوجود سجلات مرتبطة به (${reasons.joinToString("، ")}). يُنصح باستخدام خيار «تعطيل العميل» بدلاً من الحذف حفاظاً على دقة الحسابات."
+            )
+        }
+
+        db.customerDao().deleteCustomer(fresh)
+        db.auditLogDao().insertLog(
+            AuditLogEntity(
+                userId = actor.id,
+                userName = actor.fullName,
+                action = "حذف عميل",
+                details = "تم حذف العميل «${fresh.name}» (${fresh.phone.ifBlank { "بدون هاتف" }}) نهائياً"
+            )
+        )
+    }
+
+    /**
+     * Merges duplicate customer [sourceCustomerId] (B) into [targetCustomerId] (A) inside a single Room transaction:
+     * - Requires `CUSTOMERS_MANAGE` permission AND explicit Admin PIN re-verification.
+     * - Optionally triggers [safetyBackupCreator] before executing the merge.
+     * - Re-links `sales`, `returns`, `orders`, `customer_ledger`, and `financial_transactions` from B to A.
+     * - Merges notes and fills missing contact fields on A.
+     * - Recomputes A's ledger `runningBalance` chronologically and sets A's exact derived balance.
+     * - Deactivates B (`isActive = false`, `balance = 0.0`, note referencing A).
+     * - Emits a deterministic `SyncEventEntity(TYPE_CUSTOMER_MERGE)` so offline operations on B from other devices
+     *   automatically remap to A on sync.
+     */
+    suspend fun mergeDuplicateCustomers(
+        sourceCustomerId: String,
+        targetCustomerId: String,
+        adminPin: String,
+        currentUser: UserEntity?,
+        safetyBackupCreator: (suspend () -> java.io.File?)? = null
+    ): CustomerEntity {
+        val actor = requireAuthorizedActor(currentUser, Permissions.CUSTOMERS_MANAGE, "دمج العملاء المكررين")
+        require(sourceCustomerId.isNotBlank() && targetCustomerId.isNotBlank()) { "يجب تحديد العميل المصدر والعميل الهدف" }
+        require(sourceCustomerId != targetCustomerId) { "لا يمكن دمج العميل مع نفسه" }
+
+        val cleanPin = adminPin.trim()
+        require(cleanPin.isNotEmpty()) { "يرجى إدخال رمز PIN للمدير العام لتأكيد عملية الدمج" }
+
+        val activeAdmins = db.userDao().getActiveUsersList().filter { it.role == UserRole.ADMIN.name }
+        val pinVerified = activeAdmins.any { admin ->
+            when {
+                admin.pinHash.isNotBlank() && admin.pinSalt.isNotBlank() ->
+                    SecurityUtils.verifyPin(cleanPin, admin.pinSalt, admin.pinHash)
+                admin.pinCode.isNotBlank() ->
+                    admin.pinCode == cleanPin
+                else -> false
+            }
+        }
+        if (!pinVerified) {
+            throw SecurityException("رمز PIN للمدير العام غير صحيح. تم إلغاء عملية دمج العملاء.")
+        }
+
+        // Best-effort safety backup before destructive merge
+        runCatching { safetyBackupCreator?.invoke() }
+
+        return db.withTransaction {
+            val source = db.customerDao().getCustomerById(sourceCustomerId)
+                ?: throw IllegalArgumentException("العميل المراد دمجه غير موجود")
+            val target = db.customerDao().getCustomerById(targetCustomerId)
+                ?: throw IllegalArgumentException("العميل الأساسي غير موجود")
+            if (!target.isActive) {
+                throw IllegalStateException("العميل الأساسي «${target.name}» غير نشط؛ يرجى اختيار عميل نشط كهدف للدمج")
+            }
+
+            // 1. Re-link all 5 related tables from source (B) -> target (A)
+            db.customerDao().relinkSalesCustomer(source.id, target.id, target.name)
+            db.customerDao().relinkReturnsCustomer(source.id, target.id, target.name)
+            db.customerDao().relinkOrdersCustomer(source.id, target.id)
+            db.customerDao().relinkLedgerCustomer(source.id, target.id)
+            db.customerDao().relinkTransactionsCustomer(source.id, target.id)
+
+            // 2. Recompute target's ledger runningBalance chronologically & exact derived balance
+            val mergedLedger = db.customerLedgerDao().getLedgerForCustomerSync(target.id)
+            var running = 0.0
+            for (entry in mergedLedger) {
+                running = round2(running + entry.debit - entry.credit)
+                if (abs(entry.runningBalance - running) > 0.001) {
+                    db.customerLedgerDao().updateRunningBalance(entry.id, running)
+                }
+            }
+
+            // 3. Merge notes & missing metadata on target (A)
+            val now = System.currentTimeMillis()
+            val mergedNotesParts = mutableListOf<String>()
+            if (target.notes.isNotBlank()) mergedNotesParts.add(target.notes.trim())
+            if (source.notes.isNotBlank()) mergedNotesParts.add("ملاحظات مدموجة من «${source.name}»: ${source.notes.trim()}")
+            mergedNotesParts.add("تم دمج العميل «${source.name}» (${source.id}) في هذا الحساب")
+            val updatedTarget = target.copy(
+                phone = target.phone.ifBlank { source.phone },
+                whatsapp = target.whatsapp.ifBlank { source.whatsapp },
+                address = target.address.ifBlank { source.address },
+                creditLimit = maxOf(target.creditLimit, source.creditLimit),
+                creditDays = maxOf(target.creditDays, source.creditDays),
+                isUnreliable = target.isUnreliable || source.isUnreliable,
+                unreliableReason = listOf(target.unreliableReason, source.unreliableReason)
+                    .map { it.trim() }.filter { it.isNotEmpty() }.distinct().joinToString(" | "),
+                notes = mergedNotesParts.joinToString("\n"),
+                balance = running,
+                updatedAt = maxOf(now, target.updatedAt + 1L)
+            )
+            db.customerDao().updateCustomer(updatedTarget)
+
+            // 4. Deactivate source (B) with balance = 0.0 and explicit audit trail note
+            val sourceNote = listOf(
+                source.notes.trim(),
+                "مدموج في ${target.name} (${target.id})"
+            ).filter { it.isNotEmpty() }.joinToString("\n")
+            val deactivatedSource = source.copy(
+                isActive = false,
+                balance = 0.0,
+                notes = sourceNote,
+                updatedAt = maxOf(now, source.updatedAt + 1L)
+            )
+            db.customerDao().updateCustomer(deactivatedSource)
+
+            // 5. Emit deterministic CUSTOMER_MERGE SyncEventEntity so multi-device sync remaps offline rows cleanly
+            val deviceId = db.syncDao().getStateValue(SyncStateEntity.KEY_DEVICE_ID)
+                ?.takeIf { it.isNotBlank() } ?: "local"
+            val hlc = com.example.cloud.HybridLogicalClock(deviceId).also { clock ->
+                clock.restore(db.syncDao().getStateValue(SyncStateEntity.KEY_HLC_LAST))
+            }.tick().encode()
+            db.syncDao().putState(SyncStateEntity(SyncStateEntity.KEY_HLC_LAST, hlc))
+            val payloadJson = org.json.JSONObject().apply {
+                put("sourceCustomerId", source.id)
+                put("sourceCustomerName", source.name)
+                put("targetCustomerId", target.id)
+                put("targetCustomerName", target.name)
+            }.toString()
+            db.syncDao().insertEventIgnore(
+                SyncEventEntity(
+                    id = UUID.randomUUID().toString(),
+                    eventType = SyncEventEntity.TYPE_CUSTOMER_MERGE,
+                    targetId = source.id,
+                    payloadJson = payloadJson,
+                    hlc = hlc,
+                    deviceId = deviceId,
+                    createdAt = now
+                )
+            )
+
+            // 6. Audit log
+            db.auditLogDao().insertLog(
+                AuditLogEntity(
+                    userId = actor.id,
+                    userName = actor.fullName,
+                    action = "دمج عميلين مكررين",
+                    details = "تم دمج العميل «${source.name}» (${source.id} - رصيد سابق: ${round2(source.balance)}) في العميل «${target.name}» (${target.id} - رصيد سابق: ${round2(target.balance)} ← الرصيد الجديد: $running)"
+                )
+            )
+
+            updatedTarget
+        }
     }
 
     suspend fun insertSupplier(supplier: SupplierEntity, currentUser: UserEntity?) = db.withTransaction {
@@ -1009,6 +1179,31 @@ class StoreRepository(
 
     fun getCustomerLedger(customerId: String) = db.customerLedgerDao().getLedgerForCustomer(customerId)
     suspend fun getCustomerLedgerSync(customerId: String) = db.customerLedgerDao().getLedgerForCustomerSync(customerId)
+    suspend fun getCustomerLedgerPaged(customerId: String, limit: Int, offset: Int) =
+        db.customerLedgerDao().getLedgerForCustomerPaged(customerId, limit, offset)
+    suspend fun getCustomerLedgerAscPaged(customerId: String, limit: Int, offset: Int) =
+        db.customerLedgerDao().getLedgerForCustomerAscPaged(customerId, limit, offset)
+    fun getCustomerLedgerRecentFlow(customerId: String, limit: Int = 50) =
+        db.customerLedgerDao().getLedgerForCustomerRecentFlow(customerId, limit)
+    suspend fun getCustomerLedgerCount(customerId: String): Int =
+        db.customerDao().getLedgerCountForCustomer(customerId)
+
+    suspend fun getCustomerProfileAggregate(customerId: String, nowMs: Long = System.currentTimeMillis()) =
+        db.customerDao().getCustomerProfileAggregate(customerId, nowMs)
+    fun getCustomerOverdueSummaries(nowMs: Long = System.currentTimeMillis()) =
+        db.customerDao().getCustomerOverdueSummaries(nowMs)
+    fun getOpenInvoicesForCustomerFlow(customerId: String, limit: Int = 50) =
+        db.saleDao().getOpenInvoicesForCustomerFlow(customerId, limit)
+    fun getSalesByCustomerPaged(customerId: String, limit: Int = 30, offset: Int = 0) =
+        db.saleDao().getSalesByCustomerPaged(customerId, limit, offset)
+    fun getOrdersByCustomerPaged(customerId: String, limit: Int = 30) =
+        db.orderDao().getOrdersByCustomerPaged(customerId, limit)
+    fun getReturnsForCustomerPaged(customerId: String, limit: Int = 30) =
+        db.returnDao().getReturnsForCustomerPaged(customerId, limit)
+    fun getCustomerReceiptsPaged(customerId: String, limit: Int = 30) =
+        db.customerLedgerDao().getCustomerReceiptsPaged(customerId, limit)
+    fun getAllOpenCreditSalesForAging() = db.saleDao().getAllOpenCreditSalesForAging()
+    suspend fun getAllOpenCreditSalesForAgingSync() = db.saleDao().getAllOpenCreditSalesForAgingSync()
 
     fun getSupplierLedger(supplierId: String) = db.supplierLedgerDao().getLedgerForSupplier(supplierId)
     suspend fun getSupplierLedgerSync(supplierId: String) = db.supplierLedgerDao().getLedgerForSupplierSync(supplierId)
@@ -1088,6 +1283,35 @@ class StoreRepository(
         notes: String,
         currentUser: UserEntity?
     ) = financeLedgerDelegate.recordCustomerPayment(customerId, amount, accountId, notes, currentUser)
+
+    suspend fun recordCustomerPaymentWithReceipt(
+        customerId: String,
+        amount: Double,
+        accountId: String,
+        notes: String,
+        currentUser: UserEntity?,
+        paymentDate: Long = System.currentTimeMillis(),
+        paymentMethod: String = "",
+        targetSaleId: String? = null
+    ): CustomerPaymentReceipt = financeLedgerDelegate.recordCustomerPaymentWithReceipt(
+        customerId = customerId,
+        amount = amount,
+        accountId = accountId,
+        notes = notes,
+        currentUser = currentUser,
+        paymentDate = paymentDate,
+        paymentMethod = paymentMethod,
+        targetSaleId = targetSaleId
+    )
+
+    suspend fun getReceiptByNumber(receiptNumber: String): CustomerPaymentReceipt? =
+        financeLedgerDelegate.getReceiptByNumber(receiptNumber)
+
+    suspend fun voidCustomerPayment(
+        receiptNumber: String,
+        reason: String,
+        currentUser: UserEntity?
+    ) = financeLedgerDelegate.voidCustomerPayment(receiptNumber, reason, currentUser)
 
     suspend fun recordSupplierPayment(
         supplierId: String,
@@ -1369,6 +1593,29 @@ class StoreRepository(
         currentUser: UserEntity?,
         itemMaterials: Map<String, List<CustomJobMaterialInput>> = emptyMap()
     ): OrderEntity = ordersDelegate.createOrder(order, items, currentUser, itemMaterials)
+
+    suspend fun createOrderWithOutcome(
+        order: OrderEntity,
+        items: List<OrderItemEntity>,
+        currentUser: UserEntity?,
+        itemMaterials: Map<String, List<CustomJobMaterialInput>> = emptyMap()
+    ): OrderSaveOutcome = ordersDelegate.createOrderWithOutcome(order, items, currentUser, itemMaterials)
+
+    suspend fun updateOrder(
+        orderId: String,
+        updatedOrder: OrderEntity,
+        items: List<OrderItemEntity>,
+        currentUser: UserEntity?,
+        itemMaterials: Map<String, List<CustomJobMaterialInput>> = emptyMap()
+    ): OrderEntity = ordersDelegate.updateOrder(orderId, updatedOrder, items, currentUser, itemMaterials)
+
+    suspend fun updateOrderWithOutcome(
+        orderId: String,
+        updatedOrder: OrderEntity,
+        items: List<OrderItemEntity>,
+        currentUser: UserEntity?,
+        itemMaterials: Map<String, List<CustomJobMaterialInput>> = emptyMap()
+    ): OrderSaveOutcome = ordersDelegate.updateOrderWithOutcome(orderId, updatedOrder, items, currentUser, itemMaterials)
 
     suspend fun updateOrderStatus(
         orderId: String,

@@ -1559,15 +1559,116 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun recordCustomerPayment(customerId: String, amount: Double, accountId: String, notes: String) {
+        recordCustomerPaymentWithReceipt(
+            customerId = customerId,
+            amount = amount,
+            accountId = accountId,
+            notes = notes
+        )
+    }
+
+    fun recordCustomerPaymentWithReceipt(
+        customerId: String,
+        amount: Double,
+        accountId: String,
+        notes: String,
+        paymentDate: Long = System.currentTimeMillis(),
+        paymentMethod: String = "",
+        targetSaleId: String? = null,
+        onReceipt: (com.example.data.repository.CustomerPaymentReceipt) -> Unit = {}
+    ) {
         viewModelScope.launch {
             try {
-                repository.recordCustomerPayment(customerId, amount, accountId, notes, currentUser.value)
-                showMessage("تم تسجيل دفعة العميل بنجاح بمبلغ $amount")
+                val receipt = repository.recordCustomerPaymentWithReceipt(
+                    customerId = customerId,
+                    amount = amount,
+                    accountId = accountId,
+                    notes = notes,
+                    currentUser = currentUser.value,
+                    paymentDate = paymentDate,
+                    paymentMethod = paymentMethod,
+                    targetSaleId = targetSaleId
+                )
+                showMessage("تم تسجيل دفعة العميل بنجاح (إيصال ${receipt.receiptNumber})")
+                onReceipt(receipt)
             } catch (e: Exception) {
                 showMessage("حدث خطأ في تسجيل الدفعة: ${e.message}")
             }
         }
     }
+
+    suspend fun getReceiptByNumber(receiptNumber: String): com.example.data.repository.CustomerPaymentReceipt? =
+        repository.getReceiptByNumber(receiptNumber)
+
+    fun voidCustomerPayment(
+        receiptNumber: String,
+        reason: String,
+        onSuccess: () -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            try {
+                repository.voidCustomerPayment(receiptNumber, reason, currentUser.value)
+                showMessage("تم إلغاء إيصال التحصيل ($receiptNumber) وعكس أثره بنجاح")
+                onSuccess()
+            } catch (e: Exception) {
+                showMessage("تعذر إلغاء الإيصال: ${e.message}")
+            }
+        }
+    }
+
+    fun mergeDuplicateCustomers(
+        sourceCustomerId: String,
+        targetCustomerId: String,
+        adminPin: String,
+        onSuccess: (CustomerEntity) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            try {
+                val merged = repository.mergeDuplicateCustomers(
+                    sourceCustomerId = sourceCustomerId,
+                    targetCustomerId = targetCustomerId,
+                    adminPin = adminPin,
+                    currentUser = currentUser.value
+                )
+                showMessage("تم دمج العميلين بنجاح في حساب «${merged.name}»")
+                onSuccess(merged)
+            } catch (e: Exception) {
+                showMessage(e.message ?: "تعذر دمج العملاء")
+            }
+        }
+    }
+
+    suspend fun getCustomerProfileAggregate(customerId: String, nowMs: Long = System.currentTimeMillis()) =
+        repository.getCustomerProfileAggregate(customerId, nowMs)
+
+    fun getCustomerOverdueSummaries(nowMs: Long = System.currentTimeMillis()) =
+        repository.getCustomerOverdueSummaries(nowMs)
+
+    fun getOpenInvoicesForCustomerFlow(customerId: String, limit: Int = 50) =
+        repository.getOpenInvoicesForCustomerFlow(customerId, limit)
+
+    fun getSalesByCustomerPaged(customerId: String, limit: Int = 30, offset: Int = 0) =
+        repository.getSalesByCustomerPaged(customerId, limit, offset)
+
+    fun getOrdersByCustomerPaged(customerId: String, limit: Int = 30) =
+        repository.getOrdersByCustomerPaged(customerId, limit)
+
+    fun getReturnsForCustomerPaged(customerId: String, limit: Int = 30) =
+        repository.getReturnsForCustomerPaged(customerId, limit)
+
+    fun getCustomerReceiptsPaged(customerId: String, limit: Int = 30) =
+        repository.getCustomerReceiptsPaged(customerId, limit)
+
+    suspend fun getCustomerLedgerPaged(customerId: String, limit: Int, offset: Int) =
+        repository.getCustomerLedgerPaged(customerId, limit, offset)
+
+    suspend fun getCustomerLedgerAscPaged(customerId: String, limit: Int, offset: Int) =
+        repository.getCustomerLedgerAscPaged(customerId, limit, offset)
+
+    fun getCustomerLedgerRecentFlow(customerId: String, limit: Int = 50) =
+        repository.getCustomerLedgerRecentFlow(customerId, limit)
+
+    fun getAllOpenCreditSalesForAging() = repository.getAllOpenCreditSalesForAging()
 
     fun payoutCustomerCredit(customerId: String, amount: Double, accountId: String, notes: String, onSuccess: () -> Unit = {}) {
         viewModelScope.launch {
@@ -2726,11 +2827,58 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _isOrderSaving.value = true
         viewModelScope.launch {
             try {
-                val created = repository.createOrder(order, items, currentUser.value, itemMaterials)
-                showMessage("تم حفظ الطلب الجديد #${com.example.util.InvoiceNumbering.format(created.orderNumber)}")
+                val outcome = repository.createOrderWithOutcome(order, items, currentUser.value, itemMaterials)
+                val baseMsg = "تم حفظ الطلب الجديد #${com.example.util.InvoiceNumbering.format(outcome.order.orderNumber)}"
+                val fullMsg = if (!outcome.customerNotice.isNullOrBlank()) {
+                    "$baseMsg • ${outcome.customerNotice}"
+                } else {
+                    baseMsg
+                }
+                showMessage(fullMsg)
                 onSuccess()
             } catch (e: Exception) {
                 showMessage("حدث خطأ أثناء حفظ الطلب: ${e.message}")
+            } finally {
+                _isOrderSaving.value = false
+                if (orderCreateMutex.isLocked) {
+                    orderCreateMutex.unlock()
+                }
+            }
+        }
+    }
+
+    fun updateOrder(
+        orderId: String,
+        updatedOrder: OrderEntity,
+        items: List<OrderItemEntity>,
+        itemMaterials: Map<String, List<CustomJobMaterialInput>> = emptyMap(),
+        onSuccess: () -> Unit
+    ) {
+        if (!orderCreateMutex.tryLock()) {
+            return
+        }
+        _isOrderSaving.value = true
+        viewModelScope.launch {
+            try {
+                val previousUpdatedAt = repository.getOrderById(orderId)?.updatedAt
+                val outcome = repository.updateOrderWithOutcome(
+                    orderId = orderId,
+                    updatedOrder = updatedOrder,
+                    items = items,
+                    currentUser = currentUser.value,
+                    itemMaterials = itemMaterials
+                )
+                val formattedNum = com.example.util.InvoiceNumbering.format(outcome.order.orderNumber)
+                val msg = if (previousUpdatedAt != null && outcome.order.updatedAt == previousUpdatedAt) {
+                    "لم يتم إجراء أي تغييرات على الطلب #$formattedNum"
+                } else {
+                    val base = "تم حفظ تعديلات الطلب #$formattedNum"
+                    if (!outcome.customerNotice.isNullOrBlank()) "$base • ${outcome.customerNotice}" else base
+                }
+                showMessage(msg)
+                onSuccess()
+            } catch (e: Exception) {
+                showMessage(e.message ?: "حدث خطأ أثناء تعديل الطلب")
             } finally {
                 _isOrderSaving.value = false
                 if (orderCreateMutex.isLocked) {
