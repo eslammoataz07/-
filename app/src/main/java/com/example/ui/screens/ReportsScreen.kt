@@ -1624,17 +1624,28 @@ fun ReportsScreen(
                                     Text("جدول منسق للأصناف والأرصدة وأسعار الشراء والبيع والتقييم المخزني", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                             }
-                            Button(
-                                onClick = {
-                                    val file = ExcelExportHelper.exportInventoryToExcel(context, products, categories, currency)
-                                    ShareHelper.shareXlsxFile(context, file, "جرد المخزون وتقييم البضاعة")
-                                },
-                                shape = RoundedCornerShape(8.dp),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                            ) {
-                                Icon(Icons.Default.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text("سحب XLSX", fontSize = 12.sp)
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Button(
+                                    onClick = {
+                                        val file = ExcelExportHelper.exportInventoryToExcel(context, products, categories, currency)
+                                        ShareHelper.shareXlsxFile(context, file, "جرد المخزون وتقييم البضاعة")
+                                    },
+                                    shape = RoundedCornerShape(8.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                ) {
+                                    Icon(Icons.Default.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("سحب XLSX", fontSize = 12.sp)
+                                }
+                                IconButton(
+                                    onClick = {
+                                        val file = ExcelExportHelper.exportInventoryToExcel(context, products, categories, currency)
+                                        ShareHelper.shareXlsxToWhatsApp(context, file, "جرد المخزون وتقييم البضاعة")
+                                    },
+                                    modifier = Modifier.testTag("export_inventory_whatsapp_button")
+                                ) {
+                                    Icon(Icons.Default.Send, contentDescription = "إرسال عبر واتساب", tint = Color(0xFF25D366))
+                                }
                             }
                         }
                     }
@@ -1667,17 +1678,28 @@ fun ReportsScreen(
                                     Text("جدول تفصيلي للعملاء، الهواتف، العناوين، المديونيات الحالية والحدود الائتمانية", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                             }
-                            Button(
-                                onClick = {
-                                    val file = ExcelExportHelper.exportCustomersToExcel(context, allCustomers, currency)
-                                    ShareHelper.shareXlsxFile(context, file, "داتا وحسابات العملاء")
-                                },
-                                shape = RoundedCornerShape(8.dp),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                            ) {
-                                Icon(Icons.Default.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text("سحب XLSX", fontSize = 12.sp)
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Button(
+                                    onClick = {
+                                        val file = ExcelExportHelper.exportCustomersToExcel(context, allCustomers, currency)
+                                        ShareHelper.shareXlsxFile(context, file, "داتا وحسابات العملاء")
+                                    },
+                                    shape = RoundedCornerShape(8.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                ) {
+                                    Icon(Icons.Default.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("سحب XLSX", fontSize = 12.sp)
+                                }
+                                IconButton(
+                                    onClick = {
+                                        val file = ExcelExportHelper.exportCustomersToExcel(context, allCustomers, currency)
+                                        ShareHelper.shareXlsxToWhatsApp(context, file, "داتا وحسابات العملاء")
+                                    },
+                                    modifier = Modifier.testTag("export_customers_whatsapp_button")
+                                ) {
+                                    Icon(Icons.Default.Send, contentDescription = "إرسال عبر واتساب", tint = Color(0xFF25D366))
+                                }
                             }
                         }
                     }
@@ -1710,25 +1732,44 @@ fun ReportsScreen(
                                     Text("جدول الفواتير، التواريخ بنظام 12 ساعة، العملاء، الإجماليات، المدفوع، الآجل والحالة", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                             }
-                            Button(
-                                onClick = {
-                                    scope.launch {
-                                        val (allSalesExport, allSaleItemsExport) = withContext(Dispatchers.IO) {
-                                            Pair(
-                                                viewModel.getSalesBetweenSync(0L, Long.MAX_VALUE),
-                                                viewModel.getSaleItemsForSalesBetweenSync(0L, Long.MAX_VALUE)
-                                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Button(
+                                    onClick = {
+                                        scope.launch {
+                                            val (allSalesExport, allSaleItemsExport) = withContext(Dispatchers.IO) {
+                                                Pair(
+                                                    viewModel.getSalesBetweenSync(0L, Long.MAX_VALUE),
+                                                    viewModel.getSaleItemsForSalesBetweenSync(0L, Long.MAX_VALUE)
+                                                )
+                                            }
+                                            val file = ExcelExportHelper.exportSalesInvoicesToExcel(context, allSalesExport, allSaleItemsExport, allCustomers, currency)
+                                            ShareHelper.shareXlsxFile(context, file, "سجل فواتير المبيعات")
                                         }
-                                        val file = ExcelExportHelper.exportSalesInvoicesToExcel(context, allSalesExport, allSaleItemsExport, allCustomers, currency)
-                                        ShareHelper.shareXlsxFile(context, file, "سجل فواتير المبيعات")
-                                    }
-                                },
-                                shape = RoundedCornerShape(8.dp),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                            ) {
-                                Icon(Icons.Default.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text("سحب XLSX", fontSize = 12.sp)
+                                    },
+                                    shape = RoundedCornerShape(8.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                ) {
+                                    Icon(Icons.Default.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("سحب XLSX", fontSize = 12.sp)
+                                }
+                                IconButton(
+                                    onClick = {
+                                        scope.launch {
+                                            val (allSalesExport, allSaleItemsExport) = withContext(Dispatchers.IO) {
+                                                Pair(
+                                                    viewModel.getSalesBetweenSync(0L, Long.MAX_VALUE),
+                                                    viewModel.getSaleItemsForSalesBetweenSync(0L, Long.MAX_VALUE)
+                                                )
+                                            }
+                                            val file = ExcelExportHelper.exportSalesInvoicesToExcel(context, allSalesExport, allSaleItemsExport, allCustomers, currency)
+                                            ShareHelper.shareXlsxToWhatsApp(context, file, "سجل فواتير المبيعات")
+                                        }
+                                    },
+                                    modifier = Modifier.testTag("export_sales_whatsapp_button")
+                                ) {
+                                    Icon(Icons.Default.Send, contentDescription = "إرسال عبر واتساب", tint = Color(0xFF25D366))
+                                }
                             }
                         }
                     }

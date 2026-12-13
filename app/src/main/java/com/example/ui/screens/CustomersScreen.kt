@@ -325,17 +325,13 @@ fun CustomersScreen(
                             onAdjustBalance = { if (canAdjustBalance) customerForBalanceAdjustment = customer },
                             onStatement = { customerForStatement = customer },
                             onWhatsApp = {
-                                if (customer.phone.isNotBlank()) {
-                                    val url = "https://api.whatsapp.com/send?phone=${customer.phone.replace("[^0-9+]".toRegex(), "")}"
-                                    try {
-                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                                    } catch (e: Exception) {
-                                        android.widget.Toast.makeText(context, "تطبيق واتساب غير مثبت على الجهاز", android.widget.Toast.LENGTH_SHORT).show()
-                                        viewModel.showMessage("تطبيق واتساب غير مثبت")
-                                    }
-                                } else {
-                                    viewModel.showMessage("لا يوجد رقم هاتف مسجل للعميل")
-                                }
+                                com.example.util.WhatsAppLauncher.openChat(
+                                    context = context,
+                                    rawPhone = customer.phone,
+                                    defaultCountryCode = settings?.defaultCountryCode ?: com.example.util.PhoneNumberFormatter.DEFAULT_COUNTRY_CODE,
+                                    allowEmptyPhone = false,
+                                    onError = { viewModel.showMessage(it) }
+                                )
                             }
                         )
                     }
@@ -413,6 +409,7 @@ fun CustomersScreen(
             customer = customerToEdit!!,
             isNew = isNewCustomer,
             canManageCustomers = canManageCustomers,
+            defaultCountryCode = settings?.defaultCountryCode ?: com.example.util.PhoneNumberFormatter.DEFAULT_COUNTRY_CODE,
             onDismiss = { showCustomerDialog = false },
             onSave = { updated ->
                 viewModel.saveCustomer(updated) {
@@ -708,6 +705,7 @@ fun CustomerFormDialog(
     customer: CustomerEntity,
     isNew: Boolean,
     canManageCustomers: Boolean = true,
+    defaultCountryCode: String = com.example.util.PhoneNumberFormatter.DEFAULT_COUNTRY_CODE,
     onDismiss: () -> Unit,
     onSave: (CustomerEntity) -> Unit
 ) {
@@ -746,6 +744,12 @@ fun CustomerFormDialog(
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
                     modifier = Modifier.fillMaxWidth().testTag("customer_phone_input"),
                     singleLine = true
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                com.example.ui.components.PhoneNumberHintAndPreview(
+                    rawPhone = phone,
+                    defaultCountryCode = defaultCountryCode,
+                    previewTestTag = "customer_phone_preview"
                 )
 
                 Spacer(modifier = Modifier.height(8.dp))

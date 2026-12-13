@@ -18,20 +18,7 @@ object ShareHelper {
     const val NOKOPRINT_PACKAGE = "com.nokoprint"
 
     fun formatPhoneNumberForWhatsApp(phone: String, defaultCountryCode: String): String {
-        val clean = phone.replace("[^0-9+]".toRegex(), "")
-        if (clean.isBlank()) return ""
-        if (clean.startsWith("+")) return clean.substring(1)
-        if (clean.startsWith("00")) return clean.substring(2)
-
-        val codeClean = defaultCountryCode.replace("[^0-9]".toRegex(), "")
-        if (codeClean.isNotBlank()) {
-            if (clean.startsWith(codeClean) && clean.length > codeClean.length + 6) {
-                return clean
-            }
-            val withoutLeadingZero = if (clean.startsWith("0")) clean.substring(1) else clean
-            return codeClean + withoutLeadingZero
-        }
-        return clean
+        return PhoneNumberFormatter.formatForWhatsApp(phone, defaultCountryCode).orEmpty()
     }
 
     fun shareInvoiceViaWhatsApp(
@@ -60,23 +47,13 @@ $itemsSummary
 ${settings.invoiceFooterNotes}
         """.trimIndent()
 
-        try {
-            val phoneFormatted = if (!customerPhone.isNullOrBlank()) {
-                formatPhoneNumberForWhatsApp(customerPhone, settings.defaultCountryCode)
-            } else ""
-
-            val url = if (phoneFormatted.isNotBlank()) {
-                "https://api.whatsapp.com/send?phone=$phoneFormatted&text=${URLEncoder.encode(message, "UTF-8")}"
-            } else {
-                "https://api.whatsapp.com/send?text=${URLEncoder.encode(message, "UTF-8")}"
-            }
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
-            context.startActivity(intent)
-        } catch (e: Exception) {
-            Toast.makeText(context, "تعذر فتح واتساب، سيتم استخدام المشاركة العادية", Toast.LENGTH_SHORT).show()
-            // Fallback to standard share
-            shareText(context, message, "فاتورة رقم #${InvoiceNumbering.format(sale.invoiceNumber)}")
-        }
+        WhatsAppLauncher.openChat(
+            context = context,
+            rawPhone = customerPhone.orEmpty(),
+            message = message,
+            defaultCountryCode = settings.defaultCountryCode,
+            allowEmptyPhone = true
+        )
     }
 
     fun shareText(context: Context, text: String, title: String = "مشاركة") {
@@ -107,6 +84,57 @@ ${settings.invoiceFooterNotes}
 
     fun shareXlsxFile(context: Context, file: File, title: String = "مشاركة ملف Excel") {
         shareFile(context, file, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", title)
+    }
+
+    fun sharePdfToWhatsApp(
+        context: Context,
+        file: File,
+        title: String = "مشاركة الفاتورة",
+        recipientPhone: String? = null,
+        defaultCountryCode: String = PhoneNumberFormatter.DEFAULT_COUNTRY_CODE
+    ) {
+        WhatsAppLauncher.shareFile(
+            context = context,
+            file = file,
+            mimeType = "application/pdf",
+            title = title,
+            recipientPhone = recipientPhone,
+            defaultCountryCode = defaultCountryCode
+        )
+    }
+
+    fun shareImageToWhatsApp(
+        context: Context,
+        file: File,
+        title: String = "مشاركة صورة الفاتورة",
+        recipientPhone: String? = null,
+        defaultCountryCode: String = PhoneNumberFormatter.DEFAULT_COUNTRY_CODE
+    ) {
+        WhatsAppLauncher.shareFile(
+            context = context,
+            file = file,
+            mimeType = "image/png",
+            title = title,
+            recipientPhone = recipientPhone,
+            defaultCountryCode = defaultCountryCode
+        )
+    }
+
+    fun shareXlsxToWhatsApp(
+        context: Context,
+        file: File,
+        title: String = "مشاركة ملف Excel",
+        recipientPhone: String? = null,
+        defaultCountryCode: String = PhoneNumberFormatter.DEFAULT_COUNTRY_CODE
+    ) {
+        WhatsAppLauncher.shareFile(
+            context = context,
+            file = file,
+            mimeType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            title = title,
+            recipientPhone = recipientPhone,
+            defaultCountryCode = defaultCountryCode
+        )
     }
 
     fun shareFile(context: Context, file: File, mimeType: String, title: String = "مشاركة الملف") {
@@ -305,27 +333,15 @@ ${settings.invoiceFooterNotes}
         context: Context,
         phone: String,
         message: String,
-        defaultCountryCode: String = "+20"
+        defaultCountryCode: String = PhoneNumberFormatter.DEFAULT_COUNTRY_CODE
     ) {
-        try {
-            val phoneFormatted = if (phone.isNotBlank()) {
-                formatPhoneNumberForWhatsApp(phone, defaultCountryCode)
-            } else ""
-            val url = if (phoneFormatted.isNotBlank()) {
-                "https://api.whatsapp.com/send?phone=$phoneFormatted&text=${URLEncoder.encode(message, "UTF-8")}"
-            } else {
-                "https://api.whatsapp.com/send?text=${URLEncoder.encode(message, "UTF-8")}"
-            }
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
-                if (context !is android.app.Activity) {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-            }
-            context.startActivity(intent)
-        } catch (_: Exception) {
-            Toast.makeText(context, "تعذر فتح واتساب، سيتم استخدام المشاركة العادية", Toast.LENGTH_SHORT).show()
-            shareText(context, message, "رسالة شحن")
-        }
+        WhatsAppLauncher.openChat(
+            context = context,
+            rawPhone = phone,
+            message = message,
+            defaultCountryCode = defaultCountryCode,
+            allowEmptyPhone = phone.isBlank()
+        )
     }
 }
 

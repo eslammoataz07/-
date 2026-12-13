@@ -21,6 +21,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.graphics.Color
@@ -157,10 +158,17 @@ fun SettingsScreen(
     var showUnsavedStoreChangesDialog by remember { mutableStateOf(false) }
     var pendingBackAction by remember { mutableStateOf<(() -> Unit)?>(null) }
 
+    val countryCodeValidation = remember(defaultCountryCode) {
+        com.example.util.PhoneNumberFormatter.validateCountryCode(defaultCountryCode)
+    }
+
     fun saveStoreSettings() {
-        val cleanCode = defaultCountryCode.trim().let {
-            if (it.isNotBlank() && !it.startsWith("+")) "+$it" else if (it.isBlank()) "+20" else it
+        val validation = com.example.util.PhoneNumberFormatter.validateCountryCode(defaultCountryCode)
+        if (!validation.isValid) {
+            viewModel.showMessage(validation.errorMessage ?: "كود الدولة غير صالح (مثال: +20)")
+            return
         }
+        val cleanCode = validation.normalizedWithPlus
         val parsedTax = defaultTaxPercent.toDoubleOrNull() ?: 14.0
         val withStore = initial.copy(
             storeName = storeName.trim(),
@@ -502,11 +510,135 @@ fun SettingsScreen(
                                     onValueChange = { defaultCountryCode = it },
                                     label = { Text("كود الدولة الافتراضي لرقم الهاتف (واتساب) *") },
                                     placeholder = { Text("مثال: +20 لمصر، +966 للسعودية") },
-                                    supportingText = { Text("يُستخدم تلقائياً عند إرسال الفواتير عبر واتساب دون الحاجة لكتابة كود الدولة لكل عميل") },
+                                    isError = !countryCodeValidation.isValid,
+                                    supportingText = {
+                                        if (!countryCodeValidation.isValid) {
+                                            Text(
+                                                text = countryCodeValidation.errorMessage ?: "كود الدولة غير صالح (مثال: +20)",
+                                                color = MaterialTheme.colorScheme.error
+                                            )
+                                        } else {
+                                            Text("يُستخدم تلقائياً عند فتح واتساب للعملاء والموردين والطلبات والفواتير (مثال: +20)")
+                                        }
+                                    },
                                     leadingIcon = { Icon(Icons.Default.Public, contentDescription = null) },
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
                                     modifier = Modifier.fillMaxWidth().testTag("default_country_code_input"),
                                     singleLine = true
                                 )
+                            }
+
+                            item {
+                                var preferredWhatsApp by remember {
+                                    mutableStateOf(com.example.util.WhatsAppLauncher.getPreference(context))
+                                }
+                                val installedWhatsApp = remember(context) {
+                                    com.example.util.WhatsAppLauncher.getInstalledApps(context)
+                                }
+                                Card(
+                                    colors = CardDefaults.cardColors(
+                                        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                                    ),
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.fillMaxWidth().testTag("whatsapp_preference_card")
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(14.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Default.Chat,
+                                                contentDescription = null,
+                                                tint = Color(0xFF1B5E20)
+                                            )
+                                            Column {
+                                                Text(
+                                                    text = "تطبيق واتساب المفضّل",
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                                Text(
+                                                    text = "إعداد خاص بهذا الجهاز فقط (لا يُزامن مع الأجهزة الأخرى)",
+                                                    fontSize = 11.sp,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                        }
+
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Surface(
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = if (installedWhatsApp.hasWhatsApp) Color(0xFFE8F5E9) else Color(0xFFF5F5F5)
+                                            ) {
+                                                Text(
+                                                    text = if (installedWhatsApp.hasWhatsApp) "واتساب: مثبّت" else "واتساب: غير مثبّت",
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    color = if (installedWhatsApp.hasWhatsApp) Color(0xFF1B5E20) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                                )
+                                            }
+                                            Surface(
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = if (installedWhatsApp.hasBusiness) Color(0xFFE8F5E9) else Color(0xFFF5F5F5)
+                                            ) {
+                                                Text(
+                                                    text = if (installedWhatsApp.hasBusiness) "واتساب للأعمال: مثبّت" else "واتساب للأعمال: غير مثبّت",
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    color = if (installedWhatsApp.hasBusiness) Color(0xFF1B5E20) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                                )
+                                            }
+                                        }
+
+                                        com.example.util.WhatsAppLauncher.WhatsAppPreference.entries.forEach { option ->
+                                            val tag = when (option) {
+                                                com.example.util.WhatsAppLauncher.WhatsAppPreference.ASK_EVERY_TIME -> "whatsapp_pref_ask"
+                                                com.example.util.WhatsAppLauncher.WhatsAppPreference.WHATSAPP -> "whatsapp_pref_whatsapp"
+                                                com.example.util.WhatsAppLauncher.WhatsAppPreference.WHATSAPP_BUSINESS -> "whatsapp_pref_business"
+                                            }
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clickable {
+                                                        preferredWhatsApp = option
+                                                        com.example.util.WhatsAppLauncher.setPreference(context, option)
+                                                    }
+                                                    .padding(vertical = 2.dp)
+                                                    .testTag(tag),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                RadioButton(
+                                                    selected = preferredWhatsApp == option,
+                                                    onClick = {
+                                                        preferredWhatsApp = option
+                                                        com.example.util.WhatsAppLauncher.setPreference(context, option)
+                                                    }
+                                                )
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                Text(
+                                                    text = option.labelAr,
+                                                    style = MaterialTheme.typography.bodyMedium
+                                                )
+                                            }
+                                        }
+
+                                        Text(
+                                            text = com.example.util.WhatsAppLauncher.DUAL_APPS_NOTE_AR,
+                                            fontSize = 11.sp,
+                                            lineHeight = 16.sp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
                             }
 
                             item {

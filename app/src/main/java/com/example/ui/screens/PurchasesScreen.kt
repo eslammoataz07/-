@@ -753,6 +753,69 @@ fun PurchaseDetailsDialog(
                     }
                 }
 
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            val pdfFile = PdfInvoiceGenerator.generateInvoicePdf(
+                                context = context,
+                                document = purchaseDoc,
+                                settings = effectiveSettings
+                            )
+                            if (pdfFile != null) {
+                                ShareHelper.sharePdfToWhatsApp(
+                                    context = context,
+                                    file = pdfFile,
+                                    title = "فاتورة شراء #${com.example.util.InvoiceNumbering.format(purchase.invoiceNumber)}",
+                                    recipientPhone = supplierPhone.ifBlank { null },
+                                    defaultCountryCode = effectiveSettings.defaultCountryCode
+                                )
+                            } else {
+                                viewModel.showMessage("حدث خطأ أثناء إنشاء ملف PDF")
+                            }
+                        },
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = androidx.compose.ui.graphics.Color(0xFF1B5E20)),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("purchase_whatsapp_pdf_button")
+                    ) {
+                        Icon(Icons.Default.PictureAsPdf, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(modifier = Modifier.width(3.dp))
+                        Text("PDF واتساب", fontSize = 11.sp)
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            val pngFile = PdfInvoiceGenerator.generateInvoicePng(
+                                context = context,
+                                document = purchaseDoc,
+                                settings = effectiveSettings
+                            )
+                            if (pngFile != null) {
+                                ShareHelper.shareImageToWhatsApp(
+                                    context = context,
+                                    file = pngFile,
+                                    title = "فاتورة شراء #${com.example.util.InvoiceNumbering.format(purchase.invoiceNumber)}",
+                                    recipientPhone = supplierPhone.ifBlank { null },
+                                    defaultCountryCode = effectiveSettings.defaultCountryCode
+                                )
+                            } else {
+                                viewModel.showMessage("حدث خطأ أثناء إنشاء صورة الفاتورة")
+                            }
+                        },
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = androidx.compose.ui.graphics.Color(0xFF1B5E20)),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("purchase_whatsapp_image_button")
+                    ) {
+                        Icon(Icons.Default.Image, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(modifier = Modifier.width(3.dp))
+                        Text("صورة واتساب", fontSize = 11.sp)
+                    }
+                }
+
                 if (!isVoided) {
                     Spacer(modifier = Modifier.height(6.dp))
                     OutlinedButton(

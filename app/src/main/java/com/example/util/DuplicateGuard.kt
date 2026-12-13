@@ -61,46 +61,30 @@ object DuplicateGuard {
     }
 
     /**
-     * Normalizes a phone number to digits-only including country code (e.g. Egyptian "01012345678",
-     * "+20 10-1234-5678", "00201012345678", and Arabic numerals "٠١٠١٢٣٤٥٦٧٨" all normalize to
-     * "201012345678" when defaultCountryCode is "20").
+     * Normalizes a phone number to digits-only including country code via the unified
+     * [PhoneNumberFormatter] (e.g. Egyptian "01012345678", "+20 10-1234-5678", "00201012345678",
+     * "+20 010 1234 5678", and Arabic numerals "٠١٠١٢٣٤٥٦٧٨" all normalize to "201012345678"
+     * when defaultCountryCode is "20").
      */
     fun normalizePhoneWithCountryCode(rawPhone: String, defaultCountryCode: String = "20"): String {
-        val ascii = normalizeDigits(rawPhone).trim()
-        if (ascii.isEmpty()) return ""
+        val trimmed = rawPhone.trim()
+        if (trimmed.isEmpty()) return ""
 
-        val hadPlus = ascii.startsWith("+")
-        val digits = buildString {
-            for (ch in ascii) {
-                if (ch in '0'..'9') append(ch)
-            }
-        }
+        val formatted = PhoneNumberFormatter.formatForWhatsApp(trimmed, defaultCountryCode)
+        if (!formatted.isNullOrEmpty()) return formatted
+
+        // Fallback for short/partial legacy numbers so duplicate detection never weakens
+        val ascii = PhoneNumberFormatter.normalizeArabicDigits(trimmed)
+        val digits = ascii.filter { it in '0'..'9' }
         if (digits.isEmpty()) return ""
 
-        if (digits.startsWith("00")) {
-            return digits.removePrefix("00")
-        }
-        if (hadPlus) {
-            return digits
-        }
-
-        val codeClean = buildString {
-            for (ch in normalizeDigits(defaultCountryCode)) {
-                if (ch in '0'..'9') append(ch)
-            }
-        }.ifBlank { "20" }
-
-        // Handle Egyptian common typo "20010..." -> "2010..."
-        if (codeClean == "20" && digits.startsWith("200") && digits.length == 13) {
-            return "20" + digits.removePrefix("200")
-        }
-        if (digits.startsWith(codeClean) && digits.length > codeClean.length + 6) {
-            return digits
-        }
+        val codeClean = PhoneNumberFormatter.normalizeArabicDigits(defaultCountryCode)
+            .filter { it in '0'..'9' }
+            .ifBlank { "20" }
 
         val withoutLeadingZero = digits.trimStart('0')
         if (withoutLeadingZero.isEmpty()) return ""
-        return codeClean + withoutLeadingZero
+        return if (digits.startsWith(codeClean)) digits else codeClean + withoutLeadingZero
     }
 
     fun validateProductUniqueness(

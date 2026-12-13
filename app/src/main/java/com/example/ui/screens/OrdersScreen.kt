@@ -238,23 +238,18 @@ fun OrdersScreen(
                                 }
                             },
                             onWhatsApp = {
-                                if (order.customerPhone.isNotBlank()) {
-                                    val clean = ShareHelper.formatPhoneNumberForWhatsApp(
-                                        order.customerPhone,
-                                        settings?.defaultCountryCode ?: "+20"
-                                    )
-                                    val discountNote = if (order.discount > 0.005) {
-                                        " (بعد خصم ${formatCurrencyAmount(order.discount)} $currency)"
-                                    } else ""
-                                    val msg = "مرحباً بك ${order.customerName}! بخصوص طلبك رقم #${com.example.util.InvoiceNumbering.format(order.orderNumber)} من ${settings?.storeName ?: "متجري"}$discountNote، إجمالي المطلوب: ${formatCurrencyAmount(order.finalAmount)} $currency."
-                                    val url = "https://api.whatsapp.com/send?phone=$clean&text=${URLEncoder.encode(msg, "UTF-8")}"
-                                    try {
-                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                                    } catch (e: Exception) {
-                                        android.widget.Toast.makeText(context, "تطبيق واتساب غير مثبت على الجهاز", android.widget.Toast.LENGTH_SHORT).show()
-                                        viewModel.showMessage("تطبيق واتساب غير مثبت")
-                                    }
-                                }
+                                val discountNote = if (order.discount > 0.005) {
+                                    " (بعد خصم ${formatCurrencyAmount(order.discount)} $currency)"
+                                } else ""
+                                val msg = "مرحباً بك ${order.customerName}! بخصوص طلبك رقم #${com.example.util.InvoiceNumbering.format(order.orderNumber)} من ${settings?.storeName ?: "متجري"}$discountNote، إجمالي المطلوب: ${formatCurrencyAmount(order.finalAmount)} $currency."
+                                com.example.util.WhatsAppLauncher.openChat(
+                                    context = context,
+                                    rawPhone = order.customerPhone,
+                                    message = msg,
+                                    defaultCountryCode = settings?.defaultCountryCode ?: com.example.util.PhoneNumberFormatter.DEFAULT_COUNTRY_CODE,
+                                    allowEmptyPhone = false,
+                                    onError = { viewModel.showMessage(it) }
+                                )
                             },
                             onWaybill = {
                                 shipmentDialogOrder = order
@@ -304,7 +299,8 @@ fun OrdersScreen(
                 viewModel.createOrder(newOrder, items, itemMaterials) {
                     showCreateOrderDialog = false
                 }
-            }
+            },
+            defaultCountryCode = settings?.defaultCountryCode ?: com.example.util.PhoneNumberFormatter.DEFAULT_COUNTRY_CODE
         )
     }
 
@@ -589,7 +585,8 @@ fun CreateOrderDialog(
     materials: List<ProductEntity> = emptyList(),
     onConfirmWithMaterials: ((OrderEntity, List<OrderItemEntity>, Map<String, List<CustomJobMaterialInput>>) -> Unit)? = null,
     isSaving: Boolean = false,
-    canApplyDiscount: Boolean = true
+    canApplyDiscount: Boolean = true,
+    defaultCountryCode: String = com.example.util.PhoneNumberFormatter.DEFAULT_COUNTRY_CODE
 ) {
     var selectedCustomer by remember { mutableStateOf<CustomerEntity?>(null) }
     var showCustomerPicker by remember { mutableStateOf(false) }
@@ -801,6 +798,12 @@ fun CreateOrderDialog(
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
                             modifier = Modifier.fillMaxWidth().testTag("order_customer_phone"),
                             singleLine = true
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        com.example.ui.components.PhoneNumberHintAndPreview(
+                            rawPhone = customerPhone,
+                            defaultCountryCode = defaultCountryCode,
+                            previewTestTag = "order_phone_preview"
                         )
                     }
 
@@ -2826,6 +2829,83 @@ fun ShipmentDialog(
                             Icon(Icons.Default.Image, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(4.dp))
                             Text("مشاركة صورة", fontSize = 11.sp)
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch {
+                                    val saveRes = viewModel.saveShipmentSuspend(draftShipment)
+                                    if (saveRes.isSuccess) {
+                                        val savedDoc = WaybillDocument.from(
+                                            order = order,
+                                            items = orderItems,
+                                            shipment = saveRes.getOrNull(),
+                                            storeSettings = effectiveSettings
+                                        )
+                                        val pdfFile = com.example.util.invoice.WaybillRenderer.renderToPdfFile(context, savedDoc, selectedPaperSpec)
+                                        if (pdfFile != null) {
+                                            ShareHelper.sharePdfToWhatsApp(
+                                                context = context,
+                                                file = pdfFile,
+                                                title = "بوليصة شحن #${com.example.util.InvoiceNumbering.format(order.orderNumber)}",
+                                                recipientPhone = order.customerPhone,
+                                                defaultCountryCode = effectiveSettings.defaultCountryCode
+                                            )
+                                        } else {
+                                            viewModel.showMessage("حدث خطأ أثناء إنشاء ملف PDF")
+                                        }
+                                    }
+                                }
+                            },
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFF1B5E20)),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("shipment_whatsapp_pdf_button")
+                        ) {
+                            Icon(Icons.Default.PictureAsPdf, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("PDF واتساب", fontSize = 11.sp)
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch {
+                                    val saveRes = viewModel.saveShipmentSuspend(draftShipment)
+                                    if (saveRes.isSuccess) {
+                                        val savedDoc = WaybillDocument.from(
+                                            order = order,
+                                            items = orderItems,
+                                            shipment = saveRes.getOrNull(),
+                                            storeSettings = effectiveSettings
+                                        )
+                                        val pngFile = com.example.util.invoice.WaybillRenderer.renderToPngFile(context, savedDoc, selectedPaperSpec)
+                                        if (pngFile != null) {
+                                            ShareHelper.shareImageToWhatsApp(
+                                                context = context,
+                                                file = pngFile,
+                                                title = "بوليصة شحن #${com.example.util.InvoiceNumbering.format(order.orderNumber)}",
+                                                recipientPhone = order.customerPhone,
+                                                defaultCountryCode = effectiveSettings.defaultCountryCode
+                                            )
+                                        } else {
+                                            viewModel.showMessage("حدث خطأ أثناء إنشاء صورة البوليصة")
+                                        }
+                                    }
+                                }
+                            },
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFF1B5E20)),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("shipment_whatsapp_image_button")
+                        ) {
+                            Icon(Icons.Default.Image, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("صورة واتساب", fontSize = 11.sp)
                         }
                     }
 

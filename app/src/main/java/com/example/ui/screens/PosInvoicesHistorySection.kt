@@ -494,6 +494,68 @@ fun InvoiceDetailsDialog(
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         OutlinedButton(
                             onClick = {
+                                val pdfFile = PdfInvoiceGenerator.generateInvoicePdf(
+                                    context = context,
+                                    document = invoiceDocument,
+                                    settings = settings
+                                )
+                                if (pdfFile != null) {
+                                    ShareHelper.sharePdfToWhatsApp(
+                                        context = context,
+                                        file = pdfFile,
+                                        title = "فاتورة #${com.example.util.InvoiceNumbering.format(sale.invoiceNumber)}",
+                                        recipientPhone = customerPhone.ifBlank { null },
+                                        defaultCountryCode = settings.defaultCountryCode
+                                    )
+                                } else {
+                                    viewModel.showMessage("حدث خطأ أثناء إنشاء ملف PDF")
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFF1B5E20)),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("invoice_whatsapp_pdf_button")
+                        ) {
+                            Icon(Icons.Default.PictureAsPdf, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Spacer(modifier = Modifier.width(3.dp))
+                            Text("PDF واتساب", fontSize = 11.sp)
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                val pngFile = PdfInvoiceGenerator.generateInvoicePng(
+                                    context = context,
+                                    document = invoiceDocument,
+                                    settings = settings
+                                )
+                                if (pngFile != null) {
+                                    ShareHelper.shareImageToWhatsApp(
+                                        context = context,
+                                        file = pngFile,
+                                        title = "فاتورة #${com.example.util.InvoiceNumbering.format(sale.invoiceNumber)}",
+                                        recipientPhone = customerPhone.ifBlank { null },
+                                        defaultCountryCode = settings.defaultCountryCode
+                                    )
+                                } else {
+                                    viewModel.showMessage("حدث خطأ أثناء إنشاء صورة الفاتورة")
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFF1B5E20)),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("invoice_whatsapp_image_button")
+                        ) {
+                            Icon(Icons.Default.Image, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Spacer(modifier = Modifier.width(3.dp))
+                            Text("صورة واتساب", fontSize = 11.sp)
+                        }
+                    }
+
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedButton(
+                            onClick = {
                                 ShareHelper.shareInvoiceViaWhatsApp(
                                     context = context,
                                     sale = sale,

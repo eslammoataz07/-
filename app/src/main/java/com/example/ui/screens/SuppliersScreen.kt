@@ -188,15 +188,13 @@ fun SuppliersScreen(
                             onPayment = { supplierForPayment = supplier },
                             onStatement = { supplierForStatement = supplier },
                             onWhatsApp = {
-                                if (supplier.phone.isNotBlank()) {
-                                    val url = "https://api.whatsapp.com/send?phone=${supplier.phone.replace("[^0-9+]".toRegex(), "")}"
-                                    try {
-                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                                    } catch (e: Exception) {
-                                        android.widget.Toast.makeText(context, "تطبيق واتساب غير مثبت على الجهاز", android.widget.Toast.LENGTH_SHORT).show()
-                                        viewModel.showMessage("تطبيق واتساب غير مثبت")
-                                    }
-                                }
+                                com.example.util.WhatsAppLauncher.openChat(
+                                    context = context,
+                                    rawPhone = supplier.phone,
+                                    defaultCountryCode = settings?.defaultCountryCode ?: com.example.util.PhoneNumberFormatter.DEFAULT_COUNTRY_CODE,
+                                    allowEmptyPhone = false,
+                                    onError = { viewModel.showMessage(it) }
+                                )
                             }
                         )
                     }
@@ -272,6 +270,7 @@ fun SuppliersScreen(
         SupplierFormDialog(
             supplier = supplierToEdit!!,
             isNew = isNewSupplier,
+            defaultCountryCode = settings?.defaultCountryCode ?: com.example.util.PhoneNumberFormatter.DEFAULT_COUNTRY_CODE,
             onDismiss = { showSupplierDialog = false },
             onSave = { updated ->
                 viewModel.saveSupplier(updated) { showSupplierDialog = false }
@@ -476,6 +475,7 @@ fun SupplierRowCard(
 fun SupplierFormDialog(
     supplier: SupplierEntity,
     isNew: Boolean,
+    defaultCountryCode: String = com.example.util.PhoneNumberFormatter.DEFAULT_COUNTRY_CODE,
     onDismiss: () -> Unit,
     onSave: (SupplierEntity) -> Unit
 ) {
@@ -509,8 +509,14 @@ fun SupplierFormDialog(
                     onValueChange = { phone = it },
                     label = { Text("رقم الهاتف / واتساب") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().testTag("supplier_phone_input"),
                     singleLine = true
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                com.example.ui.components.PhoneNumberHintAndPreview(
+                    rawPhone = phone,
+                    defaultCountryCode = defaultCountryCode,
+                    previewTestTag = "supplier_phone_preview"
                 )
 
                 Spacer(modifier = Modifier.height(8.dp))
