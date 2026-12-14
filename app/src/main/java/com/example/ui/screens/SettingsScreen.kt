@@ -142,6 +142,7 @@ fun SettingsScreen(
     var paymentReminderTemplate by remember(initial) { mutableStateOf(initial.whatsappPaymentReminderTemplate) }
     var showTax by remember(initial) { mutableStateOf(initial.showTax) }
     var defaultTaxPercent by remember(initial) { mutableStateOf(initial.defaultTaxPercent.toString()) }
+    var allowSellingReservedStock by remember(initial) { mutableStateOf(initial.allowSellingReservedStock) }
     var printDraft by remember(initial) { mutableStateOf(PrintSettingsDraft.fromSettings(initial)) }
 
     val hasUnsavedStoreChanges = storeName != savedBaseline.storeName ||
@@ -153,7 +154,8 @@ fun SettingsScreen(
         defaultCountryCode != savedBaseline.defaultCountryCode ||
         paymentReminderTemplate != savedBaseline.whatsappPaymentReminderTemplate ||
         showTax != savedBaseline.showTax ||
-        defaultTaxPercent != savedBaseline.defaultTaxPercent.toString()
+        defaultTaxPercent != savedBaseline.defaultTaxPercent.toString() ||
+        allowSellingReservedStock != savedBaseline.allowSellingReservedStock
 
     val hasUnsavedPrintChanges = printDraft != PrintSettingsDraft.fromSettings(savedBaseline)
 
@@ -185,7 +187,8 @@ fun SettingsScreen(
             taxNumber = taxNumber.trim(),
             currencySymbol = currencySymbol.trim(),
             showTax = showTax,
-            defaultTaxPercent = parsedTax
+            defaultTaxPercent = parsedTax,
+            allowSellingReservedStock = allowSellingReservedStock
         )
         val updated = printDraft.applyTo(withStore)
         savedBaseline = updated
@@ -199,6 +202,7 @@ fun SettingsScreen(
         currencySymbol = updated.currencySymbol
         showTax = updated.showTax
         defaultTaxPercent = updated.defaultTaxPercent.toString()
+        allowSellingReservedStock = updated.allowSellingReservedStock
         printDraft = PrintSettingsDraft.fromSettings(updated)
         viewModel.updateStoreSettings(updated)
     }
@@ -214,6 +218,7 @@ fun SettingsScreen(
         paymentReminderTemplate = savedBaseline.whatsappPaymentReminderTemplate
         showTax = savedBaseline.showTax
         defaultTaxPercent = savedBaseline.defaultTaxPercent.toString()
+        allowSellingReservedStock = savedBaseline.allowSellingReservedStock
         printDraft = PrintSettingsDraft.fromSettings(savedBaseline)
     }
 
@@ -731,6 +736,43 @@ fun SettingsScreen(
                                         checked = showTax,
                                         onCheckedChange = { showTax = it }
                                     )
+                                }
+                            }
+
+                            if (currentUser == null || currentUser?.role == UserRole.ADMIN.name) {
+                                item {
+                                    Card(
+                                        shape = RoundedCornerShape(12.dp),
+                                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(14.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                                Text(
+                                                    text = "السماح ببيع المخزون المحجوز للأوردرات",
+                                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                                    color = MaterialTheme.colorScheme.onSurface
+                                                )
+                                                Spacer(modifier = Modifier.height(4.dp))
+                                                Text(
+                                                    text = "عند الإيقاف يُمنع بيع الكميات المحجوزة للأوردرات المفتوحة (جديد/قيد التجهيز/تم الشحن). عند التفعيل يُسمح بالبيع ويُسجّل في سجل التدقيق.",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                            Switch(
+                                                checked = allowSellingReservedStock,
+                                                onCheckedChange = { allowSellingReservedStock = it },
+                                                modifier = Modifier.testTag("setting_allow_selling_reserved_stock")
+                                            )
+                                        }
+                                    }
                                 }
                             }
 

@@ -157,16 +157,21 @@ internal class StoreOrdersDelegate(
         order: OrderEntity,
         items: List<OrderItemEntity>,
         currentUser: UserEntity?,
-        itemMaterials: Map<String, List<CustomJobMaterialInput>> = emptyMap()
-    ): OrderEntity = createOrderWithOutcome(order, items, currentUser, itemMaterials).order
+        itemMaterials: Map<String, List<CustomJobMaterialInput>> = emptyMap(),
+        allowOverbookReserved: Boolean = false
+    ): OrderEntity = createOrderWithOutcome(order, items, currentUser, itemMaterials, allowOverbookReserved).order
 
     suspend fun createOrderWithOutcome(
         order: OrderEntity,
         items: List<OrderItemEntity>,
         currentUser: UserEntity?,
-        itemMaterials: Map<String, List<CustomJobMaterialInput>> = emptyMap()
+        itemMaterials: Map<String, List<CustomJobMaterialInput>> = emptyMap(),
+        allowOverbookReserved: Boolean = false
     ): OrderSaveOutcome = db.withTransaction {
         val actor = repo.requireAuthorizedActor(currentUser, Permissions.ORDERS_MANAGE, "إنشاء طلب جديد")
+        if (allowOverbookReserved) {
+            repo.requireAuthorizedActor(currentUser, Permissions.INVENTORY_ADJUST, "تجاوز المخزون المحجوز عند إنشاء طلب")
+        }
 
         // Idempotency guard FIRST so retries / double-clicks with the same order.id never create duplicate customers
         val existingByOrderId = db.orderDao().getOrderById(order.id)
@@ -252,6 +257,25 @@ internal class StoreOrdersDelegate(
             },
             orderOrInvoiceLevelDiscount = roundedDiscount,
             discountActionLabel = "تطبيق خصم على الطلب"
+        )
+
+        // Check competing open-order stock reservations before creating the order
+        repo.validateStockAvailabilityIfRequired(
+            lines = items.map { item ->
+                val prod = db.productDao().getProductById(item.productId)
+                val resolvedType = if (item.itemType == ItemType.CUSTOM_JOB.name) {
+                    ItemType.CUSTOM_JOB.name
+                } else {
+                    prod?.itemType ?: item.itemType
+                }
+                StoreRepository.StockCheckLine(item.id, item.productId, resolvedType, item.quantity)
+            },
+            materialsPerItem = itemMaterials,
+            excludeOrderId = "",
+            actor = actor,
+            allowOverrideReserved = allowOverbookReserved,
+            checkPhysicalStock = false,
+            contextLabel = "إنشاء طلب أونلاين"
         )
 
         val deviceIdx = repo.currentDeviceIndex()
@@ -342,17 +366,22 @@ internal class StoreOrdersDelegate(
         updatedOrder: OrderEntity,
         items: List<OrderItemEntity>,
         currentUser: UserEntity?,
-        itemMaterials: Map<String, List<CustomJobMaterialInput>> = emptyMap()
-    ): OrderEntity = updateOrderWithOutcome(orderId, updatedOrder, items, currentUser, itemMaterials).order
+        itemMaterials: Map<String, List<CustomJobMaterialInput>> = emptyMap(),
+        allowOverbookReserved: Boolean = false
+    ): OrderEntity = updateOrderWithOutcome(orderId, updatedOrder, items, currentUser, itemMaterials, allowOverbookReserved).order
 
     suspend fun updateOrderWithOutcome(
         orderId: String,
         updatedOrder: OrderEntity,
         items: List<OrderItemEntity>,
         currentUser: UserEntity?,
-        itemMaterials: Map<String, List<CustomJobMaterialInput>> = emptyMap()
+        itemMaterials: Map<String, List<CustomJobMaterialInput>> = emptyMap(),
+        allowOverbookReserved: Boolean = false
     ): OrderSaveOutcome = db.withTransaction {
         val actor = repo.requireAuthorizedActor(currentUser, Permissions.ORDERS_MANAGE, "تعديل طلب أونلاين")
+        if (allowOverbookReserved) {
+            repo.requireAuthorizedActor(currentUser, Permissions.INVENTORY_ADJUST, "تجاوز المخزون المحجوز عند تعديل طلب")
+        }
 
         val existing = db.orderDao().getOrderById(orderId)
             ?: throw IllegalStateException("الطلب غير موجود")
@@ -449,6 +478,25 @@ internal class StoreOrdersDelegate(
             },
             orderOrInvoiceLevelDiscount = roundedDiscount,
             discountActionLabel = "تطبيق خصم عند تعديل الطلب"
+        )
+
+        // Check competing open-order stock reservations excluding this order's own previous rows
+        repo.validateStockAvailabilityIfRequired(
+            lines = items.map { item ->
+                val prod = db.productDao().getProductById(item.productId)
+                val resolvedType = if (item.itemType == ItemType.CUSTOM_JOB.name) {
+                    ItemType.CUSTOM_JOB.name
+                } else {
+                    prod?.itemType ?: item.itemType
+                }
+                StoreRepository.StockCheckLine(item.id, item.productId, resolvedType, item.quantity)
+            },
+            materialsPerItem = itemMaterials,
+            excludeOrderId = orderId,
+            actor = actor,
+            allowOverrideReserved = allowOverbookReserved,
+            checkPhysicalStock = false,
+            contextLabel = "تعديل طلب أونلاين #${InvoiceNumbering.format(existing.orderNumber)}"
         )
 
         val orderMaterialsToInsert = mutableListOf<OrderItemMaterialEntity>()
@@ -702,6 +750,7 @@ internal class StoreOrdersDelegate(
                 }
 
             // Validate stock availability across all order items & materials before any writes
+            // Exclude this order's own reservation since it is being converted into an actual sale deduction
             repo.validateStockAvailabilityIfRequired(
                 lines = items.map { item ->
                     val prod = db.productDao().getProductById(item.productId)
@@ -712,7 +761,11 @@ internal class StoreOrdersDelegate(
                     }
                     StoreRepository.StockCheckLine(item.id, item.productId, resolvedType, item.quantity)
                 },
-                materialsPerItem = materialsByOrderItemId
+                materialsPerItem = materialsByOrderItemId,
+                excludeOrderId = orderId,
+                actor = actor,
+                checkPhysicalStock = true,
+                contextLabel = "تسليم طلب #${InvoiceNumbering.format(order.orderNumber)}"
             )
 
             val defaultAcc = db.accountDao().getAllAccounts().first().firstOrNull { it.isDefault }

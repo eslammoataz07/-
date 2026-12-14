@@ -101,6 +101,7 @@ fun OrdersScreen(
     val isOrderSaving by viewModel.isOrderSaving.collectAsStateWithLifecycle()
     val canApplyDiscount = currentUser?.hasPermission(Permissions.POS_DISCOUNT) == true
     val canManageOrders = currentUser?.hasPermission(Permissions.ORDERS_MANAGE) == true
+    val canOverrideReservedStock = currentUser?.hasPermission(Permissions.INVENTORY_ADJUST) == true
     val currency = settings?.currencySymbol ?: "ج.م"
     val scope = rememberCoroutineScope()
 
@@ -110,6 +111,9 @@ fun OrdersScreen(
     var showCreateOrderDialog by remember { mutableStateOf(false) }
     var editingOrderPayload by remember {
         mutableStateOf<Triple<OrderEntity, List<OrderItemEntity>, Map<String, List<CustomJobMaterialInput>>>?>(null)
+    }
+    var pendingReservedOverride by remember {
+        mutableStateOf<Pair<String, () -> Unit>?>(null)
     }
     var viewingOrder by remember { mutableStateOf<OrderEntity?>(null) }
     var shipmentDialogOrder by remember { mutableStateOf<OrderEntity?>(null) }
@@ -318,12 +322,37 @@ fun OrdersScreen(
                 )
             },
             onConfirm = { newOrder, items ->
-                viewModel.createOrder(newOrder, items) {
+                viewModel.createOrder(
+                    order = newOrder,
+                    items = items,
+                    onError = { err ->
+                        if (canOverrideReservedStock && err.contains("المحجوز")) {
+                            pendingReservedOverride = err to {
+                                viewModel.createOrder(newOrder, items, allowOverbookReserved = true) {
+                                    showCreateOrderDialog = false
+                                }
+                            }
+                        }
+                    }
+                ) {
                     showCreateOrderDialog = false
                 }
             },
             onConfirmWithMaterials = { newOrder, items, itemMaterials ->
-                viewModel.createOrder(newOrder, items, itemMaterials) {
+                viewModel.createOrder(
+                    order = newOrder,
+                    items = items,
+                    itemMaterials = itemMaterials,
+                    onError = { err ->
+                        if (canOverrideReservedStock && err.contains("المحجوز")) {
+                            pendingReservedOverride = err to {
+                                viewModel.createOrder(newOrder, items, itemMaterials, allowOverbookReserved = true) {
+                                    showCreateOrderDialog = false
+                                }
+                            }
+                        }
+                    }
+                ) {
                     showCreateOrderDialog = false
                 }
             },
@@ -354,16 +383,69 @@ fun OrdersScreen(
                 )
             },
             onConfirm = { updatedOrder, items ->
-                viewModel.updateOrder(orderToEdit.id, updatedOrder, items) {
+                viewModel.updateOrder(
+                    orderId = orderToEdit.id,
+                    updatedOrder = updatedOrder,
+                    items = items,
+                    onError = { err ->
+                        if (canOverrideReservedStock && err.contains("المحجوز")) {
+                            pendingReservedOverride = err to {
+                                viewModel.updateOrder(orderToEdit.id, updatedOrder, items, allowOverbookReserved = true) {
+                                    editingOrderPayload = null
+                                }
+                            }
+                        }
+                    }
+                ) {
                     editingOrderPayload = null
                 }
             },
             onConfirmWithMaterials = { updatedOrder, items, itemMaterials ->
-                viewModel.updateOrder(orderToEdit.id, updatedOrder, items, itemMaterials) {
+                viewModel.updateOrder(
+                    orderId = orderToEdit.id,
+                    updatedOrder = updatedOrder,
+                    items = items,
+                    itemMaterials = itemMaterials,
+                    onError = { err ->
+                        if (canOverrideReservedStock && err.contains("المحجوز")) {
+                            pendingReservedOverride = err to {
+                                viewModel.updateOrder(orderToEdit.id, updatedOrder, items, itemMaterials, allowOverbookReserved = true) {
+                                    editingOrderPayload = null
+                                }
+                            }
+                        }
+                    }
+                ) {
                     editingOrderPayload = null
                 }
             },
             defaultCountryCode = settings?.defaultCountryCode ?: com.example.util.PhoneNumberFormatter.DEFAULT_COUNTRY_CODE
+        )
+    }
+
+    pendingReservedOverride?.let { (reasonText, confirmAction) ->
+        AlertDialog(
+            onDismissRequest = { pendingReservedOverride = null },
+            title = { Text("تجاوز المخزون المحجوز", fontWeight = FontWeight.Bold) },
+            text = {
+                Text("$reasonText\n\nهل تريد تجاوز الحجز والمتابعة؟ سيتم تسجيل هذا التجاوز في سجل التدقيق.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingReservedOverride = null
+                        confirmAction()
+                    },
+                    modifier = Modifier.testTag("confirm_override_reserved_stock_btn")
+                ) {
+                    Text("متابعة وتجاوز الحجز")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingReservedOverride = null }) {
+                    Text("إلغاء")
+                }
+            }
         )
     }
 

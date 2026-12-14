@@ -2,7 +2,10 @@ package com.example.ui.screens
 
 import android.app.DatePickerDialog
 import android.content.Context
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -83,8 +86,33 @@ fun ReportsScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
+    val canViewSalesReports = currentUser?.hasPermission(Permissions.REPORTS_SALES) == true
     val canViewProfit = currentUser?.hasPermission(Permissions.REPORTS_PROFIT) == true
+    val canViewCost = currentUser?.hasPermission(Permissions.PRODUCTS_VIEW_COST) == true
     val canManagePersonalTx = currentUser?.hasPermission(Permissions.ACCOUNTS_TRANSFER) == true
+
+    // Manual Report Export State (PDF & Excel — no scheduled reports)
+    var showReportExportPicker by remember { mutableStateOf(false) }
+    var exportProgress by remember { mutableStateOf<com.example.util.reports.ReportExportProgress?>(null) }
+    var completedExportResult by remember { mutableStateOf<com.example.util.reports.ReportExportResult?>(null) }
+    var activeExportJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var activeExportCancelFlag by remember { mutableStateOf<java.util.concurrent.atomic.AtomicBoolean?>(null) }
+
+    val saveExportSafLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("*/*")
+    ) { uri ->
+        val pending = completedExportResult
+        if (uri != null && pending != null) {
+            scope.launch {
+                val ok = com.example.util.reports.ReportExportCoordinator.copyFileToSafUri(context, pending.file, uri)
+                Toast.makeText(
+                    context,
+                    if (ok) "تم حفظ التقرير في الجهاز بنجاح" else "تعذر حفظ الملف",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
 
     val widthClass = rememberWidthClass()
     val isWide = widthClass != WidthClass.COMPACT
@@ -304,15 +332,30 @@ fun ReportsScreen(
         }
     }
 
-    // Current Stock Status (Always shows current inventory)
+    var paymentMethodBreakdown by remember { mutableStateOf<List<com.example.util.PaymentMethodReportRow>>(emptyList()) }
+    LaunchedEffect(bounds.startMillis, bounds.endMillis, invoiceCount, netSalesTotal) {
+        paymentMethodBreakdown = viewModel.getSalesPaymentMethodBreakdown(bounds.startMillis, bounds.endMillis)
+    }
+
+    val reservedStockMap by viewModel.reservedStockMap.collectAsStateWithLifecycle()
+
+    // Current Stock Status (Always shows current inventory; low-stock alert uses available = currentStock - reserved)
     val allActiveCatalog = remember(products) {
         products.filter { it.isActive && it.itemType != ItemType.SERVICE.name }
     }
-    val lowStockProducts = remember(products) {
-        products.filter { it.isActive && it.itemType == ItemType.PRODUCT.name && it.currentStock <= it.minStock }
+    val lowStockProducts = remember(products, reservedStockMap) {
+        products.filter {
+            it.isActive &&
+                it.itemType == ItemType.PRODUCT.name &&
+                (it.currentStock - (reservedStockMap[it.id] ?: 0.0)) <= it.minStock
+        }
     }
-    val lowStockMaterials = remember(products) {
-        products.filter { it.isActive && it.itemType == ItemType.MATERIAL.name && it.currentStock <= it.minStock }
+    val lowStockMaterials = remember(products, reservedStockMap) {
+        products.filter {
+            it.isActive &&
+                it.itemType == ItemType.MATERIAL.name &&
+                (it.currentStock - (reservedStockMap[it.id] ?: 0.0)) <= it.minStock
+        }
     }
 
     // Current Debts
@@ -345,6 +388,26 @@ fun ReportsScreen(
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "رجوع")
+                    }
+                },
+                actions = {
+                    if (canViewSalesReports) {
+                        FilledTonalButton(
+                            onClick = { showReportExportPicker = true },
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier
+                                .padding(end = 8.dp)
+                                .testTag("export_reports_top_btn")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.FileDownload,
+                                contentDescription = "تصدير التقارير",
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("تصدير PDF / Excel", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -1139,6 +1202,42 @@ fun ReportsScreen(
                             }
                         }
 
+                        if (paymentMethodBreakdown.isNotEmpty()) {
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Divider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = "توزيع المبيعات حسب طريقة الدفع:",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.testTag("reports_payment_method_breakdown")
+                            ) {
+                                paymentMethodBreakdown.forEach { pm ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "${pm.method} (${pm.count})",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        Text(
+                                            text = formatCurrency(pm.totalAmount, currency),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (pm.method == com.example.util.SplitPaymentCalculator.CREDIT_METHOD_LABEL) Color(0xFF0288D1) else Color(0xFF2E7D32)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
                         if (topSellingItems.isNotEmpty()) {
                             Spacer(modifier = Modifier.height(14.dp))
                             Divider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
@@ -1885,6 +1984,82 @@ fun ReportsScreen(
         )
     }
 
+    // 3c. Manual Report Export Dialogs (PDF & Excel)
+    if (showReportExportPicker && canViewSalesReports) {
+        ReportExportPickerDialog(
+            periodDisplayLabel = com.example.util.reports.ReportDataLoader.formatPeriodRange(bounds),
+            canViewProfitAndCost = canViewProfit && canViewCost,
+            onDismiss = { showReportExportPicker = false },
+            onConfirmExport = { reportType, format ->
+                showReportExportPicker = false
+                val cancelFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+                activeExportCancelFlag = cancelFlag
+                exportProgress = com.example.util.reports.ReportExportProgress(5, "جاري بدء التصدير...")
+                activeExportJob = scope.launch {
+                    try {
+                        val res = viewModel.exportManualReport(
+                            context = context,
+                            request = com.example.util.reports.ReportExportRequest(
+                                type = reportType,
+                                format = format,
+                                bounds = bounds
+                            ),
+                            isCancelled = cancelFlag,
+                            onProgress = { prog ->
+                                exportProgress = prog
+                            }
+                        )
+                        exportProgress = null
+                        completedExportResult = res
+                    } catch (_: kotlinx.coroutines.CancellationException) {
+                        exportProgress = null
+                        Toast.makeText(context, "تم إلغاء التصدير", Toast.LENGTH_SHORT).show()
+                    } catch (e: Exception) {
+                        exportProgress = null
+                        Toast.makeText(context, e.message ?: "تعذر تصدير التقرير", Toast.LENGTH_LONG).show()
+                    } finally {
+                        activeExportJob = null
+                        activeExportCancelFlag = null
+                    }
+                }
+            }
+        )
+    }
+
+    exportProgress?.let { prog ->
+        ReportExportProgressDialog(
+            progress = prog,
+            onCancel = {
+                activeExportCancelFlag?.set(true)
+                activeExportJob?.cancel()
+            }
+        )
+    }
+
+    completedExportResult?.let { res ->
+        ReportExportCompletedDialog(
+            result = res,
+            onPreview = {
+                com.example.util.reports.ReportExportCoordinator.openFileForPreview(context, res.file, res.format)
+            },
+            onShare = {
+                com.example.util.reports.ReportExportCoordinator.shareExportedFile(context, res)
+            },
+            onSaveToDevice = {
+                saveExportSafLauncher.launch(res.file.name)
+            },
+            onPrintPdf = if (res.format == com.example.util.reports.ReportExportFormat.PDF) {
+                {
+                    val ok = com.example.util.reports.ReportExportCoordinator.printExportedPdf(context, res)
+                    if (!ok) {
+                        Toast.makeText(context, "تعذر فتح خدمة الطباعة", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            } else null,
+            onDismiss = { completedExportResult = null }
+        )
+    }
+
     // 4. Invoices List Dialog for Selected Period (On-demand Paged)
     if (showInvoicesListDialog) {
         var salesPageLimit by remember(startTime, endTime) { mutableIntStateOf(50) }
@@ -2101,7 +2276,9 @@ fun ReportsScreen(
 
                     LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         items(list, key = { it.id }, contentType = { "low_stock_item" }) { item ->
-                            val isOut = item.currentStock <= 0
+                            val reserved = reservedStockMap[item.id] ?: 0.0
+                            val available = item.currentStock - reserved
+                            val isOut = available <= 0
                             Card(
                                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
                             ) {
@@ -2113,13 +2290,21 @@ fun ReportsScreen(
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(item.name, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                                         Text("الحد الأدنى المطلوب: ${item.minStock} ${item.unit}", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        if (reserved > 0.001) {
+                                            Text(
+                                                "الرصيد: ${item.currentStock} • محجوز: $reserved • متاح: $available ${item.unit}",
+                                                fontSize = 11.sp,
+                                                color = Color(0xFFED6C02),
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                        }
                                     }
                                     Surface(
                                         shape = RoundedCornerShape(8.dp),
                                         color = if (isOut) Color.Red.copy(alpha = 0.15f) else Color(0xFFED6C02).copy(alpha = 0.15f)
                                     ) {
                                         Text(
-                                            text = if (isOut) "نفد (0)" else "${item.currentStock} ${item.unit}",
+                                            text = if (reserved > 0.001) "متاح $available ${item.unit}" else if (isOut) "نفد (0)" else "${item.currentStock} ${item.unit}",
                                             color = if (isOut) Color.Red else Color(0xFFED6C02),
                                             fontWeight = FontWeight.Bold,
                                             fontSize = 12.sp,

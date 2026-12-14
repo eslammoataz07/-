@@ -65,13 +65,17 @@ fun InventoryScreen(
     var showActualCountSheet by remember { mutableStateOf(false) }
     var showBarcodeScanner by remember { mutableStateOf(false) }
 
+    val reservedStockMap by viewModel.reservedStockMap.collectAsStateWithLifecycle()
+
     // Physical inventory items (excludes services since services have no inventory)
     val inventoryItems = remember(products) {
         products.filter { it.itemType != com.example.data.model.ItemType.SERVICE.name }
     }
 
-    val filteredProducts = remember(inventoryItems, selectedFilter, selectedTypeFilter, searchQuery, sortByQuantity) {
+    val filteredProducts = remember(inventoryItems, reservedStockMap, selectedFilter, selectedTypeFilter, searchQuery, sortByQuantity) {
         var list = inventoryItems.filter { p ->
+            val reserved = reservedStockMap[p.id] ?: 0.0
+            val available = p.currentStock - reserved
             val matchType = when (selectedTypeFilter) {
                 "PRODUCT" -> p.itemType == com.example.data.model.ItemType.PRODUCT.name
                 "MATERIAL" -> p.itemType == com.example.data.model.ItemType.MATERIAL.name
@@ -81,15 +85,15 @@ fun InventoryScreen(
                     p.name.contains(searchQuery, ignoreCase = true) ||
                     p.sku.contains(searchQuery, ignoreCase = true)
             val matchStatus = when (selectedFilter) {
-                "AVAILABLE" -> p.currentStock > p.minStock
-                "LOW" -> p.currentStock > 0 && p.currentStock <= p.minStock
-                "OUT" -> p.currentStock <= 0
+                "AVAILABLE" -> available > p.minStock
+                "LOW" -> available > 0 && available <= p.minStock
+                "OUT" -> available <= 0
                 else -> true
             }
             matchType && matchQuery && matchStatus
         }
         if (sortByQuantity) {
-            list = list.sortedBy { it.currentStock }
+            list = list.sortedBy { it.currentStock - (reservedStockMap[it.id] ?: 0.0) }
         } else {
             list = list.sortedBy { it.name }
         }
@@ -193,10 +197,13 @@ fun InventoryScreen(
                 )
             }
 
-            // Status Filter Chips
-            val inStockCount = inventoryItems.count { it.currentStock > it.minStock }
-            val lowStockCount = inventoryItems.count { it.currentStock > 0 && it.currentStock <= it.minStock }
-            val outOfStockCount = inventoryItems.count { it.currentStock <= 0 }
+            // Status Filter Chips (based on available = currentStock - reserved)
+            val inStockCount = inventoryItems.count { (it.currentStock - (reservedStockMap[it.id] ?: 0.0)) > it.minStock }
+            val lowStockCount = inventoryItems.count {
+                val avail = it.currentStock - (reservedStockMap[it.id] ?: 0.0)
+                avail > 0 && avail <= it.minStock
+            }
+            val outOfStockCount = inventoryItems.count { (it.currentStock - (reservedStockMap[it.id] ?: 0.0)) <= 0 }
 
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 item {
@@ -243,8 +250,10 @@ fun InventoryScreen(
                     modifier = Modifier.weight(1f)
                 ) {
                     items(filteredProducts, key = { it.id }, contentType = { "product" }) { product ->
-                        val isOut = product.currentStock <= 0
-                        val isLow = product.currentStock <= product.minStock
+                        val reserved = reservedStockMap[product.id] ?: 0.0
+                        val available = product.currentStock - reserved
+                        val isOut = available <= 0
+                        val isLow = available <= product.minStock
                         val isMaterial = product.itemType == com.example.data.model.ItemType.MATERIAL.name
 
                         Card(
@@ -284,11 +293,23 @@ fun InventoryScreen(
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
+                                    if (reserved > 0.001) {
+                                        Text(
+                                            text = "الرصيد: ${product.currentStock} • محجوز: $reserved • متاح: $available ${product.unit}",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                            color = Color(0xFFED6C02)
+                                        )
+                                    }
                                 }
 
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     StatusBadge(
-                                        text = if (isOut) "🔴 نفد" else if (isLow) "🟠 ${product.currentStock} ${product.unit}" else "🟢 ${product.currentStock} ${product.unit}",
+                                        text = when {
+                                            reserved > 0.001 -> if (isOut) "🔴 متاح $available" else if (isLow) "🟠 متاح $available" else "🟢 متاح $available"
+                                            isOut -> "🔴 نفد"
+                                            isLow -> "🟠 ${product.currentStock} ${product.unit}"
+                                            else -> "🟢 ${product.currentStock} ${product.unit}"
+                                        },
                                         color = when {
                                             isOut -> Color.Red
                                             isLow -> Color(0xFFED6C02)
@@ -331,7 +352,17 @@ fun InventoryScreen(
                         Text(product.name, style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold))
                         IconButton(onClick = { selectedProductForHistory = null }) { Icon(Icons.Default.Close, contentDescription = null) }
                     }
-                    Text("الرصيد الحالي: ${product.currentStock} ${product.unit}", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                    val histReserved = reservedStockMap[product.id] ?: 0.0
+                    val histAvailable = product.currentStock - histReserved
+                    Text(
+                        text = if (histReserved > 0.001) {
+                            "الرصيد الفعلي: ${product.currentStock} • المحجوز للأوردرات: $histReserved • المتاح: $histAvailable ${product.unit}"
+                        } else {
+                            "الرصيد الحالي: ${product.currentStock} ${product.unit}"
+                        },
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
 
                     Spacer(modifier = Modifier.height(10.dp))
                     Text("سجل حركات المخزون لهذا المنتج ($totalProductMovementsCount):", style = MaterialTheme.typography.labelMedium)

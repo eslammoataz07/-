@@ -582,6 +582,7 @@ object EntityJsonCodec {
         putIfAllowed("showTax", s.showTax, excludedFields)
         putIfAllowed("defaultTaxPercent", s.defaultTaxPercent, excludedFields)
         putIfAllowed("allowNegativeStock", s.allowNegativeStock, excludedFields)
+        putIfAllowed("allowSellingReservedStock", s.allowSellingReservedStock, excludedFields)
         putIfAllowed("requirePinOnLaunch", s.requirePinOnLaunch, excludedFields)
         putIfAllowed("defaultCountryCode", s.defaultCountryCode, excludedFields)
         putIfAllowed("activeUserId", s.activeUserId, excludedFields)
@@ -652,6 +653,7 @@ object EntityJsonCodec {
             showTax = bool("showTax", defaults.showTax, existing?.showTax),
             defaultTaxPercent = dbl("defaultTaxPercent", defaults.defaultTaxPercent, existing?.defaultTaxPercent),
             allowNegativeStock = bool("allowNegativeStock", defaults.allowNegativeStock, existing?.allowNegativeStock),
+            allowSellingReservedStock = bool("allowSellingReservedStock", defaults.allowSellingReservedStock, existing?.allowSellingReservedStock),
             requirePinOnLaunch = bool("requirePinOnLaunch", defaults.requirePinOnLaunch, existing?.requirePinOnLaunch),
             defaultCountryCode = str("defaultCountryCode", defaults.defaultCountryCode, existing?.defaultCountryCode),
             activeUserId = if ("activeUserId" in excludedFields) {

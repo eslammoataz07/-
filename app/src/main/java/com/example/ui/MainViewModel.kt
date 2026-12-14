@@ -86,6 +86,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val materials = repository.allMaterials.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val activeMaterials = repository.activeMaterials.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val sellableItems = repository.sellableItems.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val reservedStockMap = repository.getReservedStockByProductFlow()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
 
     // Lightweight Counts & Recent Items
     val recentDashboardSales = repository.recentSales.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -1095,6 +1097,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         paymentMethod: String,
         accountId: String?,
         notes: String,
+        paymentLines: List<com.example.util.SalePaymentLine> = emptyList(),
         onSuccess: (SaleEntity) -> Unit
     ) {
         val cartItems = _cart.value
@@ -1111,19 +1114,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             try {
                 val settings = repository.getSettings()
-                val totals = com.example.util.SaleTotalsCalculator.calculate(
+                val baseTotals = com.example.util.SaleTotalsCalculator.calculate(
                     lines = cartItems.map { com.example.util.SaleLineInput(it.unitPrice, it.quantity, it.discount) },
                     invoiceDiscount = _posDiscount.value,
                     posTaxEnabled = _posTaxEnabled.value,
                     settings = settings,
-                    paidAmount = paidAmount
+                    paidAmount = if (paymentLines.isNotEmpty()) null else paidAmount
                 )
-                val grossAmount = totals.grossAmount
-                val totalDiscount = totals.totalDiscount
-                val tax = totals.taxAmount
-                val grandTotal = totals.finalAmount
-                val roundedPaid = totals.paidAmount
-                val remaining = totals.remainingAmount
+                val normalizedSplit = if (paymentLines.isNotEmpty()) {
+                    com.example.util.SplitPaymentCalculator.validateAndNormalize(paymentLines, baseTotals.finalAmount)
+                } else {
+                    null
+                }
+                val grossAmount = baseTotals.grossAmount
+                val totalDiscount = baseTotals.totalDiscount
+                val tax = baseTotals.taxAmount
+                val grandTotal = baseTotals.finalAmount
+                val roundedPaid = normalizedSplit?.totalPaid ?: baseTotals.paidAmount
+                val remaining = normalizedSplit?.remainingAmount ?: baseTotals.remainingAmount
 
                 val isCustomerCash = _selectedCustomer.value == null || _selectedCustomer.value!!.name.trim().let {
                     it == "عميل نقدي" || it == "عميل نقدي (افتراضي)" || it == "عميل نقدي (عام)" || it == "نقدي"
@@ -1171,11 +1179,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
 
-                val effectivePaymentMethod = if (remaining > 0.001) {
+                val effectivePaymentMethod = normalizedSplit?.effectivePaymentMethod ?: if (remaining > 0.001) {
                     if (roundedPaid <= 0.001) "آجل (مديونية)" else "$paymentMethod (متبقي آجل)"
                 } else {
                     paymentMethod
                 }
+                val effectiveAccountId = if (normalizedSplit != null) normalizedSplit.primaryAccountId else accountId
 
                 val targetCustomerId = if (isCustomerCash) null else _selectedCustomer.value?.id
                 val targetCustomerName = if (isCustomerCash) "عميل نقدي" else (_selectedCustomer.value?.name ?: "عميل نقدي")
@@ -1193,12 +1202,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     paidAtSale = roundedPaid,
                     creditAtSale = remaining,
                     paymentMethod = effectivePaymentMethod,
-                    accountId = accountId,
+                    accountId = effectiveAccountId,
                     notes = notes
                 )
 
                 val customerPhoneForPrint = if (isCustomerCash) "" else (_selectedCustomer.value?.phone.orEmpty())
-                val savedSale = repository.createSale(sale, saleItems, materialsPerItem, currentUser.value)
+                val savedSale = repository.createSale(
+                    sale = sale,
+                    items = saleItems,
+                    materialsPerItem = materialsPerItem,
+                    currentUser = currentUser.value,
+                    paymentLines = paymentLines
+                )
                 clearCart()
                 val invLabel = com.example.util.InvoiceNumbering.format(savedSale.invoiceNumber)
                 if (remaining > 0.001) {
@@ -1225,13 +1240,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 if (itemProductIds.isEmpty()) emptyMap()
                                 else db.productDao().getProductsByIds(itemProductIds).associateBy { it.id }
                             }
+                            val savedBreakdown = withContext(Dispatchers.IO) {
+                                repository.getSalePaymentBreakdown(savedSale.id)
+                            }.map {
+                                com.example.util.invoice.InvoicePaymentLine(
+                                    method = it.method,
+                                    accountName = it.accountName,
+                                    amount = it.amount
+                                )
+                            }
                             val doc = com.example.util.invoice.InvoiceDocument.fromSale(
                                 sale = savedSale,
                                 items = saleItems,
                                 settings = settings,
                                 customerPhone = customerPhoneForPrint,
                                 productsById = productsById,
-                                isReprint = false
+                                isReprint = false,
+                                paymentLines = savedBreakdown
                             )
                             val coordinator = com.example.util.invoice.PrintCoordinator(
                                 context = appCtx,
@@ -1760,6 +1785,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         reason: String,
         refundAccountId: String?,
         refundMode: String = "AUTO",
+        autoDistributeRefund: Boolean = false,
         onSuccess: () -> Unit
     ) {
         if (!returnMutex.tryLock()) {
@@ -1768,7 +1794,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _isReturnInProgress.value = true
         viewModelScope.launch {
             try {
-                repository.createSaleReturn(saleId, itemsToReturn, reason, refundAccountId, currentUser.value, refundMode)
+                repository.createSaleReturn(
+                    saleId = saleId,
+                    itemsToReturn = itemsToReturn,
+                    reason = reason,
+                    refundAccountId = if (autoDistributeRefund) null else refundAccountId,
+                    currentUser = currentUser.value,
+                    refundMode = refundMode,
+                    autoDistributeRefund = autoDistributeRefund
+                )
                 showMessage("تم إنشاء مرتجع المبيعات بنجاح")
                 onSuccess()
             } catch (e: Exception) {
@@ -1781,6 +1815,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
     }
+
+    suspend fun getSalePaymentBreakdown(saleId: String): List<com.example.util.SalePaymentBreakdownItem> =
+        withContext(Dispatchers.IO) { repository.getSalePaymentBreakdown(saleId) }
+
+    suspend fun getSalesPaymentMethodBreakdown(startTime: Long, endTime: Long): List<com.example.util.PaymentMethodReportRow> =
+        withContext(Dispatchers.IO) { repository.getSalesPaymentMethodBreakdown(startTime, endTime) }
 
     suspend fun getReturnedItemsForSale(saleId: String): List<ReturnItemEntity> =
         repository.getReturnedItemsForSale(saleId)
@@ -2793,6 +2833,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    suspend fun exportManualReport(
+        context: android.content.Context,
+        request: com.example.util.reports.ReportExportRequest,
+        isCancelled: java.util.concurrent.atomic.AtomicBoolean? = null,
+        onProgress: ((com.example.util.reports.ReportExportProgress) -> Unit)? = null
+    ): com.example.util.reports.ReportExportResult {
+        return com.example.util.reports.ReportExportCoordinator.exportReport(
+            context = context,
+            db = db,
+            repository = repository,
+            request = request,
+            actor = currentUser.value,
+            isCancelled = isCancelled,
+            onProgress = onProgress
+        )
+    }
+
     suspend fun calculateTodaySalesCount(): Int = withContext(Dispatchers.IO) {
         val bounds = com.example.domain.model.DateRangeHelper.getBounds(com.example.domain.model.DateRangeType.TODAY)
         db.saleDao().getSalesCountBetweenSync(bounds.startMillis, bounds.endMillis)
@@ -2819,6 +2876,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         order: OrderEntity,
         items: List<OrderItemEntity>,
         itemMaterials: Map<String, List<CustomJobMaterialInput>> = emptyMap(),
+        allowOverbookReserved: Boolean = false,
+        onError: ((String) -> Unit)? = null,
         onSuccess: () -> Unit
     ) {
         if (!orderCreateMutex.tryLock()) {
@@ -2827,7 +2886,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _isOrderSaving.value = true
         viewModelScope.launch {
             try {
-                val outcome = repository.createOrderWithOutcome(order, items, currentUser.value, itemMaterials)
+                val outcome = repository.createOrderWithOutcome(
+                    order = order,
+                    items = items,
+                    currentUser = currentUser.value,
+                    itemMaterials = itemMaterials,
+                    allowOverbookReserved = allowOverbookReserved
+                )
                 val baseMsg = "تم حفظ الطلب الجديد #${com.example.util.InvoiceNumbering.format(outcome.order.orderNumber)}"
                 val fullMsg = if (!outcome.customerNotice.isNullOrBlank()) {
                     "$baseMsg • ${outcome.customerNotice}"
@@ -2837,7 +2902,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 showMessage(fullMsg)
                 onSuccess()
             } catch (e: Exception) {
-                showMessage("حدث خطأ أثناء حفظ الطلب: ${e.message}")
+                val errMsg = e.message ?: "حدث خطأ أثناء حفظ الطلب"
+                showMessage("حدث خطأ أثناء حفظ الطلب: $errMsg")
+                onError?.invoke(errMsg)
             } finally {
                 _isOrderSaving.value = false
                 if (orderCreateMutex.isLocked) {
@@ -2852,6 +2919,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         updatedOrder: OrderEntity,
         items: List<OrderItemEntity>,
         itemMaterials: Map<String, List<CustomJobMaterialInput>> = emptyMap(),
+        allowOverbookReserved: Boolean = false,
+        onError: ((String) -> Unit)? = null,
         onSuccess: () -> Unit
     ) {
         if (!orderCreateMutex.tryLock()) {
@@ -2866,7 +2935,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     updatedOrder = updatedOrder,
                     items = items,
                     currentUser = currentUser.value,
-                    itemMaterials = itemMaterials
+                    itemMaterials = itemMaterials,
+                    allowOverbookReserved = allowOverbookReserved
                 )
                 val formattedNum = com.example.util.InvoiceNumbering.format(outcome.order.orderNumber)
                 val msg = if (previousUpdatedAt != null && outcome.order.updatedAt == previousUpdatedAt) {
@@ -2878,7 +2948,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 showMessage(msg)
                 onSuccess()
             } catch (e: Exception) {
-                showMessage(e.message ?: "حدث خطأ أثناء تعديل الطلب")
+                val errMsg = e.message ?: "حدث خطأ أثناء تعديل الطلب"
+                showMessage(errMsg)
+                onError?.invoke(errMsg)
             } finally {
                 _isOrderSaving.value = false
                 if (orderCreateMutex.isLocked) {

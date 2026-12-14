@@ -77,7 +77,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun syncDao(): SyncDao
 
     companion object {
-        const val CURRENT_DB_VERSION = 20
+        const val CURRENT_DB_VERSION = 21
 
         @Volatile
         private var INSTANCE: AppDatabase? = null
@@ -659,6 +659,17 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_20_21 = object : Migration(20, 21) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `store_settings` ADD COLUMN `allowSellingReservedStock` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_orders_status_saleId` ON `orders` (`status`, `saleId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_order_items_orderId_productId` ON `order_items` (`orderId`, `productId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_order_item_materials_orderId_materialId` ON `order_item_materials` (`orderId`, `materialId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_order_item_materials_materialId` ON `order_item_materials` (`materialId`)")
+                SyncTriggers.installAll(db, forceReinstall = true)
+            }
+        }
+
         val SYNC_TRIGGERS_CALLBACK = object : Callback() {
             override fun onOpen(db: SupportSQLiteDatabase) {
                 super.onOpen(db)
@@ -692,7 +703,8 @@ abstract class AppDatabase : RoomDatabase() {
                     MIGRATION_16_17,
                     MIGRATION_17_18,
                     MIGRATION_18_19,
-                    MIGRATION_19_20
+                    MIGRATION_19_20,
+                    MIGRATION_20_21
                 )
                 .addCallback(SYNC_TRIGGERS_CALLBACK)
                 .build()

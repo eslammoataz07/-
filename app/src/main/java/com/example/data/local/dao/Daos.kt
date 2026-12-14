@@ -973,7 +973,96 @@ interface SaleDao {
 
     @Query("SELECT * FROM sale_items WHERE id = :id LIMIT 1")
     suspend fun getSaleItemById(id: String): SaleItemEntity?
+
+    // Keyset-paginated active sales in date range (O(1) RAM streaming for 100k+ report exports)
+    @Query("""
+        SELECT * FROM sales
+        WHERE createdAt >= :startTime AND createdAt <= :endTime AND status != 'VOIDED'
+          AND (createdAt > :lastCreatedAt OR (createdAt = :lastCreatedAt AND id > :lastId))
+        ORDER BY createdAt ASC, id ASC
+        LIMIT :limit
+    """)
+    suspend fun getActiveSalesBetweenKeysetPage(
+        startTime: Long,
+        endTime: Long,
+        lastCreatedAt: Long,
+        lastId: String,
+        limit: Int
+    ): List<SaleEntity>
+
+    @Query("""
+        SELECT
+            COALESCE(NULLIF(TRIM(customerName), ''), 'عميل نقدي') AS groupName,
+            COUNT(*) AS invoiceCount,
+            COALESCE(SUM(finalAmount), 0.0) AS totalAmount,
+            COALESCE(SUM(paidAmount), 0.0) AS paidAmount,
+            COALESCE(SUM(remainingAmount), 0.0) AS remainingAmount,
+            COALESCE(SUM(discountAmount), 0.0) AS discountAmount
+        FROM sales
+        WHERE createdAt >= :startTime AND createdAt <= :endTime AND status != 'VOIDED'
+        GROUP BY COALESCE(NULLIF(TRIM(customerName), ''), 'عميل نقدي')
+        ORDER BY totalAmount DESC
+    """)
+    suspend fun getSalesByCustomerSummarySync(startTime: Long, endTime: Long): List<SalesGroupSummaryRow>
+
+    @Query("""
+        SELECT
+            COALESCE(NULLIF(TRIM(userName), ''), 'غير محدد') AS groupName,
+            COUNT(*) AS invoiceCount,
+            COALESCE(SUM(finalAmount), 0.0) AS totalAmount,
+            COALESCE(SUM(paidAmount), 0.0) AS paidAmount,
+            COALESCE(SUM(remainingAmount), 0.0) AS remainingAmount,
+            COALESCE(SUM(discountAmount), 0.0) AS discountAmount
+        FROM sales
+        WHERE createdAt >= :startTime AND createdAt <= :endTime AND status != 'VOIDED'
+        GROUP BY COALESCE(NULLIF(TRIM(userName), ''), 'غير محدد')
+        ORDER BY totalAmount DESC
+    """)
+    suspend fun getSalesByCashierSummarySync(startTime: Long, endTime: Long): List<SalesGroupSummaryRow>
+
+    @Query("""
+        SELECT
+            MIN(si.productId) AS productId,
+            MIN(si.productName) AS productName,
+            MIN(si.itemType) AS itemType,
+            COALESCE(SUM(si.quantity), 0.0) AS quantity,
+            COALESCE(SUM(si.subtotal), 0.0) AS totalRevenue,
+            COALESCE(SUM(
+                CASE
+                    WHEN si.buyCost > 0.0 THEN si.buyCost * si.quantity
+                    WHEN COALESCE(p.buyPrice, 0.0) > 0.0 THEN p.buyPrice * si.quantity
+                    ELSE 0.0
+                END
+            ), 0.0) AS totalCost,
+            COUNT(DISTINCT si.saleId) AS salesCount
+        FROM sale_items si
+        INNER JOIN sales s ON si.saleId = s.id
+        LEFT JOIN products p ON si.productId = p.id
+        WHERE s.createdAt >= :startTime AND s.createdAt <= :endTime AND s.status != 'VOIDED'
+        GROUP BY CASE WHEN TRIM(si.productId) != '' THEN si.productId ELSE si.productName END
+        ORDER BY totalRevenue DESC, productName ASC
+    """)
+    suspend fun getProductSalesSummarySync(startTime: Long, endTime: Long): List<ProductSalesSummaryRow>
 }
+
+data class SalesGroupSummaryRow(
+    val groupName: String,
+    val invoiceCount: Int,
+    val totalAmount: Double,
+    val paidAmount: Double,
+    val remainingAmount: Double,
+    val discountAmount: Double
+)
+
+data class ProductSalesSummaryRow(
+    val productId: String,
+    val productName: String,
+    val itemType: String,
+    val quantity: Double,
+    val totalRevenue: Double,
+    val totalCost: Double,
+    val salesCount: Int
+)
 
 @Dao
 interface PurchaseDao {
@@ -1439,6 +1528,12 @@ interface AccountDao {
     @Query("SELECT * FROM financial_transactions WHERE type = :type AND referenceId = :referenceId ORDER BY date DESC LIMIT 1")
     suspend fun getTransactionByReference(type: String, referenceId: String): FinancialTransactionEntity?
 
+    @Query("SELECT * FROM financial_transactions WHERE type = :type AND referenceId = :referenceId ORDER BY date ASC, id ASC")
+    suspend fun getTransactionsByReference(type: String, referenceId: String): List<FinancialTransactionEntity>
+
+    @Query("SELECT * FROM financial_transactions WHERE type = :type AND date >= :startTime AND date <= :endTime ORDER BY date DESC, id DESC")
+    suspend fun getTransactionsByTypeBetweenSync(type: String, startTime: Long, endTime: Long): List<FinancialTransactionEntity>
+
     @Query("SELECT * FROM financial_transactions WHERE type = :type AND referenceNumber = :refNumber ORDER BY date DESC LIMIT 1")
     suspend fun getTransactionByTypeAndRef(type: String, refNumber: String): FinancialTransactionEntity?
 
@@ -1860,7 +1955,153 @@ interface OrderDao {
 
     @Query("SELECT * FROM order_items WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
     suspend fun getOrderItemsPageAfterId(lastId: String, limit: Int): List<OrderItemEntity>
+
+    @Query("""
+        SELECT productId, SUM(qty) AS reservedQty FROM (
+            SELECT oi.productId AS productId, oi.quantity AS qty
+            FROM orders o
+            INNER JOIN order_items oi ON oi.orderId = o.id
+            WHERE o.status IN ('NEW', 'PREPARING', 'SHIPPED')
+              AND o.saleId IS NULL
+              AND oi.itemType IN ('PRODUCT', 'MATERIAL')
+              AND oi.productId != ''
+            UNION ALL
+            SELECT oim.materialId AS productId, oim.quantity AS qty
+            FROM orders o
+            INNER JOIN order_item_materials oim ON oim.orderId = o.id
+            WHERE o.status IN ('NEW', 'PREPARING', 'SHIPPED')
+              AND o.saleId IS NULL
+              AND oim.materialId != ''
+            UNION ALL
+            SELECT sri.materialId AS productId, (sri.quantityPerUnit * oi.quantity) AS qty
+            FROM orders o
+            INNER JOIN order_items oi ON oi.orderId = o.id
+            INNER JOIN service_recipe_items sri ON sri.serviceId = oi.productId
+            WHERE o.status IN ('NEW', 'PREPARING', 'SHIPPED')
+              AND o.saleId IS NULL
+              AND oi.itemType = 'SERVICE'
+              AND NOT EXISTS (
+                  SELECT 1 FROM order_item_materials oim WHERE oim.orderItemId = oi.id
+              )
+        )
+        GROUP BY productId
+    """)
+    fun getReservedStockByProductFlow(): Flow<List<ProductReservedQty>>
+
+    @Query("""
+        SELECT productId, SUM(qty) AS reservedQty FROM (
+            SELECT oi.productId AS productId, oi.quantity AS qty
+            FROM orders o
+            INNER JOIN order_items oi ON oi.orderId = o.id
+            WHERE o.status IN ('NEW', 'PREPARING', 'SHIPPED')
+              AND o.saleId IS NULL
+              AND oi.itemType IN ('PRODUCT', 'MATERIAL')
+              AND oi.productId != ''
+            UNION ALL
+            SELECT oim.materialId AS productId, oim.quantity AS qty
+            FROM orders o
+            INNER JOIN order_item_materials oim ON oim.orderId = o.id
+            WHERE o.status IN ('NEW', 'PREPARING', 'SHIPPED')
+              AND o.saleId IS NULL
+              AND oim.materialId != ''
+            UNION ALL
+            SELECT sri.materialId AS productId, (sri.quantityPerUnit * oi.quantity) AS qty
+            FROM orders o
+            INNER JOIN order_items oi ON oi.orderId = o.id
+            INNER JOIN service_recipe_items sri ON sri.serviceId = oi.productId
+            WHERE o.status IN ('NEW', 'PREPARING', 'SHIPPED')
+              AND o.saleId IS NULL
+              AND oi.itemType = 'SERVICE'
+              AND NOT EXISTS (
+                  SELECT 1 FROM order_item_materials oim WHERE oim.orderItemId = oi.id
+              )
+        )
+        GROUP BY productId
+    """)
+    suspend fun getReservedStockByProductSync(): List<ProductReservedQty>
+
+    @Query("""
+        SELECT productId, SUM(qty) AS reservedQty FROM (
+            SELECT oi.productId AS productId, oi.quantity AS qty
+            FROM order_items oi
+            INNER JOIN orders o ON o.id = oi.orderId
+            WHERE oi.productId IN (:productIds)
+              AND oi.itemType IN ('PRODUCT', 'MATERIAL')
+              AND o.status IN ('NEW', 'PREPARING', 'SHIPPED')
+              AND o.saleId IS NULL
+              AND (:excludeOrderId = '' OR o.id != :excludeOrderId)
+            UNION ALL
+            SELECT oim.materialId AS productId, oim.quantity AS qty
+            FROM order_item_materials oim
+            INNER JOIN orders o ON o.id = oim.orderId
+            WHERE oim.materialId IN (:productIds)
+              AND o.status IN ('NEW', 'PREPARING', 'SHIPPED')
+              AND o.saleId IS NULL
+              AND (:excludeOrderId = '' OR o.id != :excludeOrderId)
+            UNION ALL
+            SELECT sri.materialId AS productId, (sri.quantityPerUnit * oi.quantity) AS qty
+            FROM service_recipe_items sri
+            INNER JOIN order_items oi ON oi.productId = sri.serviceId
+            INNER JOIN orders o ON o.id = oi.orderId
+            WHERE sri.materialId IN (:productIds)
+              AND oi.itemType = 'SERVICE'
+              AND o.status IN ('NEW', 'PREPARING', 'SHIPPED')
+              AND o.saleId IS NULL
+              AND (:excludeOrderId = '' OR o.id != :excludeOrderId)
+              AND NOT EXISTS (
+                  SELECT 1 FROM order_item_materials oim WHERE oim.orderItemId = oi.id
+              )
+        )
+        GROUP BY productId
+    """)
+    suspend fun getReservedStockForProductsSync(
+        productIds: List<String>,
+        excludeOrderId: String = ""
+    ): List<ProductReservedQty>
+
+    @Query("""
+        SELECT COALESCE(SUM(qty), 0.0) FROM (
+            SELECT oi.quantity AS qty
+            FROM order_items oi
+            INNER JOIN orders o ON o.id = oi.orderId
+            WHERE oi.productId = :productId
+              AND oi.itemType IN ('PRODUCT', 'MATERIAL')
+              AND o.status IN ('NEW', 'PREPARING', 'SHIPPED')
+              AND o.saleId IS NULL
+              AND (:excludeOrderId = '' OR o.id != :excludeOrderId)
+            UNION ALL
+            SELECT oim.quantity AS qty
+            FROM order_item_materials oim
+            INNER JOIN orders o ON o.id = oim.orderId
+            WHERE oim.materialId = :productId
+              AND o.status IN ('NEW', 'PREPARING', 'SHIPPED')
+              AND o.saleId IS NULL
+              AND (:excludeOrderId = '' OR o.id != :excludeOrderId)
+            UNION ALL
+            SELECT (sri.quantityPerUnit * oi.quantity) AS qty
+            FROM service_recipe_items sri
+            INNER JOIN order_items oi ON oi.productId = sri.serviceId
+            INNER JOIN orders o ON o.id = oi.orderId
+            WHERE sri.materialId = :productId
+              AND oi.itemType = 'SERVICE'
+              AND o.status IN ('NEW', 'PREPARING', 'SHIPPED')
+              AND o.saleId IS NULL
+              AND (:excludeOrderId = '' OR o.id != :excludeOrderId)
+              AND NOT EXISTS (
+                  SELECT 1 FROM order_item_materials oim WHERE oim.orderItemId = oi.id
+              )
+        )
+    """)
+    suspend fun getReservedStockForProductSync(
+        productId: String,
+        excludeOrderId: String = ""
+    ): Double
 }
+
+data class ProductReservedQty(
+    val productId: String,
+    val reservedQty: Double
+)
 
 @Dao
 interface ServiceRecipeItemDao {

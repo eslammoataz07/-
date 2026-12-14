@@ -853,6 +853,61 @@ class LedgerRecomputer(private val db: AppDatabase) {
             }
         }
 
+        // 8. Detect open-order reserved stock overbooking conflicts across affected products & orders (never delete any order!)
+        val reservationCheckProductIds = linkedSetOf<String>()
+        reservationCheckProductIds.addAll(affected.productIds)
+        for (orderId in affected.orderIds) {
+            val orderItems = db.orderDao().getItemsForOrderSync(orderId)
+            val orderMats = db.orderItemMaterialDao().getMaterialsForOrder(orderId)
+            val matByItemId = orderMats.groupBy { it.orderItemId }
+            for (m in orderMats) {
+                if (m.materialId.isNotBlank()) reservationCheckProductIds.add(m.materialId)
+            }
+            for (oi in orderItems) {
+                when (oi.itemType) {
+                    ItemType.PRODUCT.name, ItemType.MATERIAL.name -> {
+                        if (oi.productId.isNotBlank()) reservationCheckProductIds.add(oi.productId)
+                    }
+                    ItemType.SERVICE.name -> {
+                        if (matByItemId[oi.id].isNullOrEmpty() && oi.productId.isNotBlank()) {
+                            db.serviceRecipeItemDao().getRecipeForServiceSync(oi.productId).forEach { r ->
+                                if (r.materialId.isNotBlank()) reservationCheckProductIds.add(r.materialId)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (reservationCheckProductIds.isNotEmpty()) {
+            val reservedMap = linkedMapOf<String, Double>()
+            reservationCheckProductIds.chunked(500).forEach { chunk ->
+                db.orderDao().getReservedStockForProductsSync(chunk).forEach { row ->
+                    reservedMap[row.productId] = row.reservedQty
+                }
+            }
+            for (productId in reservationCheckProductIds) {
+                val product = db.productDao().getProductById(productId) ?: continue
+                if (product.itemType == ItemType.SERVICE.name) continue
+                val reserved = reservedMap[productId] ?: 0.0
+                val available = product.currentStock - reserved
+                if (reserved > 0.0001 && available < -0.0001) {
+                    db.syncDao().upsertConflict(
+                        SyncConflictEntity(
+                            id = "${SyncConflictEntity.TYPE_RESERVED_STOCK_CONFLICT}:$productId",
+                            type = SyncConflictEntity.TYPE_RESERVED_STOCK_CONFLICT,
+                            entityType = SyncTableRegistry.TABLE_PRODUCTS,
+                            entityId = productId,
+                            titleAr = "تعارض حجز مخزون بعد المزامنة: ${product.name}",
+                            detailsAr = "الرصيد الفعلي للصنف «${product.name}» هو ${IntegrityChecker.formatNum(product.currentStock, true)} بينما المحجوز للأوردرات المفتوحة هو ${IntegrityChecker.formatNum(reserved, true)} (المتاح: ${IntegrityChecker.formatNum(available, true)}). لم يُحذف أي طلب — يرجى مراجعة الأوردرات المفتوحة.",
+                            createdAt = now,
+                            resolved = false
+                        )
+                    )
+                    conflictsDetected++
+                }
+            }
+        }
+
         return RecomputationReport(
             productsUpdated = productsUpdated,
             customersUpdated = customersUpdated,

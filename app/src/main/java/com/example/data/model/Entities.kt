@@ -820,6 +820,7 @@ data class StoreSettingsEntity(
     val showTax: Boolean = false,
     val defaultTaxPercent: Double = 14.0,
     val allowNegativeStock: Boolean = false,
+    val allowSellingReservedStock: Boolean = false,
     val requirePinOnLaunch: Boolean = false,
     val defaultCountryCode: String = "+20",
     val activeUserId: String? = null,
@@ -882,6 +883,7 @@ enum class OrderStatus {
     tableName = "orders",
     indices = [
         androidx.room.Index(value = ["status", "createdAt"]),
+        androidx.room.Index(value = ["status", "saleId"]),
         androidx.room.Index(value = ["createdAt"]),
         androidx.room.Index(value = ["orderNumber"]),
         androidx.room.Index(value = ["customerId"])
@@ -913,7 +915,8 @@ data class OrderEntity(
     tableName = "order_items",
     indices = [
         androidx.room.Index(value = ["orderId"]),
-        androidx.room.Index(value = ["productId"])
+        androidx.room.Index(value = ["productId"]),
+        androidx.room.Index(value = ["orderId", "productId"])
     ]
 )
 data class OrderItemEntity(
@@ -934,7 +937,9 @@ data class OrderItemEntity(
     tableName = "order_item_materials",
     indices = [
         androidx.room.Index(value = ["orderId"]),
-        androidx.room.Index(value = ["orderItemId"])
+        androidx.room.Index(value = ["orderItemId"]),
+        androidx.room.Index(value = ["orderId", "materialId"]),
+        androidx.room.Index(value = ["materialId"])
     ]
 )
 data class OrderItemMaterialEntity(

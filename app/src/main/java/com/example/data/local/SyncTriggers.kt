@@ -17,7 +17,7 @@ import com.example.data.model.SyncStateEntity
  */
 object SyncTriggers {
 
-    const val TRIGGERS_VERSION = "5"
+    const val TRIGGERS_VERSION = "6"
 
     private const val NOW_MS_EXPR =
         "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)"
@@ -90,7 +90,7 @@ object SyncTriggers {
                 "storeName", "phone", "whatsapp", "email", "address", "taxNumber",
                 "commercialRegistration", "currencySymbol", "currencyCode", "invoicePrefix",
                 "invoiceFooterNotes", "showLogo", "showTax", "defaultTaxPercent",
-                "allowNegativeStock", "requirePinOnLaunch", "defaultCountryCode",
+                "allowNegativeStock", "allowSellingReservedStock", "requirePinOnLaunch", "defaultCountryCode",
                 "inactivityLockMinutes", "fontSizeScale", "appThemeMode",
                 "invoicePaperSize", "invoiceTitle", "invoiceHeaderNotes", "invoiceTerms",
                 "showInvoiceTerms", "invoiceLogoBase64", "logoThreshold", "invoiceQrMode",

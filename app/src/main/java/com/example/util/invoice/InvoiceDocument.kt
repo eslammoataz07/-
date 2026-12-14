@@ -59,6 +59,12 @@ data class InvoiceLineItem(
     val code: String = ""
 )
 
+data class InvoicePaymentLine(
+    val method: String,
+    val accountName: String = "",
+    val amount: Double
+)
+
 data class InvoiceDocument(
     val type: InvoiceType,
     val invoiceNumber: Long,
@@ -77,6 +83,7 @@ data class InvoiceDocument(
     val paidAmount: Double,
     val remainingAmount: Double,
     val paymentMethod: String = "نقدي",
+    val paymentLines: List<InvoicePaymentLine> = emptyList(),
     val notes: String = "",
     val isReprint: Boolean = false
 ) {
@@ -90,7 +97,8 @@ data class InvoiceDocument(
             settings: StoreSettingsEntity? = null,
             customerPhone: String = "",
             productsById: Map<String, ProductEntity> = emptyMap(),
-            isReprint: Boolean = false
+            isReprint: Boolean = false,
+            paymentLines: List<InvoicePaymentLine> = emptyList()
         ): InvoiceDocument {
             val codes = productsById.mapValues { (_, p) ->
                 p.sku.ifBlank { p.barcode }
@@ -101,7 +109,8 @@ data class InvoiceDocument(
                 customerPhone = customerPhone,
                 settings = settings,
                 productCodesById = codes,
-                isReprint = isReprint
+                isReprint = isReprint,
+                paymentLines = paymentLines
             )
         }
 
@@ -111,7 +120,8 @@ data class InvoiceDocument(
             customerPhone: String = "",
             settings: StoreSettingsEntity? = null,
             productCodesById: Map<String, String> = emptyMap(),
-            isReprint: Boolean = false
+            isReprint: Boolean = false,
+            paymentLines: List<InvoicePaymentLine> = emptyList()
         ): InvoiceDocument {
             val prefix = (settings?.invoicePrefix ?: "INV-").trim()
             val formattedNum = com.example.util.InvoiceNumbering.format(sale.invoiceNumber)
@@ -151,6 +161,7 @@ data class InvoiceDocument(
                 paidAmount = sale.paidAmount,
                 remainingAmount = sale.remainingAmount,
                 paymentMethod = sale.paymentMethod.ifBlank { "نقدي" },
+                paymentLines = paymentLines,
                 notes = sale.notes,
                 isReprint = isReprint
             )

@@ -18,7 +18,8 @@ object ProductExcelMapper {
         val headerAr: String,
         val width: Double,
         val isTextFormatted: Boolean = false,
-        val aliases: Set<String>
+        val aliases: Set<String>,
+        val isExportOnly: Boolean = false
     ) {
         ID(
             key = "id",
@@ -113,6 +114,20 @@ object ProductExcelMapper {
             width = 16.0,
             aliases = setOf("currentstock", "current_stock", "stock", "qty", "quantity", "الكمية", "الرصيد", "الرصيد الحالي", "الكمية الرصيد", "الكمية الحالية", "المخزون")
         ),
+        RESERVED_STOCK(
+            key = "reservedStock",
+            headerAr = "محجوز",
+            width = 14.0,
+            aliases = setOf("reservedstock", "reserved_stock", "محجوز", "المخزون المحجوز", "الكمية المحجوزة"),
+            isExportOnly = true
+        ),
+        AVAILABLE_STOCK(
+            key = "availableStock",
+            headerAr = "متاح",
+            width = 14.0,
+            aliases = setOf("availablestock", "available_stock", "متاح", "المتاح", "المتاح للبيع"),
+            isExportOnly = true
+        ),
         UNIT(
             key = "unit",
             headerAr = "الوحدة",
@@ -167,7 +182,9 @@ object ProductExcelMapper {
 
     fun columnsForTemplate(includeCostColumn: Boolean): List<ProductColumn> =
         ProductColumn.entries.filter { col ->
-            col != ProductColumn.ID && (includeCostColumn || col != ProductColumn.BUY_PRICE)
+            col != ProductColumn.ID &&
+                !col.isExportOnly &&
+                (includeCostColumn || col != ProductColumn.BUY_PRICE)
         }
 
     fun columnsForExport(includeCostColumn: Boolean): List<ProductColumn> =
@@ -177,7 +194,8 @@ object ProductExcelMapper {
 
     fun mapHeadersToColumns(headerCells: List<String>): Map<ProductColumn, Int> {
         val result = LinkedHashMap<ProductColumn, Int>()
-        val normalizedAliases = ProductColumn.entries.associateWith { col ->
+        val importableColumns = ProductColumn.entries.filter { !it.isExportOnly }
+        val normalizedAliases = importableColumns.associateWith { col ->
             (col.aliases + normalizeHeader(col.headerAr) + normalizeHeader(col.key))
                 .map { normalizeHeader(it) }
                 .toSet()
@@ -185,7 +203,7 @@ object ProductExcelMapper {
         for (i in headerCells.indices) {
             val h = normalizeHeader(headerCells[i])
             if (h.isBlank()) continue
-            val matched = ProductColumn.entries.firstOrNull { col ->
+            val matched = importableColumns.firstOrNull { col ->
                 h in normalizedAliases[col].orEmpty()
             }
             if (matched != null && !result.containsKey(matched)) {
@@ -416,8 +434,12 @@ object ProductExcelMapper {
         product: ProductEntity,
         columns: List<ProductColumn>,
         categoryNameById: Map<String, String>,
-        supplierNameById: Map<String, String>
+        supplierNameById: Map<String, String>,
+        reservedQty: Double = 0.0
     ): List<Any?> {
+        val isService = product.itemType == ItemType.SERVICE.name
+        val effectiveReserved = if (isService) 0.0 else reservedQty
+        val effectiveAvailable = if (isService) 0.0 else (product.currentStock - effectiveReserved)
         return columns.map { col ->
             when (col) {
                 ProductColumn.ID -> product.id
@@ -435,6 +457,8 @@ object ProductExcelMapper {
                 ProductColumn.MIN_STOCK -> product.minStock
                 ProductColumn.MAX_STOCK -> product.maxStock
                 ProductColumn.CURRENT_STOCK -> product.currentStock
+                ProductColumn.RESERVED_STOCK -> effectiveReserved
+                ProductColumn.AVAILABLE_STOCK -> effectiveAvailable
                 ProductColumn.UNIT -> product.unit
                 ProductColumn.SUPPLIER -> product.supplierId?.let { supplierNameById[it] }.orEmpty()
                 ProductColumn.IS_ACTIVE -> if (product.isActive) "نعم" else "لا"

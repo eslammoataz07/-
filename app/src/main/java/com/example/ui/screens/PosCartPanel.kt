@@ -178,11 +178,50 @@ fun PosCartPanel(
 
     val isCurrentCustomerCash = isCashCustomer(selectedCustomer)
     val paymentMethods = listOf("نقدي", "فيزا / بطاقة", "محفظة إلكترونية", "تحويل بنكي", "آجل (مديونية)")
+    val splitPaidMethods = listOf("نقدي", "فيزا / بطاقة", "محفظة إلكترونية", "تحويل بنكي")
     var selectedMethod by remember { mutableStateOf("نقدي") }
     var selectedAccountId by remember { mutableStateOf(accounts.firstOrNull { it.isDefault }?.id ?: accounts.firstOrNull()?.id) }
     var paidAmountInput by remember { mutableStateOf(String.format(Locale.US, "%.2f", grandTotal)) }
     var tenderedAmountInput by remember { mutableStateOf("") }
     var notes by remember { mutableStateOf("") }
+
+    // Split payment state (optional; default off so single-payment cashier speed is untouched)
+    var isSplitPaymentMode by remember { mutableStateOf(false) }
+    var splitLineCounter by remember { mutableStateOf(2) }
+    var splitLines by remember {
+        mutableStateOf(
+            listOf(
+                SplitPaymentDraftRow(
+                    rowId = 1,
+                    method = "نقدي",
+                    accountId = accounts.firstOrNull { it.isDefault }?.id ?: accounts.firstOrNull()?.id,
+                    amountInput = "",
+                    tenderedInput = ""
+                ),
+                SplitPaymentDraftRow(
+                    rowId = 2,
+                    method = "فيزا / بطاقة",
+                    accountId = accounts.firstOrNull { !it.isDefault }?.id
+                        ?: accounts.firstOrNull { it.isDefault }?.id
+                        ?: accounts.firstOrNull()?.id,
+                    amountInput = "",
+                    tenderedInput = ""
+                )
+            )
+        )
+    }
+
+    LaunchedEffect(accounts) {
+        val defaultAccId = accounts.firstOrNull { it.isDefault }?.id ?: accounts.firstOrNull()?.id
+        if (selectedAccountId == null && defaultAccId != null) {
+            selectedAccountId = defaultAccId
+        }
+        if (defaultAccId != null && splitLines.any { it.accountId == null }) {
+            splitLines = splitLines.map { row ->
+                if (row.accountId == null) row.copy(accountId = defaultAccId) else row
+            }
+        }
+    }
 
     LaunchedEffect(grandTotal) {
         if (selectedMethod != "آجل (مديونية)") {
@@ -198,8 +237,57 @@ fun PosCartPanel(
     }
 
     // Reset tendered input whenever cart, grandTotal, payment method, or selected customer changes
-    LaunchedEffect(cart, grandTotal, selectedMethod, selectedCustomer) {
+    LaunchedEffect(cart, grandTotal, selectedMethod, selectedCustomer, isSplitPaymentMode) {
         tenderedAmountInput = ""
+    }
+
+    val splitDraftPaidSum = remember(splitLines) {
+        com.example.util.sumMoney(
+            splitLines.map { row ->
+                val v = normalizeArabicDigits(row.amountInput).toDoubleOrNull() ?: 0.0
+                if (v > 0.0) com.example.util.round2(v) else 0.0
+            }
+        )
+    }
+    val splitExceedsTotal = isSplitPaymentMode && splitDraftPaidSum > grandTotal + 0.001
+    val splitRemaining = if (isSplitPaymentMode) {
+        com.example.util.round2((grandTotal - splitDraftPaidSum).coerceAtLeast(0.0))
+    } else 0.0
+    val splitHasInvalidLine = isSplitPaymentMode && (
+        splitLines.isEmpty() ||
+            splitLines.any { row ->
+                val v = normalizeArabicDigits(row.amountInput).toDoubleOrNull() ?: 0.0
+                v <= 0.0 || row.accountId.isNullOrBlank()
+            }
+        )
+    val splitPaymentLinesToSubmit: List<com.example.util.SalePaymentLine> = if (isSplitPaymentMode) {
+        buildList {
+            splitLines.forEach { row ->
+                val amt = com.example.util.round2(normalizeArabicDigits(row.amountInput).toDoubleOrNull() ?: 0.0)
+                val tendered = normalizeArabicDigits(row.tenderedInput).toDoubleOrNull()?.let { com.example.util.round2(it) }
+                if (amt > 0.0) {
+                    add(
+                        com.example.util.SalePaymentLine(
+                            method = row.method,
+                            accountId = row.accountId,
+                            amount = amt,
+                            tenderedAmount = tendered
+                        )
+                    )
+                }
+            }
+            if (splitRemaining > 0.001) {
+                add(
+                    com.example.util.SalePaymentLine(
+                        method = com.example.util.SplitPaymentCalculator.CREDIT_METHOD_LABEL,
+                        accountId = null,
+                        amount = splitRemaining
+                    )
+                )
+            }
+        }
+    } else {
+        emptyList()
     }
 
     val parsedPaid = normalizeArabicDigits(paidAmountInput).toDoubleOrNull()
@@ -210,9 +298,9 @@ fun PosCartPanel(
         settings = storeSettings,
         paidAmount = parsedPaid ?: if (selectedMethod == "آجل (مديونية)") 0.0 else null
     )
-    val paidAmount = paymentTotals.paidAmount
-    val remaining = paymentTotals.remainingAmount
-    val showTenderedSection = selectedMethod != "آجل (مديونية)" && remaining <= 0.001
+    val paidAmount = if (isSplitPaymentMode) splitDraftPaidSum.coerceAtMost(grandTotal) else paymentTotals.paidAmount
+    val remaining = if (isSplitPaymentMode) splitRemaining else paymentTotals.remainingAmount
+    val showTenderedSection = !isSplitPaymentMode && selectedMethod != "آجل (مديونية)" && remaining <= 0.001
     val parsedTendered = normalizeArabicDigits(tenderedAmountInput).toDoubleOrNull()
     val recordedTendered = if (showTenderedSection && parsedTendered != null && parsedTendered > 0.0) {
         parsedTendered
@@ -546,65 +634,310 @@ fun PosCartPanel(
 
                             val isDeferredWithoutCustomer = remaining > 0.001 && isCurrentCustomerCash
 
-                            // Payment method pills
-                            Text("طريقة الدفع:", style = MaterialTheme.typography.labelMedium)
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(vertical = 4.dp)) {
-                                items(paymentMethods, key = { it }, contentType = { "payment_method" }) { method ->
-                                    val isMethodSelected = selectedMethod == method
-                                    val isDeferredOption = method == "آجل (مديونية)"
-                                    FilterChip(
-                                        selected = isMethodSelected,
-                                        onClick = {
-                                            if (isDeferredOption && isCurrentCustomerCash) {
-                                                viewModel.showMessage("الدفع الآجل غير متاح للعميل النقدي. يرجى اختيار عميل مسجل أو تسجيل عميل جديد.")
-                                                openPickerForDeferred = true
-                                                showCustomerPicker = true
-                                            } else {
-                                                selectedMethod = method
-                                                if (isDeferredOption) {
-                                                    paidAmountInput = "0"
+                            // Payment method header + Split Payment toggle
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("طريقة الدفع:", style = MaterialTheme.typography.labelMedium)
+                                FilterChip(
+                                    selected = isSplitPaymentMode,
+                                    onClick = {
+                                        isSplitPaymentMode = !isSplitPaymentMode
+                                        if (isSplitPaymentMode) {
+                                            val defaultAccId = selectedAccountId
+                                                ?: accounts.firstOrNull { it.isDefault }?.id
+                                                ?: accounts.firstOrNull()?.id
+                                            val secondAccId = accounts.firstOrNull { it.id != defaultAccId }?.id ?: defaultAccId
+                                            val firstMethod = if (selectedMethod == "آجل (مديونية)") "نقدي" else selectedMethod
+                                            val secondMethod = if (firstMethod == "نقدي") "فيزا / بطاقة" else "نقدي"
+                                            splitLineCounter = 2
+                                            splitLines = listOf(
+                                                SplitPaymentDraftRow(
+                                                    rowId = 1,
+                                                    method = firstMethod,
+                                                    accountId = defaultAccId,
+                                                    amountInput = if (grandTotal > 0.0) String.format(Locale.US, "%.2f", com.example.util.round2(grandTotal / 2.0)) else "",
+                                                    tenderedInput = ""
+                                                ),
+                                                SplitPaymentDraftRow(
+                                                    rowId = 2,
+                                                    method = secondMethod,
+                                                    accountId = secondAccId,
+                                                    amountInput = if (grandTotal > 0.0) String.format(Locale.US, "%.2f", com.example.util.round2(grandTotal - com.example.util.round2(grandTotal / 2.0))) else "",
+                                                    tenderedInput = ""
+                                                )
+                                            )
+                                        }
+                                    },
+                                    label = { Text("دفع مقسّم", fontSize = 11.sp, fontWeight = FontWeight.Bold) },
+                                    modifier = Modifier
+                                        .heightIn(min = 36.dp)
+                                        .testTag("pos_split_payment_toggle")
+                                )
+                            }
+
+                            if (!isSplitPaymentMode) {
+                                // Standard Single-Payment Mode
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(vertical = 4.dp)) {
+                                    items(paymentMethods, key = { it }, contentType = { "payment_method" }) { method ->
+                                        val isMethodSelected = selectedMethod == method
+                                        val isDeferredOption = method == "آجل (مديونية)"
+                                        FilterChip(
+                                            selected = isMethodSelected,
+                                            onClick = {
+                                                if (isDeferredOption && isCurrentCustomerCash) {
+                                                    viewModel.showMessage("الدفع الآجل غير متاح للعميل النقدي. يرجى اختيار عميل مسجل أو تسجيل عميل جديد.")
+                                                    openPickerForDeferred = true
+                                                    showCustomerPicker = true
                                                 } else {
-                                                    paidAmountInput = String.format(Locale.US, "%.2f", grandTotal)
+                                                    selectedMethod = method
+                                                    if (isDeferredOption) {
+                                                        paidAmountInput = "0"
+                                                    } else {
+                                                        paidAmountInput = String.format(Locale.US, "%.2f", grandTotal)
+                                                    }
+                                                }
+                                            },
+                                            modifier = Modifier.heightIn(min = dimens.chipHeight),
+                                            label = {
+                                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                                    if (isDeferredOption && isCurrentCustomerCash) {
+                                                        Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(12.dp), tint = MaterialTheme.colorScheme.error)
+                                                        Spacer(modifier = Modifier.width(3.dp))
+                                                    }
+                                                    Text(
+                                                        text = if (isDeferredOption && isCurrentCustomerCash) "آجل (يتطلب عميل)" else method,
+                                                        color = if (isDeferredOption && isCurrentCustomerCash) MaterialTheme.colorScheme.onSurfaceVariant else Color.Unspecified
+                                                    )
                                                 }
                                             }
-                                        },
-                                        modifier = Modifier.heightIn(min = dimens.chipHeight),
-                                        label = {
-                                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                                if (isDeferredOption && isCurrentCustomerCash) {
-                                                    Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(12.dp), tint = MaterialTheme.colorScheme.error)
-                                                    Spacer(modifier = Modifier.width(3.dp))
+                                        )
+                                    }
+                                }
+
+                                // Paid and Remaining Row
+                                Row(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedTextField(
+                                        value = paidAmountInput,
+                                        onValueChange = { paidAmountInput = it },
+                                        label = { Text("المبلغ المدفوع") },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        modifier = Modifier.weight(1f).testTag("paid_amount_input"),
+                                        singleLine = true,
+                                        shape = RoundedCornerShape(8.dp)
+                                    )
+                                    OutlinedTextField(
+                                        value = String.format(Locale.US, "%.2f %s", remaining, currency),
+                                        onValueChange = {},
+                                        label = { Text("المتبقي (آجل)") },
+                                        readOnly = true,
+                                        modifier = Modifier.weight(1f),
+                                        singleLine = true,
+                                        shape = RoundedCornerShape(8.dp)
+                                    )
+                                }
+                            } else {
+                                // Split Payment Multi-Line UI
+                                Column(
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 6.dp)
+                                        .testTag("pos_split_payment_section")
+                                ) {
+                                    splitLines.forEachIndexed { idx, row ->
+                                        val rowAmount = com.example.util.round2(normalizeArabicDigits(row.amountInput).toDoubleOrNull() ?: 0.0)
+                                        val otherLinesSum = com.example.util.sumMoney(
+                                            splitLines.filterIndexed { i, _ -> i != idx }.map {
+                                                val v = normalizeArabicDigits(it.amountInput).toDoubleOrNull() ?: 0.0
+                                                if (v > 0.0) com.example.util.round2(v) else 0.0
+                                            }
+                                        )
+                                        val remainingForThisRow = com.example.util.round2((grandTotal - otherLinesSum).coerceAtLeast(0.0))
+                                        val isCashRow = com.example.util.SplitPaymentCalculator.isCashMethod(row.method)
+                                        val rowTendered = normalizeArabicDigits(row.tenderedInput).toDoubleOrNull()
+
+                                        Surface(
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Column(
+                                                modifier = Modifier.padding(10.dp),
+                                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Text(
+                                                        text = "دفعة #${idx + 1}",
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = MaterialTheme.colorScheme.primary
+                                                    )
+                                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                        if (remainingForThisRow > 0.001) {
+                                                            TextButton(
+                                                                onClick = {
+                                                                    splitLines = splitLines.mapIndexed { i, r ->
+                                                                        if (i == idx) r.copy(amountInput = String.format(Locale.US, "%.2f", remainingForThisRow)) else r
+                                                                    }
+                                                                },
+                                                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                                                modifier = Modifier.height(28.dp)
+                                                            ) {
+                                                                Text("الباقي (${String.format(Locale.US, "%.2f", remainingForThisRow)})", fontSize = 10.sp)
+                                                            }
+                                                        }
+                                                        if (splitLines.size > 1) {
+                                                            IconButton(
+                                                                onClick = {
+                                                                    splitLines = splitLines.filterIndexed { i, _ -> i != idx }
+                                                                },
+                                                                modifier = Modifier.size(32.dp).testTag("pos_split_remove_line_$idx")
+                                                            ) {
+                                                                Icon(Icons.Default.Delete, contentDescription = "حذف السطر", tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(18.dp))
+                                                            }
+                                                        }
+                                                    }
                                                 }
+
+                                                LazyRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                    items(splitPaidMethods, key = { "${row.rowId}_$it" }) { method ->
+                                                        FilterChip(
+                                                            selected = row.method == method,
+                                                            onClick = {
+                                                                splitLines = splitLines.mapIndexed { i, r ->
+                                                                    if (i == idx) r.copy(method = method) else r
+                                                                }
+                                                            },
+                                                            label = { Text(method, fontSize = 11.sp) }
+                                                        )
+                                                    }
+                                                }
+
+                                                if (accounts.isNotEmpty()) {
+                                                    LazyRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                        items(accounts, key = { "${row.rowId}_${it.id}" }) { acc ->
+                                                            FilterChip(
+                                                                selected = row.accountId == acc.id,
+                                                                onClick = {
+                                                                    splitLines = splitLines.mapIndexed { i, r ->
+                                                                        if (i == idx) r.copy(accountId = acc.id) else r
+                                                                    }
+                                                                },
+                                                                label = { Text(acc.name, fontSize = 11.sp) }
+                                                            )
+                                                        }
+                                                    }
+                                                }
+
+                                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                    OutlinedTextField(
+                                                        value = row.amountInput,
+                                                        onValueChange = { txt ->
+                                                            val clean = normalizeArabicDigits(txt)
+                                                            splitLines = splitLines.mapIndexed { i, r ->
+                                                                if (i == idx) r.copy(amountInput = clean) else r
+                                                            }
+                                                        },
+                                                        label = { Text("المبلغ ($currency)") },
+                                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                                        singleLine = true,
+                                                        modifier = Modifier.weight(1f).testTag("pos_split_amount_$idx"),
+                                                        shape = RoundedCornerShape(8.dp)
+                                                    )
+                                                    if (isCashRow) {
+                                                        OutlinedTextField(
+                                                            value = row.tenderedInput,
+                                                            onValueChange = { txt ->
+                                                                val clean = normalizeArabicDigits(txt)
+                                                                splitLines = splitLines.mapIndexed { i, r ->
+                                                                    if (i == idx) r.copy(tenderedInput = clean) else r
+                                                                }
+                                                            },
+                                                            label = { Text("المستلم (اختياري)") },
+                                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                                            singleLine = true,
+                                                            modifier = Modifier.weight(1f).testTag("pos_split_tendered_$idx"),
+                                                            shape = RoundedCornerShape(8.dp)
+                                                        )
+                                                    }
+                                                }
+
+                                                if (isCashRow && rowTendered != null && rowAmount > 0.0 && rowTendered > rowAmount + 0.001) {
+                                                    val changeDue = com.example.util.round2(rowTendered - rowAmount)
+                                                    Text(
+                                                        text = "الباقي للعميل (فكة): ${String.format(Locale.US, "%.2f %s", changeDue, currency)} — يُحفظ فقط ${String.format(Locale.US, "%.2f %s", rowAmount, currency)}",
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = Color(0xFF2E7D32)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    OutlinedButton(
+                                        onClick = {
+                                            splitLineCounter += 1
+                                            val defaultAccId = accounts.firstOrNull { it.isDefault }?.id ?: accounts.firstOrNull()?.id
+                                            val rem = com.example.util.round2((grandTotal - splitDraftPaidSum).coerceAtLeast(0.0))
+                                            splitLines = splitLines + SplitPaymentDraftRow(
+                                                rowId = splitLineCounter,
+                                                method = "محفظة إلكترونية",
+                                                accountId = defaultAccId,
+                                                amountInput = if (rem > 0.001) String.format(Locale.US, "%.2f", rem) else "",
+                                                tenderedInput = ""
+                                            )
+                                        },
+                                        modifier = Modifier.fillMaxWidth().testTag("pos_split_add_line_button"),
+                                        shape = RoundedCornerShape(8.dp)
+                                    ) {
+                                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("إضافة دفعة أخرى")
+                                    }
+
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = if (splitExceedsTotal) Color(0xFFFFEBEE) else MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.4f),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                                Text("مجموع الدفعات:", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold)
                                                 Text(
-                                                    text = if (isDeferredOption && isCurrentCustomerCash) "آجل (يتطلب عميل)" else method,
-                                                    color = if (isDeferredOption && isCurrentCustomerCash) MaterialTheme.colorScheme.onSurfaceVariant else Color.Unspecified
+                                                    String.format(Locale.US, "%.2f %s", splitDraftPaidSum, currency),
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = if (splitExceedsTotal) Color(0xFFD32F2F) else MaterialTheme.colorScheme.primary
+                                                )
+                                            }
+                                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                                Text("المتبقي (آجل):", style = MaterialTheme.typography.bodySmall)
+                                                Text(
+                                                    String.format(Locale.US, "%.2f %s", splitRemaining, currency),
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = if (splitRemaining > 0.001) Color(0xFFE65100) else Color(0xFF2E7D32)
+                                                )
+                                            }
+                                            if (splitExceedsTotal) {
+                                                Text(
+                                                    text = "مجموع الدفعات يتجاوز إجمالي الفاتورة بمقدار ${String.format(Locale.US, "%.2f %s", com.example.util.round2(splitDraftPaidSum - grandTotal), currency)}",
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = Color(0xFFD32F2F)
                                                 )
                                             }
                                         }
-                                    )
+                                    }
                                 }
-                            }
-
-                            // Paid and Remaining Row
-                            Row(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedTextField(
-                                    value = paidAmountInput,
-                                    onValueChange = { paidAmountInput = it },
-                                    label = { Text("المبلغ المدفوع") },
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                    modifier = Modifier.weight(1f).testTag("paid_amount_input"),
-                                    singleLine = true,
-                                    shape = RoundedCornerShape(8.dp)
-                                )
-                                OutlinedTextField(
-                                    value = String.format(Locale.US, "%.2f %s", remaining, currency),
-                                    onValueChange = {},
-                                    label = { Text("المتبقي (آجل)") },
-                                    readOnly = true,
-                                    modifier = Modifier.weight(1f),
-                                    singleLine = true,
-                                    shape = RoundedCornerShape(8.dp)
-                                )
                             }
 
                             // Change Calculator & Quick Cash Amounts (only when full payment & not deferred)
@@ -807,6 +1140,16 @@ fun PosCartPanel(
                     Button(
                         onClick = {
                             if (isCheckoutInProgress) return@Button
+                            if (isSplitPaymentMode) {
+                                if (splitExceedsTotal) {
+                                    viewModel.showMessage("مجموع الدفعات المقسّمة أكبر من إجمالي الفاتورة")
+                                    return@Button
+                                }
+                                if (splitHasInvalidLine) {
+                                    viewModel.showMessage("تأكد من إدخال مبلغ صحيح وحساب خزينة لكل سطر دفع")
+                                    return@Button
+                                }
+                            }
                             if (isDeferredWithoutCustomer) {
                                 viewModel.showMessage("لا يمكن البيع الآجل لعميل نقدي. يرجى تسجيل أو تحديد عميل مسجل لتسجيل المتبقي الآجل على حسابه.")
                                 openPickerForDeferred = true
@@ -820,13 +1163,14 @@ fun PosCartPanel(
                             viewModel.setPosDiscount(invoiceDiscount)
                             viewModel.checkoutSale(
                                 paidAmount = paidAmount,
-                                paymentMethod = selectedMethod,
+                                paymentMethod = if (isSplitPaymentMode) com.example.util.SplitPaymentCalculator.MIXED_PAYMENT_LABEL else selectedMethod,
                                 accountId = selectedAccountId,
                                 notes = notes,
+                                paymentLines = if (isSplitPaymentMode) splitPaymentLinesToSubmit else emptyList(),
                                 onSuccess = onSuccess
                             )
                         },
-                        enabled = !isDeferredWithoutCustomer && !isCheckoutInProgress,
+                        enabled = !isDeferredWithoutCustomer && !isCheckoutInProgress && !splitExceedsTotal && !splitHasInvalidLine,
                         modifier = Modifier.fillMaxWidth().height(52.dp).testTag("confirm_checkout_button"),
                         shape = RoundedCornerShape(12.dp)
                     ) {
@@ -984,9 +1328,10 @@ fun PosCartPanel(
                 viewModel.setPosDiscount(invoiceDiscount)
                 viewModel.checkoutSale(
                     paidAmount = paidAmount,
-                    paymentMethod = selectedMethod,
+                    paymentMethod = if (isSplitPaymentMode) com.example.util.SplitPaymentCalculator.MIXED_PAYMENT_LABEL else selectedMethod,
                     accountId = selectedAccountId,
                     notes = notes,
+                    paymentLines = if (isSplitPaymentMode) splitPaymentLinesToSubmit else emptyList(),
                     onSuccess = onSuccess
                 )
             },
@@ -996,6 +1341,14 @@ fun PosCartPanel(
         )
     }
 }
+
+private data class SplitPaymentDraftRow(
+    val rowId: Int,
+    val method: String,
+    val accountId: String?,
+    val amountInput: String,
+    val tenderedInput: String
+)
 
 @Composable
 fun CartItemRow(

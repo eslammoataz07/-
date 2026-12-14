@@ -180,6 +180,8 @@ fun PosScreen(
         }
     }
 
+    val reservedStockMap by viewModel.reservedStockMap.collectAsStateWithLifecycle()
+
     val rawMaterials = remember(products) {
         products.filter { it.itemType == ItemType.MATERIAL.name && it.isActive }
     }
@@ -432,10 +434,12 @@ fun PosScreen(
                         ) {
                             items(filteredProducts, key = { it.id }, contentType = { "product" }) { product ->
                                 val inCart = cartQtyByProductId[product.id] ?: 0.0
+                                val reservedQty = reservedStockMap[product.id] ?: 0.0
                                 PosProductCard(
                                     product = product,
                                     currency = currency,
                                     inCartQuantity = inCart,
+                                    reservedQuantity = reservedQty,
                                     dimens = dimens,
                                     cashierMode = cashierMode,
                                     onAddToCart = { viewModel.addToCart(product) },
@@ -544,6 +548,13 @@ fun PosScreen(
                 onPrintSale = { saleToPrint ->
                     scope.launch {
                         val details = viewModel.getSaleDetails(saleToPrint.id)
+                        val paymentLines = viewModel.getSalePaymentBreakdown(saleToPrint.id).map {
+                            com.example.util.invoice.InvoicePaymentLine(
+                                method = it.method,
+                                accountName = it.accountName,
+                                amount = it.amount
+                            )
+                        }
                         val custPhone = customers.find { it.id == saleToPrint.customerId }?.phone.orEmpty()
                         val doc = InvoiceDocument.fromSale(
                             sale = saleToPrint,
@@ -551,7 +562,8 @@ fun PosScreen(
                             settings = effectiveSettings,
                             customerPhone = custPhone,
                             productsById = productsById,
-                            isReprint = true
+                            isReprint = true,
+                            paymentLines = paymentLines
                         )
                         PrintCoordinator(context).print(doc, effectiveSettings) { msg ->
                             viewModel.showMessage(msg)
@@ -798,15 +810,23 @@ fun PosProductCard(
     product: ProductEntity,
     currency: String,
     inCartQuantity: Double = 0.0,
+    reservedQuantity: Double = 0.0,
     dimens: PosDimens = PosDimens.Normal,
     cashierMode: Boolean = false,
     onAddToCart: () -> Unit,
     onEditQuantity: () -> Unit
 ) {
     val isService = product.itemType == ItemType.SERVICE.name
-    val isLow = !isService && product.currentStock <= product.minStock
-    val isOut = !isService && product.currentStock <= 0
-    val showStockPill = !cashierMode || (!isService && (isOut || isLow))
+    val hasReserved = !isService && reservedQuantity > 0.001
+    val availableStock = if (isService) 0.0 else (product.currentStock - reservedQuantity)
+    val isLow = !isService && availableStock <= product.minStock
+    val isOut = !isService && availableStock <= 0
+    val showStockPill = !cashierMode || (!isService && (isOut || isLow || hasReserved))
+
+    fun fmtStock(v: Double): String {
+        val asLong = v.toLong()
+        return if (kotlin.math.abs(v - asLong.toDouble()) < 0.005) asLong.toString() else String.format(Locale.US, "%.1f", v)
+    }
 
     Card(
         modifier = Modifier
@@ -824,7 +844,7 @@ fun PosProductCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // Stock pill or service tag (in Cashier mode, only show when out or low stock)
+                // Stock pill or service tag (in Cashier mode, only show when out, low, or reserved)
                 if (showStockPill) {
                     Surface(
                         shape = RoundedCornerShape(6.dp),
@@ -839,6 +859,7 @@ fun PosProductCard(
                         Text(
                             text = when {
                                 isService -> "🛠️ خدمة"
+                                hasReserved -> "متاح ${fmtStock(availableStock)} (محجوز ${fmtStock(reservedQuantity)})"
                                 isOut -> "نفد"
                                 else -> "${product.currentStock.toInt()} ${product.unit}"
                             },
@@ -849,6 +870,8 @@ fun PosProductCard(
                                 else -> Color(0xFF2E7D32)
                             },
                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                         )
                     }

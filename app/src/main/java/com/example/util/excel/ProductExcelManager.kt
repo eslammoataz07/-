@@ -281,6 +281,7 @@ object ProductExcelManager {
 
         val categoryNameById = db.categoryDao().getAllCategoriesList().associate { it.id to it.name }
         val supplierNameById = db.supplierDao().getAllSuppliersList().associate { it.id to it.name }
+        val reservedByProductId = db.orderDao().getReservedStockByProductSync().associate { it.productId to it.reservedQty }
         val totalCount = db.productDao().getProductCount()
 
         outputDir.mkdirs()
@@ -344,7 +345,8 @@ object ProductExcelManager {
                                     product = p,
                                     columns = columns,
                                     categoryNameById = categoryNameById,
-                                    supplierNameById = supplierNameById
+                                    supplierNameById = supplierNameById,
+                                    reservedQty = reservedByProductId[p.id] ?: 0.0
                                 )
                             )
                             rowsInSheet++

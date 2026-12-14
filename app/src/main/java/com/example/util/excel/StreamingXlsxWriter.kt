@@ -8,9 +8,26 @@ import java.io.FileOutputStream
 import java.io.OutputStream
 import java.io.OutputStreamWriter
 import java.util.Locale
+import java.util.TimeZone
 import java.util.zip.Deflater
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
+
+/**
+ * قيمة تاريخ/وقت حقيقية لـ Excel (رقم تسلسلي بتوقيت محدد مثل Africa/Cairo)
+ * بدل تخزين التاريخ كنص عادي حتى يعمل الفرز والتصفية في Excel وGoogle Sheets.
+ */
+data class ExcelDateValue(
+    val epochMillis: Long,
+    val timeZone: TimeZone = TimeZone.getTimeZone("Africa/Cairo")
+) {
+    /** تحويل Unix epoch millis إلى الرقم التسلسلي القياسي لـ Excel (1900 date system) */
+    fun toExcelSerialDate(): Double {
+        val offsetMillis = timeZone.getOffset(epochMillis).toLong()
+        val localMillis = epochMillis + offsetMillis
+        return (localMillis.toDouble() / 86_400_000.0) + 25569.0
+    }
+}
 
 /**
  * مواصفات ورقة في مصنف Excel متدفق (Streaming XLSX).
@@ -21,6 +38,10 @@ data class StreamingSheetSpec(
     val colWidths: List<Double>,
     /** فهارس الأعمدة (0-based) التي يجب تنسيقها كنص صريح (`@` / numFmtId=49) مثل الباركود وSKU */
     val textColumnIndices: Set<Int> = emptySet(),
+    /** فهارس الأعمدة (0-based) التي تُنسق كعملة (`#,##0.00`) */
+    val currencyColumnIndices: Set<Int> = emptySet(),
+    /** فهارس الأعمدة (0-based) التي تُنسق كتاريخ/وقت (`yyyy-mm-dd hh:mm`) */
+    val dateColumnIndices: Set<Int> = emptySet(),
     val rightToLeft: Boolean = true,
     val freezeHeaderRow: Boolean = true
 )
@@ -30,6 +51,7 @@ data class StreamingSheetSpec(
  * - يكتب صفاً بصف مباشرة إلى ZipOutputStream عبر BufferedWriter بدون تحميل الورقة أو sharedStrings في الذاكرة.
  * - يستخدم `t="inlineStr"` القياسي المدعوم في Microsoft Excel وGoogle Sheets وLibreOffice وWPS Office وApple Numbers.
  * - يدعم تنسيق النص الصريح (`@`, numFmtId="49") لأعمدة الباركود والـ SKU لمنع التحويل العلمي أو حذف الأصفار البادئة.
+ * - يدعم أعمدة العملة (`#,##0.00`) والتاريخ الحقيقي (`yyyy-mm-dd hh:mm`) وصفوف الإجماليات البارزة.
  * - يعقّم المحارف غير الصالحة في XML 1.0 ويهرب محارف XML بكفاءة عالية.
  */
 class StreamingXlsxWorkbook(
@@ -172,11 +194,30 @@ class StreamingXlsxWorkbook(
             for (colIdx in cells.indices) {
                 val cellVal = cells[colIdx] ?: continue
                 val forceText = colIdx in spec.textColumnIndices
+                val isCurrencyCol = colIdx in spec.currencyColumnIndices
+                val isDateCol = colIdx in spec.dateColumnIndices
 
-                if (!forceText && cellVal is Number) {
+                if (!forceText && cellVal is ExcelDateValue) {
+                    val serial = cellVal.toExcelSerialDate()
+                    if (!serial.isNaN() && !serial.isInfinite()) {
+                        val styleIdx = if (isZebra) 11 else 10
+                        writer.write("<c r=\"")
+                        writer.write(columnLetter(colIdx))
+                        writer.write(currentRowNumber.toString())
+                        writer.write("\" s=\"")
+                        writer.write(styleIdx.toString())
+                        writer.write("\"><v>")
+                        writer.write(String.format(Locale.US, "%.8f", serial))
+                        writer.write("</v></c>")
+                    }
+                } else if (!forceText && cellVal is Number) {
                     val d = cellVal.toDouble()
                     if (!d.isNaN() && !d.isInfinite()) {
-                        val styleIdx = if (isZebra) 4 else 3
+                        val styleIdx = when {
+                            isDateCol -> if (isZebra) 11 else 10
+                            isCurrencyCol -> if (isZebra) 9 else 8
+                            else -> if (isZebra) 4 else 3
+                        }
                         writer.write("<c r=\"")
                         writer.write(columnLetter(colIdx))
                         writer.write(currentRowNumber.toString())
@@ -214,6 +255,101 @@ class StreamingXlsxWorkbook(
                 }
             }
 
+            writer.write("</row>\n")
+        }
+
+        /**
+         * يكتب صف إجماليات بارز (Bold + خلفية مميزة + حد علوي مزدوج/عريض) بذاكرة O(1).
+         */
+        fun writeTotalRow(cells: List<Any?>) {
+            if (closedSheet) throw IllegalStateException("الورقة مغلقة بالفعل")
+            currentRowNumber++
+            dataRowCount++
+
+            writer.write("<row r=\"")
+            writer.write(currentRowNumber.toString())
+            writer.write("\" ht=\"26\" customHeight=\"1\">")
+
+            for (colIdx in cells.indices) {
+                val cellVal = cells[colIdx]
+                val isCurrencyCol = colIdx in spec.currencyColumnIndices
+                val colRef = columnLetter(colIdx)
+
+                if (cellVal == null) {
+                    writer.write("<c r=\"")
+                    writer.write(colRef)
+                    writer.write(currentRowNumber.toString())
+                    writer.write("\" s=\"12\"/>")
+                } else if (cellVal is Number) {
+                    val d = cellVal.toDouble()
+                    if (!d.isNaN() && !d.isInfinite()) {
+                        val styleIdx = if (isCurrencyCol) 14 else 13
+                        writer.write("<c r=\"")
+                        writer.write(colRef)
+                        writer.write(currentRowNumber.toString())
+                        writer.write("\" s=\"")
+                        writer.write(styleIdx.toString())
+                        writer.write("\"><v>")
+                        writer.write(formatNumericCell(cellVal))
+                        writer.write("</v></c>")
+                    }
+                } else {
+                    val text = cellVal.toString()
+                    writer.write("<c r=\"")
+                    writer.write(colRef)
+                    writer.write(currentRowNumber.toString())
+                    writer.write("\" s=\"12\"")
+                    if (useSharedStrings) {
+                        val idx = internSharedString(text)
+                        writer.write(" t=\"s\"><v>")
+                        writer.write(idx.toString())
+                        writer.write("</v></c>")
+                    } else {
+                        writer.write(" t=\"inlineStr\"><is><t xml:space=\"preserve\">")
+                        writeEscapedXml(writer, text)
+                        writer.write("</t></is></c>")
+                    }
+                }
+            }
+
+            writer.write("</row>\n")
+        }
+
+        /**
+         * يكتب صف عنوان قسم مميز داخل أوراق الملخص.
+         */
+        fun writeSectionRow(title: String, spanCols: Int = spec.headers.size.coerceAtLeast(2)) {
+            if (closedSheet) throw IllegalStateException("الورقة مغلقة بالفعل")
+            currentRowNumber++
+            dataRowCount++
+
+            writer.write("<row r=\"")
+            writer.write(currentRowNumber.toString())
+            writer.write("\" ht=\"24\" customHeight=\"1\">")
+            for (colIdx in 0 until spanCols) {
+                val colRef = columnLetter(colIdx)
+                if (colIdx == 0) {
+                    writer.write("<c r=\"")
+                    writer.write(colRef)
+                    writer.write(currentRowNumber.toString())
+                    writer.write("\" s=\"15\"")
+                    if (useSharedStrings) {
+                        val idx = internSharedString(title)
+                        writer.write(" t=\"s\"><v>")
+                        writer.write(idx.toString())
+                        writer.write("</v></c>")
+                    } else {
+                        writer.write(" t=\"inlineStr\"><is><t xml:space=\"preserve\">")
+                        writeEscapedXml(writer, title)
+                        writer.write("</t></is></c>")
+                    }
+                } else {
+                    writer.write("<c r=\"")
+                    writer.write(colRef)
+                    writer.write(currentRowNumber.toString())
+                    writer.write("\" s=\"15\"/>")
+                }
+            }
             writer.write("</row>\n")
         }
 
@@ -407,7 +543,11 @@ class StreamingXlsxWorkbook(
         private val STYLES_XML = """
             <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
             <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-              <fonts count="2">
+              <numFmts count="2">
+                <numFmt numFmtId="164" formatCode="#,##0.00"/>
+                <numFmt numFmtId="165" formatCode="yyyy-mm-dd hh:mm"/>
+              </numFmts>
+              <fonts count="3">
                 <font>
                   <sz val="11"/>
                   <color theme="1"/>
@@ -421,14 +561,23 @@ class StreamingXlsxWorkbook(
                   <name val="Calibri"/>
                   <family val="2"/>
                 </font>
+                <font>
+                  <b/>
+                  <sz val="11"/>
+                  <color rgb="FF0F172A"/>
+                  <name val="Calibri"/>
+                  <family val="2"/>
+                </font>
               </fonts>
-              <fills count="4">
+              <fills count="6">
                 <fill><patternFill patternType="none"/></fill>
                 <fill><patternFill patternType="gray125"/></fill>
                 <fill><patternFill patternType="solid"><fgColor rgb="FF1E3A8A"/></patternFill></fill>
                 <fill><patternFill patternType="solid"><fgColor rgb="FFF1F5F9"/></patternFill></fill>
+                <fill><patternFill patternType="solid"><fgColor rgb="FFE2E8F0"/></patternFill></fill>
+                <fill><patternFill patternType="solid"><fgColor rgb="FFDBEAFE"/></patternFill></fill>
               </fills>
-              <borders count="2">
+              <borders count="3">
                 <border><left/><right/><top/><bottom/><diagonal/></border>
                 <border>
                   <left style="thin"><color rgb="FFCBD5E1"/></left>
@@ -437,11 +586,18 @@ class StreamingXlsxWorkbook(
                   <bottom style="thin"><color rgb="FFCBD5E1"/></bottom>
                   <diagonal/>
                 </border>
+                <border>
+                  <left style="thin"><color rgb="FF94A3B8"/></left>
+                  <right style="thin"><color rgb="FF94A3B8"/></right>
+                  <top style="medium"><color rgb="FF1E3A8A"/></top>
+                  <bottom style="double"><color rgb="FF1E3A8A"/></bottom>
+                  <diagonal/>
+                </border>
               </borders>
               <cellStyleXfs count="1">
                 <xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>
               </cellStyleXfs>
-              <cellXfs count="8">
+              <cellXfs count="16">
                 <!-- 0: Standard Text -->
                 <xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1">
                   <alignment horizontal="center" vertical="center"/>
@@ -473,6 +629,38 @@ class StreamingXlsxWorkbook(
                 <!-- 7: Wrapped Right-Aligned Instructions Text -->
                 <xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1">
                   <alignment horizontal="right" vertical="center" wrapText="1"/>
+                </xf>
+                <!-- 8: Currency #,##0.00 -->
+                <xf numFmtId="164" fontId="0" fillId="0" borderId="1" xfId="0" applyFont="1" applyNumberFormat="1" applyBorder="1" applyAlignment="1">
+                  <alignment horizontal="right" vertical="center"/>
+                </xf>
+                <!-- 9: Zebra Currency #,##0.00 -->
+                <xf numFmtId="164" fontId="0" fillId="3" borderId="1" xfId="0" applyFont="1" applyNumberFormat="1" applyFill="1" applyBorder="1" applyAlignment="1">
+                  <alignment horizontal="right" vertical="center"/>
+                </xf>
+                <!-- 10: Date/Time yyyy-mm-dd hh:mm -->
+                <xf numFmtId="165" fontId="0" fillId="0" borderId="1" xfId="0" applyFont="1" applyNumberFormat="1" applyBorder="1" applyAlignment="1">
+                  <alignment horizontal="center" vertical="center"/>
+                </xf>
+                <!-- 11: Zebra Date/Time yyyy-mm-dd hh:mm -->
+                <xf numFmtId="165" fontId="0" fillId="3" borderId="1" xfId="0" applyFont="1" applyNumberFormat="1" applyFill="1" applyBorder="1" applyAlignment="1">
+                  <alignment horizontal="center" vertical="center"/>
+                </xf>
+                <!-- 12: Total Row Text -->
+                <xf numFmtId="0" fontId="2" fillId="4" borderId="2" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1">
+                  <alignment horizontal="center" vertical="center"/>
+                </xf>
+                <!-- 13: Total Row Number -->
+                <xf numFmtId="2" fontId="2" fillId="4" borderId="2" xfId="0" applyFont="1" applyNumberFormat="1" applyFill="1" applyBorder="1" applyAlignment="1">
+                  <alignment horizontal="right" vertical="center"/>
+                </xf>
+                <!-- 14: Total Row Currency #,##0.00 -->
+                <xf numFmtId="164" fontId="2" fillId="4" borderId="2" xfId="0" applyFont="1" applyNumberFormat="1" applyFill="1" applyBorder="1" applyAlignment="1">
+                  <alignment horizontal="right" vertical="center"/>
+                </xf>
+                <!-- 15: Section Banner -->
+                <xf numFmtId="0" fontId="2" fillId="5" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1">
+                  <alignment horizontal="right" vertical="center"/>
                 </xf>
               </cellXfs>
             </styleSheet>

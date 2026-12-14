@@ -46,14 +46,15 @@ internal class StoreSalesReturnsDelegate(
             else -> round2(sale.paidAmount)
         }
 
-        if (originalPaidAtSale > 0.0 && sale.accountId.isNullOrBlank()) {
+        val salePaymentTxs = db.accountDao().getTransactionsByReference(TransactionType.SALE_PAYMENT.name, sale.id)
+        if (salePaymentTxs.isEmpty() && originalPaidAtSale > 0.0 && sale.accountId.isNullOrBlank()) {
             throw IllegalArgumentException("لا يمكن إلغاء فاتورة مدفوعة بدون تحديد الخزينة أو الحساب المرتبط بها")
         }
 
         val items = db.saleDao().getItemsForSaleSync(saleId)
         // 1. Restore product stock
         for (item in items) {
-            if (item.itemType == ItemType.PRODUCT.name) {
+            if (item.itemType == ItemType.PRODUCT.name || item.itemType == ItemType.MATERIAL.name) {
                 db.productDao().adjustStock(item.productId, item.quantity)
                 val updated = db.productDao().getProductById(item.productId)
                 db.stockMovementDao().insertMovement(
@@ -92,8 +93,31 @@ internal class StoreSalesReturnsDelegate(
             )
         }
 
-        // 2. Reverse account cash (only what was paid at the time of sale)
-        if (originalPaidAtSale > 0.0 && !sale.accountId.isNullOrBlank()) {
+        // 2. Reverse account cash: reverse EVERY SALE_PAYMENT transaction (supports split payments across multiple accounts)
+        if (salePaymentTxs.isNotEmpty()) {
+            for (paymentTx in salePaymentTxs) {
+                val txAmount = round2(paymentTx.amount)
+                if (txAmount > 0.0 && paymentTx.accountId.isNotBlank()) {
+                    db.accountDao().adjustAccountBalance(paymentTx.accountId, -txAmount)
+                    val methodLabel = com.example.util.SplitPaymentCalculator.extractPaymentMethodFromNote(
+                        notes = paymentTx.notes,
+                        fallbackMethod = sale.paymentMethod
+                    )
+                    db.accountDao().insertTransaction(
+                        FinancialTransactionEntity(
+                            accountId = paymentTx.accountId,
+                            type = TransactionType.ADJUSTMENT.name,
+                            amount = -txAmount,
+                            referenceId = sale.id,
+                            referenceNumber = "VOID-INV-${sale.invoiceNumber}",
+                            category = "إلغاء مبيعات",
+                            notes = "عكس تحصيل ($methodLabel) لإلغاء فاتورة بيع #${sale.invoiceNumber}",
+                            userId = currentUser?.id ?: ""
+                        )
+                    )
+                }
+            }
+        } else if (originalPaidAtSale > 0.0 && !sale.accountId.isNullOrBlank()) {
             db.accountDao().adjustAccountBalance(sale.accountId, -originalPaidAtSale)
             db.accountDao().insertTransaction(
                 FinancialTransactionEntity(
@@ -317,7 +341,8 @@ internal class StoreSalesReturnsDelegate(
         sale: SaleEntity,
         items: List<SaleItemEntity>,
         materialsPerItem: Map<String, List<CustomJobMaterialInput>> = emptyMap(),
-        currentUser: UserEntity?
+        currentUser: UserEntity?,
+        paymentLines: List<com.example.util.SalePaymentLine> = emptyList()
     ): SaleEntity = db.withTransaction {
         val actor = repo.requireAuthorizedActor(currentUser, Permissions.POS_SELL, "إجراء عملية بيع")
 
@@ -336,8 +361,6 @@ internal class StoreSalesReturnsDelegate(
         val itemsGrossSum = sumMoney(items.map { calcLineGross(it.unitPrice, it.quantity) })
         val roundedDiscount = round2(sale.discountAmount)
         val roundedTax = round2(sale.taxAmount)
-        val roundedPaid = round2(sale.paidAmount)
-        val roundedRemaining = round2(sale.remainingAmount)
         val roundedFinal = round2(sale.finalAmount)
         val roundedTotalAmount = if (sale.totalAmount > 0.0) round2(sale.totalAmount) else itemsGrossSum
 
@@ -346,6 +369,17 @@ internal class StoreSalesReturnsDelegate(
         if (kotlin.math.abs(expectedPreTax - actualPreTax) > 0.01) {
             throw IllegalArgumentException("إجمالي الأصناف بعد الخصم ($expectedPreTax) لا يطابق الإجمالي قبل الضريبة ($actualPreTax)")
         }
+
+        val normalizedSplit = if (paymentLines.isNotEmpty()) {
+            com.example.util.SplitPaymentCalculator.validateAndNormalize(paymentLines, roundedFinal)
+        } else {
+            null
+        }
+
+        val roundedPaid = normalizedSplit?.totalPaid ?: round2(sale.paidAmount)
+        val roundedRemaining = normalizedSplit?.remainingAmount ?: round2(sale.remainingAmount)
+        val effectiveSaleAccountId = if (normalizedSplit != null) normalizedSplit.primaryAccountId else sale.accountId
+        val effectiveSalePaymentMethod = normalizedSplit?.effectivePaymentMethod ?: sale.paymentMethod
 
         if (roundedPaid < 0.0 || roundedRemaining < 0.0) {
             throw IllegalArgumentException("المبالغ المدفوعة أو المتبقية لا يمكن أن تكون سالبة")
@@ -356,7 +390,14 @@ internal class StoreSalesReturnsDelegate(
         if (roundedPaid > roundedFinal) {
             throw IllegalArgumentException("المبلغ المدفوع ($roundedPaid) أكبر من إجمالي الفاتورة ($roundedFinal)")
         }
-        if (roundedPaid > 0 && sale.accountId.isNullOrBlank()) {
+        if (normalizedSplit != null) {
+            for (paidLine in normalizedSplit.paidLines) {
+                val accId = paidLine.accountId
+                    ?: throw IllegalArgumentException("يجب تحديد الخزينة أو الحساب لسطر الدفع (${paidLine.method})")
+                db.accountDao().getAccountById(accId)
+                    ?: throw IllegalArgumentException("حساب الخزينة غير موجود أو غير صالح: $accId")
+            }
+        } else if (roundedPaid > 0 && effectiveSaleAccountId.isNullOrBlank()) {
             throw IllegalArgumentException("يجب تحديد الخزينة أو الحساب عند استلام دفعة نقدية")
         }
 
@@ -381,10 +422,12 @@ internal class StoreSalesReturnsDelegate(
             discountActionLabel = "تطبيق خصم على الفاتورة"
         )
 
-        // Check Store Settings: Allow Negative Stock (aggregating per item & raw material across the cart)
+        // Check Store Settings: Allow Negative Stock & Open-Order Reserved Stock
         repo.validateStockAvailabilityIfRequired(
             lines = items.map { StoreRepository.StockCheckLine(it.id, it.productId, it.itemType, it.quantity) },
-            materialsPerItem = materialsPerItem
+            materialsPerItem = materialsPerItem,
+            actor = actor,
+            contextLabel = "فاتورة بيع"
         )
 
         // Check Credit Limit if deferred payment
@@ -447,6 +490,8 @@ internal class StoreSalesReturnsDelegate(
             paidAtSale = roundedPaid,
             creditAtSale = roundedRemaining,
             finalAmount = roundedFinal,
+            paymentMethod = effectiveSalePaymentMethod,
+            accountId = effectiveSaleAccountId,
             dueDate = computedDueDate,
             userId = currentUser?.id ?: "",
             userName = currentUser?.fullName ?: "مسؤول المبيعات"
@@ -650,8 +695,30 @@ internal class StoreSalesReturnsDelegate(
             db.saleItemMaterialDao().insertMaterials(materialsToInsert)
         }
 
-        // Handle Payment into Account
-        if (finalSale.paidAmount > 0 && !finalSale.accountId.isNullOrBlank()) {
+        // Handle Payment into Account(s)
+        if (normalizedSplit != null) {
+            for ((idx, paidLine) in normalizedSplit.paidLines.withIndex()) {
+                val accId = paidLine.accountId!!
+                db.accountDao().adjustAccountBalance(accId, paidLine.amount)
+                db.accountDao().insertTransaction(
+                    FinancialTransactionEntity(
+                        accountId = accId,
+                        type = TransactionType.SALE_PAYMENT.name,
+                        amount = paidLine.amount,
+                        referenceId = finalSale.id,
+                        referenceNumber = "INV-$nextInvoiceNumber",
+                        category = "مبيعات",
+                        notes = com.example.util.SplitPaymentCalculator.formatSalePaymentNote(
+                            invoiceNumber = nextInvoiceNumber,
+                            method = paidLine.method,
+                            customerName = finalSale.customerName
+                        ),
+                        userId = currentUser?.id ?: "",
+                        date = finalSale.createdAt + idx
+                    )
+                )
+            }
+        } else if (finalSale.paidAmount > 0 && !finalSale.accountId.isNullOrBlank()) {
             db.accountDao().adjustAccountBalance(finalSale.accountId, finalSale.paidAmount)
             db.accountDao().insertTransaction(
                 FinancialTransactionEntity(
@@ -661,7 +728,11 @@ internal class StoreSalesReturnsDelegate(
                     referenceId = finalSale.id,
                     referenceNumber = "INV-$nextInvoiceNumber",
                     category = "مبيعات",
-                    notes = "تحصيل فاتورة بيع رقم $nextInvoiceNumber للعميل ${finalSale.customerName}",
+                    notes = com.example.util.SplitPaymentCalculator.formatSalePaymentNote(
+                        invoiceNumber = nextInvoiceNumber,
+                        method = finalSale.paymentMethod,
+                        customerName = finalSale.customerName
+                    ),
                     userId = currentUser?.id ?: ""
                 )
             )
@@ -869,7 +940,9 @@ internal class StoreSalesReturnsDelegate(
         currentUser: UserEntity?,
         refundMode: String = "AUTO", // "AUTO", "CASH", "DEBT_OFFSET", "CUSTOMER_CREDIT"
         restoreConsumedMaterials: Boolean = false,
-        shippingPolicy: com.example.util.ReturnShippingPolicy = com.example.util.SaleReturnCalculator.DEFAULT_SHIPPING_POLICY
+        shippingPolicy: com.example.util.ReturnShippingPolicy = com.example.util.SaleReturnCalculator.DEFAULT_SHIPPING_POLICY,
+        autoDistributeRefund: Boolean = false,
+        refundAllocations: List<com.example.util.SaleRefundAllocation>? = null
     ) = db.withTransaction {
         repo.requireAuthorizedActor(currentUser, Permissions.SALES_RETURN, "إجراء مرتجع مبيعات")
         if (itemsToReturn.isEmpty()) {
@@ -988,24 +1061,84 @@ internal class StoreSalesReturnsDelegate(
             }
         }
 
-        // Strict cash refund account validation BEFORE any DB writes
-        val effectiveAccountId: String? = if (cashToCustomer > 0.0) {
-            if (!refundAccountId.isNullOrBlank()) {
-                val explicitAccount = db.accountDao().getAccountById(refundAccountId)
-                    ?: throw IllegalStateException("حساب الخزينة المحدد للرد النقدي غير موجود أو غير صالح، ولم يتم تسجيل المرتجع")
-                explicitAccount.id
+        // Strict cash refund account(s) validation BEFORE any DB writes
+        val resolvedRefundLines: List<com.example.util.SaleRefundAllocation> = if (cashToCustomer > 0.0) {
+            if (!refundAllocations.isNullOrEmpty()) {
+                val validated = mutableListOf<com.example.util.SaleRefundAllocation>()
+                for (alloc in refundAllocations) {
+                    val amt = round2(alloc.amount)
+                    if (amt <= 0.0) {
+                        throw IllegalStateException("مبلغ الرد النقدي لكل حساب يجب أن يكون أكبر من الصفر")
+                    }
+                    val acc = db.accountDao().getAccountById(alloc.accountId)
+                        ?: throw IllegalStateException("حساب الخزينة المحدد للرد النقدي غير موجود أو غير صالح، ولم يتم تسجيل المرتجع")
+                    validated.add(
+                        alloc.copy(
+                            accountId = acc.id,
+                            accountName = alloc.accountName.ifBlank { acc.name },
+                            amount = amt
+                        )
+                    )
+                }
+                val sumAlloc = sumMoney(validated.map { it.amount })
+                if (kotlin.math.abs(sumAlloc - cashToCustomer) > 0.005) {
+                    throw IllegalStateException("مجموع مبالغ الرد الموزعة ($sumAlloc) لا يساوي المبلغ النقدي المستحق للعميل ($cashToCustomer)")
+                }
+                validated
             } else {
-                val saleAccount = sale.accountId?.takeIf { it.isNotBlank() }?.let { db.accountDao().getAccountById(it) }
-                val allAccounts = db.accountDao().getAllAccounts().first()
-                val fallbackAccount = saleAccount
-                    ?: allAccounts.firstOrNull { it.isDefault }
-                    ?: allAccounts.firstOrNull()
-                    ?: throw IllegalStateException("لا يوجد حساب خزينة صالح للرد النقدي بقيمة $cashToCustomer ج.م، يرجى إنشاء أو تحديد خزينة أولاً")
-                fallbackAccount.id
+                val originalSalePayments = db.accountDao().getTransactionsByReference(TransactionType.SALE_PAYMENT.name, sale.id)
+                val distinctOriginalAccountIds = originalSalePayments.map { it.accountId }.filter { it.isNotBlank() }.distinct()
+                val shouldAutoDistribute = autoDistributeRefund || (refundAccountId.isNullOrBlank() && distinctOriginalAccountIds.size > 1)
+                if (shouldAutoDistribute && originalSalePayments.isNotEmpty()) {
+                    val breakdown = mutableListOf<com.example.util.SalePaymentBreakdownItem>()
+                    for (tx in originalSalePayments) {
+                        val amt = round2(tx.amount)
+                        if (amt <= 0.0) continue
+                        val acc = db.accountDao().getAccountById(tx.accountId)
+                            ?: throw IllegalStateException("أحد حسابات الدفع الأصلية غير موجود للرد النقدي التلقائي، يرجى اختيار حساب رد بديل")
+                        breakdown.add(
+                            com.example.util.SalePaymentBreakdownItem(
+                                method = com.example.util.SplitPaymentCalculator.extractPaymentMethodFromNote(tx.notes, sale.paymentMethod),
+                                accountId = acc.id,
+                                accountName = acc.name,
+                                amount = amt
+                            )
+                        )
+                    }
+                    if (breakdown.isEmpty()) {
+                        throw IllegalStateException("لا توجد حسابات دفع أصلية صالحة للرد النقدي بقيمة $cashToCustomer ج.م")
+                    }
+                    com.example.util.SplitPaymentCalculator.allocateProportionalRefund(cashToCustomer, breakdown)
+                } else if (!refundAccountId.isNullOrBlank()) {
+                    val explicitAccount = db.accountDao().getAccountById(refundAccountId)
+                        ?: throw IllegalStateException("حساب الخزينة المحدد للرد النقدي غير موجود أو غير صالح، ولم يتم تسجيل المرتجع")
+                    listOf(
+                        com.example.util.SaleRefundAllocation(
+                            accountId = explicitAccount.id,
+                            accountName = explicitAccount.name,
+                            amount = cashToCustomer
+                        )
+                    )
+                } else {
+                    val saleAccount = sale.accountId?.takeIf { it.isNotBlank() }?.let { db.accountDao().getAccountById(it) }
+                    val allAccounts = db.accountDao().getAllAccounts().first()
+                    val fallbackAccount = saleAccount
+                        ?: allAccounts.firstOrNull { it.isDefault }
+                        ?: allAccounts.firstOrNull()
+                        ?: throw IllegalStateException("لا يوجد حساب خزينة صالح للرد النقدي بقيمة $cashToCustomer ج.م، يرجى إنشاء أو تحديد خزينة أولاً")
+                    listOf(
+                        com.example.util.SaleRefundAllocation(
+                            accountId = fallbackAccount.id,
+                            accountName = fallbackAccount.name,
+                            amount = cashToCustomer
+                        )
+                    )
+                }
             }
         } else {
-            null
+            emptyList()
         }
+        val effectiveAccountId: String? = resolvedRefundLines.maxByOrNull { it.amount }?.accountId
 
         val deviceIdx = repo.currentDeviceIndex()
         val nextReturnNo = repo.allocateNextFreeReturnNumber(deviceIdx)
@@ -1051,26 +1184,35 @@ internal class StoreSalesReturnsDelegate(
             )
         }
 
-        if (cashToCustomer > 0 && effectiveAccountId != null) {
-            db.accountDao().adjustAccountBalance(effectiveAccountId, -cashToCustomer)
-            db.accountDao().insertTransaction(
-                FinancialTransactionEntity(
-                    accountId = effectiveAccountId,
-                    type = TransactionType.SALE_RETURN_REFUND.name,
-                    amount = cashToCustomer,
-                    referenceId = sale.id,
-                    referenceNumber = "RET-$nextReturnNo",
-                    category = "مرتجعات مبيعات",
-                    notes = "رد نقدي لمرتجع فاتورة #${sale.invoiceNumber} للعميل ${sale.customerName} - $reason",
-                    userId = currentUser?.id ?: ""
+        if (cashToCustomer > 0 && resolvedRefundLines.isNotEmpty()) {
+            for (refundLine in resolvedRefundLines) {
+                db.accountDao().adjustAccountBalance(refundLine.accountId, -refundLine.amount)
+                val splitSuffix = if (resolvedRefundLines.size > 1 && refundLine.accountName.isNotBlank()) {
+                    " [${refundLine.accountName}]"
+                } else ""
+                db.accountDao().insertTransaction(
+                    FinancialTransactionEntity(
+                        accountId = refundLine.accountId,
+                        type = TransactionType.SALE_RETURN_REFUND.name,
+                        amount = refundLine.amount,
+                        referenceId = sale.id,
+                        referenceNumber = "RET-$nextReturnNo",
+                        category = "مرتجعات مبيعات",
+                        notes = "رد نقدي لمرتجع فاتورة #${sale.invoiceNumber}$splitSuffix للعميل ${sale.customerName} - $reason",
+                        userId = currentUser?.id ?: ""
+                    )
                 )
-            )
+            }
         }
 
+        val splitRefundDetail = if (resolvedRefundLines.size > 1) {
+            " (" + resolvedRefundLines.joinToString(" + ") { "${it.accountName.ifBlank { it.accountId }}: ${it.amount}" } + ")"
+        } else ""
         val refundMethodArabic = when {
-            cashToCustomer > 0 && totalDebtDeducted > 0 -> "خصم من المديونية (${totalDebtDeducted} ج.م) + رد نقدي (${cashToCustomer} ج.م)"
+            cashToCustomer > 0 && totalDebtDeducted > 0 -> "خصم من المديونية (${totalDebtDeducted} ج.م) + رد نقدي (${cashToCustomer} ج.م)$splitRefundDetail"
             totalDebtDeducted > 0 -> "خصم من مديونية الفاتورة"
             creditAdded > 0 -> "إضافة رصيد دائن للعميل"
+            resolvedRefundLines.size > 1 -> "رد نقدي مقسّم للعميل$splitRefundDetail"
             else -> "رد نقدي للعميل من الخزينة"
         }
 

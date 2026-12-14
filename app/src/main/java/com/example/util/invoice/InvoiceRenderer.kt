@@ -1267,8 +1267,30 @@ object InvoiceRenderer {
             rows.add("الشحن:" to "${formatMoney(document.shippingCost)} $currency")
         }
 
+        val showPaymentBreakdown = document.paymentLines.size > 1 ||
+            (document.paymentLines.isNotEmpty() && document.paymentMethod == com.example.util.SplitPaymentCalculator.MIXED_PAYMENT_LABEL)
+        val paymentBreakdownLines = if (showPaymentBreakdown) {
+            buildList {
+                document.paymentLines.forEach { line ->
+                    val accPart = if (line.accountName.isNotBlank()) " (${line.accountName})" else ""
+                    add("• ${line.method}$accPart:" to "${formatMoney(line.amount)} $currency")
+                }
+                if (document.remainingAmount > 0.001) {
+                    add("• آجل (متبقي):" to "${formatMoney(document.remainingAmount)} $currency")
+                }
+            }
+        } else {
+            emptyList()
+        }
+
         val rowStep = 17f * scale
-        val totalsBoxH = (rows.size * rowStep) + (46f * scale)
+        val breakdownStep = 13f * scale
+        val breakdownExtraH = if (paymentBreakdownLines.isNotEmpty()) {
+            (14f * scale) + (paymentBreakdownLines.size * breakdownStep)
+        } else {
+            0f
+        }
+        val totalsBoxH = (rows.size * rowStep) + (46f * scale) + breakdownExtraH
 
         if (canvas != null) {
             val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(243, 246, 250) }
@@ -1304,6 +1326,33 @@ object InvoiceRenderer {
             }
             val paidRemLine = "المدفوع: ${formatMoney(document.paidAmount)} | المتبقي: ${formatMoney(document.remainingAmount)}"
             canvas.drawText(paidRemLine, labelRightX, ty + 22f * scale, paidRemPaint)
+
+            if (paymentBreakdownLines.isNotEmpty()) {
+                var by = ty + 36f * scale
+                val bTitlePaint = TextPaint(regPaint).apply {
+                    typeface = fonts.bold
+                    textSize = 8.5f * scale
+                    textAlign = Paint.Align.RIGHT
+                    color = accentColor
+                }
+                val bLblPaint = TextPaint(regPaint).apply {
+                    textSize = 8.5f * scale
+                    textAlign = Paint.Align.RIGHT
+                    color = Color.DKGRAY
+                }
+                val bValPaint = TextPaint(regPaint).apply {
+                    textSize = 8.5f * scale
+                    textAlign = Paint.Align.LEFT
+                    color = Color.DKGRAY
+                }
+                canvas.drawText("تفاصيل الدفع:", labelRightX, by, bTitlePaint)
+                by += breakdownStep
+                for ((lbl, v) in paymentBreakdownLines) {
+                    canvas.drawText(lbl, labelRightX, by, bLblPaint)
+                    canvas.drawText(v, valPaintX(valLeftX), by, bValPaint)
+                    by += breakdownStep
+                }
+            }
         }
 
         // Right side beside Totals: QR Code & Barcode
@@ -1606,6 +1655,14 @@ object InvoiceRenderer {
         }
         drawTotalRow("الإجمالي الصافي:", "${formatMoney(document.finalAmount)} $currency", bold = true, big = true)
         drawTotalRow("المدفوع:", "${formatMoney(document.paidAmount)} $currency")
+        val showThermalBreakdown = document.paymentLines.size > 1 ||
+            (document.paymentLines.isNotEmpty() && document.paymentMethod == com.example.util.SplitPaymentCalculator.MIXED_PAYMENT_LABEL)
+        if (showThermalBreakdown) {
+            for (pLine in document.paymentLines) {
+                val accSuffix = if (pLine.accountName.isNotBlank()) " (${pLine.accountName})" else ""
+                drawTotalRow("  • ${pLine.method}$accSuffix:", "${formatMoney(pLine.amount)} $currency")
+            }
+        }
         if (document.remainingAmount > 0.001) {
             drawTotalRow("المتبقي:", "${formatMoney(document.remainingAmount)} $currency", bold = true)
         }

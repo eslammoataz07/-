@@ -21,18 +21,29 @@ object ShareHelper {
         return PhoneNumberFormatter.formatForWhatsApp(phone, defaultCountryCode).orEmpty()
     }
 
-    fun shareInvoiceViaWhatsApp(
-        context: Context,
+    fun buildInvoiceWhatsAppMessage(
         sale: SaleEntity,
         items: List<SaleItemEntity>,
-        customerPhone: String?,
-        settings: StoreSettingsEntity
-    ) {
+        settings: StoreSettingsEntity,
+        paymentLines: List<SalePaymentBreakdownItem> = emptyList()
+    ): String {
         val itemsSummary = items.joinToString("\n") {
             "- ${it.productName} × ${it.quantity} = ${it.subtotal} ${settings.currencySymbol}"
         }
+        val showBreakdown = paymentLines.size > 1 ||
+            (paymentLines.isNotEmpty() && sale.paymentMethod == SplitPaymentCalculator.MIXED_PAYMENT_LABEL)
+        val paymentBreakdownSection = if (showBreakdown) {
+            val linesText = SplitPaymentCalculator.formatPaymentBreakdownForWhatsApp(
+                lines = paymentLines,
+                remainingAmount = sale.remainingAmount,
+                currency = settings.currencySymbol
+            )
+            "\nتفاصيل الدفع (${sale.paymentMethod}):\n$linesText"
+        } else {
+            ""
+        }
 
-        val message = """
+        return """
 مرحباً بك من ${settings.storeName}!
 تفاصيل فاتورة الشراء رقم: #${InvoiceNumbering.format(sale.invoiceNumber)}
 -------------------------
@@ -42,10 +53,26 @@ $itemsSummary
 الخصم: ${sale.discountAmount} ${settings.currencySymbol}
 الإجمالي الصافي: ${sale.finalAmount} ${settings.currencySymbol}
 المدفوع: ${sale.paidAmount} ${settings.currencySymbol}
-المتبقي: ${sale.remainingAmount} ${settings.currencySymbol}
+المتبقي: ${sale.remainingAmount} ${settings.currencySymbol}$paymentBreakdownSection
 -------------------------
 ${settings.invoiceFooterNotes}
         """.trimIndent()
+    }
+
+    fun shareInvoiceViaWhatsApp(
+        context: Context,
+        sale: SaleEntity,
+        items: List<SaleItemEntity>,
+        customerPhone: String?,
+        settings: StoreSettingsEntity,
+        paymentLines: List<SalePaymentBreakdownItem> = emptyList()
+    ) {
+        val message = buildInvoiceWhatsAppMessage(
+            sale = sale,
+            items = items,
+            settings = settings,
+            paymentLines = paymentLines
+        )
 
         WhatsAppLauncher.openChat(
             context = context,

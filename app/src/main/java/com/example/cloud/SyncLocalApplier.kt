@@ -821,6 +821,8 @@ class SyncLocalApplier(
                 if (queryOrderItemById(line.id) != null) return SingleLineOutcome(false)
                 val decoded = FullSyncCodec.decodeOrderItem(payload)
                 db.orderDao().insertOrderItems(listOf(decoded))
+                if (decoded.orderId.isNotBlank()) affected.orderIds.add(decoded.orderId)
+                if (decoded.productId.isNotBlank()) affected.productIds.add(decoded.productId)
                 SingleLineOutcome(true)
             }
 
@@ -828,6 +830,8 @@ class SyncLocalApplier(
                 if (queryOrderItemMaterialById(line.id) != null) return SingleLineOutcome(false)
                 val decoded = FullSyncCodec.decodeOrderItemMaterial(payload)
                 db.orderItemMaterialDao().insertMaterial(decoded)
+                if (decoded.orderId.isNotBlank()) affected.orderIds.add(decoded.orderId)
+                if (decoded.materialId.isNotBlank()) affected.productIds.add(decoded.materialId)
                 SingleLineOutcome(true)
             }
 

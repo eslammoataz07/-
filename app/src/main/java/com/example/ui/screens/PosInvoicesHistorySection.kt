@@ -399,18 +399,68 @@ fun InvoiceDetailsDialog(
                 // Actions: Print, Share PDF, Share Image, WhatsApp, Return
                 val products by viewModel.products.collectAsStateWithLifecycle()
                 val customers by viewModel.customers.collectAsStateWithLifecycle()
+                var paymentBreakdown by remember(sale.id) {
+                    mutableStateOf<List<com.example.util.SalePaymentBreakdownItem>>(emptyList())
+                }
+                LaunchedEffect(sale.id) {
+                    paymentBreakdown = viewModel.getSalePaymentBreakdown(sale.id)
+                }
+                if (paymentBreakdown.size > 1 || (paymentBreakdown.isNotEmpty() && sale.paymentMethod == com.example.util.SplitPaymentCalculator.MIXED_PAYMENT_LABEL)) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.35f),
+                        modifier = Modifier.fillMaxWidth().testTag("invoice_split_payment_breakdown")
+                    ) {
+                        Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("تفاصيل الدفع المقسّم:", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                            paymentBreakdown.forEach { pLine ->
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    val accLabel = if (pLine.accountName.isNotBlank()) " (${pLine.accountName})" else ""
+                                    Text("• ${pLine.method}$accLabel", style = MaterialTheme.typography.bodySmall)
+                                    Text(
+                                        String.format(Locale.US, "%.2f %s", pLine.amount, settings.currencySymbol),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                            if (sale.remainingAmount > 0.001) {
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text("• آجل (متبقي)", style = MaterialTheme.typography.bodySmall, color = Color(0xFFE65100))
+                                    Text(
+                                        String.format(Locale.US, "%.2f %s", sale.remainingAmount, settings.currencySymbol),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Color(0xFFE65100)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
                 val productsById = remember(products) { products.associateBy { it.id } }
                 val customerPhone = remember(customers, sale.customerId) {
                     customers.find { it.id == sale.customerId }?.phone.orEmpty()
                 }
-                val invoiceDocument = remember(sale, items, settings, customerPhone, productsById, isReprint) {
+                val invoicePaymentLines = remember(paymentBreakdown) {
+                    paymentBreakdown.map {
+                        com.example.util.invoice.InvoicePaymentLine(
+                            method = it.method,
+                            accountName = it.accountName,
+                            amount = it.amount
+                        )
+                    }
+                }
+                val invoiceDocument = remember(sale, items, settings, customerPhone, productsById, isReprint, invoicePaymentLines) {
                     InvoiceDocument.fromSale(
                         sale = sale,
                         items = items,
                         settings = settings,
                         customerPhone = customerPhone,
                         productsById = productsById,
-                        isReprint = isReprint
+                        isReprint = isReprint,
+                        paymentLines = invoicePaymentLines
                     )
                 }
 
@@ -561,7 +611,8 @@ fun InvoiceDetailsDialog(
                                     sale = sale,
                                     items = items,
                                     customerPhone = customerPhone.ifBlank { null },
-                                    settings = settings
+                                    settings = settings,
+                                    paymentLines = paymentBreakdown
                                 )
                             },
                             contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
@@ -639,14 +690,24 @@ fun CreateSaleReturnDialog(
         activeCustomers.find { it.id == sale.customerId }
     }
     var selectedAccountId by remember { mutableStateOf(accounts.firstOrNull { it.isDefault }?.id ?: accounts.firstOrNull()?.id) }
+    var autoDistributeRefund by remember { mutableStateOf(false) }
     var reason by remember { mutableStateOf("") }
     var refundMode by remember { mutableStateOf("AUTO") }
 
     var previouslyReturnedItems by remember { mutableStateOf<List<ReturnItemEntity>>(emptyList()) }
     var linkedOrder by remember { mutableStateOf<OrderEntity?>(null) }
+    var originalPaymentBreakdown by remember { mutableStateOf<List<com.example.util.SalePaymentBreakdownItem>>(emptyList()) }
+    val hasMultiAccountPayments = remember(originalPaymentBreakdown) {
+        originalPaymentBreakdown.mapNotNull { it.accountId }.filter { it.isNotBlank() }.distinct().size > 1
+    }
     LaunchedEffect(sale.id) {
         previouslyReturnedItems = viewModel.getReturnedItemsForSale(sale.id)
         linkedOrder = viewModel.getOrderBySaleId(sale.id)
+        val breakdown = viewModel.getSalePaymentBreakdown(sale.id)
+        originalPaymentBreakdown = breakdown
+        if (breakdown.mapNotNull { it.accountId }.filter { it.isNotBlank() }.distinct().size > 1) {
+            autoDistributeRefund = true
+        }
     }
 
     val returnQuantities = remember {
@@ -850,10 +911,26 @@ fun CreateSaleReturnDialog(
                             Text("خزينة / حساب رد المبلغ النقدي:", style = MaterialTheme.typography.labelMedium)
                             Spacer(modifier = Modifier.height(4.dp))
                             LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                if (hasMultiAccountPayments) {
+                                    item(key = "auto_split_refund") {
+                                        FilterChip(
+                                            selected = autoDistributeRefund,
+                                            onClick = { if (!isReturnInProgress) autoDistributeRefund = true },
+                                            enabled = !isReturnInProgress,
+                                            label = { Text("توزيع تلقائي على حسابات الدفع") },
+                                            modifier = Modifier.testTag("sale_return_auto_distribute_chip")
+                                        )
+                                    }
+                                }
                                 items(accounts, key = { it.id }, contentType = { "account" }) { acc ->
                                     FilterChip(
-                                        selected = selectedAccountId == acc.id,
-                                        onClick = { if (!isReturnInProgress) selectedAccountId = acc.id },
+                                        selected = !autoDistributeRefund && selectedAccountId == acc.id,
+                                        onClick = {
+                                            if (!isReturnInProgress) {
+                                                autoDistributeRefund = false
+                                                selectedAccountId = acc.id
+                                            }
+                                        },
                                         enabled = !isReturnInProgress,
                                         label = { Text(acc.name) }
                                     )
@@ -979,7 +1056,14 @@ fun CreateSaleReturnDialog(
                                     subtotal = previewRefundByItemId[item.id] ?: com.example.util.calcLineGross(item.unitPrice, qty)
                                 )
                             }
-                            viewModel.returnSale(sale.id, itemsToReturn, reason.ifBlank { "طلب العميل" }, selectedAccountId, refundMode) {
+                            viewModel.returnSale(
+                                saleId = sale.id,
+                                itemsToReturn = itemsToReturn,
+                                reason = reason.ifBlank { "طلب العميل" },
+                                refundAccountId = if (autoDistributeRefund) null else selectedAccountId,
+                                refundMode = refundMode,
+                                autoDistributeRefund = autoDistributeRefund
+                            ) {
                                 onSuccess()
                             }
                         },

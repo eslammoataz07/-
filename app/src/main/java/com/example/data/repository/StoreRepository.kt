@@ -1225,8 +1225,84 @@ class StoreRepository(
         sale: SaleEntity,
         items: List<SaleItemEntity>,
         materialsPerItem: Map<String, List<CustomJobMaterialInput>> = emptyMap(),
-        currentUser: UserEntity?
-    ): SaleEntity = salesReturnsDelegate.createSale(sale, items, materialsPerItem, currentUser)
+        currentUser: UserEntity?,
+        paymentLines: List<com.example.util.SalePaymentLine> = emptyList()
+    ): SaleEntity = salesReturnsDelegate.createSale(sale, items, materialsPerItem, currentUser, paymentLines)
+
+    suspend fun getSalePaymentBreakdown(saleId: String): List<com.example.util.SalePaymentBreakdownItem> {
+        val sale = db.saleDao().getSaleById(saleId)
+        val txs = db.accountDao().getTransactionsByReference(TransactionType.SALE_PAYMENT.name, saleId)
+        if (txs.isEmpty()) return emptyList()
+        val accountsById = db.accountDao().getAllAccountsList().associateBy { it.id }
+        return txs.map { tx ->
+            com.example.util.SalePaymentBreakdownItem(
+                method = com.example.util.SplitPaymentCalculator.extractPaymentMethodFromNote(
+                    notes = tx.notes,
+                    fallbackMethod = sale?.paymentMethod ?: "نقدي"
+                ),
+                accountId = tx.accountId,
+                accountName = accountsById[tx.accountId]?.name.orEmpty(),
+                amount = round2(tx.amount)
+            )
+        }
+    }
+
+    /**
+     * Payment-method sales breakdown for a date range, counting every SALE_PAYMENT transaction
+     * of non-voided sales under its actual payment method (splitting mixed invoices accurately)
+     * plus credit-at-sale amounts under "آجل (مديونية)".
+     */
+    suspend fun getSalesPaymentMethodBreakdown(
+        startTime: Long,
+        endTime: Long
+    ): List<com.example.util.PaymentMethodReportRow> {
+        val salesInPeriod = db.saleDao().getSalesBetweenSync(startTime, endTime)
+            .filter { it.status != SaleStatus.VOIDED.name }
+        if (salesInPeriod.isEmpty()) return emptyList()
+
+        val totalsByMethod = linkedMapOf<String, Pair<Double, Int>>()
+        fun addAmount(method: String, amount: Double) {
+            val amt = round2(amount)
+            if (amt <= 0.0) return
+            val existing = totalsByMethod[method]
+            totalsByMethod[method] = if (existing == null) {
+                amt to 1
+            } else {
+                round2(existing.first + amt) to (existing.second + 1)
+            }
+        }
+
+        for (sale in salesInPeriod) {
+            val txs = db.accountDao().getTransactionsByReference(TransactionType.SALE_PAYMENT.name, sale.id)
+            if (txs.isNotEmpty()) {
+                for (tx in txs) {
+                    val method = com.example.util.SplitPaymentCalculator.extractPaymentMethodFromNote(
+                        notes = tx.notes,
+                        fallbackMethod = sale.paymentMethod
+                    )
+                    addAmount(method, tx.amount)
+                }
+            } else if (sale.paidAtSale > 0.0 || sale.paidAmount > 0.0) {
+                val fallbackPaid = if (sale.paidAtSale > 0.0 || sale.creditAtSale > 0.0) sale.paidAtSale else sale.paidAmount
+                val cleanMethod = com.example.util.SplitPaymentCalculator.extractPaymentMethodFromNote("", sale.paymentMethod)
+                addAmount(cleanMethod, fallbackPaid)
+            }
+            val creditAmt = if (sale.paidAtSale > 0.0 || sale.creditAtSale > 0.0) sale.creditAtSale else sale.remainingAmount
+            if (creditAmt > 0.001) {
+                addAmount(com.example.util.SplitPaymentCalculator.CREDIT_METHOD_LABEL, creditAmt)
+            }
+        }
+
+        return totalsByMethod.entries
+            .map { (method, pair) ->
+                com.example.util.PaymentMethodReportRow(
+                    method = method,
+                    totalAmount = round2(pair.first),
+                    count = pair.second
+                )
+            }
+            .sortedByDescending { it.totalAmount }
+    }
 
     suspend fun createPurchase(
         purchase: PurchaseEntity,
@@ -1248,7 +1324,9 @@ class StoreRepository(
         currentUser: UserEntity?,
         refundMode: String = "AUTO",
         restoreConsumedMaterials: Boolean = false,
-        shippingPolicy: com.example.util.ReturnShippingPolicy = com.example.util.SaleReturnCalculator.DEFAULT_SHIPPING_POLICY
+        shippingPolicy: com.example.util.ReturnShippingPolicy = com.example.util.SaleReturnCalculator.DEFAULT_SHIPPING_POLICY,
+        autoDistributeRefund: Boolean = false,
+        refundAllocations: List<com.example.util.SaleRefundAllocation>? = null
     ) = salesReturnsDelegate.createSaleReturn(
         saleId = saleId,
         itemsToReturn = itemsToReturn,
@@ -1257,7 +1335,9 @@ class StoreRepository(
         currentUser = currentUser,
         refundMode = refundMode,
         restoreConsumedMaterials = restoreConsumedMaterials,
-        shippingPolicy = shippingPolicy
+        shippingPolicy = shippingPolicy,
+        autoDistributeRefund = autoDistributeRefund,
+        refundAllocations = refundAllocations
     )
 
     // Finance, Ledger, Transfers, Expenses & Incomes (delegated to StoreFinanceLedgerDelegate)
@@ -1475,20 +1555,48 @@ class StoreRepository(
         val quantity: Double
     )
 
+    fun getReservedStockByProductFlow(): Flow<Map<String, Double>> =
+        db.orderDao().getReservedStockByProductFlow().map { rows ->
+            rows.associate { it.productId to it.reservedQty }
+        }
+
+    suspend fun getReservedStockByProductSync(): Map<String, Double> =
+        db.orderDao().getReservedStockByProductSync().associate { it.productId to it.reservedQty }
+
+    suspend fun getReservedStockForProduct(productId: String, excludeOrderId: String = ""): Double =
+        db.orderDao().getReservedStockForProductSync(productId, excludeOrderId)
+
+    private fun formatStockQty(value: Double): String {
+        val rounded = round2(value)
+        val asLong = rounded.toLong()
+        return if (kotlin.math.abs(rounded - asLong.toDouble()) < 0.005) {
+            asLong.toString()
+        } else {
+            String.format(java.util.Locale.US, "%.2f", rounded)
+        }
+    }
+
     internal suspend fun validateStockAvailabilityIfRequired(
         lines: List<StockCheckLine>,
-        materialsPerItem: Map<String, List<CustomJobMaterialInput>>
+        materialsPerItem: Map<String, List<CustomJobMaterialInput>>,
+        excludeOrderId: String = "",
+        actor: UserEntity? = null,
+        allowOverrideReserved: Boolean = false,
+        checkPhysicalStock: Boolean = true,
+        contextLabel: String = "بيع"
     ) {
         val storeSettings = db.storeSettingsDao().getSettings()
         val allowNegativeStock = storeSettings?.allowNegativeStock ?: false
-        if (allowNegativeStock) return
+        val allowSellingReservedStock = storeSettings?.allowSellingReservedStock ?: false
 
         val requiredByProductId = linkedMapOf<String, Double>()
         for (line in lines) {
             when (line.itemType) {
                 ItemType.PRODUCT.name, ItemType.MATERIAL.name -> {
-                    requiredByProductId[line.productId] =
-                        (requiredByProductId[line.productId] ?: 0.0) + line.quantity
+                    if (line.productId.isNotBlank()) {
+                        requiredByProductId[line.productId] =
+                            (requiredByProductId[line.productId] ?: 0.0) + line.quantity
+                    }
                 }
                 ItemType.SERVICE.name -> {
                     val specified = materialsPerItem[line.itemId]
@@ -1515,11 +1623,48 @@ class StoreRepository(
                 }
             }
         }
+        if (requiredByProductId.isEmpty()) return
+
+        val reservedByProductId = db.orderDao()
+            .getReservedStockForProductsSync(requiredByProductId.keys.toList(), excludeOrderId)
+            .associate { it.productId to it.reservedQty }
+
+        val reservedOverrides = mutableListOf<String>()
+
         for ((prodId, totalRequired) in requiredByProductId) {
-            val prod = db.productDao().getProductById(prodId)
-            if (prod != null && prod.currentStock + 1e-9 < totalRequired) {
+            val prod = db.productDao().getProductById(prodId) ?: continue
+            if (prod.itemType == ItemType.SERVICE.name) continue
+
+            // 1. Existing physical negative-stock guard (untouched behavior for allowNegativeStock)
+            if (checkPhysicalStock && !allowNegativeStock && prod.currentStock + 1e-9 < totalRequired) {
                 throw IllegalStateException("الرصيد في المخزن (${prod.currentStock}) غير كافٍ لبيع الكمية (${round2(totalRequired)}) للمنتج ${prod.name}")
             }
+
+            // 2. Open-orders stock reservation guard
+            val reserved = reservedByProductId[prodId] ?: 0.0
+            val available = prod.currentStock - reserved
+            if (reserved > 1e-9 && totalRequired > available + 1e-9) {
+                if (allowOverrideReserved || allowSellingReservedStock) {
+                    reservedOverrides.add(
+                        "«${prod.name}»: مطلوب ${formatStockQty(totalRequired)}، المتاح ${formatStockQty(available)}، المحجوز ${formatStockQty(reserved)}، الرصيد ${formatStockQty(prod.currentStock)}"
+                    )
+                } else {
+                    throw IllegalStateException(
+                        "المتاح للبيع من «${prod.name}» هو ${formatStockQty(available)} ${prod.unit} (الرصيد: ${formatStockQty(prod.currentStock)}، المحجوز للأوردرات المفتوحة: ${formatStockQty(reserved)}) ولا يكفي للكمية المطلوبة (${formatStockQty(totalRequired)})"
+                    )
+                }
+            }
+        }
+
+        if (reservedOverrides.isNotEmpty()) {
+            db.auditLogDao().insertLog(
+                AuditLogEntity(
+                    userId = actor?.id ?: "",
+                    userName = actor?.fullName ?: "النظام",
+                    action = "تجاوز المخزون المحجوز",
+                    details = "$contextLabel — ${reservedOverrides.joinToString(" | ")}"
+                )
+            )
         }
     }
 
@@ -1591,31 +1736,35 @@ class StoreRepository(
         order: OrderEntity,
         items: List<OrderItemEntity>,
         currentUser: UserEntity?,
-        itemMaterials: Map<String, List<CustomJobMaterialInput>> = emptyMap()
-    ): OrderEntity = ordersDelegate.createOrder(order, items, currentUser, itemMaterials)
+        itemMaterials: Map<String, List<CustomJobMaterialInput>> = emptyMap(),
+        allowOverbookReserved: Boolean = false
+    ): OrderEntity = ordersDelegate.createOrder(order, items, currentUser, itemMaterials, allowOverbookReserved)
 
     suspend fun createOrderWithOutcome(
         order: OrderEntity,
         items: List<OrderItemEntity>,
         currentUser: UserEntity?,
-        itemMaterials: Map<String, List<CustomJobMaterialInput>> = emptyMap()
-    ): OrderSaveOutcome = ordersDelegate.createOrderWithOutcome(order, items, currentUser, itemMaterials)
+        itemMaterials: Map<String, List<CustomJobMaterialInput>> = emptyMap(),
+        allowOverbookReserved: Boolean = false
+    ): OrderSaveOutcome = ordersDelegate.createOrderWithOutcome(order, items, currentUser, itemMaterials, allowOverbookReserved)
 
     suspend fun updateOrder(
         orderId: String,
         updatedOrder: OrderEntity,
         items: List<OrderItemEntity>,
         currentUser: UserEntity?,
-        itemMaterials: Map<String, List<CustomJobMaterialInput>> = emptyMap()
-    ): OrderEntity = ordersDelegate.updateOrder(orderId, updatedOrder, items, currentUser, itemMaterials)
+        itemMaterials: Map<String, List<CustomJobMaterialInput>> = emptyMap(),
+        allowOverbookReserved: Boolean = false
+    ): OrderEntity = ordersDelegate.updateOrder(orderId, updatedOrder, items, currentUser, itemMaterials, allowOverbookReserved)
 
     suspend fun updateOrderWithOutcome(
         orderId: String,
         updatedOrder: OrderEntity,
         items: List<OrderItemEntity>,
         currentUser: UserEntity?,
-        itemMaterials: Map<String, List<CustomJobMaterialInput>> = emptyMap()
-    ): OrderSaveOutcome = ordersDelegate.updateOrderWithOutcome(orderId, updatedOrder, items, currentUser, itemMaterials)
+        itemMaterials: Map<String, List<CustomJobMaterialInput>> = emptyMap(),
+        allowOverbookReserved: Boolean = false
+    ): OrderSaveOutcome = ordersDelegate.updateOrderWithOutcome(orderId, updatedOrder, items, currentUser, itemMaterials, allowOverbookReserved)
 
     suspend fun updateOrderStatus(
         orderId: String,
