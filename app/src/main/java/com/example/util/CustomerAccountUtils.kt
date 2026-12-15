@@ -187,11 +187,14 @@ object CustomerAccountUtils {
         val grouped = linkedMapOf<String, MutableList<CustomerEntity>>()
         for (customer in customers) {
             if (!customer.isActive) continue
-            val raw = customer.phone.trim().ifBlank { customer.whatsapp.trim() }
-            if (raw.isEmpty()) continue
-            val normalized = PhoneNumberFormatter.formatForWhatsApp(raw, defaultCountryCode)
-                ?: DuplicateGuard.normalizePhoneWithCountryCode(raw, defaultCountryCode).takeIf { it.isNotEmpty() }
-                ?: continue
+            val normalized = customer.phoneNormalized.ifBlank {
+                PhoneNumberFormatter.normalizeForMatching(
+                    rawPhone = customer.phone,
+                    rawWhatsapp = customer.whatsapp,
+                    defaultCountryCode = defaultCountryCode
+                )
+            }
+            if (normalized.isEmpty()) continue
             grouped.getOrPut(normalized) { mutableListOf() }.add(customer)
         }
         return grouped.entries

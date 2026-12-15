@@ -1002,10 +1002,10 @@ object ReportExcelExporter {
             ),
             StreamingSheetSpec(
                 name = "حركات الفترة",
-                headers = listOf("التاريخ (القاهرة)", "الحساب", "نوع الحركة", "المبلغ (${data.currency})", "المرجع", "التصنيف", "ملاحظات"),
-                colWidths = listOf(20.0, 22.0, 22.0, 18.0, 16.0, 18.0, 32.0),
-                textColumnIndices = setOf(4),
-                currencyColumnIndices = setOf(3),
+                headers = listOf("التاريخ (القاهرة)", "الحساب", "نوع الحركة", "طريقة الدفع", "المبلغ (${data.currency})", "المرجع", "التصنيف", "ملاحظات"),
+                colWidths = listOf(20.0, 22.0, 22.0, 18.0, 18.0, 16.0, 18.0, 32.0),
+                textColumnIndices = setOf(5),
+                currencyColumnIndices = setOf(4),
                 dateColumnIndices = setOf(0)
             )
         )
@@ -1056,11 +1056,15 @@ object ReportExcelExporter {
                 for (tx in data.transactions) {
                     checkCancelled(isCancelled)
                     val accName = data.accountNameMap[tx.accountId] ?: tx.accountId
+                    val txMethod = tx.paymentMethod.ifBlank {
+                        com.example.util.SplitPaymentCalculator.extractExplicitMethodFromNote(tx.notes)
+                    }
                     s.writeRow(
                         listOf(
                             ExcelDateValue(tx.date, DateRangeHelper.CAIRO_TZ),
                             accName,
                             transactionTypeLabelAr(tx.type),
+                            txMethod,
                             round2(tx.amount),
                             tx.referenceNumber,
                             tx.category,
@@ -1069,7 +1073,7 @@ object ReportExcelExporter {
                     )
                     sumAmt += tx.amount
                 }
-                s.writeTotalRow(listOf("الإجمالي", "${data.transactions.size} حركة", "", round2(sumAmt), "", "", ""))
+                s.writeTotalRow(listOf("الإجمالي", "${data.transactions.size} حركة", "", "", round2(sumAmt), "", "", ""))
                 totalRows += s.rowsWritten()
             }
         }

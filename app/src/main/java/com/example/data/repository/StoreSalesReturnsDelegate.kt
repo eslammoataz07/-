@@ -99,7 +99,8 @@ internal class StoreSalesReturnsDelegate(
                 val txAmount = round2(paymentTx.amount)
                 if (txAmount > 0.0 && paymentTx.accountId.isNotBlank()) {
                     db.accountDao().adjustAccountBalance(paymentTx.accountId, -txAmount)
-                    val methodLabel = com.example.util.SplitPaymentCalculator.extractPaymentMethodFromNote(
+                    val methodLabel = com.example.util.SplitPaymentCalculator.resolveTransactionPaymentMethod(
+                        paymentMethodColumn = paymentTx.paymentMethod,
                         notes = paymentTx.notes,
                         fallbackMethod = sale.paymentMethod
                     )
@@ -111,6 +112,7 @@ internal class StoreSalesReturnsDelegate(
                             referenceId = sale.id,
                             referenceNumber = "VOID-INV-${sale.invoiceNumber}",
                             category = "إلغاء مبيعات",
+                            paymentMethod = methodLabel,
                             notes = "عكس تحصيل ($methodLabel) لإلغاء فاتورة بيع #${sale.invoiceNumber}",
                             userId = currentUser?.id ?: ""
                         )
@@ -119,6 +121,7 @@ internal class StoreSalesReturnsDelegate(
             }
         } else if (originalPaidAtSale > 0.0 && !sale.accountId.isNullOrBlank()) {
             db.accountDao().adjustAccountBalance(sale.accountId, -originalPaidAtSale)
+            val fallbackMethod = com.example.util.SplitPaymentCalculator.cleanSingleMethodLabel(sale.paymentMethod, "نقدي")
             db.accountDao().insertTransaction(
                 FinancialTransactionEntity(
                     accountId = sale.accountId,
@@ -127,6 +130,7 @@ internal class StoreSalesReturnsDelegate(
                     referenceId = sale.id,
                     referenceNumber = "VOID-INV-${sale.invoiceNumber}",
                     category = "إلغاء مبيعات",
+                    paymentMethod = fallbackMethod,
                     notes = "عكس تحصيل إلغاء فاتورة بيع #${sale.invoiceNumber}",
                     userId = currentUser?.id ?: ""
                 )
@@ -235,6 +239,8 @@ internal class StoreSalesReturnsDelegate(
         val targetAccountId = purchasePaymentTx?.accountId?.takeIf { it.isNotBlank() } ?: purchase.accountId
         if (paidToReverse > 0.0 && !targetAccountId.isNullOrBlank()) {
             db.accountDao().adjustAccountBalance(targetAccountId, paidToReverse)
+            val poMethod = purchasePaymentTx?.paymentMethod?.takeIf { it.isNotBlank() }
+                ?: com.example.util.SplitPaymentCalculator.cleanSingleMethodLabel(purchase.paymentMethod, "نقدي")
             db.accountDao().insertTransaction(
                 FinancialTransactionEntity(
                     accountId = targetAccountId,
@@ -243,6 +249,7 @@ internal class StoreSalesReturnsDelegate(
                     referenceId = purchase.id,
                     referenceNumber = "VOID-PO-${purchase.invoiceNumber}",
                     category = "إلغاء مشتريات",
+                    paymentMethod = poMethod,
                     notes = "استرداد سداد إلغاء فاتورة شراء #${purchase.invoiceNumber}",
                     userId = currentUser?.id ?: ""
                 )
@@ -699,6 +706,7 @@ internal class StoreSalesReturnsDelegate(
         if (normalizedSplit != null) {
             for ((idx, paidLine) in normalizedSplit.paidLines.withIndex()) {
                 val accId = paidLine.accountId!!
+                val cleanLineMethod = paidLine.method.trim().ifBlank { "نقدي" }
                 db.accountDao().adjustAccountBalance(accId, paidLine.amount)
                 db.accountDao().insertTransaction(
                     FinancialTransactionEntity(
@@ -708,9 +716,10 @@ internal class StoreSalesReturnsDelegate(
                         referenceId = finalSale.id,
                         referenceNumber = "INV-$nextInvoiceNumber",
                         category = "مبيعات",
+                        paymentMethod = cleanLineMethod,
                         notes = com.example.util.SplitPaymentCalculator.formatSalePaymentNote(
                             invoiceNumber = nextInvoiceNumber,
-                            method = paidLine.method,
+                            method = cleanLineMethod,
                             customerName = finalSale.customerName
                         ),
                         userId = currentUser?.id ?: "",
@@ -720,6 +729,10 @@ internal class StoreSalesReturnsDelegate(
             }
         } else if (finalSale.paidAmount > 0 && !finalSale.accountId.isNullOrBlank()) {
             db.accountDao().adjustAccountBalance(finalSale.accountId, finalSale.paidAmount)
+            val cleanSingleMethod = com.example.util.SplitPaymentCalculator.cleanSingleMethodLabel(
+                finalSale.paymentMethod,
+                defaultIfBlank = "نقدي"
+            )
             db.accountDao().insertTransaction(
                 FinancialTransactionEntity(
                     accountId = finalSale.accountId,
@@ -728,9 +741,10 @@ internal class StoreSalesReturnsDelegate(
                     referenceId = finalSale.id,
                     referenceNumber = "INV-$nextInvoiceNumber",
                     category = "مبيعات",
+                    paymentMethod = cleanSingleMethod,
                     notes = com.example.util.SplitPaymentCalculator.formatSalePaymentNote(
                         invoiceNumber = nextInvoiceNumber,
-                        method = finalSale.paymentMethod,
+                        method = cleanSingleMethod,
                         customerName = finalSale.customerName
                     ),
                     userId = currentUser?.id ?: ""
@@ -884,6 +898,10 @@ internal class StoreSalesReturnsDelegate(
         // Deduct payment from Account
         if (finalPurchase.paidAmount > 0 && !finalPurchase.accountId.isNullOrBlank()) {
             db.accountDao().adjustAccountBalance(finalPurchase.accountId, -finalPurchase.paidAmount)
+            val poPaymentMethod = com.example.util.SplitPaymentCalculator.cleanSingleMethodLabel(
+                finalPurchase.paymentMethod,
+                defaultIfBlank = "نقدي"
+            )
             db.accountDao().insertTransaction(
                 FinancialTransactionEntity(
                     accountId = finalPurchase.accountId,
@@ -892,6 +910,7 @@ internal class StoreSalesReturnsDelegate(
                     referenceId = finalPurchase.id,
                     referenceNumber = "PO-$nextNumber",
                     category = "مشتريات",
+                    paymentMethod = poPaymentMethod,
                     notes = "سداد فاتورة شراء رقم $nextNumber للمورد ${finalPurchase.supplierName}",
                     userId = currentUser?.id ?: ""
                 )
@@ -1098,7 +1117,11 @@ internal class StoreSalesReturnsDelegate(
                             ?: throw IllegalStateException("أحد حسابات الدفع الأصلية غير موجود للرد النقدي التلقائي، يرجى اختيار حساب رد بديل")
                         breakdown.add(
                             com.example.util.SalePaymentBreakdownItem(
-                                method = com.example.util.SplitPaymentCalculator.extractPaymentMethodFromNote(tx.notes, sale.paymentMethod),
+                                method = com.example.util.SplitPaymentCalculator.resolveTransactionPaymentMethod(
+                                    paymentMethodColumn = tx.paymentMethod,
+                                    notes = tx.notes,
+                                    fallbackMethod = sale.paymentMethod
+                                ),
                                 accountId = acc.id,
                                 accountName = acc.name,
                                 amount = amt
@@ -1190,6 +1213,7 @@ internal class StoreSalesReturnsDelegate(
                 val splitSuffix = if (resolvedRefundLines.size > 1 && refundLine.accountName.isNotBlank()) {
                     " [${refundLine.accountName}]"
                 } else ""
+                val refundMethodLabel = refundLine.method.trim().ifBlank { refundLine.accountName.trim().ifBlank { "نقدي" } }
                 db.accountDao().insertTransaction(
                     FinancialTransactionEntity(
                         accountId = refundLine.accountId,
@@ -1198,6 +1222,7 @@ internal class StoreSalesReturnsDelegate(
                         referenceId = sale.id,
                         referenceNumber = "RET-$nextReturnNo",
                         category = "مرتجعات مبيعات",
+                        paymentMethod = refundMethodLabel,
                         notes = "رد نقدي لمرتجع فاتورة #${sale.invoiceNumber}$splitSuffix للعميل ${sale.customerName} - $reason",
                         userId = currentUser?.id ?: ""
                     )

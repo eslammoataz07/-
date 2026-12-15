@@ -457,7 +457,7 @@ class FeatureBStockReservationTest {
 
         val upgradedDb = Room.databaseBuilder(app, AppDatabase::class.java, dbName)
             .allowMainThreadQueries()
-            .addMigrations(AppDatabase.MIGRATION_20_21)
+            .addMigrations(AppDatabase.MIGRATION_20_21, AppDatabase.MIGRATION_21_22)
             .addCallback(AppDatabase.SYNC_TRIGGERS_CALLBACK)
             .build()
         try {

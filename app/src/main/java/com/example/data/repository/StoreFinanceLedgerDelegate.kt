@@ -42,25 +42,60 @@ internal class StoreFinanceLedgerDelegate(
     private val db: AppDatabase,
     private val repo: StoreRepository
 ) {
-    private suspend fun allocateNextReceiptNumber(deviceIdx: Int): String {
-        val existingRefs = db.customerLedgerDao().getPaymentReceiptRefNumbers()
-        val existingSet = existingRefs.toHashSet()
-        val rangeStart = com.example.util.InvoiceNumbering.rangeStart(deviceIdx)
-        val normalRangeEnd = com.example.util.InvoiceNumbering.normalRangeEnd(deviceIdx)
-        val rangeLimit = com.example.util.InvoiceNumbering.rangeEnd(deviceIdx)
-        val maxInRange = existingRefs
-            .asSequence()
-            .mapNotNull { ref ->
-                val raw = ref.removePrefix("RCP-")
-                com.example.util.InvoiceNumbering.parse(raw)
-            }
-            .filter { it in rangeStart..normalRangeEnd }
-            .maxOrNull()
-        var candidate = com.example.util.InvoiceNumbering.nextNumber(deviceIdx, maxInRange, 3000L)
-        while ("RCP-${com.example.util.InvoiceNumbering.format(candidate)}" in existingSet) {
+    internal suspend fun allocateNextReceiptNumber(deviceIdx: Int): String {
+        val idx = deviceIdx.coerceIn(
+            com.example.util.InvoiceNumbering.MIN_DEVICE_INDEX,
+            com.example.util.InvoiceNumbering.MAX_DEVICE_INDEX
+        )
+        val rangeStart = com.example.util.InvoiceNumbering.rangeStart(idx)
+        val normalRangeEnd = com.example.util.InvoiceNumbering.normalRangeEnd(idx)
+        val rangeLimit = com.example.util.InvoiceNumbering.rangeEnd(idx)
+        val maxNormalSeq = com.example.util.InvoiceNumbering.CONFLICT_SUBRANGE_OFFSET - 1L
+
+        val dao = db.customerLedgerDao()
+        val maxInRange: Long? = if (idx == 0) {
+            dao.getMaxReceiptSeqInRange(
+                lowerBound = "RCP-0",
+                upperBound = "RCP-:",
+                substrStart = 5, // after "RCP-"
+                minVal = rangeStart,
+                maxVal = normalRangeEnd
+            )
+        } else {
+            val upperPrefix = "RCP-D$idx-"
+            val lowerPrefix = "RCP-d$idx-"
+            val maxUpperSeq = dao.getMaxReceiptSeqInRange(
+                lowerBound = "${upperPrefix}0",
+                upperBound = "${upperPrefix}:",
+                substrStart = upperPrefix.length + 1,
+                minVal = 0L,
+                maxVal = maxNormalSeq
+            )?.let { com.example.util.InvoiceNumbering.compose(idx, it) }
+
+            val maxLowerSeq = dao.getMaxReceiptSeqInRange(
+                lowerBound = "${lowerPrefix}0",
+                upperBound = "${lowerPrefix}:",
+                substrStart = lowerPrefix.length + 1,
+                minVal = 0L,
+                maxVal = maxNormalSeq
+            )?.let { com.example.util.InvoiceNumbering.compose(idx, it) }
+
+            val maxRawNumeric = dao.getMaxReceiptSeqInRange(
+                lowerBound = "RCP-$rangeStart",
+                upperBound = "RCP-${normalRangeEnd + 1L}",
+                substrStart = 5,
+                minVal = rangeStart,
+                maxVal = normalRangeEnd
+            )
+
+            listOfNotNull(maxUpperSeq, maxLowerSeq, maxRawNumeric).maxOrNull()
+        }
+
+        var candidate = com.example.util.InvoiceNumbering.nextNumber(idx, maxInRange, 3000L)
+        while (dao.receiptRefExists("RCP-${com.example.util.InvoiceNumbering.format(candidate)}")) {
             candidate++
             if (candidate > rangeLimit) {
-                throw IllegalStateException("نفدت أرقام إيصالات التحصيل المتاحة لنطاق الجهاز #$deviceIdx")
+                throw IllegalStateException("نفدت أرقام إيصالات التحصيل المتاحة لنطاق الجهاز #$idx")
             }
         }
         return "RCP-${com.example.util.InvoiceNumbering.format(candidate)}"
@@ -77,7 +112,7 @@ internal class StoreFinanceLedgerDelegate(
         val roundedAmount = round2(amount)
         require(roundedAmount > 0) { "مبلغ الصرف يجب أن يكون أكبر من الصفر" }
         require(accountId.isNotBlank()) { "يجب تحديد الخزينة أو الحساب" }
-        db.accountDao().getAccountById(accountId)
+        val account = db.accountDao().getAccountById(accountId)
             ?: throw IllegalArgumentException("الخزينة أو الحساب المحدد غير موجود")
         val customer = db.customerDao().getCustomerById(customerId)
             ?: throw IllegalArgumentException("العميل غير موجود")
@@ -102,6 +137,7 @@ internal class StoreFinanceLedgerDelegate(
                 referenceId = customerId,
                 referenceNumber = "PAYOUT-CREDIT",
                 category = "صرف رصيد دائن",
+                paymentMethod = account.name,
                 notes = "صرف رصيد دائن للعميل ${customer.name}: $notes",
                 userId = currentUser?.id ?: ""
             )
@@ -285,6 +321,7 @@ internal class StoreFinanceLedgerDelegate(
                 referenceId = customerId,
                 referenceNumber = receiptNumber,
                 category = "تحصيل مديونية",
+                paymentMethod = effectiveMethod,
                 notes = "تحصيل إيصال $receiptNumber من العميل ${customer.name}$methodSuffix$noteSuffix",
                 date = paymentDate,
                 userId = actor.id
@@ -368,7 +405,7 @@ internal class StoreFinanceLedgerDelegate(
             customerPhone = customer?.phone ?: "",
             accountId = account?.id ?: tx?.accountId.orEmpty(),
             accountName = account?.name ?: "الخزينة",
-            paymentMethod = account?.name ?: "",
+            paymentMethod = tx?.paymentMethod?.takeIf { it.isNotBlank() } ?: account?.name ?: "",
             totalAmount = totalAmount,
             excessCreditAmount = excessCredit,
             balanceBefore = balanceBefore,
@@ -438,23 +475,7 @@ internal class StoreFinanceLedgerDelegate(
             }
         }
 
-        // 1. Restore paidAmount & remainingAmount on each affected invoice
-        for (entry in originalEntries) {
-            val saleId = entry.refId?.takeIf { it.isNotBlank() } ?: continue
-            val sale = db.saleDao().getSaleById(saleId) ?: continue
-            if (sale.status == SaleStatus.VOIDED.name) continue
-            val amountToRestore = round2(entry.credit)
-            val restoredPaid = round2(maxOf(0.0, sale.paidAmount - amountToRestore))
-            val restoredRemaining = round2(minOf(sale.finalAmount, sale.remainingAmount + amountToRestore))
-            db.saleDao().updateSale(
-                sale.copy(
-                    paidAmount = restoredPaid,
-                    remainingAmount = restoredRemaining
-                )
-            )
-        }
-
-        // 2. Post reversing VOID ledger entries mirroring each original entry
+        // 1. Post reversing VOID ledger entries mirroring each original entry
         val now = System.currentTimeMillis()
         for (entry in originalEntries) {
             repo.postCustomerEntry(
@@ -470,6 +491,87 @@ internal class StoreFinanceLedgerDelegate(
             )
         }
 
+        // 2. Deterministically recompute paidAmount & remainingAmount across the customer's sales
+        //    (exact mirror of LedgerRecomputer, accurately respecting paidAtSale, creditAtSale,
+        //     partial returns / debtOffsetAmount, other active receipts, and excess credit pool)
+        val allCustomerLedger = db.customerLedgerDao().getLedgerForCustomerSync(customerId)
+        val directPaidBySaleId = mutableMapOf<String, Double>()
+        var unallocatedPool = 0.0
+        for (lEntry in allCustomerLedger) {
+            val isPayment = lEntry.type == CustomerLedgerType.PAYMENT.name
+            val isReceiptVoid = lEntry.type == CustomerLedgerType.VOID.name && lEntry.refNumber.startsWith("VOID-RCP-")
+            if (!isPayment && !isReceiptVoid) continue
+            val delta = if (isPayment) round2(lEntry.credit) else -round2(lEntry.debit)
+            val refSaleId = lEntry.refId?.takeIf { it.isNotBlank() }
+            if (refSaleId != null) {
+                directPaidBySaleId[refSaleId] = round2((directPaidBySaleId[refSaleId] ?: 0.0) + delta)
+            } else {
+                unallocatedPool = round2(unallocatedPool + delta)
+            }
+        }
+        if (unallocatedPool < 0.0) unallocatedPool = 0.0
+
+        val voidedDirectBySaleId = mutableMapOf<String, Double>()
+        for (entry in originalEntries) {
+            val saleId = entry.refId?.takeIf { it.isNotBlank() } ?: continue
+            voidedDirectBySaleId[saleId] = round2((voidedDirectBySaleId[saleId] ?: 0.0) + round2(entry.credit))
+        }
+
+        val customerSales = db.saleDao().getSalesByCustomerAscSync(customerId)
+        var remainingPool = unallocatedPool
+        for (sale in customerSales) {
+            if (sale.status == SaleStatus.VOIDED.name) continue
+            val saleReturns = db.returnDao().getReturnsForInvoice(sale.id)
+            val debtOffset = if (saleReturns.isNotEmpty()) {
+                round2(saleReturns.sumOf { it.debtOffset })
+            } else {
+                round2(sale.debtOffsetAmount)
+            }
+
+            val newPaid: Double
+            val newRemaining: Double
+            if (sale.paidAtSale > 0.0 || sale.creditAtSale > 0.0) {
+                val basePaid = round2(sale.paidAtSale)
+                val baseCredit = round2(sale.creditAtSale)
+                val allocatable = round2(maxOf(0.0, baseCredit - debtOffset))
+                val directForThis = round2((directPaidBySaleId[sale.id] ?: 0.0).coerceIn(0.0, allocatable))
+                val remainingAllocatable = round2(maxOf(0.0, allocatable - directForThis))
+                val fifoForThis = if (remainingPool > 0.0001 && remainingAllocatable > 0.0001) {
+                    round2(minOf(remainingAllocatable, remainingPool)).also {
+                        remainingPool = round2(remainingPool - it)
+                    }
+                } else {
+                    0.0
+                }
+                val totalAppliedAfterSale = round2(directForThis + fifoForThis)
+                newPaid = round2(basePaid + totalAppliedAfterSale)
+                newRemaining = round2(maxOf(0.0, baseCredit - totalAppliedAfterSale))
+            } else {
+                // Legacy pre-v14 sale without paidAtSale/creditAtSale snapshot
+                val amountToRestore = voidedDirectBySaleId[sale.id] ?: 0.0
+                if (amountToRestore > 0.0) {
+                    newPaid = round2(maxOf(0.0, sale.paidAmount - amountToRestore))
+                    newRemaining = round2(minOf(sale.finalAmount, sale.remainingAmount + amountToRestore))
+                } else {
+                    newPaid = sale.paidAmount
+                    newRemaining = sale.remainingAmount
+                }
+            }
+
+            if (Math.abs(sale.paidAmount - newPaid) > 0.001 ||
+                Math.abs(sale.remainingAmount - newRemaining) > 0.001 ||
+                Math.abs(sale.debtOffsetAmount - debtOffset) > 0.001
+            ) {
+                db.saleDao().updateSale(
+                    sale.copy(
+                        paidAmount = newPaid,
+                        remainingAmount = newRemaining,
+                        debtOffsetAmount = debtOffset
+                    )
+                )
+            }
+        }
+
         // 3. Reverse treasury with signed negative ADJUSTMENT (keeps ProjectCashCalculator & LedgerRecomputer exact)
         if (originalTx != null && originalTx.accountId.isNotBlank()) {
             db.accountDao().adjustAccountBalance(originalTx.accountId, -totalAmount)
@@ -481,6 +583,7 @@ internal class StoreFinanceLedgerDelegate(
                     referenceId = customerId,
                     referenceNumber = voidRef,
                     category = "إلغاء تحصيل عميل",
+                    paymentMethod = originalTx.paymentMethod,
                     notes = "عكس إلغاء إيصال تحصيل $cleanReceipt للعميل ${customer.name} - السبب: $cleanReason",
                     date = now,
                     userId = actor.id
@@ -519,6 +622,7 @@ internal class StoreFinanceLedgerDelegate(
             userId = currentUser?.id ?: "",
             notes = "سداد دفعة للمورد: $notes"
         )
+        val payAccount = db.accountDao().getAccountById(accountId)
         db.accountDao().adjustAccountBalance(accountId, -roundedAmount)
         db.accountDao().insertTransaction(
             FinancialTransactionEntity(
@@ -528,6 +632,7 @@ internal class StoreFinanceLedgerDelegate(
                 referenceId = supplierId,
                 referenceNumber = "PAY-SUPP",
                 category = "سداد مورد",
+                paymentMethod = payAccount?.name.orEmpty(),
                 notes = "سداد دفعة للمورد ${supplier.name}: $notes",
                 userId = currentUser?.id ?: ""
             )

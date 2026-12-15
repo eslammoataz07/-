@@ -415,7 +415,13 @@ fun QuickAddCustomerDialog(
     fun proceedSave(forceNew: Boolean = false) {
         val trimmedPhone = phone.trim()
         if (!forceNew && trimmedPhone.isNotBlank()) {
-            val duplicate = existingCustomers.find { DuplicateGuard.normalizePhone(it.phone) == DuplicateGuard.normalizePhone(trimmedPhone) }
+            val targetNorm = com.example.util.PhoneNumberFormatter.normalizeForMatching(trimmedPhone)
+            val duplicate = existingCustomers.find { c ->
+                val cNorm = c.phoneNormalized.ifBlank {
+                    com.example.util.PhoneNumberFormatter.normalizeForMatching(c.phone, c.whatsapp)
+                }
+                cNorm.isNotEmpty() && cNorm == targetNorm
+            }
             if (duplicate != null) {
                 duplicateCustomer = duplicate
                 showDuplicateAlert = true

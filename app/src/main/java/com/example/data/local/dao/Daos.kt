@@ -339,6 +339,38 @@ interface CustomerDao {
     @Query("SELECT * FROM customers WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
     suspend fun getCustomersPageAfterId(lastId: String, limit: Int): List<CustomerEntity>
 
+    @Query("SELECT COUNT(*) FROM customers")
+    suspend fun getCustomersCount(): Int
+
+    @Query("SELECT * FROM customers WHERE phoneNormalized = :phoneNormalized ORDER BY isActive DESC, updatedAt DESC, createdAt DESC")
+    suspend fun findCustomersByNormalizedPhone(phoneNormalized: String): List<CustomerEntity>
+
+    @Query("SELECT * FROM customers WHERE phoneNormalized = :phoneNormalized AND isActive = 1 ORDER BY updatedAt DESC, createdAt DESC")
+    suspend fun findActiveCustomersByNormalizedPhone(phoneNormalized: String): List<CustomerEntity>
+
+    @Query("SELECT * FROM customers WHERE phoneNormalized = :phoneNormalized AND id != :excludeId LIMIT 1")
+    suspend fun findOtherCustomerByNormalizedPhone(phoneNormalized: String, excludeId: String): CustomerEntity?
+
+    @Query("""
+        SELECT * FROM customers
+        WHERE isActive = 1
+          AND phoneNormalized != ''
+          AND phoneNormalized IN (
+              SELECT phoneNormalized FROM customers
+              WHERE isActive = 1 AND phoneNormalized != ''
+              GROUP BY phoneNormalized
+              HAVING COUNT(*) > 1
+          )
+        ORDER BY phoneNormalized ASC, createdAt ASC
+    """)
+    suspend fun getDuplicateActiveCustomersByNormalizedPhone(): List<CustomerEntity>
+
+    @Query("UPDATE customers SET phoneNormalized = :phoneNormalized WHERE id = :id")
+    suspend fun updateCustomerPhoneNormalized(id: String, phoneNormalized: String)
+
+    @Query("SELECT * FROM customers WHERE phoneNormalized = '' AND (phone != '' OR whatsapp != '')")
+    suspend fun findUnnormalizedCustomersWithPhone(): List<CustomerEntity>
+
     @Query("SELECT COUNT(*) FROM orders WHERE customerId = :customerId")
     suspend fun getOrderCountForCustomer(customerId: String): Int
 
@@ -624,6 +656,9 @@ interface SaleDao {
 
     @Query("SELECT * FROM sales WHERE customerId = :customerId ORDER BY createdAt DESC")
     fun getSalesByCustomer(customerId: String): Flow<List<SaleEntity>>
+
+    @Query("SELECT * FROM sales WHERE customerId = :customerId ORDER BY createdAt ASC, id ASC")
+    suspend fun getSalesByCustomerAscSync(customerId: String): List<SaleEntity>
 
     @Query("SELECT * FROM sales WHERE createdAt >= :startTime AND createdAt <= :endTime ORDER BY createdAt DESC")
     fun getSalesByDateRange(startTime: Long, endTime: Long): Flow<List<SaleEntity>>
@@ -2209,6 +2244,26 @@ interface CustomerLedgerDao {
 
     @Query("SELECT DISTINCT refNumber FROM customer_ledger WHERE refNumber LIKE 'RCP-%'")
     suspend fun getPaymentReceiptRefNumbers(): List<String>
+
+    @Query("""
+        SELECT MAX(CAST(SUBSTR(refNumber, :substrStart) AS INTEGER))
+        FROM customer_ledger
+        WHERE refNumber >= :lowerBound
+          AND refNumber < :upperBound
+          AND LENGTH(SUBSTR(refNumber, :substrStart)) > 0
+          AND SUBSTR(refNumber, :substrStart) NOT GLOB '*[^0-9]*'
+          AND CAST(SUBSTR(refNumber, :substrStart) AS INTEGER) BETWEEN :minVal AND :maxVal
+    """)
+    suspend fun getMaxReceiptSeqInRange(
+        lowerBound: String,
+        upperBound: String,
+        substrStart: Int,
+        minVal: Long,
+        maxVal: Long
+    ): Long?
+
+    @Query("SELECT EXISTS(SELECT 1 FROM customer_ledger WHERE refNumber = :refNumber)")
+    suspend fun receiptRefExists(refNumber: String): Boolean
 
     @Query("""
         SELECT

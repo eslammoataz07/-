@@ -67,24 +67,11 @@ object DuplicateGuard {
      * when defaultCountryCode is "20").
      */
     fun normalizePhoneWithCountryCode(rawPhone: String, defaultCountryCode: String = "20"): String {
-        val trimmed = rawPhone.trim()
-        if (trimmed.isEmpty()) return ""
-
-        val formatted = PhoneNumberFormatter.formatForWhatsApp(trimmed, defaultCountryCode)
-        if (!formatted.isNullOrEmpty()) return formatted
-
-        // Fallback for short/partial legacy numbers so duplicate detection never weakens
-        val ascii = PhoneNumberFormatter.normalizeArabicDigits(trimmed)
-        val digits = ascii.filter { it in '0'..'9' }
-        if (digits.isEmpty()) return ""
-
-        val codeClean = PhoneNumberFormatter.normalizeArabicDigits(defaultCountryCode)
-            .filter { it in '0'..'9' }
-            .ifBlank { "20" }
-
-        val withoutLeadingZero = digits.trimStart('0')
-        if (withoutLeadingZero.isEmpty()) return ""
-        return if (digits.startsWith(codeClean)) digits else codeClean + withoutLeadingZero
+        return PhoneNumberFormatter.normalizeForMatching(
+            rawPhone = rawPhone,
+            rawWhatsapp = "",
+            defaultCountryCode = defaultCountryCode
+        )
     }
 
     fun validateProductUniqueness(
@@ -123,15 +110,21 @@ object DuplicateGuard {
     fun validateCustomerPhoneUniqueness(
         candidate: CustomerEntity,
         existingCustomers: List<CustomerEntity>,
-        isDeactivatingOnly: Boolean = false
+        isDeactivatingOnly: Boolean = false,
+        defaultCountryCode: String = PhoneNumberFormatter.DEFAULT_COUNTRY_CODE
     ) {
         if (isDeactivatingOnly) return
 
-        val normPhone = normalizePhone(candidate.phone)
+        val normPhone = candidate.phoneNormalized.ifBlank {
+            PhoneNumberFormatter.normalizeForMatching(candidate.phone, candidate.whatsapp, defaultCountryCode)
+        }
         if (normPhone.isEmpty()) return
 
         val dupCustomer = existingCustomers.firstOrNull {
-            it.id != candidate.id && normalizePhone(it.phone) == normPhone
+            val otherNorm = it.phoneNormalized.ifBlank {
+                PhoneNumberFormatter.normalizeForMatching(it.phone, it.whatsapp, defaultCountryCode)
+            }
+            it.id != candidate.id && otherNorm == normPhone
         }
         if (dupCustomer != null) {
             throw DuplicateEntityException("العميل مسجل من قبل (${dupCustomer.name})")

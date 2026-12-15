@@ -1959,14 +1959,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private val _customerPhoneRecomputeProgress = MutableStateFlow<Pair<Int, Int>?>(null)
+    val customerPhoneRecomputeProgress: StateFlow<Pair<Int, Int>?> = _customerPhoneRecomputeProgress.asStateFlow()
+
+    suspend fun findDuplicateCustomerGroupsFromDb(): List<com.example.util.DuplicateCustomerGroup> =
+        withContext(Dispatchers.IO) { repository.findDuplicateCustomerGroupsFromDb() }
+
     // Settings & Operational Data Management
     fun updateStoreSettings(settings: StoreSettingsEntity) {
         viewModelScope.launch {
             try {
-                repository.updateSettings(settings, currentUser.value)
+                withContext(Dispatchers.IO) {
+                    repository.updateSettings(
+                        settings = settings,
+                        currentUser = currentUser.value,
+                        onPhoneRecomputeProgress = { processed, total ->
+                            _customerPhoneRecomputeProgress.value = processed to total
+                        }
+                    )
+                }
                 showMessage("تم حفظ إعدادات المتجر بنجاح")
             } catch (e: Exception) {
                 showMessage("حدث خطأ في حفظ الإعدادات: ${e.message}")
+            } finally {
+                _customerPhoneRecomputeProgress.value = null
             }
         }
     }

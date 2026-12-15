@@ -173,6 +173,45 @@ object PhoneNumberFormatter {
     }
 
     /**
+     * Canonical normalization function for `customers.phoneNormalized` and all phone matching:
+     * - Prefers [rawPhone]; falls back to [rawWhatsapp] if [rawPhone] is blank.
+     * - Delegates to [formatForWhatsApp] first so Arabic/Persian digits, directional marks,
+     *   formatting characters, `00`/`+`, trunk zeros, and [defaultCountryCode] all map identically.
+     * - Falls back cleanly for short/partial legacy numbers so duplicate detection never weakens.
+     */
+    fun normalizeForMatching(
+        rawPhone: String,
+        rawWhatsapp: String = "",
+        defaultCountryCode: String = DEFAULT_COUNTRY_CODE
+    ): String {
+        val primary = rawPhone.trim().ifBlank { rawWhatsapp.trim() }
+        if (primary.isEmpty()) return ""
+
+        formatForWhatsApp(primary, defaultCountryCode)?.let { return it }
+
+        val cleaned = normalizeArabicDigits(stripDirectionalMarks(primary)).trim()
+        val digits = cleaned.filter { it in '0'..'9' }
+        if (digits.isEmpty()) return ""
+
+        val codeValidation = validateCountryCode(defaultCountryCode)
+        val codeDigits = if (codeValidation.isValid) {
+            codeValidation.digitsOnly
+        } else {
+            normalizeArabicDigits(defaultCountryCode).filter { it in '0'..'9' }.ifBlank { "20" }
+        }
+
+        return when {
+            cleaned.startsWith("+") -> digits.trimStart('0')
+            digits.startsWith("00") -> digits.drop(2).trimStart('0')
+            digits.startsWith(codeDigits) -> digits
+            else -> {
+                val local = digits.trimStart('0')
+                if (local.isEmpty()) "" else codeDigits + local
+            }
+        }
+    }
+
+    /**
      * Removes an accidental national trunk '0' immediately after the country code
      * in international inputs such as "+20 010 1234 5678", "0020 01012345678", or "+44 (0)7700 900123".
      */

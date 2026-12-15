@@ -585,12 +585,17 @@ fun CustomersScreen(
         )
     }
 
-    // Merge Duplicate Customers Dialog
+    // Merge Duplicate Customers Dialog (uses indexed SQL query on phoneNormalized)
     if (showMergeDuplicatesDialog) {
+        var indexedDuplicateGroups by remember { mutableStateOf<List<com.example.util.DuplicateCustomerGroup>>(emptyList()) }
+        LaunchedEffect(showMergeDuplicatesDialog, customers.size, activeSettings.defaultCountryCode) {
+            indexedDuplicateGroups = viewModel.findDuplicateCustomerGroupsFromDb()
+        }
         DuplicateCustomersMergeDialog(
             customers = customers,
             defaultCountryCode = activeSettings.defaultCountryCode,
             currency = currency,
+            preloadedGroups = indexedDuplicateGroups,
             onDismiss = { showMergeDuplicatesDialog = false },
             onMerge = { sourceId, targetId, adminPin ->
                 viewModel.mergeDuplicateCustomers(sourceId, targetId, adminPin) {

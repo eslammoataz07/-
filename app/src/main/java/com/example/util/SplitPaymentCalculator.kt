@@ -161,7 +161,12 @@ object SplitPaymentCalculator {
         return "تحصيل فاتورة بيع رقم $invoiceNumber $METHOD_MARKER$cleanMethod | العميل: $cleanCustomer"
     }
 
-    fun extractPaymentMethodFromNote(notes: String, fallbackMethod: String = "نقدي"): String {
+    /**
+     * Extracts ONLY an explicitly tagged payment method from `notes` (`| الطريقة: ...`).
+     * Returns empty string when no explicit marker is present (used for migration backfill,
+     * legacy sync/backup decoding, and non-sale transaction types).
+     */
+    fun extractExplicitMethodFromNote(notes: String): String {
         val markerIdx = notes.indexOf(METHOD_MARKER)
         if (markerIdx >= 0) {
             val afterMarker = notes.substring(markerIdx + METHOD_MARKER.length)
@@ -169,14 +174,38 @@ object SplitPaymentCalculator {
             val extracted = (if (endIdx >= 0) afterMarker.substring(0, endIdx) else afterMarker).trim()
             if (extracted.isNotEmpty()) return extracted
         }
-        val cleanFallback = fallbackMethod
+        return ""
+    }
+
+    /**
+     * Resolves a transaction's payment method prioritizing the dedicated `paymentMethod` column,
+     * falling back to legacy `notes` / [fallbackMethod] ONLY when the column is blank.
+     */
+    fun resolveTransactionPaymentMethod(
+        paymentMethodColumn: String,
+        notes: String,
+        fallbackMethod: String = "نقدي"
+    ): String {
+        val explicitCol = paymentMethodColumn.trim()
+        if (explicitCol.isNotEmpty()) return explicitCol
+        return extractPaymentMethodFromNote(notes = notes, fallbackMethod = fallbackMethod)
+    }
+
+    fun cleanSingleMethodLabel(rawMethod: String, defaultIfBlank: String = "نقدي"): String {
+        val clean = rawMethod
             .replace("(متبقي آجل)", "")
             .trim()
-        return if (cleanFallback.isBlank() || cleanFallback == MIXED_PAYMENT_LABEL || isCreditMethod(cleanFallback)) {
-            "نقدي"
+        return if (clean.isBlank() || clean == MIXED_PAYMENT_LABEL || isCreditMethod(clean)) {
+            defaultIfBlank
         } else {
-            cleanFallback
+            clean
         }
+    }
+
+    fun extractPaymentMethodFromNote(notes: String, fallbackMethod: String = "نقدي"): String {
+        val explicit = extractExplicitMethodFromNote(notes)
+        if (explicit.isNotEmpty()) return explicit
+        return cleanSingleMethodLabel(fallbackMethod, defaultIfBlank = "نقدي")
     }
 
     /**

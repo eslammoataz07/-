@@ -48,15 +48,15 @@ object ReportPdfExporter {
     private const val CONTENT_WIDTH = PAGE_WIDTH - (MARGIN_H * 2f)
     private const val MAX_Y = PAGE_HEIGHT - FOOTER_HEIGHT - 12f
 
-    private data class KpiItem(val label: String, val value: String, val highlight: Boolean = false)
+    internal data class KpiItem(val label: String, val value: String, val highlight: Boolean = false)
 
-    private data class TableColumn(
+    internal data class TableColumn(
         val title: String,
         val weight: Float,
         val align: Layout.Alignment = Layout.Alignment.ALIGN_CENTER
     )
 
-    private data class TableSection(
+    internal data class TableSection(
         val title: String,
         val columns: List<TableColumn>,
         val rows: List<List<String>>,
@@ -235,11 +235,11 @@ object ReportPdfExporter {
         return totalDataRows to totalPages
     }
 
-    private suspend fun buildContent(
+    internal suspend fun buildContent(
         db: AppDatabase,
         data: LoadedReportData,
         maxDetailRows: Int,
-        isCancelled: AtomicBoolean?
+        isCancelled: AtomicBoolean? = null
     ): Triple<List<KpiItem>, List<TableSection>, Int> {
         val cur = data.currency
         val showProfit = data.allowProfitAndCost

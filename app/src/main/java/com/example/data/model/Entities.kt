@@ -408,11 +408,17 @@ data class CustomJobMaterialInput(
     val totalCost: Double get() = com.example.util.calcLineGross(unitCost, quantity)
 }
 
-@Entity(tableName = "customers")
+@Entity(
+    tableName = "customers",
+    indices = [
+        androidx.room.Index(value = ["phoneNormalized"])
+    ]
+)
 data class CustomerEntity(
     @PrimaryKey val id: String = UUID.randomUUID().toString(),
     val name: String = "",
     val phone: String = "",
+    val phoneNormalized: String = "",
     val whatsapp: String = "",
     val email: String = "",
     val address: String = "",
@@ -664,6 +670,7 @@ enum class TransactionType {
         androidx.room.Index(value = ["accountId"]),
         androidx.room.Index(value = ["date"]),
         androidx.room.Index(value = ["type", "date"]),
+        androidx.room.Index(value = ["type", "paymentMethod", "date"]),
         androidx.room.Index(value = ["accountId", "date"]),
         androidx.room.Index(value = ["targetAccountId", "date"]),
         androidx.room.Index(value = ["type", "referenceId"])
@@ -678,6 +685,7 @@ data class FinancialTransactionEntity(
     val referenceId: String? = null,
     val referenceNumber: String = "",
     val category: String = "",
+    val paymentMethod: String = "",
     val notes: String = "",
     val userId: String = "",
     val date: Long = System.currentTimeMillis()
@@ -999,7 +1007,8 @@ enum class CustomerLedgerType {
         androidx.room.Index(value = ["customerId"]),
         androidx.room.Index(value = ["date"]),
         androidx.room.Index(value = ["customerId", "date"]),
-        androidx.room.Index(value = ["customerId", "refNumber"])
+        androidx.room.Index(value = ["customerId", "refNumber"]),
+        androidx.room.Index(value = ["refNumber"])
     ]
 )
 data class CustomerLedgerEntryEntity(

@@ -77,7 +77,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun syncDao(): SyncDao
 
     companion object {
-        const val CURRENT_DB_VERSION = 21
+        const val CURRENT_DB_VERSION = 22
 
         @Volatile
         private var INSTANCE: AppDatabase? = null
@@ -670,6 +670,150 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_21_22 = object : Migration(21, 22) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `financial_transactions` ADD COLUMN `paymentMethod` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_financial_transactions_type_paymentMethod_date` ON `financial_transactions` (`type`, `paymentMethod`, `date`)")
+
+                // Batched keyset backfill (bounded RAM, no full-table load) for legacy financial_transactions
+                val batchSize = 500
+                var lastId = ""
+                while (true) {
+                    val updates = ArrayList<Pair<String, String>>(batchSize)
+                    var rowsRead = 0
+                    db.query(
+                        """
+                        SELECT t.id, t.type, t.notes, s.paymentMethod, p.paymentMethod
+                        FROM financial_transactions t
+                        LEFT JOIN sales s ON t.type = 'SALE_PAYMENT' AND t.referenceId = s.id
+                        LEFT JOIN purchases p ON t.type = 'PURCHASE_PAYMENT' AND t.referenceId = p.id
+                        WHERE t.id > ?
+                        ORDER BY t.id ASC
+                        LIMIT $batchSize
+                        """.trimIndent(),
+                        arrayOf(lastId)
+                    ).use { cursor ->
+                        while (cursor.moveToNext()) {
+                            rowsRead++
+                            val id = cursor.getString(0)
+                            lastId = id
+                            val type = cursor.getString(1) ?: ""
+                            val notes = cursor.getString(2) ?: ""
+                            val saleMethod = if (cursor.isNull(3)) "" else cursor.getString(3)
+                            val purchaseMethod = if (cursor.isNull(4)) "" else cursor.getString(4)
+
+                            val explicit = com.example.util.SplitPaymentCalculator.extractExplicitMethodFromNote(notes)
+                            val resolved = when {
+                                explicit.isNotEmpty() -> explicit
+                                type == TransactionType.SALE_PAYMENT.name -> {
+                                    // Support legacy online-order notes: "تحصيل طلب مسلم #N (Method)"
+                                    val parenMethod = extractTrailingParentheticalMethod(notes)
+                                    if (parenMethod.isNotEmpty()) {
+                                        parenMethod
+                                    } else {
+                                        com.example.util.SplitPaymentCalculator.cleanSingleMethodLabel(saleMethod, "نقدي")
+                                    }
+                                }
+                                type == TransactionType.PURCHASE_PAYMENT.name -> {
+                                    com.example.util.SplitPaymentCalculator.cleanSingleMethodLabel(purchaseMethod, "نقدي")
+                                }
+                                type == TransactionType.CUSTOMER_PAYMENT.name -> {
+                                    extractTrailingParentheticalMethod(notes)
+                                }
+                                else -> ""
+                            }
+                            if (resolved.isNotEmpty()) {
+                                updates.add(id to resolved)
+                            }
+                        }
+                    }
+                    if (updates.isNotEmpty()) {
+                        val stmt = db.compileStatement("UPDATE financial_transactions SET paymentMethod = ? WHERE id = ?")
+                        try {
+                            for ((txId, method) in updates) {
+                                stmt.clearBindings()
+                                stmt.bindString(1, method)
+                                stmt.bindString(2, txId)
+                                stmt.executeUpdateDelete()
+                            }
+                        } finally {
+                            stmt.close()
+                        }
+                    }
+                    if (rowsRead < batchSize) break
+                }
+
+                // Point 2: Indexed customers.phoneNormalized (local derived column, batched keyset backfill)
+                db.execSQL("ALTER TABLE `customers` ADD COLUMN `phoneNormalized` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_customers_phoneNormalized` ON `customers` (`phoneNormalized`)")
+
+                var defaultCountryCode = com.example.util.PhoneNumberFormatter.DEFAULT_COUNTRY_CODE
+                db.query("SELECT defaultCountryCode FROM store_settings WHERE id = 1 LIMIT 1").use { c ->
+                    if (c.moveToFirst() && !c.isNull(0)) {
+                        val stored = c.getString(0)?.trim().orEmpty()
+                        if (stored.isNotEmpty()) defaultCountryCode = stored
+                    }
+                }
+
+                var lastCustId = ""
+                while (true) {
+                    val custUpdates = ArrayList<Pair<String, String>>(batchSize)
+                    var custRowsRead = 0
+                    db.query(
+                        "SELECT id, phone, whatsapp FROM customers WHERE id > ? ORDER BY id ASC LIMIT $batchSize",
+                        arrayOf(lastCustId)
+                    ).use { cursor ->
+                        while (cursor.moveToNext()) {
+                            custRowsRead++
+                            val cid = cursor.getString(0)
+                            lastCustId = cid
+                            val rawPhone = if (cursor.isNull(1)) "" else cursor.getString(1)
+                            val rawWa = if (cursor.isNull(2)) "" else cursor.getString(2)
+                            val norm = com.example.util.PhoneNumberFormatter.normalizeForMatching(
+                                rawPhone = rawPhone,
+                                rawWhatsapp = rawWa,
+                                defaultCountryCode = defaultCountryCode
+                            )
+                            if (norm.isNotEmpty()) {
+                                custUpdates.add(cid to norm)
+                            }
+                        }
+                    }
+                    if (custUpdates.isNotEmpty()) {
+                        val stmt = db.compileStatement("UPDATE customers SET phoneNormalized = ? WHERE id = ?")
+                        try {
+                            for ((cid, norm) in custUpdates) {
+                                stmt.clearBindings()
+                                stmt.bindString(1, norm)
+                                stmt.bindString(2, cid)
+                                stmt.executeUpdateDelete()
+                            }
+                        } finally {
+                            stmt.close()
+                        }
+                    }
+                    if (custRowsRead < batchSize) break
+                }
+
+                // Point 3: Index customer_ledger(refNumber) for fast SQL MAX receipt allocation
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_customer_ledger_refNumber` ON `customer_ledger` (`refNumber`)")
+
+                SyncTriggers.installAll(db, forceReinstall = true)
+            }
+
+            private fun extractTrailingParentheticalMethod(notes: String): String {
+                // Extracts method from legacy notes like "تحصيل طلب مسلم #1001 (إنستاباي)"
+                // or "تحصيل إيصال RCP-1001 من العميل أحمد (فودافون كاش) - ملاحظة"
+                val openIdx = notes.indexOf('(')
+                if (openIdx < 0) return ""
+                val closeIdx = notes.indexOf(')', openIdx + 1)
+                if (closeIdx <= openIdx + 1) return ""
+                val candidate = notes.substring(openIdx + 1, closeIdx).trim()
+                if (candidate.isEmpty() || candidate.length > 40) return ""
+                return com.example.util.SplitPaymentCalculator.cleanSingleMethodLabel(candidate, "")
+            }
+        }
+
         val SYNC_TRIGGERS_CALLBACK = object : Callback() {
             override fun onOpen(db: SupportSQLiteDatabase) {
                 super.onOpen(db)
@@ -704,7 +848,8 @@ abstract class AppDatabase : RoomDatabase() {
                     MIGRATION_17_18,
                     MIGRATION_18_19,
                     MIGRATION_19_20,
-                    MIGRATION_20_21
+                    MIGRATION_20_21,
+                    MIGRATION_21_22
                 )
                 .addCallback(SYNC_TRIGGERS_CALLBACK)
                 .build()

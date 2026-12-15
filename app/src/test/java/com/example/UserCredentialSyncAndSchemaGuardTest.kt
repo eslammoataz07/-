@@ -182,6 +182,10 @@ class UserCredentialSyncAndSchemaGuardTest {
         assertFalse("pinSalt" in usersSpec.excludedColumns)
         assertFalse("mustChangePin" in usersSpec.excludedColumns)
 
+        val customersSpec = SyncTableRegistry.BY_TABLE_NAME[SyncTableRegistry.TABLE_CUSTOMERS]!!
+        assertTrue("balance" in customersSpec.excludedColumns)
+        assertTrue("phoneNormalized" in customersSpec.excludedColumns)
+
         val productsSpec = SyncTableRegistry.BY_TABLE_NAME[SyncTableRegistry.TABLE_PRODUCTS]!!
         assertTrue("currentStock" in productsSpec.excludedColumns)
         assertTrue("imageUri" in productsSpec.excludedColumns)

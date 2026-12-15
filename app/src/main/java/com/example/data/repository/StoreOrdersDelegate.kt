@@ -60,6 +60,21 @@ internal class StoreOrdersDelegate(
      *    - 0 matches: create new CustomerEntity in the same transaction, link order.customerId, log in audit_logs.
      *    NEVER match by name alone.
      */
+    private suspend fun healUnnormalizedCustomerPhones(defaultCountryCode: String) {
+        val unnormalized = db.customerDao().findUnnormalizedCustomersWithPhone()
+        if (unnormalized.isEmpty()) return
+        for (c in unnormalized) {
+            val norm = com.example.util.PhoneNumberFormatter.normalizeForMatching(
+                rawPhone = c.phone,
+                rawWhatsapp = c.whatsapp,
+                defaultCountryCode = defaultCountryCode
+            )
+            if (norm.isNotEmpty()) {
+                db.customerDao().updateCustomerPhoneNormalized(c.id, norm)
+            }
+        }
+    }
+
     internal suspend fun resolveOrCreateCustomerForOrder(
         order: OrderEntity,
         orderNumber: Long,
@@ -89,18 +104,8 @@ internal class StoreOrdersDelegate(
             )
         }
 
-        val allCustomers = db.customerDao().getAllCustomersList()
-        val matches = allCustomers.filter { c ->
-            val normPhone = com.example.util.PhoneNumberFormatter.formatForWhatsApp(c.phone, defaultCountryCode)
-                ?: com.example.util.DuplicateGuard.normalizePhoneWithCountryCode(c.phone, defaultCountryCode).takeIf { it.isNotEmpty() }
-            if (normPhone != null) {
-                normPhone == formattedPhone
-            } else {
-                val normWa = com.example.util.PhoneNumberFormatter.formatForWhatsApp(c.whatsapp, defaultCountryCode)
-                    ?: com.example.util.DuplicateGuard.normalizePhoneWithCountryCode(c.whatsapp, defaultCountryCode).takeIf { it.isNotEmpty() }
-                normWa == formattedPhone
-            }
-        }
+        healUnnormalizedCustomerPhones(defaultCountryCode)
+        val matches = db.customerDao().findCustomersByNormalizedPhone(formattedPhone)
 
         return when {
             matches.size == 1 -> {
@@ -111,11 +116,7 @@ internal class StoreOrdersDelegate(
                 )
             }
             matches.size > 1 -> {
-                val picked = matches.sortedWith(
-                    compareByDescending<CustomerEntity> { it.isActive }
-                        .thenByDescending { it.updatedAt }
-                        .thenByDescending { it.createdAt }
-                ).first()
+                val picked = matches.first()
                 ResolvedOrderCustomer(
                     customerId = picked.id,
                     linkedExistingCustomer = picked,
@@ -129,6 +130,7 @@ internal class StoreOrdersDelegate(
                 val newCustomer = CustomerEntity(
                     name = resolvedName,
                     phone = trimmedPhone,
+                    phoneNormalized = formattedPhone,
                     whatsapp = trimmedPhone,
                     address = order.address.trim(),
                     notes = "أُنشئ تلقائيًا من طلب أونلاين #$formattedOrderNum",
@@ -790,25 +792,24 @@ internal class StoreOrdersDelegate(
             // Strict customer linking: NEVER match by name for debt.
             // 1) order.customerId first
             // 2) normalized phone (digits + country code) ONLY on a unique match
-            val defaultCountryCode = db.storeSettingsDao().getSettings()?.defaultCountryCode ?: "20"
-            val customersList = db.customerDao().getAllCustomers().first()
+            val defaultCountryCode = db.storeSettingsDao().getSettings()?.defaultCountryCode
+                ?: com.example.util.PhoneNumberFormatter.DEFAULT_COUNTRY_CODE
             var targetCustomerId: String? = null
             if (!order.customerId.isNullOrBlank()) {
-                val matchedById = customersList.find { it.id == order.customerId }
+                val matchedById = db.customerDao().getCustomerById(order.customerId)
                 if (matchedById != null) {
                     targetCustomerId = matchedById.id
                 } else if (isCredit) {
                     throw IllegalStateException("العميل المحدد في الطلب غير موجود. يرجى تحديد عميل مسجل قبل تسليم الطلب الآجل.")
                 }
             } else {
-                val normalizedOrderPhone = com.example.util.DuplicateGuard.normalizePhoneWithCountryCode(
-                    order.customerPhone,
-                    defaultCountryCode
+                val normalizedOrderPhone = com.example.util.PhoneNumberFormatter.normalizeForMatching(
+                    rawPhone = order.customerPhone,
+                    defaultCountryCode = defaultCountryCode
                 )
                 if (normalizedOrderPhone.isNotEmpty()) {
-                    val phoneMatches = customersList.filter {
-                        com.example.util.DuplicateGuard.normalizePhoneWithCountryCode(it.phone, defaultCountryCode) == normalizedOrderPhone
-                    }
+                    healUnnormalizedCustomerPhones(defaultCountryCode)
+                    val phoneMatches = db.customerDao().findCustomersByNormalizedPhone(normalizedOrderPhone)
                     when {
                         phoneMatches.size == 1 -> {
                             targetCustomerId = phoneMatches.first().id
@@ -834,7 +835,7 @@ internal class StoreOrdersDelegate(
                 }
             }
             resolvedCustomerId = targetCustomerId ?: order.customerId
-            val targetCustomerEntity = targetCustomerId?.let { id -> customersList.find { it.id == id } }
+            val targetCustomerEntity = targetCustomerId?.let { id -> db.customerDao().getCustomerById(id) }
 
             // Enforce customer credit limit on deferred online order delivery (mirrors POS createSale)
             if (roundedOrderRemaining > 0.0 && targetCustomerEntity != null &&
@@ -1064,6 +1065,7 @@ internal class StoreOrdersDelegate(
                         referenceId = sale.id,
                         referenceNumber = "ORD-${order.orderNumber}",
                         category = "مبيعات أونلاين",
+                        paymentMethod = effectivePaymentMethod.trim().ifBlank { "نقدي" },
                         notes = "تحصيل طلب مسلم #${order.orderNumber} ($effectivePaymentMethod)",
                         userId = currentUser?.id ?: ""
                     )

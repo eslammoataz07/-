@@ -302,11 +302,12 @@ fun DuplicateCustomersMergeDialog(
     customers: List<CustomerEntity>,
     defaultCountryCode: String,
     currency: String,
+    preloadedGroups: List<com.example.util.DuplicateCustomerGroup>? = null,
     onDismiss: () -> Unit,
     onMerge: (sourceId: String, targetId: String, adminPin: String) -> Unit
 ) {
-    val groups = remember(customers, defaultCountryCode) {
-        CustomerAccountUtils.findDuplicateCustomerGroups(customers, defaultCountryCode)
+    val groups = remember(customers, defaultCountryCode, preloadedGroups) {
+        preloadedGroups ?: CustomerAccountUtils.findDuplicateCustomerGroups(customers, defaultCountryCode)
     }
     var selectedTargetId by remember { mutableStateOf<String?>(null) }
     var selectedSourceId by remember { mutableStateOf<String?>(null) }

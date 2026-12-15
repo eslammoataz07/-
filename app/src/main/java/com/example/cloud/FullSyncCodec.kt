@@ -366,24 +366,34 @@ object FullSyncCodec {
         put("referenceId", t.referenceId ?: JSONObject.NULL)
         put("referenceNumber", t.referenceNumber)
         put("category", t.category)
+        put("paymentMethod", t.paymentMethod)
         put("notes", t.notes)
         put("userId", t.userId)
         put("date", t.date)
     }
 
-    fun decodeFinancialTransaction(obj: JSONObject): FinancialTransactionEntity = FinancialTransactionEntity(
-        id = obj.getString("id"),
-        accountId = obj.getString("accountId"),
-        targetAccountId = obj.optNullableString("targetAccountId"),
-        type = obj.getString("type"),
-        amount = obj.optDoubleSafe("amount"),
-        referenceId = obj.optNullableString("referenceId"),
-        referenceNumber = obj.optString("referenceNumber", ""),
-        category = obj.optString("category", ""),
-        notes = obj.optString("notes", ""),
-        userId = obj.optString("userId", ""),
-        date = obj.optLong("date", System.currentTimeMillis())
-    )
+    fun decodeFinancialTransaction(obj: JSONObject): FinancialTransactionEntity {
+        val txType = obj.getString("type")
+        val notes = obj.optString("notes", "")
+        val rawMethod = obj.optString("paymentMethod", "").trim()
+        val resolvedMethod = rawMethod.ifEmpty {
+            com.example.util.SplitPaymentCalculator.extractExplicitMethodFromNote(notes)
+        }
+        return FinancialTransactionEntity(
+            id = obj.getString("id"),
+            accountId = obj.getString("accountId"),
+            targetAccountId = obj.optNullableString("targetAccountId"),
+            type = txType,
+            amount = obj.optDoubleSafe("amount"),
+            referenceId = obj.optNullableString("referenceId"),
+            referenceNumber = obj.optString("referenceNumber", ""),
+            category = obj.optString("category", ""),
+            paymentMethod = resolvedMethod,
+            notes = notes,
+            userId = obj.optString("userId", ""),
+            date = obj.optLong("date", System.currentTimeMillis())
+        )
+    }
 
     // -------------------------------------------------------------------------
     // Customer Ledger & Supplier Ledger (runningBalance excluded — recomputed locally!)

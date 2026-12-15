@@ -355,6 +355,7 @@ object BackupHelper {
                 put("referenceId", t.referenceId ?: JSONObject.NULL)
                 put("referenceNumber", t.referenceNumber)
                 put("category", t.category)
+                put("paymentMethod", t.paymentMethod)
                 put("notes", t.notes)
                 put("userId", t.userId)
                 put("date", t.date)
@@ -795,12 +796,23 @@ object BackupHelper {
                         }
                     }
 
-                    // E. Restore Customers
+                    // E. Restore Customers (recompute local derived phoneNormalized using restored defaultCountryCode)
                     if (root.has("customers")) {
+                        val restoredDefaultCountryCode = root.optJSONObject("store_settings")
+                            ?.optString("defaultCountryCode", PhoneNumberFormatter.DEFAULT_COUNTRY_CODE)
+                            ?.trim()
+                            ?.ifBlank { PhoneNumberFormatter.DEFAULT_COUNTRY_CODE }
+                            ?: PhoneNumberFormatter.DEFAULT_COUNTRY_CODE
                         val custArray = root.getJSONArray("customers")
                         for (i in 0 until custArray.length()) {
                             val obj = custArray.getJSONObject(i)
-                            db.customerDao().insertCustomer(EntityJsonCodec.decodeCustomer(obj))
+                            val decoded = EntityJsonCodec.decodeCustomer(obj)
+                            val norm = PhoneNumberFormatter.normalizeForMatching(
+                                rawPhone = decoded.phone,
+                                rawWhatsapp = decoded.whatsapp,
+                                defaultCountryCode = restoredDefaultCountryCode
+                            )
+                            db.customerDao().insertCustomer(decoded.copy(phoneNormalized = norm))
                         }
                     }
 
@@ -1116,16 +1128,36 @@ object BackupHelper {
                     val txArray = root.getJSONArray("financial_transactions")
                     for (i in 0 until txArray.length()) {
                         val obj = txArray.getJSONObject(i)
+                        val txType = obj.getString("type")
+                        val txNotes = obj.optString("notes", "")
+                        val refId = if (obj.has("referenceId") && !obj.isNull("referenceId")) obj.getString("referenceId") else null
+                        val rawMethod = obj.optString("paymentMethod", "").trim()
+                        val resolvedMethod = rawMethod.ifEmpty {
+                            val explicit = SplitPaymentCalculator.extractExplicitMethodFromNote(txNotes)
+                            when {
+                                explicit.isNotEmpty() -> explicit
+                                txType == TransactionType.SALE_PAYMENT.name -> {
+                                    val saleMethod = refId?.let { db.saleDao().getSaleById(it)?.paymentMethod }.orEmpty()
+                                    SplitPaymentCalculator.cleanSingleMethodLabel(saleMethod, "نقدي")
+                                }
+                                txType == TransactionType.PURCHASE_PAYMENT.name -> {
+                                    val poMethod = refId?.let { db.purchaseDao().getPurchaseById(it)?.paymentMethod }.orEmpty()
+                                    SplitPaymentCalculator.cleanSingleMethodLabel(poMethod, "نقدي")
+                                }
+                                else -> ""
+                            }
+                        }
                         val tx = FinancialTransactionEntity(
                             id = obj.getString("id"),
                             accountId = obj.getString("accountId"),
                             targetAccountId = if (obj.has("targetAccountId") && !obj.isNull("targetAccountId")) obj.getString("targetAccountId") else null,
-                            type = obj.getString("type"),
+                            type = txType,
                             amount = obj.optDouble("amount", 0.0),
-                            referenceId = if (obj.has("referenceId") && !obj.isNull("referenceId")) obj.getString("referenceId") else null,
+                            referenceId = refId,
                             referenceNumber = obj.optString("referenceNumber", ""),
                             category = obj.optString("category", ""),
-                            notes = obj.optString("notes", ""),
+                            paymentMethod = resolvedMethod,
+                            notes = txNotes,
                             userId = obj.optString("userId", ""),
                             date = obj.optLong("date", System.currentTimeMillis())
                         )

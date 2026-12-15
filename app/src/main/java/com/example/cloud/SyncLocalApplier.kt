@@ -629,8 +629,19 @@ class SyncLocalApplier(
                 if (!shouldApplyMaster(line.table, line.id, existing?.updatedAt, existing?.deviceId, line, isSnapshot)) {
                     return SingleLineOutcome(false)
                 }
-                val decoded = EntityJsonCodec.decodeCustomer(payload, existing, excluded)
-                    .copy(updatedAt = maxOf(line.updatedAt, payload.optLong("updatedAt", 0L)), deviceId = line.deviceId)
+                val defaultCountryCode = db.storeSettingsDao().getSettings()?.defaultCountryCode
+                    ?: com.example.util.PhoneNumberFormatter.DEFAULT_COUNTRY_CODE
+                val rawDecoded = EntityJsonCodec.decodeCustomer(payload, existing, excluded)
+                val computedNorm = com.example.util.PhoneNumberFormatter.normalizeForMatching(
+                    rawPhone = rawDecoded.phone,
+                    rawWhatsapp = rawDecoded.whatsapp,
+                    defaultCountryCode = defaultCountryCode
+                )
+                val decoded = rawDecoded.copy(
+                    phoneNormalized = computedNorm,
+                    updatedAt = maxOf(line.updatedAt, payload.optLong("updatedAt", 0L)),
+                    deviceId = line.deviceId
+                )
                 db.customerDao().insertCustomer(decoded)
                 db.syncDao().deleteTombstonesByIds(line.table, listOf(line.id))
                 affected.customerIds.add(decoded.id)
@@ -679,6 +690,9 @@ class SyncLocalApplier(
                 val decoded = EntityJsonCodec.decodeStoreSettings(payload, existing, excluded)
                     .copy(updatedAt = maxOf(line.updatedAt, payload.optLong("updatedAt", 0L)), deviceId = line.deviceId)
                 db.storeSettingsDao().updateSettings(decoded)
+                if (existing == null || existing.defaultCountryCode.trim() != decoded.defaultCountryCode.trim()) {
+                    recomputeAllCustomerPhoneNormalizedLocal(decoded.defaultCountryCode)
+                }
                 SingleLineOutcome(true)
             }
 
@@ -761,7 +775,21 @@ class SyncLocalApplier(
             SyncTableRegistry.TABLE_FINANCIAL_TRANSACTIONS -> {
                 if (queryFinancialTransactionById(line.id) != null) return SingleLineOutcome(false)
                 val raw = FullSyncCodec.decodeFinancialTransaction(payload)
+                val resolvedPaymentMethod = raw.paymentMethod.ifBlank {
+                    when (raw.type) {
+                        TransactionType.SALE_PAYMENT.name -> {
+                            val saleMethod = raw.referenceId?.let { db.saleDao().getSaleById(it)?.paymentMethod }.orEmpty()
+                            com.example.util.SplitPaymentCalculator.resolveTransactionPaymentMethod("", raw.notes, saleMethod)
+                        }
+                        TransactionType.PURCHASE_PAYMENT.name -> {
+                            val poMethod = raw.referenceId?.let { db.purchaseDao().getPurchaseById(it)?.paymentMethod }.orEmpty()
+                            com.example.util.SplitPaymentCalculator.cleanSingleMethodLabel(poMethod, "نقدي")
+                        }
+                        else -> ""
+                    }
+                }
                 val decoded = raw.copy(
+                    paymentMethod = resolvedPaymentMethod,
                     referenceNumber = rewriteRenumberedRef(raw.referenceId, raw.referenceNumber)
                 )
                 db.accountDao().insertTransaction(decoded)
@@ -1587,7 +1615,7 @@ class SyncLocalApplier(
     }
 
     private fun queryFinancialTransactionById(id: String): FinancialTransactionEntity? {
-        db.openHelper.readableDatabase.query("SELECT id, accountId, targetAccountId, type, amount, referenceId, referenceNumber, category, notes, userId, date FROM financial_transactions WHERE id = ? LIMIT 1", arrayOf(id)).use { c ->
+        db.openHelper.readableDatabase.query("SELECT id, accountId, targetAccountId, type, amount, referenceId, referenceNumber, category, paymentMethod, notes, userId, date FROM financial_transactions WHERE id = ? LIMIT 1", arrayOf(id)).use { c ->
             if (!c.moveToFirst()) return null
             return FinancialTransactionEntity(
                 id = c.getString(0),
@@ -1598,9 +1626,10 @@ class SyncLocalApplier(
                 referenceId = if (c.isNull(5)) null else c.getString(5),
                 referenceNumber = c.getString(6),
                 category = c.getString(7),
-                notes = c.getString(8),
-                userId = c.getString(9),
-                date = c.getLong(10)
+                paymentMethod = c.getString(8),
+                notes = c.getString(9),
+                userId = c.getString(10),
+                date = c.getLong(11)
             )
         }
     }
@@ -1702,6 +1731,28 @@ class SyncLocalApplier(
                 details = c.getString(4),
                 timestamp = c.getLong(5)
             )
+        }
+    }
+
+    private suspend fun recomputeAllCustomerPhoneNormalizedLocal(defaultCountryCode: String) {
+        val cleanCode = defaultCountryCode.trim().ifBlank { com.example.util.PhoneNumberFormatter.DEFAULT_COUNTRY_CODE }
+        val batchSize = 500
+        var lastId = ""
+        while (true) {
+            val page = db.customerDao().getCustomersPageAfterId(lastId, batchSize)
+            if (page.isEmpty()) break
+            lastId = page.last().id
+            for (c in page) {
+                val norm = com.example.util.PhoneNumberFormatter.normalizeForMatching(
+                    rawPhone = c.phone,
+                    rawWhatsapp = c.whatsapp,
+                    defaultCountryCode = cleanCode
+                )
+                if (norm != c.phoneNormalized) {
+                    db.customerDao().updateCustomerPhoneNormalized(c.id, norm)
+                }
+            }
+            if (page.size < batchSize) break
         }
     }
 

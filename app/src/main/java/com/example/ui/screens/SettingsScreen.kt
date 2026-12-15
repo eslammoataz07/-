@@ -539,6 +539,41 @@ fun SettingsScreen(
                                     modifier = Modifier.fillMaxWidth().testTag("default_country_code_input"),
                                     singleLine = true
                                 )
+                                val phoneRecomputeProgress by viewModel.customerPhoneRecomputeProgress.collectAsState()
+                                phoneRecomputeProgress?.let { (processed, total) ->
+                                    Spacer(Modifier.height(8.dp))
+                                    Card(
+                                        colors = CardDefaults.cardColors(
+                                            containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f)
+                                        ),
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.fillMaxWidth().testTag("phone_recompute_progress_card")
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Text(
+                                                text = if (total > 0) {
+                                                    "جاري تحديث فهرس أرقام هواتف العملاء ($processed / $total)..."
+                                                } else {
+                                                    "جاري تحديث فهرس أرقام هواتف العملاء..."
+                                                },
+                                                style = MaterialTheme.typography.bodySmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                                            )
+                                            if (total > 0) {
+                                                LinearProgressIndicator(
+                                                    progress = { (processed.toFloat() / total.toFloat()).coerceIn(0f, 1f) },
+                                                    modifier = Modifier.fillMaxWidth()
+                                                )
+                                            } else {
+                                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                            }
+                                        }
+                                    }
+                                }
                             }
 
                             item {

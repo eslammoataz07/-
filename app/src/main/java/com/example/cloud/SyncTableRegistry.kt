@@ -120,7 +120,7 @@ object SyncTableRegistry {
             tableName = TABLE_CUSTOMERS,
             labelAr = "العملاء",
             kind = SyncTableKind.MASTER,
-            excludedColumns = setOf("balance")
+            excludedColumns = setOf("balance", "phoneNormalized")
         ),
         SyncTableSpec(
             tableName = TABLE_ACCOUNTS,

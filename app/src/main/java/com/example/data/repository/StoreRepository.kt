@@ -348,9 +348,113 @@ class StoreRepository(
         db.storeSettingsDao().updateSettings(it)
     }
 
-    suspend fun updateSettings(settings: StoreSettingsEntity, currentUser: UserEntity?) {
+    suspend fun computeCustomerNormalizedPhone(
+        phone: String,
+        whatsapp: String = "",
+        defaultCountryCode: String? = null
+    ): String {
+        val code = defaultCountryCode?.takeIf { it.isNotBlank() }
+            ?: db.storeSettingsDao().getSettings()?.defaultCountryCode
+            ?: com.example.util.PhoneNumberFormatter.DEFAULT_COUNTRY_CODE
+        return com.example.util.PhoneNumberFormatter.normalizeForMatching(
+            rawPhone = phone,
+            rawWhatsapp = whatsapp,
+            defaultCountryCode = code
+        )
+    }
+
+    /**
+     * Recomputes `customers.phoneNormalized` in bounded keyset batches (`LIMIT 500`) without
+     * firing sync triggers (`phoneNormalized` is a local derived column excluded from sync).
+     * Returns the number of customer rows updated.
+     */
+    suspend fun recomputeAllCustomerNormalizedPhones(
+        defaultCountryCode: String,
+        onProgress: ((processed: Int, total: Int) -> Unit)? = null
+    ): Int {
+        val cleanCode = defaultCountryCode.trim().ifBlank { com.example.util.PhoneNumberFormatter.DEFAULT_COUNTRY_CODE }
+        val total = db.customerDao().getCustomersCount()
+        if (total == 0) {
+            onProgress?.invoke(0, 0)
+            return 0
+        }
+        val batchSize = 500
+        var lastId = ""
+        var processed = 0
+        var updatedCount = 0
+        onProgress?.invoke(0, total)
+        while (true) {
+            val page = db.customerDao().getCustomersPageAfterId(lastId, batchSize)
+            if (page.isEmpty()) break
+            lastId = page.last().id
+            val toUpdate = ArrayList<Pair<String, String>>(page.size)
+            for (c in page) {
+                val computed = com.example.util.PhoneNumberFormatter.normalizeForMatching(
+                    rawPhone = c.phone,
+                    rawWhatsapp = c.whatsapp,
+                    defaultCountryCode = cleanCode
+                )
+                if (computed != c.phoneNormalized) {
+                    toUpdate.add(c.id to computed)
+                }
+            }
+            if (toUpdate.isNotEmpty()) {
+                db.withTransaction {
+                    for ((cid, norm) in toUpdate) {
+                        db.customerDao().updateCustomerPhoneNormalized(cid, norm)
+                    }
+                }
+                updatedCount += toUpdate.size
+            }
+            processed += page.size
+            onProgress?.invoke(minOf(processed, total), total)
+            if (page.size < batchSize) break
+        }
+        return updatedCount
+    }
+
+    private suspend fun healUnnormalizedCustomerPhones(defaultCountryCode: String) {
+        val unnormalized = db.customerDao().findUnnormalizedCustomersWithPhone()
+        if (unnormalized.isEmpty()) return
+        for (c in unnormalized) {
+            val norm = com.example.util.PhoneNumberFormatter.normalizeForMatching(
+                rawPhone = c.phone,
+                rawWhatsapp = c.whatsapp,
+                defaultCountryCode = defaultCountryCode
+            )
+            if (norm.isNotEmpty()) {
+                db.customerDao().updateCustomerPhoneNormalized(c.id, norm)
+            }
+        }
+    }
+
+    /**
+     * Indexed duplicate-customer query using `index_customers_phoneNormalized` (never scans full table in RAM).
+     */
+    suspend fun findDuplicateCustomerGroupsFromDb(): List<com.example.util.DuplicateCustomerGroup> {
+        val defaultCountryCode = db.storeSettingsDao().getSettings()?.defaultCountryCode
+            ?: com.example.util.PhoneNumberFormatter.DEFAULT_COUNTRY_CODE
+        healUnnormalizedCustomerPhones(defaultCountryCode)
+        val dupCandidates = db.customerDao().getDuplicateActiveCustomersByNormalizedPhone()
+        return com.example.util.CustomerAccountUtils.findDuplicateCustomerGroups(
+            customers = dupCandidates,
+            defaultCountryCode = defaultCountryCode
+        )
+    }
+
+    suspend fun updateSettings(
+        settings: StoreSettingsEntity,
+        currentUser: UserEntity?,
+        onPhoneRecomputeProgress: ((processed: Int, total: Int) -> Unit)? = null
+    ) {
         requireAuthorizedActor(currentUser, Permissions.SETTINGS_EDIT, "تعديل إعدادات المتجر")
+        val previousCode = db.storeSettingsDao().getSettings()?.defaultCountryCode
+            ?: com.example.util.PhoneNumberFormatter.DEFAULT_COUNTRY_CODE
         db.storeSettingsDao().updateSettings(settings)
+        val newCode = settings.defaultCountryCode.trim().ifBlank { com.example.util.PhoneNumberFormatter.DEFAULT_COUNTRY_CODE }
+        if (newCode != previousCode.trim()) {
+            recomputeAllCustomerNormalizedPhones(newCode, onPhoneRecomputeProgress)
+        }
     }
 
     // Permission Enforcement
@@ -894,10 +998,25 @@ class StoreRepository(
         if (customer.isUnreliable || customer.unreliableReason.isNotBlank()) {
             requirePermission(validActor, Permissions.CUSTOMERS_MANAGE, "تحديد العميل كغير ملتزم")
         }
-        val existingCustomers = db.customerDao().getAllCustomersList()
-        DuplicateGuard.validateCustomerPhoneUniqueness(customer, existingCustomers, isDeactivatingOnly = false)
+        val defaultCountryCode = db.storeSettingsDao().getSettings()?.defaultCountryCode
+            ?: com.example.util.PhoneNumberFormatter.DEFAULT_COUNTRY_CODE
+        val normPhone = com.example.util.PhoneNumberFormatter.normalizeForMatching(
+            rawPhone = customer.phone,
+            rawWhatsapp = customer.whatsapp,
+            defaultCountryCode = defaultCountryCode
+        )
+        if (normPhone.isNotEmpty()) {
+            healUnnormalizedCustomerPhones(defaultCountryCode)
+            val dupCustomer = db.customerDao().findOtherCustomerByNormalizedPhone(normPhone, customer.id)
+            if (dupCustomer != null) {
+                throw DuplicateEntityException("العميل مسجل من قبل (${dupCustomer.name})")
+            }
+        }
         val actor = validActor
-        val normalizedCustomer = customer.copy(balance = round2(customer.balance))
+        val normalizedCustomer = customer.copy(
+            phoneNormalized = normPhone,
+            balance = round2(customer.balance)
+        )
         db.customerDao().insertCustomer(normalizedCustomer)
         if (normalizedCustomer.isUnreliable) {
             db.auditLogDao().insertLog(
@@ -933,14 +1052,29 @@ class StoreRepository(
         if (!validActor.hasPermission(Permissions.CUSTOMERS_VIEW) && !validActor.hasPermission(Permissions.CUSTOMERS_MANAGE)) {
             requirePermission(validActor, Permissions.CUSTOMERS_VIEW, "تعديل بيانات عميل")
         }
-        val existingCustomers = db.customerDao().getAllCustomersList()
-        val existing = existingCustomers.firstOrNull { it.id == customer.id } ?: db.customerDao().getCustomerById(customer.id)
+        val existing = db.customerDao().getCustomerById(customer.id)
+        val defaultCountryCode = db.storeSettingsDao().getSettings()?.defaultCountryCode
+            ?: com.example.util.PhoneNumberFormatter.DEFAULT_COUNTRY_CODE
+        val normPhone = com.example.util.PhoneNumberFormatter.normalizeForMatching(
+            rawPhone = customer.phone,
+            rawWhatsapp = customer.whatsapp,
+            defaultCountryCode = defaultCountryCode
+        )
+        val existingNorm = existing?.phoneNormalized?.ifBlank {
+            com.example.util.PhoneNumberFormatter.normalizeForMatching(existing.phone, existing.whatsapp, defaultCountryCode)
+        }.orEmpty()
         val isDeactivatingOnly = !customer.isActive && (
             existing == null ||
             existing.isActive ||
-            DuplicateGuard.normalizePhone(existing.phone) == DuplicateGuard.normalizePhone(customer.phone)
+            existingNorm == normPhone
         )
-        DuplicateGuard.validateCustomerPhoneUniqueness(customer, existingCustomers, isDeactivatingOnly = isDeactivatingOnly)
+        if (!isDeactivatingOnly && normPhone.isNotEmpty()) {
+            healUnnormalizedCustomerPhones(defaultCountryCode)
+            val dupCustomer = db.customerDao().findOtherCustomerByNormalizedPhone(normPhone, customer.id)
+            if (dupCustomer != null) {
+                throw DuplicateEntityException("العميل مسجل من قبل (${dupCustomer.name})")
+            }
+        }
         val unreliableChanged = existing == null ||
                 customer.isUnreliable != existing.isUnreliable ||
                 customer.unreliableReason != existing.unreliableReason
@@ -948,7 +1082,10 @@ class StoreRepository(
             requirePermission(validActor, Permissions.CUSTOMERS_MANAGE, "تعديل حالة التزام العميل")
         }
         // Never allow profile edits to modify account balance!
-        val safeCustomer = customer.copy(balance = existing?.balance ?: customer.balance)
+        val safeCustomer = customer.copy(
+            phoneNormalized = normPhone,
+            balance = existing?.balance ?: customer.balance
+        )
         db.customerDao().updateCustomer(safeCustomer)
         if (unreliableChanged && (customer.isUnreliable || existing?.isUnreliable == true)) {
             db.auditLogDao().insertLog(
@@ -1071,9 +1208,19 @@ class StoreRepository(
             if (target.notes.isNotBlank()) mergedNotesParts.add(target.notes.trim())
             if (source.notes.isNotBlank()) mergedNotesParts.add("ملاحظات مدموجة من «${source.name}»: ${source.notes.trim()}")
             mergedNotesParts.add("تم دمج العميل «${source.name}» (${source.id}) في هذا الحساب")
+            val mergedPhone = target.phone.ifBlank { source.phone }
+            val mergedWa = target.whatsapp.ifBlank { source.whatsapp }
+            val defaultCountryCode = db.storeSettingsDao().getSettings()?.defaultCountryCode
+                ?: com.example.util.PhoneNumberFormatter.DEFAULT_COUNTRY_CODE
+            val mergedPhoneNormalized = com.example.util.PhoneNumberFormatter.normalizeForMatching(
+                rawPhone = mergedPhone,
+                rawWhatsapp = mergedWa,
+                defaultCountryCode = defaultCountryCode
+            )
             val updatedTarget = target.copy(
-                phone = target.phone.ifBlank { source.phone },
-                whatsapp = target.whatsapp.ifBlank { source.whatsapp },
+                phone = mergedPhone,
+                phoneNormalized = mergedPhoneNormalized,
+                whatsapp = mergedWa,
                 address = target.address.ifBlank { source.address },
                 creditLimit = maxOf(target.creditLimit, source.creditLimit),
                 creditDays = maxOf(target.creditDays, source.creditDays),
@@ -1236,7 +1383,8 @@ class StoreRepository(
         val accountsById = db.accountDao().getAllAccountsList().associateBy { it.id }
         return txs.map { tx ->
             com.example.util.SalePaymentBreakdownItem(
-                method = com.example.util.SplitPaymentCalculator.extractPaymentMethodFromNote(
+                method = com.example.util.SplitPaymentCalculator.resolveTransactionPaymentMethod(
+                    paymentMethodColumn = tx.paymentMethod,
                     notes = tx.notes,
                     fallbackMethod = sale?.paymentMethod ?: "نقدي"
                 ),
@@ -1276,7 +1424,8 @@ class StoreRepository(
             val txs = db.accountDao().getTransactionsByReference(TransactionType.SALE_PAYMENT.name, sale.id)
             if (txs.isNotEmpty()) {
                 for (tx in txs) {
-                    val method = com.example.util.SplitPaymentCalculator.extractPaymentMethodFromNote(
+                    val method = com.example.util.SplitPaymentCalculator.resolveTransactionPaymentMethod(
+                        paymentMethodColumn = tx.paymentMethod,
                         notes = tx.notes,
                         fallbackMethod = sale.paymentMethod
                     )
@@ -1284,7 +1433,7 @@ class StoreRepository(
                 }
             } else if (sale.paidAtSale > 0.0 || sale.paidAmount > 0.0) {
                 val fallbackPaid = if (sale.paidAtSale > 0.0 || sale.creditAtSale > 0.0) sale.paidAtSale else sale.paidAmount
-                val cleanMethod = com.example.util.SplitPaymentCalculator.extractPaymentMethodFromNote("", sale.paymentMethod)
+                val cleanMethod = com.example.util.SplitPaymentCalculator.cleanSingleMethodLabel(sale.paymentMethod, "نقدي")
                 addAmount(cleanMethod, fallbackPaid)
             }
             val creditAmt = if (sale.paidAtSale > 0.0 || sale.creditAtSale > 0.0) sale.creditAtSale else sale.remainingAmount

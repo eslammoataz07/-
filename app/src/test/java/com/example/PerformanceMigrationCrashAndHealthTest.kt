@@ -154,8 +154,8 @@ class PerformanceMigrationCrashAndHealthTest {
                     "INSERT INTO sale_items (id, saleId, productId, productName, sku, unitPrice, buyCost, quantity, discount, subtotal, itemType, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, 'PRODUCT', '')"
                 )
                 val txStmt = sqlDb.compileStatement(
-                    "INSERT INTO financial_transactions (id, accountId, targetAccountId, type, amount, referenceId, referenceNumber, category, notes, userId, date) " +
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, '', '', 'u1', ?)"
+                    "INSERT INTO financial_transactions (id, accountId, targetAccountId, type, amount, referenceId, referenceNumber, category, notes, userId, date, paymentMethod) " +
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, '', '', 'u1', ?, '')"
                 )
 
                 val txTypes = arrayOf("SALE", "EXPENSE", "INCOME", "PERSONAL_WITHDRAWAL", "PERSONAL_DEPOSIT", "TRANSFER")
@@ -631,11 +631,17 @@ class PerformanceMigrationCrashAndHealthTest {
             File("schemas/com.example.data.local.AppDatabase/18.json"),
             File("app/schemas/com.example.data.local.AppDatabase/18.json")
         ).firstOrNull { it.exists() }
-        assertNotNull("Expected Room schema export 18.json to exist", schema18File)
 
-        val schema18 = JSONObject(schema18File!!.readText()).getJSONObject("database")
-        val entities = schema18.getJSONArray("entities")
-        val setupQueries = schema18.optJSONArray("setupQueries")
+        val baseSchemaFile = schema18File ?: listOf(
+            File("schemas/com.example.data.local.AppDatabase/14.json"),
+            File("app/schemas/com.example.data.local.AppDatabase/14.json")
+        ).firstOrNull { it.exists() }
+        assertNotNull("Expected Room schema export 18.json or 14.json to exist", baseSchemaFile)
+
+        val baseSchema = JSONObject(baseSchemaFile!!.readText()).getJSONObject("database")
+        val entities = baseSchema.getJSONArray("entities")
+        val setupQueries = baseSchema.optJSONArray("setupQueries")
+        val builtFromV14 = schema18File == null
 
         val config = SupportSQLiteOpenHelper.Configuration.builder(app)
             .name(dbName)
@@ -659,6 +665,12 @@ class PerformanceMigrationCrashAndHealthTest {
                             db.execSQL(setupQueries.getString(i))
                         }
                     }
+                    if (builtFromV14) {
+                        AppDatabase.MIGRATION_14_15.migrate(db)
+                        AppDatabase.MIGRATION_15_16.migrate(db)
+                        AppDatabase.MIGRATION_16_17.migrate(db)
+                        AppDatabase.MIGRATION_17_18.migrate(db)
+                    }
                     // Seed representative rows before upgrade
                     db.execSQL("INSERT INTO categories (id, name, description, parentId, iconName, createdAt, updatedAt, deviceId) VALUES ('c18', 'تصنيف 18', '', NULL, 'cat', 1000, 1000, NULL)")
                     db.execSQL("INSERT INTO products (id, name, sku, barcode, description, categoryId, brand, buyPrice, sellPrice, wholesalePrice, specialPrice, minAllowedPrice, minStock, maxStock, currentStock, unit, supplierId, isActive, hasExpiry, expiryDate, batchNumber, imageUri, itemType, recipeNotes, createdAt, updatedAt, deviceId) VALUES ('p18', 'صنف 18', 'SKU18', 'BAR18', '', 'c18', '', 10.0, 20.0, 0.0, 0.0, 0.0, 5.0, 0.0, 50.0, 'قطعة', NULL, 1, 0, NULL, '', NULL, 'PRODUCT', '', 1000, 1000, NULL)")
@@ -676,10 +688,15 @@ class PerformanceMigrationCrashAndHealthTest {
         rawHelper.writableDatabase.close()
         rawHelper.close()
 
-        // Open with Room v19 using MIGRATION_18_19 — Room validates exact v19 schema + all 29 indices!
+        // Open with current Room schema using MIGRATION_18_19..MIGRATION_21_22 — validates full upgrade & all 29 v19 indices!
         val upgradedDb = Room.databaseBuilder(app, AppDatabase::class.java, dbName)
             .allowMainThreadQueries()
-            .addMigrations(AppDatabase.MIGRATION_18_19)
+            .addMigrations(
+                AppDatabase.MIGRATION_18_19,
+                AppDatabase.MIGRATION_19_20,
+                AppDatabase.MIGRATION_20_21,
+                AppDatabase.MIGRATION_21_22
+            )
             .addCallback(AppDatabase.SYNC_TRIGGERS_CALLBACK)
             .build()
 
