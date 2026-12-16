@@ -360,6 +360,21 @@ object InvoiceRenderer {
         }
     }
 
+    internal interface PdfDocumentTestBridge {
+        fun createPdfDocument(): PdfDocument
+        fun startPage(pdf: PdfDocument, pageInfo: PdfDocument.PageInfo): PdfDocument.Page
+        fun finishPage(pdf: PdfDocument, page: PdfDocument.Page)
+        fun closePdfDocument(pdf: PdfDocument)
+    }
+
+    private val testBridge: PdfDocumentTestBridge? by lazy {
+        try {
+            java.util.ServiceLoader.load(PdfDocumentTestBridge::class.java).firstOrNull()
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     @Volatile
     var pdfReflectionCountForTest: Int = 0
 
@@ -370,22 +385,12 @@ object InvoiceRenderer {
     internal fun createCompatiblePdfDocument(
         isRobolectric: Boolean = isRobolectricRuntime()
     ): PdfDocument {
-        val pdf = PdfDocument()
         if (!isRobolectric) {
-            return pdf
+            return PdfDocument()
         }
-        try {
-            pdfReflectionCountForTest++
-            val field = PdfDocument::class.java.getDeclaredField("mNativeDocument")
-            field.isAccessible = true
-            val currentVal = field.getLong(pdf)
-            if (currentVal == 0L) {
-                // Running on JVM/Robolectric where nativeCreateDocument() returns 0
-                field.setLong(pdf, 1L)
-            }
-        } catch (_: Throwable) {
-        }
-        return pdf
+        val bridge = testBridge ?: return PdfDocument()
+        pdfReflectionCountForTest++
+        return bridge.createPdfDocument()
     }
 
     internal fun safeClosePdfDocument(
@@ -396,19 +401,15 @@ object InvoiceRenderer {
             pdf.close()
             return
         }
-        try {
+        val bridge = testBridge
+        if (bridge != null) {
             pdfReflectionCountForTest++
-            val field = PdfDocument::class.java.getDeclaredField("mNativeDocument")
-            field.isAccessible = true
-            if (field.getLong(pdf) == 1L) {
-                field.setLong(pdf, 0L)
-                return
+            bridge.closePdfDocument(pdf)
+        } else {
+            try {
+                pdf.close()
+            } catch (_: Throwable) {
             }
-        } catch (_: Throwable) {
-        }
-        try {
-            pdf.close()
-        } catch (_: Throwable) {
         }
     }
 
@@ -426,18 +427,33 @@ object InvoiceRenderer {
                 val prefix = if (document.type == InvoiceType.PURCHASE) "Purchase" else "Invoice"
                 File(outputDir, "${prefix}_${com.example.util.InvoiceNumbering.format(document.invoiceNumber)}.pdf")
             }
+            com.example.util.StorageSpaceHelper.ensureSufficientStorage(
+                targetPath = targetFile,
+                minBytes = 256L * 1024L,
+                actionLabelAr = "حفظ الفاتورة PDF"
+            )
             val pageCount = pdf.pages.size.coerceAtLeast(1)
-            FileOutputStream(targetFile).use { fos ->
-                try {
-                    pdf.writeTo(fos)
-                } catch (_: Throwable) {
+            try {
+                FileOutputStream(targetFile).use { fos ->
+                    try {
+                        pdf.writeTo(fos)
+                    } catch (t: Throwable) {
+                        if (!isRobo) throw t
+                    }
                 }
+            } catch (t: Throwable) {
+                runCatching { if (targetFile.exists()) targetFile.delete() }
+                safeClosePdfDocument(pdf, isRobo)
+                throw t
             }
             safeClosePdfDocument(pdf, isRobo)
             if (isRobo && targetFile.length() == 0L) {
                 // Fallback minimal valid PDF stream for JVM/Robolectric environments where nativeWriteTo is a stub
                 val minimalPdf = "%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Count $pageCount >> endobj\n%%EOF\n"
                 targetFile.writeBytes(minimalPdf.toByteArray(Charsets.UTF_8))
+            } else if (!isRobo && targetFile.length() == 0L) {
+                runCatching { if (targetFile.exists()) targetFile.delete() }
+                return null
             }
             targetFile
         } catch (e: Exception) {
@@ -477,30 +493,9 @@ object InvoiceRenderer {
         if (!isRobolectric) {
             return pdf.startPage(pageInfo)
         }
-        return try {
-            pdf.startPage(pageInfo)
-        } catch (_: Throwable) {
-            pdfReflectionCountForTest++
-            val bmp = Bitmap.createBitmap(
-                pageInfo.pageWidth.coerceAtLeast(1),
-                pageInfo.pageHeight.coerceAtLeast(1),
-                Bitmap.Config.ARGB_8888
-            )
-            val canvas = Canvas(bmp)
-            val pageCtor = PdfDocument.Page::class.java.getDeclaredConstructor(
-                Canvas::class.java,
-                PdfDocument.PageInfo::class.java
-            )
-            pageCtor.isAccessible = true
-            val page = pageCtor.newInstance(canvas, pageInfo)
-            try {
-                val curField = PdfDocument::class.java.getDeclaredField("mCurrentPage")
-                curField.isAccessible = true
-                curField.set(pdf, page)
-            } catch (_: Throwable) {
-            }
-            page
-        }
+        val bridge = testBridge ?: return pdf.startPage(pageInfo)
+        pdfReflectionCountForTest++
+        return bridge.startPage(pdf, pageInfo)
     }
 
     internal fun finishPageCompat(
@@ -512,21 +507,12 @@ object InvoiceRenderer {
             pdf.finishPage(page)
             return
         }
-        try {
+        val bridge = testBridge
+        if (bridge != null) {
+            pdfReflectionCountForTest++
+            bridge.finishPage(pdf, page)
+        } else {
             pdf.finishPage(page)
-        } catch (_: Throwable) {
-            try {
-                pdfReflectionCountForTest++
-                val pagesField = PdfDocument::class.java.getDeclaredField("mPages")
-                pagesField.isAccessible = true
-                @Suppress("UNCHECKED_CAST")
-                val list = pagesField.get(pdf) as? MutableList<PdfDocument.PageInfo>
-                list?.add(page.info)
-                val curField = PdfDocument::class.java.getDeclaredField("mCurrentPage")
-                curField.isAccessible = true
-                curField.set(pdf, null)
-            } catch (_: Throwable) {
-            }
         }
     }
 

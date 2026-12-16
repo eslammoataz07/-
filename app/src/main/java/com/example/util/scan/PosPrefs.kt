@@ -3,6 +3,7 @@ package com.example.util.scan
 import android.content.Context
 import android.content.SharedPreferences
 import com.example.util.pos.HeldSalesStore
+import java.lang.ref.WeakReference
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -28,7 +29,7 @@ object PosPrefs {
     private const val KEY_CASHIER_MODE_ENABLED = "cashier_mode_enabled"
 
     @Volatile
-    private var appContextRef: Context? = null
+    private var cachedAppContextRef: WeakReference<Context>? = null
 
     @Volatile
     private var cachedSp: SharedPreferences? = null
@@ -38,20 +39,20 @@ object PosPrefs {
 
     fun init(context: Context) {
         val appCtx = context.applicationContext ?: context
-        appContextRef = appCtx
         HeldSalesStore.init(appCtx)
         val sp = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        cachedAppContextRef = WeakReference(appCtx)
         cachedSp = sp
         _state.value = readFromSp(sp)
     }
 
     private fun prefs(context: Context): SharedPreferences {
-        val existing = cachedSp
-        if (existing != null) return existing
         val appCtx = context.applicationContext ?: context
-        appContextRef = appCtx
+        val existing = cachedSp
+        if (existing != null && cachedAppContextRef?.get() === appCtx) return existing
         HeldSalesStore.init(appCtx)
         return appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).also {
+            cachedAppContextRef = WeakReference(appCtx)
             cachedSp = it
         }
     }
@@ -77,7 +78,7 @@ object PosPrefs {
             .putBoolean(KEY_SCANNER_VIBRATION_ENABLED, data.scannerVibrationEnabled)
             .putBoolean(KEY_EXTERNAL_SCANNER_ENABLED, data.externalScannerEnabled)
             .putBoolean(KEY_CASHIER_MODE_ENABLED, data.cashierModeEnabled)
-            .commit()
+            .apply()
         _state.value = data
     }
 
@@ -100,14 +101,14 @@ object PosPrefs {
         update(context) { it.copy(cashierModeEnabled = enabled) }
 
     fun clear(context: Context) {
-        prefs(context).edit().clear().commit()
+        prefs(context).edit().clear().apply()
         HeldSalesStore.clear(context)
         _state.value = PosPreferencesData()
     }
 
     fun clearIfInitialized() {
-        val ctx = appContextRef ?: return
-        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().clear().commit()
+        val sp = cachedSp ?: return
+        sp.edit().clear().apply()
         HeldSalesStore.clearIfInitialized()
         _state.value = PosPreferencesData()
     }

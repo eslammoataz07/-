@@ -903,7 +903,7 @@ class StoreRepository(
 
     suspend fun supplierHasHistory(supplierId: String): Boolean {
         val supp = db.supplierDao().getSupplierById(supplierId) ?: return false
-        if (supp.balance != 0.0) return true
+        if (abs(round2(supp.balance)) > 0.005) return true
         if (db.supplierDao().getPurchaseCountForSupplier(supplierId) > 0) return true
         if (db.supplierDao().getReturnCountForSupplier(supplierId) > 0) return true
         return false
@@ -1590,6 +1590,13 @@ class StoreRepository(
     ) = db.withTransaction {
         requireAuthorizedActor(currentUser, Permissions.INVENTORY_ADJUST, "تعديل المخزون")
         val prod = db.productDao().getProductById(productId) ?: return@withTransaction
+        if (prod.itemType == ItemType.SERVICE.name) {
+            throw IllegalArgumentException("الخدمات (${prod.name}) ليس لها مخزون لتعديله")
+        }
+        val allowNegativeStock = db.storeSettingsDao().getSettings()?.allowNegativeStock ?: false
+        if (!allowNegativeStock && newStock < 0.0) {
+            throw IllegalArgumentException("لا يمكن تعيين رصيد مخزون سالب عند إيقاف البيع بالسالب")
+        }
         val delta = newStock - prod.currentStock
         db.productDao().setStock(productId, newStock)
         db.stockMovementDao().insertMovement(
@@ -1620,19 +1627,26 @@ class StoreRepository(
         currentUser: UserEntity?
     ): InventoryCountEntity = db.withTransaction {
         val actor = requireAuthorizedActor(currentUser, Permissions.INVENTORY_ADJUST, "اعتماد الجرد الفعلي للمخزون")
+        if (adjustments.isEmpty()) {
+            throw IllegalArgumentException("قائمة الجرد الفعلي فارغة")
+        }
         val countId = UUID.randomUUID().toString()
         val countItems = mutableListOf<InventoryCountItemEntity>()
         var totalSystem = 0.0
         var totalActual = 0.0
         var totalVariance = 0.0
 
-        for ((productId, actualQty) in adjustments) {
+        for ((productId, rawActualQty) in adjustments) {
+            if (rawActualQty < 0.0 || rawActualQty.isNaN() || rawActualQty.isInfinite()) {
+                throw IllegalArgumentException("الكمية الفعلية للجرد لا يمكن أن تكون سالبة")
+            }
             val prod = db.productDao().getProductById(productId) ?: continue
+            if (prod.itemType == ItemType.SERVICE.name) continue
             val systemQty = prod.currentStock
-            val variance = actualQty - systemQty
-            totalSystem += systemQty
-            totalActual += actualQty
-            totalVariance += variance
+            val variance = round2(rawActualQty - systemQty)
+            totalSystem = round2(totalSystem + systemQty)
+            totalActual = round2(totalActual + rawActualQty)
+            totalVariance = round2(totalVariance + variance)
 
             countItems.add(
                 InventoryCountItemEntity(
@@ -1640,7 +1654,7 @@ class StoreRepository(
                     productId = prod.id,
                     productName = prod.name,
                     systemQty = systemQty,
-                    actualQty = actualQty,
+                    actualQty = rawActualQty,
                     varianceQty = variance,
                     unitCost = prod.buyPrice
                 )
@@ -1648,20 +1662,24 @@ class StoreRepository(
 
             if (variance != 0.0) {
                 val movementType = if (variance > 0) StockMovementType.INVENTORY_SURPLUS else StockMovementType.INVENTORY_DEFICIT
-                db.productDao().setStock(prod.id, actualQty)
+                db.productDao().setStock(prod.id, rawActualQty)
                 db.stockMovementDao().insertMovement(
                     StockMovementEntity(
                         productId = prod.id,
                         productName = prod.name,
                         type = movementType.name,
                         quantityChange = variance,
-                        remainingStockAfter = actualQty,
+                        remainingStockAfter = rawActualQty,
                         referenceId = countId,
                         notes = "تسوية جرد فعلي ($title)",
                         userId = actor.id
                     )
                 )
             }
+        }
+
+        if (countItems.isEmpty()) {
+            throw IllegalArgumentException("لا توجد أصناف مخزنية صالحة لاعتماد الجرد")
         }
 
         val countEntity = InventoryCountEntity(
@@ -1675,9 +1693,7 @@ class StoreRepository(
             userId = actor.id
         )
         db.inventoryCountDao().insertCount(countEntity)
-        if (countItems.isNotEmpty()) {
-            db.inventoryCountDao().insertCountItems(countItems)
-        }
+        db.inventoryCountDao().insertCountItems(countItems)
         db.auditLogDao().insertLog(
             AuditLogEntity(
                 userId = actor.id,

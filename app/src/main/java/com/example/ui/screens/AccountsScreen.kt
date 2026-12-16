@@ -306,7 +306,12 @@ fun TransferMoneyDialog(
                     items(accounts, key = { it.id }, contentType = { "account" }) { acc ->
                         FilterChip(
                             selected = fromAccountId == acc.id,
-                            onClick = { fromAccountId = acc.id },
+                            onClick = {
+                                fromAccountId = acc.id
+                                if (toAccountId == acc.id) {
+                                    toAccountId = accounts.firstOrNull { it.id != acc.id }?.id ?: ""
+                                }
+                            },
                             label = { Text(acc.name) }
                         )
                     }
@@ -315,13 +320,23 @@ fun TransferMoneyDialog(
                 Spacer(modifier = Modifier.height(8.dp))
 
                 Text("إلى الحساب (المستلم):", style = MaterialTheme.typography.labelSmall)
-                androidx.compose.foundation.lazy.LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    items(accounts.filter { it.id != fromAccountId }, key = { it.id }, contentType = { "account" }) { acc ->
-                        FilterChip(
-                            selected = toAccountId == acc.id,
-                            onClick = { toAccountId = acc.id },
-                            label = { Text(acc.name) }
-                        )
+                val availableTargets = accounts.filter { it.id != fromAccountId }
+                if (availableTargets.isEmpty()) {
+                    Text(
+                        text = "يجب وجود حسابين مختلفين على الأقل لإجراء التحويل",
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(vertical = 4.dp)
+                    )
+                } else {
+                    androidx.compose.foundation.lazy.LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(availableTargets, key = { it.id }, contentType = { "account" }) { acc ->
+                            FilterChip(
+                                selected = toAccountId == acc.id,
+                                onClick = { toAccountId = acc.id },
+                                label = { Text(acc.name) }
+                            )
+                        }
                     }
                 }
 
@@ -348,15 +363,21 @@ fun TransferMoneyDialog(
 
                 Spacer(modifier = Modifier.height(16.dp))
 
+                val parsedTransferAmount = amountInput.toDoubleOrNull() ?: 0.0
+                val isTransferValid = parsedTransferAmount > 0.0 &&
+                    fromAccountId.isNotBlank() &&
+                    toAccountId.isNotBlank() &&
+                    fromAccountId != toAccountId
+
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = onDismiss, modifier = Modifier.weight(1f)) { Text("إلغاء") }
                     Button(
                         onClick = {
-                            val amount = amountInput.toDoubleOrNull() ?: 0.0
-                            if (amount > 0 && fromAccountId.isNotBlank() && toAccountId.isNotBlank() && fromAccountId != toAccountId) {
-                                onConfirm(fromAccountId, toAccountId, amount, notes)
+                            if (isTransferValid) {
+                                onConfirm(fromAccountId, toAccountId, parsedTransferAmount, notes)
                             }
                         },
+                        enabled = isTransferValid,
                         modifier = Modifier.weight(1.5f)
                     ) {
                         Text("تأكيد التحويل")

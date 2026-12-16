@@ -306,7 +306,9 @@ fun NewPurchaseForm(
         paidAmountInput = String.format(Locale.US, "%.2f", subtotal)
     }
 
-    val paidAmount = com.example.util.round2(paidAmountInput.toDoubleOrNull() ?: subtotal)
+    val paidAmount = com.example.util.round2(
+        if (paidAmountInput.isBlank()) 0.0 else (paidAmountInput.toDoubleOrNull() ?: 0.0)
+    )
     val remaining = com.example.util.round2((subtotal - paidAmount).coerceAtLeast(0.0))
 
     Column(
@@ -330,7 +332,7 @@ fun NewPurchaseForm(
                     Icon(Icons.Default.LocalShipping, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                     Spacer(modifier = Modifier.width(10.dp))
                     Column {
-                        Text("المورد المورد:", style = MaterialTheme.typography.labelSmall)
+                        Text("المورد:", style = MaterialTheme.typography.labelSmall)
                         Text(selectedSupplier?.name ?: "مورد عام (نقدي)", fontWeight = FontWeight.Bold)
                     }
                 }
@@ -456,6 +458,25 @@ fun NewPurchaseForm(
             )
         }
 
+        val purchaseValidationError = when {
+            purchaseCart.isEmpty() -> null
+            paidAmount < 0.0 -> "المبلغ المدفوع لا يمكن أن يكون سالباً"
+            paidAmount > subtotal + 0.005 -> "المبلغ المدفوع أكبر من إجمالي فاتورة الشراء"
+            paidAmount > 0.0 && selectedAccountId.isNullOrBlank() -> "يرجى اختيار الخزينة أو الحساب لسداد الدفعة"
+            remaining > 0.0 && selectedSupplier == null -> "الشراء بالآجل يتطلب تحديد مورد مسجل"
+            else -> null
+        }
+
+        if (purchaseValidationError != null) {
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = purchaseValidationError,
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall,
+                fontWeight = FontWeight.Bold
+            )
+        }
+
         Spacer(modifier = Modifier.height(10.dp))
 
         Button(
@@ -468,7 +489,7 @@ fun NewPurchaseForm(
                     onSuccess = onSuccess
                 )
             },
-            enabled = purchaseCart.isNotEmpty(),
+            enabled = purchaseCart.isNotEmpty() && purchaseValidationError == null,
             modifier = Modifier.fillMaxWidth().testTag("confirm_purchase_button")
         ) {
             Icon(Icons.Default.Save, contentDescription = null)

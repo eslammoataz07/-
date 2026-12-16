@@ -205,12 +205,23 @@ object ReportPdfExporter {
             }
 
             checkCancelled(isCancelled)
+            com.example.util.StorageSpaceHelper.ensureSufficientStorage(
+                targetPath = outputFile,
+                actionLabelAr = "تصدير التقرير PDF"
+            )
             outputFile.parentFile?.mkdirs()
-            FileOutputStream(outputFile).use { fos ->
-                try {
-                    pdf.writeTo(fos)
-                } catch (_: Throwable) {
+            try {
+                FileOutputStream(outputFile).use { fos ->
+                    try {
+                        pdf.writeTo(fos)
+                    } catch (t: Throwable) {
+                        if (!isRobo) throw t
+                    }
                 }
+            } catch (t: Throwable) {
+                runCatching { if (outputFile.exists()) outputFile.delete() }
+                if (t is CancellationException) throw t
+                throw com.example.util.StorageSpaceHelper.toStorageIOException(t, "تعذر حفظ ملف التقرير PDF")
             }
         } finally {
             InvoiceRenderer.safeClosePdfDocument(pdf, isRobo)
@@ -229,6 +240,9 @@ object ReportPdfExporter {
             sb.append("2 0 obj << /Type /Pages /Count ").append(totalPages).append(" >> endobj\n")
             sb.append("%%EOF\n")
             outputFile.writeBytes(sb.toString().toByteArray(Charsets.UTF_8))
+        } else if (!isRobo && outputFile.length() == 0L) {
+            runCatching { if (outputFile.exists()) outputFile.delete() }
+            throw java.io.IOException("ملف التقرير PDF الناتج فارغ؛ يرجى التحقق من مساحة التخزين.")
         }
 
         onProgress?.invoke(ReportExportProgress(100, "اكتمل إنشاء ملف PDF", totalDataRows, totalDataRows))

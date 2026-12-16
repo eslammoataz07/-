@@ -82,20 +82,26 @@ class MainActivity : FragmentActivity() {
 
     override fun onStart() {
         super.onStart()
-        (application as? MatgariApp)?.cloudSyncManager?.startForegroundSync(lifecycleScope)
+        val app = application as? MatgariApp
+        if (app?.isDatabaseReady() == true) {
+            app.cloudSyncManager.startForegroundSync(lifecycleScope)
+        }
     }
 
     override fun onResume() {
         super.onResume()
-        val highRefresh = DisplayRefreshRateHelper.isHighRefreshRateEnabled(this)
+        val highRefresh = DisplayRefreshRateHelper.isHighRefreshRateEnabledNonBlocking()
         applyPreferredRefreshRate(this, highRefresh)
         com.example.util.PerfDiagnostics.attachToActivity(this)
     }
 
     override fun onStop() {
         super.onStop()
-        (application as? MatgariApp)?.cloudSyncManager?.stopForegroundSync()
-        viewModel.invalidateScreenReauth()
+        val app = application as? MatgariApp
+        if (app?.isDatabaseReady() == true) {
+            app.cloudSyncManager.stopForegroundSync()
+            viewModel.invalidateScreenReauth()
+        }
     }
 
     override fun onDestroy() {
@@ -106,19 +112,111 @@ class MainActivity : FragmentActivity() {
     @OptIn(ExperimentalMaterial3Api::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val highRefresh = DisplayRefreshRateHelper.isHighRefreshRateEnabled(this)
+        val highRefresh = DisplayRefreshRateHelper.isHighRefreshRateEnabledNonBlocking()
         applyPreferredRefreshRate(this, highRefresh)
         com.example.util.PerfDiagnostics.attachToActivity(this)
         enableEdgeToEdge()
         handleNavigationIntent(intent)
 
         setContent {
-            MatgariRootApp(
-                viewModel = viewModel,
-                pendingDeepLinkScreen = pendingDeepLinkScreen,
-                pendingDeepLinkSettingsPage = pendingDeepLinkSettingsPage,
-                pendingDeepLinkNoteId = pendingDeepLinkNoteId
+            val matgariApp = application as? MatgariApp
+            val dbFailure by matgariApp?.dbStartupFailure?.collectAsStateWithLifecycle()
+                ?: remember { mutableStateOf<DbStartupFailure?>(null) }
+
+            if (dbFailure != null) {
+                MatgariTheme {
+                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                        DatabaseStartupErrorScreen(
+                            failure = dbFailure!!,
+                            onRetry = { matgariApp?.retryDatabaseStartup() }
+                        )
+                    }
+                }
+            } else {
+                MatgariRootApp(
+                    viewModel = viewModel,
+                    pendingDeepLinkScreen = pendingDeepLinkScreen,
+                    pendingDeepLinkSettingsPage = pendingDeepLinkSettingsPage,
+                    pendingDeepLinkNoteId = pendingDeepLinkNoteId
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun DatabaseStartupErrorScreen(
+    failure: DbStartupFailure,
+    onRetry: () -> Unit
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("db_startup_error_screen"),
+        color = MaterialTheme.colorScheme.background
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(24.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                color = MaterialTheme.colorScheme.errorContainer,
+                modifier = Modifier.size(84.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = if (failure.isDiskFull) Icons.Default.SdStorage else Icons.Default.ErrorOutline,
+                        contentDescription = "خطأ في قاعدة البيانات",
+                        tint = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.size(44.dp)
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(16.dp))
+            Text(
+                text = if (failure.isDiskFull) "مساحة التخزين ممتلئة" else "تعذر فتح قاعدة البيانات",
+                style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
+                color = MaterialTheme.colorScheme.error,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.testTag("db_startup_error_title")
             )
+            Spacer(modifier = Modifier.height(10.dp))
+            Text(
+                text = failure.messageAr,
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+                textAlign = TextAlign.Center
+            )
+            if (failure.technicalSummary.isNotBlank()) {
+                Spacer(modifier = Modifier.height(12.dp))
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant
+                ) {
+                    Text(
+                        text = failure.technicalSummary,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(24.dp))
+            Button(
+                onClick = onRetry,
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("db_startup_retry_btn")
+            ) {
+                Icon(Icons.Default.Refresh, contentDescription = null)
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("إعادة المحاولة")
+            }
         }
     }
 }
@@ -143,12 +241,24 @@ fun MatgariRootApp(
             val deepLinkScreen by pendingDeepLinkScreen.collectAsStateWithLifecycle()
             val deepLinkSettingsPage by pendingDeepLinkSettingsPage.collectAsStateWithLifecycle()
             val deepLinkNoteId by pendingDeepLinkNoteId.collectAsStateWithLifecycle()
-            var currentScreen by remember {
-                mutableStateOf<AppScreen>(pendingDeepLinkScreen.value ?: AppScreen.Dashboard)
+            val settingsPageSaver = remember {
+                androidx.compose.runtime.saveable.Saver<SettingsPage?, String>(
+                    save = { it?.name.orEmpty() },
+                    restore = { raw -> if (raw.isBlank()) null else SettingsPage.entries.firstOrNull { it.name == raw } }
+                )
             }
-            var pendingSettingsTargetPage by remember { mutableStateOf<SettingsPage?>(null) }
-            var previousScreen by remember { mutableStateOf<AppScreen>(AppScreen.Dashboard) }
-            var lastNonProtectedScreen by remember { mutableStateOf<AppScreen>(AppScreen.Dashboard) }
+            var currentScreen by rememberSaveable(stateSaver = AppScreen.Saver) {
+                mutableStateOf(pendingDeepLinkScreen.value ?: AppScreen.Dashboard)
+            }
+            var pendingSettingsTargetPage by rememberSaveable(stateSaver = settingsPageSaver) {
+                mutableStateOf<SettingsPage?>(null)
+            }
+            var previousScreen by rememberSaveable(stateSaver = AppScreen.Saver) {
+                mutableStateOf<AppScreen>(AppScreen.Dashboard)
+            }
+            var lastNonProtectedScreen by rememberSaveable(stateSaver = AppScreen.Saver) {
+                mutableStateOf<AppScreen>(AppScreen.Dashboard)
+            }
             var reauthTicker by remember { mutableLongStateOf(0L) }
 
                     LaunchedEffect(deepLinkScreen, deepLinkSettingsPage) {
@@ -186,14 +296,14 @@ fun MatgariRootApp(
                     }
 
                     var selectedSaleForDetails by remember { mutableStateOf<SaleEntity?>(null) }
-                    var showUserSwitchDialog by remember { mutableStateOf(false) }
-                    var showGlobalSearchDialog by remember { mutableStateOf(false) }
-                    var showGlobalQuickActions by remember { mutableStateOf(false) }
-                    var showSimpleAlertsDialog by remember { mutableStateOf(false) }
+                    var showUserSwitchDialog by rememberSaveable { mutableStateOf(false) }
+                    var showGlobalSearchDialog by rememberSaveable { mutableStateOf(false) }
+                    var showGlobalQuickActions by rememberSaveable { mutableStateOf(false) }
+                    var showSimpleAlertsDialog by rememberSaveable { mutableStateOf(false) }
                     var showCalculatorDialog by rememberSaveable { mutableStateOf(false) }
                     var showNotesDialog by rememberSaveable { mutableStateOf(false) }
-                    var activeDeepLinkNoteId by remember { mutableStateOf<String?>(null) }
-                    var preselectedBarcodeProductIds by remember { mutableStateOf<List<String>>(emptyList()) }
+                    var activeDeepLinkNoteId by rememberSaveable { mutableStateOf<String?>(null) }
+                    var preselectedBarcodeProductIds by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
 
                     LaunchedEffect(deepLinkNoteId) {
                         if (!deepLinkNoteId.isNullOrBlank()) {
@@ -267,7 +377,7 @@ fun MatgariRootApp(
                         }
                     }
 
-                    var showHelpAboutBeforeLogin by remember { mutableStateOf(false) }
+                    var showHelpAboutBeforeLogin by rememberSaveable { mutableStateOf(false) }
 
                     LaunchedEffect(pendingPinChangeUser?.id) {
                         if (pendingPinChangeUser != null) {

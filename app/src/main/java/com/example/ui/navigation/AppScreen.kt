@@ -89,6 +89,17 @@ sealed class AppScreen(val route: String, val title: String = route) {
             if (requiredSet.isEmpty()) return true
             return requiredSet.any { user.hasPermission(it) }
         }
+
+        fun fromRoute(route: String?): AppScreen? {
+            if (route.isNullOrBlank()) return null
+            return values().firstOrNull { it.route == route }
+        }
+
+        val Saver: androidx.compose.runtime.saveable.Saver<AppScreen, String> =
+            androidx.compose.runtime.saveable.Saver(
+                save = { it.route },
+                restore = { route -> fromRoute(route) ?: Dashboard }
+            )
     }
 }
 

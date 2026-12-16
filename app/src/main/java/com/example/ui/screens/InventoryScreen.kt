@@ -429,7 +429,7 @@ fun InventoryScreen(
         Dialog(onDismissRequest = { showActualCountSheet = false }) {
             Surface(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth().dialogMaxWidth().fillMaxHeight(0.9f)) {
                 ActualStockCountSheet(
-                    products = products,
+                    products = inventoryItems,
                     onApproveCount = { adjustments: List<Pair<ProductEntity, Double>> ->
                         val adjustmentsMap = adjustments.associate { it.first.id to it.second }
                         viewModel.approveInventoryCount(

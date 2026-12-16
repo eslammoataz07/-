@@ -1,7 +1,9 @@
 package com.example
 
 import android.app.Application
+import android.content.Context
 import android.os.StrictMode
+import androidx.annotation.VisibleForTesting
 import androidx.room.InvalidationTracker
 import coil.ImageLoader
 import coil.ImageLoaderFactory
@@ -32,10 +34,20 @@ import com.example.util.AutoBackupManager
 import com.example.util.DatabaseBackupUtils
 import com.example.util.DisplayRefreshRateHelper
 import com.example.util.PerfDiagnostics
+import com.example.util.StorageSpaceHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+
+data class DbStartupFailure(
+    val messageAr: String,
+    val technicalSummary: String = "",
+    val isDiskFull: Boolean = false
+)
 
 class MatgariApp : Application(), ImageLoaderFactory {
 
@@ -110,24 +122,78 @@ class MatgariApp : Application(), ImageLoaderFactory {
 
     var biometricAuthenticator: BiometricAuthenticator = AndroidBiometricAuthenticator()
 
+    private val _dbStartupFailure = MutableStateFlow<DbStartupFailure?>(null)
+    val dbStartupFailure: StateFlow<DbStartupFailure?> = _dbStartupFailure.asStateFlow()
+
+    @VisibleForTesting
+    internal var databaseOpenerForTesting: ((Context) -> AppDatabase)? = null
+
+    @VisibleForTesting
+    internal var dbHealthVerifierForTesting: ((AppDatabase) -> Unit)? = null
+
+    @VisibleForTesting
+    internal var strictModeThreadPolicyForTesting: StrictMode.ThreadPolicy? = null
+
+    fun isDatabaseReady(): Boolean = ::database.isInitialized && ::repository.isInitialized && _dbStartupFailure.value == null
+
     private val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun onCreate() {
         super.onCreate()
         com.example.util.LocalCrashLogger.install(this)
-        database = AppDatabase.getInstance(this)
+
+        if (BuildConfig.DEBUG) {
+            StrictMode.setThreadPolicy(
+                strictModeThreadPolicyForTesting ?: StrictMode.ThreadPolicy.Builder()
+                    .detectDiskReads()
+                    .detectDiskWrites()
+                    .detectNetwork()
+                    .penaltyLog()
+                    .build()
+            )
+            StrictMode.setVmPolicy(
+                StrictMode.VmPolicy.Builder()
+                    .detectLeakedClosableObjects()
+                    .detectActivityLeaks()
+                    .penaltyLog()
+                    .build()
+            )
+        }
+
+        initializeApplicationComponents()
+    }
+
+    fun retryDatabaseStartup() {
+        _dbStartupFailure.value = null
+        initializeApplicationComponents()
+    }
+
+    private fun initializeApplicationComponents() {
+        val dbResult = runCatching {
+            databaseOpenerForTesting?.invoke(this) ?: AppDatabase.getInstance(this)
+        }
+        val openedDb = dbResult.getOrElse { t ->
+            runCatching {
+                com.example.util.LocalCrashLogger.recordCrash(
+                    context = this,
+                    throwable = t,
+                    screenName = "StartupDbBuilder"
+                )
+            }
+            _dbStartupFailure.value = classifyDbFailure(t)
+            return
+        }
+
+        database = openedDb
         repository = StoreRepository(
             db = database,
             deviceIndexProvider = { deviceIdentity.deviceIndex }
         )
-        authManager = AuthManager.getInstance(this, database)
+        authManager = AuthManager.getInstance(this, database, deferInitialPrefsLoad = true)
         biometricSettings = authManager.biometricSettings
-        autoBackupManager = AutoBackupManager(this, database)
-        googleDriveManager = com.example.util.GoogleDriveManager(this, database)
-        com.example.util.invoice.PrinterPrefs.init(this)
-        com.example.util.scan.PosPrefs.init(this)
-        DisplayRefreshRateHelper.init(this)
-        PerfDiagnostics.init(this)
+        autoBackupManager = AutoBackupManager(this, database, deferInitialPrefsLoad = true)
+        googleDriveManager = com.example.util.GoogleDriveManager(this, database, deferInitialPrefsLoad = true)
+
         repository.onUserBiometricInvalidated = { userId ->
             biometricSettings.disableForUser(userId)
         }
@@ -166,46 +232,89 @@ class MatgariApp : Application(), ImageLoaderFactory {
         )
         cloudSyncManager.syncEngine = syncEngine
 
-        // مراقبة تعديلات جميع الجداول المشمولة في المزامنة والشبكة عند ارتباط المتجر
-        if (cloudSyncPrefs.linkedStoreId != null) {
-            ensureCloudMasterSyncHooksRegistered()
-        }
-
-        if (BuildConfig.DEBUG) {
-            StrictMode.setThreadPolicy(
-                StrictMode.ThreadPolicy.Builder()
-                    .detectDiskReads()
-                    .detectDiskWrites()
-                    .detectNetwork()
-                    .penaltyLog()
-                    .build()
-            )
-        }
-
-        // مهام التهيئة والنسخ الاحتياطي التلقائي على خيط IO بدون تجميد الواجهة
+        // مهام قراءة التفضيلات، فحص فتح قاعدة البيانات، والنسخ الاحتياطي التلقائي على خيط IO بدون تجميد الواجهة أو مخالفة StrictMode
         applicationScope.launch(Dispatchers.IO) {
-            database.syncDao().setDeviceId(deviceIdentity.deviceId)
-            repository.initializeCleanDatabase()
-            authManager.syncInitialSecurityState()
             runCatching {
-                DatabaseBackupUtils.backupDatabaseFile(
-                    context = this@MatgariApp,
-                    tag = "auto_startup",
-                    database = database
-                )
+                biometricSettings.reloadFromPrefs()
+                authManager.reloadFromPrefs()
+                autoBackupManager.reloadFromPrefs()
+                googleDriveManager.reloadFromPrefs()
+                com.example.util.invoice.PrinterPrefs.init(this@MatgariApp)
+                com.example.util.scan.PosPrefs.init(this@MatgariApp)
+                DisplayRefreshRateHelper.init(this@MatgariApp)
+                PerfDiagnostics.init(this@MatgariApp)
             }
-            autoBackupManager.startScheduleAndCatchUp()
-            if (cloudSyncManager.isCloudLinkActive()) {
-                ensureCloudMasterSyncHooksRegistered()
-                cloudSyncManager.touchDeviceLastSeenIfDue()
-                cloudSyncManager.refreshLocalSyncStats()
-                CloudMasterSyncWorker.scheduleOrCancel(
-                    context = this@MatgariApp,
-                    enabled = cloudSyncPrefs.autoSyncEnabled && !cloudSyncPrefs.requiresExplicitSyncConfirmation,
-                    wifiOnly = cloudSyncPrefs.wifiOnlySync
-                )
+
+            val openFailure = runCatching {
+                dbHealthVerifierForTesting?.invoke(database) ?: run {
+                    database.openHelper.writableDatabase
+                }
+            }.exceptionOrNull()
+            if (openFailure != null) {
+                runCatching {
+                    com.example.util.LocalCrashLogger.recordCrash(
+                        context = this@MatgariApp,
+                        throwable = openFailure,
+                        screenName = "StartupDbOpen"
+                    )
+                }
+                _dbStartupFailure.value = classifyDbFailure(openFailure)
+                return@launch
+            }
+
+            runCatching {
+                if (cloudSyncPrefs.linkedStoreId != null) {
+                    ensureCloudMasterSyncHooksRegistered()
+                }
+                database.syncDao().setDeviceId(deviceIdentity.deviceId)
+                repository.initializeCleanDatabase()
+                authManager.syncInitialSecurityState()
+                runCatching {
+                    DatabaseBackupUtils.backupDatabaseFile(
+                        context = this@MatgariApp,
+                        tag = "auto_startup",
+                        database = database
+                    )
+                }
+                autoBackupManager.startScheduleAndCatchUp()
+                if (cloudSyncManager.isCloudLinkActive()) {
+                    ensureCloudMasterSyncHooksRegistered()
+                    cloudSyncManager.touchDeviceLastSeenIfDue()
+                    cloudSyncManager.refreshLocalSyncStats()
+                    CloudMasterSyncWorker.scheduleOrCancel(
+                        context = this@MatgariApp,
+                        enabled = cloudSyncPrefs.autoSyncEnabled && !cloudSyncPrefs.requiresExplicitSyncConfirmation,
+                        wifiOnly = cloudSyncPrefs.wifiOnlySync
+                    )
+                }
+            }.onFailure { err ->
+                runCatching {
+                    com.example.util.LocalCrashLogger.recordCrash(
+                        context = this@MatgariApp,
+                        throwable = err,
+                        screenName = "StartupDbInit"
+                    )
+                }
+                if (_dbStartupFailure.value == null) {
+                    _dbStartupFailure.value = classifyDbFailure(err)
+                }
             }
         }
+    }
+
+    private fun classifyDbFailure(t: Throwable): DbStartupFailure {
+        val isDiskFull = StorageSpaceHelper.isDiskFullThrowable(t)
+        val messageAr = if (isDiskFull) {
+            "مساحة التخزين ممتلئة؛ تعذر فتح قاعدة بيانات المتجر. يرجى تفريغ مساحة على الجهاز ثم إعادة المحاولة."
+        } else {
+            "تعذر فتح قاعدة بيانات المتجر (تلف في ملف البيانات أو تعذر الترقية). يُرجى الاحتفاظ بنسخة من ملفات التطبيق قبل أي إجراء ثم الضغط على إعادة المحاولة."
+        }
+        val summary = "${t::class.java.simpleName}: ${t.message?.take(180).orEmpty()}".trim()
+        return DbStartupFailure(
+            messageAr = messageAr,
+            technicalSummary = summary,
+            isDiskFull = isDiskFull
+        )
     }
 
     @Volatile

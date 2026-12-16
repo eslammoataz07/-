@@ -11,6 +11,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -109,14 +110,14 @@ fun PosCartPanel(
     val isCheckoutInProgress by viewModel.isCheckoutInProgress.collectAsStateWithLifecycle()
     val canViewCost = (currentUser?.hasPermission(Permissions.PRODUCTS_VIEW_COST) == true) && !cashierMode
 
-    var showCustomerPicker by remember { mutableStateOf(false) }
-    var openPickerForDeferred by remember { mutableStateOf(false) }
+    var showCustomerPicker by rememberSaveable { mutableStateOf(false) }
+    var openPickerForDeferred by rememberSaveable { mutableStateOf(false) }
     var itemForMaterialsEdit by remember { mutableStateOf<CartItem?>(null) }
-    var discountInput by remember { mutableStateOf(if (discount > 0) discount.toString() else "") }
-    var isDiscountPercent by remember { mutableStateOf(false) }
-    var showHoldCartDialog by remember { mutableStateOf(false) }
-    var holdCartLabelInput by remember { mutableStateOf("") }
-    var advancedOptionsExpanded by remember(cashierMode) { mutableStateOf(false) }
+    var discountInput by rememberSaveable { mutableStateOf(if (discount > 0) discount.toString() else "") }
+    var isDiscountPercent by rememberSaveable { mutableStateOf(false) }
+    var showHoldCartDialog by rememberSaveable { mutableStateOf(false) }
+    var holdCartLabelInput by rememberSaveable { mutableStateOf("") }
+    var advancedOptionsExpanded by rememberSaveable(cashierMode) { mutableStateOf(false) }
     val showAdvancedOptions = !cashierMode || advancedOptionsExpanded
 
     val saleLineInputs = remember(cart) {
@@ -179,15 +180,15 @@ fun PosCartPanel(
     val isCurrentCustomerCash = isCashCustomer(selectedCustomer)
     val paymentMethods = listOf("نقدي", "فيزا / بطاقة", "محفظة إلكترونية", "تحويل بنكي", "آجل (مديونية)")
     val splitPaidMethods = listOf("نقدي", "فيزا / بطاقة", "محفظة إلكترونية", "تحويل بنكي")
-    var selectedMethod by remember { mutableStateOf("نقدي") }
-    var selectedAccountId by remember { mutableStateOf(accounts.firstOrNull { it.isDefault }?.id ?: accounts.firstOrNull()?.id) }
-    var paidAmountInput by remember { mutableStateOf(String.format(Locale.US, "%.2f", grandTotal)) }
-    var tenderedAmountInput by remember { mutableStateOf("") }
-    var notes by remember { mutableStateOf("") }
+    var selectedMethod by rememberSaveable { mutableStateOf("نقدي") }
+    var selectedAccountId by rememberSaveable { mutableStateOf(accounts.firstOrNull { it.isDefault }?.id ?: accounts.firstOrNull()?.id) }
+    var paidAmountInput by rememberSaveable { mutableStateOf(String.format(Locale.US, "%.2f", grandTotal)) }
+    var tenderedAmountInput by rememberSaveable { mutableStateOf("") }
+    var notes by rememberSaveable { mutableStateOf("") }
 
     // Split payment state (optional; default off so single-payment cashier speed is untouched)
-    var isSplitPaymentMode by remember { mutableStateOf(false) }
-    var splitLineCounter by remember { mutableStateOf(2) }
+    var isSplitPaymentMode by rememberSaveable { mutableStateOf(false) }
+    var splitLineCounter by rememberSaveable { mutableIntStateOf(2) }
     var splitLines by remember {
         mutableStateOf(
             listOf(

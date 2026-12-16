@@ -42,16 +42,28 @@ object ReportExcelExporter {
         isCancelled: AtomicBoolean? = null,
         onProgress: ((ReportExportProgress) -> Unit)? = null
     ): Pair<Int, Int> {
+        com.example.util.StorageSpaceHelper.ensureSufficientStorage(
+            targetPath = outputFile,
+            actionLabelAr = "تصدير التقرير Excel"
+        )
         val safeMaxPerSheet = maxRowsPerSheet.coerceAtLeast(100)
-        return when (data.type) {
-            ReportExportType.COMPREHENSIVE_PNL -> exportComprehensivePnl(data, outputFile, isCancelled, onProgress)
-            ReportExportType.SALES_DETAILED -> exportSalesDetailed(db, data, outputFile, safeMaxPerSheet, isCancelled, onProgress)
-            ReportExportType.PURCHASES -> exportPurchases(data, outputFile, isCancelled, onProgress)
-            ReportExportType.EXPENSES_AND_INCOMES -> exportExpensesAndIncomes(data, outputFile, isCancelled, onProgress)
-            ReportExportType.RETURNS -> exportReturns(data, outputFile, isCancelled, onProgress)
-            ReportExportType.INVENTORY_AND_LOW_STOCK -> exportInventory(data, outputFile, isCancelled, onProgress)
-            ReportExportType.PARTIES_BALANCES_AND_AGING -> exportPartiesAndAging(data, outputFile, isCancelled, onProgress)
-            ReportExportType.ACCOUNTS_AND_CASH_RECONCILIATION -> exportAccountsAndCash(data, outputFile, isCancelled, onProgress)
+        return try {
+            when (data.type) {
+                ReportExportType.COMPREHENSIVE_PNL -> exportComprehensivePnl(data, outputFile, isCancelled, onProgress)
+                ReportExportType.SALES_DETAILED -> exportSalesDetailed(db, data, outputFile, safeMaxPerSheet, isCancelled, onProgress)
+                ReportExportType.PURCHASES -> exportPurchases(data, outputFile, isCancelled, onProgress)
+                ReportExportType.EXPENSES_AND_INCOMES -> exportExpensesAndIncomes(data, outputFile, isCancelled, onProgress)
+                ReportExportType.RETURNS -> exportReturns(data, outputFile, isCancelled, onProgress)
+                ReportExportType.INVENTORY_AND_LOW_STOCK -> exportInventory(data, outputFile, isCancelled, onProgress)
+                ReportExportType.PARTIES_BALANCES_AND_AGING -> exportPartiesAndAging(data, outputFile, isCancelled, onProgress)
+                ReportExportType.ACCOUNTS_AND_CASH_RECONCILIATION -> exportAccountsAndCash(data, outputFile, isCancelled, onProgress)
+            }
+        } catch (ce: CancellationException) {
+            runCatching { if (outputFile.exists()) outputFile.delete() }
+            throw ce
+        } catch (t: Throwable) {
+            runCatching { if (outputFile.exists()) outputFile.delete() }
+            throw com.example.util.StorageSpaceHelper.toStorageIOException(t, "تعذر إنشاء ملف التقرير Excel")
         }
     }
 

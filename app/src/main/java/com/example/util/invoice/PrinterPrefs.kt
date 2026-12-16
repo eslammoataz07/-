@@ -2,6 +2,7 @@ package com.example.util.invoice
 
 import android.content.Context
 import android.content.SharedPreferences
+import java.lang.ref.WeakReference
 
 enum class PrinterConnectionType(
     val code: String,
@@ -117,16 +118,23 @@ object PrinterPrefs {
     }
 
     @Volatile
-    private var lastKnownContext: Context? = null
+    private var cachedAppContextRef: WeakReference<Context>? = null
+
+    @Volatile
+    private var cachedSp: SharedPreferences? = null
 
     private fun prefs(context: Context): SharedPreferences {
         val appCtx = context.applicationContext ?: context
-        lastKnownContext = appCtx
-        return appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val existingSp = cachedSp
+        if (existingSp != null && cachedAppContextRef?.get() === appCtx) return existingSp
+        return appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).also {
+            cachedAppContextRef = WeakReference(appCtx)
+            cachedSp = it
+        }
     }
 
     fun init(context: Context) {
-        lastKnownContext = context.applicationContext ?: context
+        prefs(context)
     }
 
     /**
@@ -146,7 +154,7 @@ object PrinterPrefs {
             if (!sp.contains(KEY_DOCUMENT_CONNECTION_TYPE)) {
                 editor.putString(KEY_DOCUMENT_CONNECTION_TYPE, PrinterConnectionType.SYSTEM.code)
             }
-            editor.commit()
+            editor.apply()
         }
     }
 
@@ -246,7 +254,7 @@ object PrinterPrefs {
             .putLong(KEY_SLICE_DELAY_MS, data.sliceDelayMs.coerceIn(0L, 200L))
             .putLong(KEY_CLOSE_DRAIN_DELAY_MS, data.closeDrainDelayMs.coerceIn(0L, 5000L))
             .putString(KEY_RASTER_COMMAND_MODE, data.rasterCommandMode.name)
-            .commit()
+            .apply()
     }
 
     fun update(
@@ -270,10 +278,10 @@ object PrinterPrefs {
     }
 
     fun clear(context: Context) {
-        prefs(context).edit().clear().commit()
+        prefs(context).edit().clear().apply()
     }
 
     fun clearIfInitialized() {
-        lastKnownContext?.let { clear(it) }
+        cachedSp?.edit()?.clear()?.apply()
     }
 }

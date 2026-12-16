@@ -588,8 +588,8 @@ private fun ProfileMetricCard(
     title: String,
     value: String,
     color: Color,
-    subtitle: String? = null,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    subtitle: String? = null
 ) {
     Card(
         modifier = modifier,

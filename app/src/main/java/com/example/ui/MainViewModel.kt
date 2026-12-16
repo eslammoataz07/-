@@ -3,6 +3,7 @@ package com.example.ui
 import android.app.Application
 import android.content.Intent
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import com.example.MatgariApp
 import com.example.data.model.*
@@ -25,7 +26,10 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 
-class MainViewModel(application: Application) : AndroidViewModel(application) {
+class MainViewModel @JvmOverloads constructor(
+    application: Application,
+    private val savedStateHandle: SavedStateHandle = SavedStateHandle()
+) : AndroidViewModel(application) {
 
     private val repository: StoreRepository = (application as MatgariApp).repository
     val db = (application as MatgariApp).database
@@ -61,6 +65,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     companion object {
         const val CONFIRMATION_WORD_WIPE = "مسح"
         const val CONFIRMATION_WORD_RESTORE = "استعادة"
+        private const val SAVED_KEY_CART_JSON = "pos_saved_cart_json"
+        private const val SAVED_KEY_CUSTOMER_JSON = "pos_saved_customer_json"
+        private const val SAVED_KEY_DISCOUNT = "pos_saved_discount"
+        private const val SAVED_KEY_TAX_ENABLED = "pos_saved_tax_enabled"
     }
 
     // Store Settings
@@ -170,8 +178,52 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         currentSaleAttemptId ?: UUID.randomUUID().toString().also { currentSaleAttemptId = it }
     }
 
-    internal fun invalidateSaleAttemptId() = synchronized(saleAttemptLock) {
-        currentSaleAttemptId = null
+    internal fun invalidateSaleAttemptId() {
+        synchronized(saleAttemptLock) {
+            currentSaleAttemptId = null
+        }
+        persistPosStateToSavedState()
+    }
+
+    private fun persistPosStateToSavedState() {
+        runCatching {
+            val cartList = _cart.value
+            if (cartList.isEmpty()) {
+                savedStateHandle.remove<String>(SAVED_KEY_CART_JSON)
+            } else {
+                savedStateHandle[SAVED_KEY_CART_JSON] = PosSavedStateCodec.encodeCart(cartList)
+            }
+            val custJson = PosSavedStateCodec.encodeCustomer(_selectedCustomer.value)
+            if (custJson == null) {
+                savedStateHandle.remove<String>(SAVED_KEY_CUSTOMER_JSON)
+            } else {
+                savedStateHandle[SAVED_KEY_CUSTOMER_JSON] = custJson
+            }
+            savedStateHandle[SAVED_KEY_DISCOUNT] = _posDiscount.value
+            savedStateHandle[SAVED_KEY_TAX_ENABLED] = _posTaxEnabled.value
+        }
+    }
+
+    private fun restorePosStateFromSavedState() {
+        runCatching {
+            val cartJson = savedStateHandle.get<String>(SAVED_KEY_CART_JSON)
+            if (!cartJson.isNullOrBlank()) {
+                val restoredCart = PosSavedStateCodec.decodeCart(cartJson)
+                if (restoredCart.isNotEmpty()) {
+                    _cart.value = restoredCart
+                }
+            }
+            val custJson = savedStateHandle.get<String>(SAVED_KEY_CUSTOMER_JSON)
+            if (!custJson.isNullOrBlank()) {
+                _selectedCustomer.value = PosSavedStateCodec.decodeCustomer(custJson)
+            }
+            savedStateHandle.get<Double>(SAVED_KEY_DISCOUNT)?.let { disc ->
+                _posDiscount.value = com.example.util.round2(disc.coerceAtLeast(0.0))
+            }
+            savedStateHandle.get<Boolean>(SAVED_KEY_TAX_ENABLED)?.let { tax ->
+                _posTaxEnabled.value = tax
+            }
+        }
     }
 
     // Held POS Sales State
@@ -180,7 +232,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val heldSales: StateFlow<List<HeldSaleSummary>> = _heldSales.asStateFlow()
 
     init {
-        refreshHeldSales()
+        restorePosStateFromSavedState()
+        refreshHeldSalesAsync()
     }
 
     // Purchases Cart State
@@ -809,6 +862,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             invalidateSaleAttemptId()
         } else {
             _selectedCustomer.value = customer
+            persistPosStateToSavedState()
         }
     }
 
@@ -838,6 +892,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _posDiscount.value = com.example.util.round2(discount.coerceAtLeast(0.0))
         _posTaxEnabled.value = taxEnabled
         invalidateSaleAttemptId()
+    }
+
+    fun refreshHeldSalesAsync() {
+        viewModelScope.launch(Dispatchers.IO) {
+            refreshHeldSales()
+        }
     }
 
     fun refreshHeldSales() {

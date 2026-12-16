@@ -26,32 +26,42 @@ data class RecoveryQuestionsConfig(
 )
 
 class AuthManager private constructor(
-    private val context: Context,
+    context: Context,
     private val db: AppDatabase,
     val biometricSettings: BiometricSettingsManager = BiometricSettingsManager.getInstance(context),
-    prefsSuffix: String = ""
+    prefsSuffix: String = "",
+    private val deferInitialPrefsLoad: Boolean = false
 ) {
-    private val prefs: SharedPreferences =
-        context.getSharedPreferences(
+    private val appContext: Context = context.applicationContext ?: context
+    private val prefs: SharedPreferences by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        appContext.getSharedPreferences(
             if (prefsSuffix.isBlank()) "matgari_auth_lockout" else "matgari_auth_lockout_$prefsSuffix",
             Context.MODE_PRIVATE
         )
-    private val securityPrefs: SharedPreferences =
-        context.getSharedPreferences(
+    }
+    private val securityPrefs: SharedPreferences by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        appContext.getSharedPreferences(
             if (prefsSuffix.isBlank()) SECURITY_PREFS_NAME else "${SECURITY_PREFS_NAME}_$prefsSuffix",
             Context.MODE_PRIVATE
         )
+    }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     private val _appLockEnabled = MutableStateFlow(
-        securityPrefs.getBoolean(KEY_APP_LOCK_ENABLED, false)
+        if (deferInitialPrefsLoad) false else securityPrefs.getBoolean(KEY_APP_LOCK_ENABLED, false)
     )
     val appLockEnabled: StateFlow<Boolean> = _appLockEnabled.asStateFlow()
 
     private val _passwordResetNotice = MutableStateFlow(
-        securityPrefs.getString(KEY_PASSWORD_RESET_NOTICE, null)
+        if (deferInitialPrefsLoad) null else securityPrefs.getString(KEY_PASSWORD_RESET_NOTICE, null)
     )
     val passwordResetNotice: StateFlow<String?> = _passwordResetNotice.asStateFlow()
+
+    fun reloadFromPrefs() {
+        biometricSettings.reloadFromPrefs()
+        _appLockEnabled.value = securityPrefs.getBoolean(KEY_APP_LOCK_ENABLED, false)
+        _passwordResetNotice.value = securityPrefs.getString(KEY_PASSWORD_RESET_NOTICE, null)
+    }
 
     private val _currentUser = MutableStateFlow<UserEntity?>(null)
     val currentUser: StateFlow<UserEntity?> = _currentUser.asStateFlow()
@@ -1783,9 +1793,21 @@ class AuthManager private constructor(
         @Volatile
         private var instance: AuthManager? = null
 
-        fun getInstance(context: Context, db: AppDatabase): AuthManager {
+        fun getInstance(
+            context: Context,
+            db: AppDatabase,
+            deferInitialPrefsLoad: Boolean = false
+        ): AuthManager {
             return instance ?: synchronized(this) {
-                instance ?: AuthManager(context.applicationContext, db).also { instance = it }
+                instance ?: AuthManager(
+                    context = context.applicationContext,
+                    db = db,
+                    biometricSettings = BiometricSettingsManager.getInstance(
+                        context = context.applicationContext,
+                        deferInitialPrefsLoad = deferInitialPrefsLoad
+                    ),
+                    deferInitialPrefsLoad = deferInitialPrefsLoad
+                ).also { instance = it }
             }
         }
 

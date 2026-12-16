@@ -613,16 +613,21 @@ internal class StoreFinanceLedgerDelegate(
         repo.requireAuthorizedActor(currentUser, Permissions.SUPPLIERS_MANAGE, "سداد دفعة لمورد")
         val roundedAmount = round2(amount)
         require(roundedAmount > 0) { "مبلغ السداد يجب أن يكون أكبر من الصفر" }
-        val supplier = db.supplierDao().getSupplierById(supplierId) ?: return@withTransaction
+        require(supplierId.isNotBlank()) { "يجب تحديد المورد لسداد الدفعة" }
+        val supplier = db.supplierDao().getSupplierById(supplierId)
+            ?: throw IllegalArgumentException("المورد المحدد غير موجود")
+        require(accountId.isNotBlank()) { "يجب تحديد الخزينة أو الحساب لسداد الدفعة" }
+        val payAccount = db.accountDao().getAccountById(accountId)
+            ?: throw IllegalArgumentException("الخزينة أو الحساب المحدد غير موجود")
+        val cleanNotes = notes.trim()
         repo.postSupplierEntry(
             supplierId = supplierId,
             type = SupplierLedgerType.PAYMENT.name,
             debit = 0.0,
             credit = roundedAmount,
             userId = currentUser?.id ?: "",
-            notes = "سداد دفعة للمورد: $notes"
+            notes = if (cleanNotes.isBlank()) "سداد دفعة للمورد" else "سداد دفعة للمورد: $cleanNotes"
         )
-        val payAccount = db.accountDao().getAccountById(accountId)
         db.accountDao().adjustAccountBalance(accountId, -roundedAmount)
         db.accountDao().insertTransaction(
             FinancialTransactionEntity(
@@ -632,8 +637,8 @@ internal class StoreFinanceLedgerDelegate(
                 referenceId = supplierId,
                 referenceNumber = "PAY-SUPP",
                 category = "سداد مورد",
-                paymentMethod = payAccount?.name.orEmpty(),
-                notes = "سداد دفعة للمورد ${supplier.name}: $notes",
+                paymentMethod = payAccount.name,
+                notes = if (cleanNotes.isBlank()) "سداد دفعة للمورد ${supplier.name}" else "سداد دفعة للمورد ${supplier.name}: $cleanNotes",
                 userId = currentUser?.id ?: ""
             )
         )

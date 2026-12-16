@@ -88,11 +88,17 @@ object ProfitCalculator {
         val netRevenue = round2(grossSalesSum - returnsNetSum)
         val taxLiability = round2(totalTaxCollected - returnTaxSum)
 
-        // 3. Exact COGS (Cost of Goods Sold)
+        // 3. Exact COGS (Cost of Goods Sold) for non-voided sales
         var soldCostSum = 0.0
         var hasMissing = false
+        val activeSaleIds = activeSales.mapTo(HashSet(activeSales.size)) { it.id }
+        val activeSaleItems = if (periodSales.isEmpty()) {
+            periodSaleItems
+        } else {
+            periodSaleItems.filter { it.saleId in activeSaleIds }
+        }
 
-        for (item in periodSaleItems) {
+        for (item in activeSaleItems) {
             val unitCost = if (item.buyCost > 0.0) {
                 item.buyCost
             } else {

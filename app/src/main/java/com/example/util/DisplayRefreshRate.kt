@@ -37,6 +37,8 @@ object DisplayRefreshRateHelper {
         cachedEnabled = prefs(context).getBoolean(KEY_HIGH_REFRESH_RATE, true)
     }
 
+    fun isHighRefreshRateEnabledNonBlocking(): Boolean = cachedEnabled ?: true
+
     fun isHighRefreshRateEnabled(context: Context): Boolean {
         val cached = cachedEnabled
         if (cached != null) return cached
@@ -90,20 +92,13 @@ fun getDisplayModes(activity: Activity): Pair<ModeInfo, List<ModeInfo>> {
         return fallback to listOf(fallback)
     }
 
-    val currentMode: ModeInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-        val m = display.mode
-        ModeInfo(m.modeId, m.physicalWidth, m.physicalHeight, m.refreshRate)
-    } else {
-        ModeInfo(0, display.width, display.height, display.refreshRate)
-    }
+    val m = display.mode
+    val currentMode = ModeInfo(m.modeId, m.physicalWidth, m.physicalHeight, m.refreshRate)
 
-    val supportedModes: List<ModeInfo> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+    val supportedModes: List<ModeInfo> =
         display.supportedModes?.map {
             ModeInfo(it.modeId, it.physicalWidth, it.physicalHeight, it.refreshRate)
         }?.takeIf { it.isNotEmpty() } ?: listOf(currentMode)
-    } else {
-        listOf(currentMode)
-    }
 
     return currentMode to supportedModes
 }
@@ -116,14 +111,10 @@ fun applyPreferredRefreshRate(activity: Activity, enabled: Boolean) {
         val (currentMode, allModes) = getDisplayModes(activity)
         val best = pickBestDisplayMode(currentMode, allModes)
         params.preferredDisplayModeId = best.modeId
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            params.preferredRefreshRate = best.refreshRate
-        }
+        params.preferredRefreshRate = best.refreshRate
     } else {
         params.preferredDisplayModeId = 0
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            params.preferredRefreshRate = 0f
-        }
+        params.preferredRefreshRate = 0f
     }
 
     window.attributes = params

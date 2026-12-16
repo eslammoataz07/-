@@ -47,6 +47,7 @@ android {
       isMinifyEnabled = true
       isShrinkResources = true
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+      testProguardFile("proguard-rules-test.pro")
       signingConfig = signingConfigs.getByName("release")
     }
     debug { signingConfig = signingConfigs.getByName("debugConfig") }
@@ -61,6 +62,15 @@ android {
       }
     }
   }
+  testBuildType = providers.gradleProperty("testBuildType").getOrElse("debug")
+
+  lint {
+    abortOnError = true
+    checkReleaseBuilds = true
+    htmlReport = true
+    xmlReport = true
+  }
+
   compileOptions {
     sourceCompatibility = JavaVersion.VERSION_11
     targetCompatibility = JavaVersion.VERSION_11

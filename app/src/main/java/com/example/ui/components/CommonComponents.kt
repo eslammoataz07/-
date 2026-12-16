@@ -35,10 +35,10 @@ import java.util.Locale
 fun StatCard(
     title: String,
     value: String,
-    subtitle: String? = null,
     icon: ImageVector,
     color: Color,
     modifier: Modifier = Modifier,
+    subtitle: String? = null,
     onClick: (() -> Unit)? = null
 ) {
     Card(

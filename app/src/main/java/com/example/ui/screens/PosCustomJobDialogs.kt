@@ -302,7 +302,7 @@ fun AddMaterialToJobDialog(
     onAdd: (ProductEntity, Double) -> Unit
 ) {
     var selectedMat by remember { mutableStateOf<ProductEntity?>(materials.firstOrNull()) }
-    var qty by remember { mutableStateOf(1.0) }
+    var qty by remember { mutableDoubleStateOf(1.0) }
 
     Dialog(onDismissRequest = onDismiss) {
         Surface(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth().dialogMaxWidth()) {

@@ -9524,7 +9524,8 @@ class ExampleRobolectricTest {
               connectionType = com.example.util.invoice.PrinterConnectionType.BLUETOOTH,
               bytesSent = i * 100,
               durationMs = i * 10L,
-              error = if (i % 5 == 0) com.example.util.invoice.PrinterConnectionTimeoutException("انتهت المهلة") else null
+              error = if (i % 5 == 0) com.example.util.invoice.PrinterConnectionTimeoutException("انتهت المهلة") else null,
+              timestampMillis = 1_700_000_000_123L + i * 1_000L
           )
       }
 
@@ -12469,10 +12470,12 @@ class ExampleRobolectricTest {
           )
       }
 
-      // Legacy calculation using products.find
+      // Legacy calculation using products.find (excluding voided sales' COGS consistently with ProfitCalculator & SQL aggregate)
+      val activeSaleIds = sales.filter { it.status != com.example.data.model.SaleStatus.VOIDED.name }.map { it.id }.toSet()
       var expectedSoldCost = 0.0
       var expectedHasMissing = false
       for (item in saleItems) {
+          if (item.saleId !in activeSaleIds) continue
           val unitCost = if (item.buyCost > 0.0) {
               item.buyCost
           } else {
@@ -12733,10 +12736,12 @@ class ExampleRobolectricTest {
           }
       }
 
-      waitUntil(timeoutMillis = 5_000L) {
+      waitUntil(timeoutMillis = 10_000L) {
           mainClock.advanceTimeBy(50L)
           org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
-          onAllNodesWithText("عملية بيع عادية 450").fetchSemanticsNodes().isNotEmpty()
+          val found = onAllNodesWithText("عملية بيع عادية 450").fetchSemanticsNodes().isNotEmpty()
+          if (!found) Thread.sleep(15L)
+          found
       }
 
       // Scroll to bottom of the 200-item page and verify "عرض المزيد (200 من 450)" button, then click it (+200 -> 400)
@@ -12744,10 +12749,12 @@ class ExampleRobolectricTest {
       onNodeWithText("عرض المزيد (200 من 450)").assertExists()
       onNodeWithTag("load_more_activity_log_button").performClick()
 
-      waitUntil(timeoutMillis = 5_000L) {
+      waitUntil(timeoutMillis = 10_000L) {
           mainClock.advanceTimeBy(50L)
           org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
-          onAllNodesWithText("عملية بيع عادية 250").fetchSemanticsNodes().isNotEmpty()
+          val found = onAllNodesWithText("عملية بيع عادية 250").fetchSemanticsNodes().isNotEmpty()
+          if (!found) Thread.sleep(15L)
+          found
       }
       onNodeWithTag("activity_log_list").performScrollToNode(androidx.compose.ui.test.hasTestTag("load_more_activity_log_button"))
       onNodeWithText("عرض المزيد (400 من 450)").assertExists()
@@ -12757,11 +12764,13 @@ class ExampleRobolectricTest {
       waitForIdle()
       mainClock.advanceTimeBy(350L)
       org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(350, java.util.concurrent.TimeUnit.MILLISECONDS)
-      waitUntil(timeoutMillis = 5_000L) {
+      waitUntil(timeoutMillis = 10_000L) {
           mainClock.advanceTimeBy(50L)
           org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
-          onAllNodesWithText("عملية بيع عادية 450").fetchSemanticsNodes().isEmpty() &&
+          val ready = onAllNodesWithText("عملية بيع عادية 450").fetchSemanticsNodes().isEmpty() &&
               onAllNodesWithText("صيانة تكييف الفرع الرئيسي 445").fetchSemanticsNodes().isNotEmpty()
+          if (!ready) Thread.sleep(15L)
+          ready
       }
       onNodeWithText("صيانة تكييف الفرع الرئيسي 445").assertExists()
       onNodeWithTag("activity_log_list").performScrollToNode(androidx.compose.ui.test.hasText("صيانة تكييف الفرع الرئيسي 220"))

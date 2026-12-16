@@ -109,8 +109,8 @@ object PatternLockUtils {
 @Composable
 fun PatternLockView(
     onComplete: (List<Int>) -> Unit,
-    showPath: Boolean = true,
     modifier: Modifier = Modifier,
+    showPath: Boolean = true,
     enabled: Boolean = true
 ) {
     val currentOnComplete by rememberUpdatedState(onComplete)

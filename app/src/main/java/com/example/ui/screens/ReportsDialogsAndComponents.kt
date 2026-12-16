@@ -678,10 +678,10 @@ fun ReportSectionHeader(title: String) {
 fun ReportMetricCard(
     title: String,
     value: String,
-    subtitle: String? = null,
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     iconColor: Color,
     modifier: Modifier = Modifier,
+    subtitle: String? = null,
     isWarning: Boolean = false
 ) {
     Card(

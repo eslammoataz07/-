@@ -226,17 +226,32 @@ object WaybillRenderer {
                 val outputDir = File(context.cacheDir, "invoices").apply { mkdirs() }
                 File(outputDir, "waybill_${com.example.util.InvoiceNumbering.format(document.orderNumber)}.pdf")
             }
+            com.example.util.StorageSpaceHelper.ensureSufficientStorage(
+                targetPath = targetFile,
+                minBytes = 256L * 1024L,
+                actionLabelAr = "حفظ بوليصة الشحن PDF"
+            )
             val pageCount = pdf.pages.size.coerceAtLeast(1)
-            FileOutputStream(targetFile).use { fos ->
-                try {
-                    pdf.writeTo(fos)
-                } catch (_: Throwable) {
+            try {
+                FileOutputStream(targetFile).use { fos ->
+                    try {
+                        pdf.writeTo(fos)
+                    } catch (t: Throwable) {
+                        if (!isRobo) throw t
+                    }
                 }
+            } catch (t: Throwable) {
+                runCatching { if (targetFile.exists()) targetFile.delete() }
+                InvoiceRenderer.safeClosePdfDocument(pdf, isRobo)
+                throw t
             }
             InvoiceRenderer.safeClosePdfDocument(pdf, isRobo)
             if (isRobo && targetFile.length() == 0L) {
                 val minimalPdf = "%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Count $pageCount >> endobj\n%%EOF\n"
                 targetFile.writeBytes(minimalPdf.toByteArray(Charsets.UTF_8))
+            } else if (!isRobo && targetFile.length() == 0L) {
+                runCatching { if (targetFile.exists()) targetFile.delete() }
+                return null
             }
             targetFile
         } catch (e: Exception) {

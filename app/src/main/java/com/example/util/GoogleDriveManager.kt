@@ -273,7 +273,8 @@ data class DriveState(
 class GoogleDriveManager(
     private val context: Context,
     private val db: AppDatabase? = null,
-    private var transport: DriveTransport = HttpUrlConnectionDriveTransport()
+    private var transport: DriveTransport = HttpUrlConnectionDriveTransport(),
+    deferInitialPrefsLoad: Boolean = false
 ) {
 
     companion object {
@@ -348,7 +349,9 @@ class GoogleDriveManager(
         }
     }
 
-    private val prefs: SharedPreferences = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val prefs: SharedPreferences by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        (context.applicationContext ?: context).getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    }
 
     @VisibleForTesting
     internal var mockTokenProvider: (() -> String?)? = null
@@ -359,11 +362,17 @@ class GoogleDriveManager(
     @VisibleForTesting
     internal val clearedTokensForTesting = mutableListOf<String>()
 
-    private val _state = MutableStateFlow(readCurrentState())
+    private val _state = MutableStateFlow(
+        if (deferInitialPrefsLoad) DriveState() else readCurrentState()
+    )
     val state: StateFlow<DriveState> = _state.asStateFlow()
 
     init {
         lastInstance = this
+    }
+
+    fun reloadFromPrefs() {
+        _state.value = readCurrentState().copy(isUploading = _state.value.isUploading)
     }
 
     fun isConnected(): Boolean = state.value.isConnected
@@ -607,8 +616,7 @@ class GoogleDriveManager(
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
                 putExtra(AutoBackupManager.EXTRA_OPEN_SCREEN, AutoBackupManager.EXTRA_OPEN_SCREEN_BACKUP)
             }
-            val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or
-                (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0)
+            val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             val contentPendingIntent = PendingIntent.getActivity(
                 context,
                 NOTIFICATION_ID_DRIVE_FAILURE,

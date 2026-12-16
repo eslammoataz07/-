@@ -81,7 +81,8 @@ class AndroidKeystoreCipherProvider : KeystoreCipherProvider {
 
 class BiometricSettingsManager(
     context: Context,
-    private var cipherProvider: KeystoreCipherProvider = AndroidKeystoreCipherProvider()
+    private var cipherProvider: KeystoreCipherProvider = AndroidKeystoreCipherProvider(),
+    private val deferInitialPrefsLoad: Boolean = false
 ) {
     companion object {
         const val BIOMETRIC_SHARED_WARNING =
@@ -110,9 +111,12 @@ class BiometricSettingsManager(
 
         fun peekInstance(): BiometricSettingsManager? = INSTANCE
 
-        fun getInstance(context: Context): BiometricSettingsManager {
+        fun getInstance(context: Context, deferInitialPrefsLoad: Boolean = false): BiometricSettingsManager {
             return INSTANCE ?: synchronized(this) {
-                INSTANCE ?: BiometricSettingsManager(context.applicationContext).also { INSTANCE = it }
+                INSTANCE ?: BiometricSettingsManager(
+                    context = context.applicationContext,
+                    deferInitialPrefsLoad = deferInitialPrefsLoad
+                ).also { INSTANCE = it }
             }
         }
 
@@ -127,11 +131,15 @@ class BiometricSettingsManager(
         }
     }
 
-    private val prefs: SharedPreferences =
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val appContext = context.applicationContext ?: context
 
-    private val patternPrefs: SharedPreferences =
-        context.getSharedPreferences(PATTERN_PREFS_NAME, Context.MODE_PRIVATE)
+    private val prefs: SharedPreferences by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    }
+
+    private val patternPrefs: SharedPreferences by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        appContext.getSharedPreferences(PATTERN_PREFS_NAME, Context.MODE_PRIVATE)
+    }
 
     init {
         INSTANCE = this
@@ -152,14 +160,20 @@ class BiometricSettingsManager(
             .toSet()
     }
 
-    private val _globalEnabled = MutableStateFlow(prefs.getBoolean(KEY_GLOBAL_ENABLED, true))
+    private val _globalEnabled = MutableStateFlow(
+        if (deferInitialPrefsLoad) true else prefs.getBoolean(KEY_GLOBAL_ENABLED, true)
+    )
     val globalEnabled: StateFlow<Boolean> = _globalEnabled.asStateFlow()
     val globalBiometricEnabled: StateFlow<Boolean> = _globalEnabled.asStateFlow()
 
-    private val _autoPromptOnLaunch = MutableStateFlow(prefs.getBoolean(KEY_AUTO_PROMPT, false))
+    private val _autoPromptOnLaunch = MutableStateFlow(
+        if (deferInitialPrefsLoad) false else prefs.getBoolean(KEY_AUTO_PROMPT, false)
+    )
     val autoPromptOnLaunch: StateFlow<Boolean> = _autoPromptOnLaunch.asStateFlow()
 
-    private val _allowWeakAuthForPrivileged = MutableStateFlow(prefs.getBoolean(KEY_ALLOW_WEAK_FOR_PRIVILEGED, false))
+    private val _allowWeakAuthForPrivileged = MutableStateFlow(
+        if (deferInitialPrefsLoad) false else prefs.getBoolean(KEY_ALLOW_WEAK_FOR_PRIVILEGED, false)
+    )
     val allowWeakAuthForPrivilegedFlow: StateFlow<Boolean> = _allowWeakAuthForPrivileged.asStateFlow()
 
     var allowWeakAuthForPrivileged: Boolean
@@ -170,14 +184,29 @@ class BiometricSettingsManager(
             _enrolledUsersVersion.value += 1
         }
 
-    private val _enabledUserIds = MutableStateFlow(loadEnabledUserIds())
+    private val _enabledUserIds = MutableStateFlow(
+        if (deferInitialPrefsLoad) emptySet() else loadEnabledUserIds()
+    )
     val enabledUserIds: StateFlow<Set<String>> = _enabledUserIds.asStateFlow()
 
-    private val _patternEnabledUserIds = MutableStateFlow(loadPatternEnabledUserIds())
+    private val _patternEnabledUserIds = MutableStateFlow(
+        if (deferInitialPrefsLoad) emptySet() else loadPatternEnabledUserIds()
+    )
     val patternEnabledUserIds: StateFlow<Set<String>> = _patternEnabledUserIds.asStateFlow()
 
-    private val _showPatternPath = MutableStateFlow(patternPrefs.getBoolean(KEY_SHOW_PATTERN_PATH, true))
+    private val _showPatternPath = MutableStateFlow(
+        if (deferInitialPrefsLoad) true else patternPrefs.getBoolean(KEY_SHOW_PATTERN_PATH, true)
+    )
     val showPatternPath: StateFlow<Boolean> = _showPatternPath.asStateFlow()
+
+    fun reloadFromPrefs() {
+        _globalEnabled.value = prefs.getBoolean(KEY_GLOBAL_ENABLED, true)
+        _autoPromptOnLaunch.value = prefs.getBoolean(KEY_AUTO_PROMPT, false)
+        _allowWeakAuthForPrivileged.value = prefs.getBoolean(KEY_ALLOW_WEAK_FOR_PRIVILEGED, false)
+        _enabledUserIds.value = loadEnabledUserIds()
+        _patternEnabledUserIds.value = loadPatternEnabledUserIds()
+        _showPatternPath.value = patternPrefs.getBoolean(KEY_SHOW_PATTERN_PATH, true)
+    }
 
     private val _enrolledUsersVersion = MutableStateFlow(0)
     val enrolledUsersVersion: StateFlow<Int> = _enrolledUsersVersion.asStateFlow()

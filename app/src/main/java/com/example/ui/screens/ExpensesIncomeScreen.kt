@@ -587,6 +587,7 @@ fun AddIncomeDialog(
     var amountInput by remember { mutableStateOf("") }
     var selectedAccountId by remember { mutableStateOf(accounts.firstOrNull { it.isDefault }?.id ?: accounts.firstOrNull()?.id ?: "") }
     var notes by remember { mutableStateOf("") }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
 
     Dialog(onDismissRequest = onDismiss) {
         Surface(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth().dialogMaxWidth()) {
@@ -597,7 +598,10 @@ fun AddIncomeDialog(
                 // 1. Amount
                 OutlinedTextField(
                     value = amountInput,
-                    onValueChange = { amountInput = it },
+                    onValueChange = {
+                        amountInput = it
+                        errorMessage = null
+                    },
                     label = { Text("قيمة الإيراد ($currency) *") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.fillMaxWidth().testTag("income_amount_input"),
@@ -641,6 +645,42 @@ fun AddIncomeDialog(
                     shape = RoundedCornerShape(10.dp)
                 )
 
+                Spacer(modifier = Modifier.height(6.dp))
+                Text("الإيداع في خزينة:", style = MaterialTheme.typography.labelSmall)
+                if (accounts.isEmpty()) {
+                    Text(
+                        text = "اختر الخزينة (لا توجد خزينة مسجلة حالياً)",
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(vertical = 4.dp)
+                    )
+                } else {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(vertical = 2.dp)) {
+                        items(accounts, key = { it.id }, contentType = { "account" }) { acc ->
+                            FilterChip(
+                                selected = selectedAccountId == acc.id,
+                                onClick = {
+                                    selectedAccountId = acc.id
+                                    errorMessage = null
+                                },
+                                label = { Text(acc.name) }
+                            )
+                        }
+                    }
+                }
+
+                if (errorMessage != null) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = errorMessage!!,
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.testTag("income_error_message")
+                    )
+                }
+
                 Spacer(modifier = Modifier.height(16.dp))
 
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -649,13 +689,20 @@ fun AddIncomeDialog(
                         onClick = {
                             val amt = amountInput.toDoubleOrNull() ?: 0.0
                             val finalSrc = if (selectedSource == "أخرى" && customSource.isNotBlank()) customSource else selectedSource
-                            if (amt > 0 && selectedAccountId.isNotBlank()) {
-                                onConfirm(finalSrc, amt, selectedAccountId, notes)
+                            if (selectedAccountId.isBlank() || accounts.none { it.id == selectedAccountId }) {
+                                errorMessage = "اختر الخزينة"
+                                return@Button
                             }
+                            if (amt <= 0.0) {
+                                errorMessage = "مبلغ الإيراد يجب أن يكون أكبر من الصفر"
+                                return@Button
+                            }
+                            errorMessage = null
+                            onConfirm(finalSrc, amt, selectedAccountId, notes)
                         },
                         enabled = (amountInput.toDoubleOrNull() ?: 0.0) > 0,
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32)),
-                        modifier = Modifier.weight(1.8f)
+                        modifier = Modifier.weight(1.8f).testTag("save_income_button")
                     ) {
                         Text("حفظ الإيراد", fontWeight = FontWeight.Bold)
                     }

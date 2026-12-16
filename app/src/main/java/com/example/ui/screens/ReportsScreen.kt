@@ -204,7 +204,9 @@ fun ReportsScreen(
     val startTime = bounds.startMillis
     val endTime = bounds.endMillis
     val boundsFlow = remember { kotlinx.coroutines.flow.MutableStateFlow(bounds) }
-    boundsFlow.value = bounds
+    LaunchedEffect(bounds) {
+        boundsFlow.value = bounds
+    }
 
     // ==========================================
     // 1. CUMULATIVE PROJECT CASH (المفروض يكون معايا)

@@ -199,16 +199,20 @@ internal class StoreSalesReturnsDelegate(
             }
         }
 
-        // 1. Deduct stock that was brought in and reverse weighted average cost
+        // 1. Deduct stock that was brought in and reverse weighted average cost using BigDecimal HALF_UP
         for (item in items) {
             val existingProd = db.productDao().getProductById(item.productId)
             val currentStock = existingProd?.currentStock ?: 0.0
             val currentCost = existingProd?.buyPrice ?: 0.0
             val remainingStock = currentStock - item.quantity
             val newCost = if (remainingStock > 0.0) {
-                maxOf(0.0, round2((currentStock * currentCost - item.quantity * item.unitBuyPrice) / remainingStock))
+                val curValue = BigDecimal(currentStock.toString()).multiply(BigDecimal(currentCost.toString()))
+                val itemValue = BigDecimal(item.quantity.toString()).multiply(BigDecimal(item.unitBuyPrice.toString()))
+                val denom = BigDecimal(remainingStock.toString())
+                val computed = curValue.subtract(itemValue).divide(denom, 2, RoundingMode.HALF_UP).toDouble()
+                maxOf(0.0, computed)
             } else {
-                currentCost
+                round2(currentCost)
             }
             db.productDao().adjustStock(item.productId, -item.quantity)
             val updated = db.productDao().getProductById(item.productId)
@@ -237,6 +241,9 @@ internal class StoreSalesReturnsDelegate(
         )
         val paidToReverse = round2(purchasePaymentTx?.amount ?: purchase.paidAmount)
         val targetAccountId = purchasePaymentTx?.accountId?.takeIf { it.isNotBlank() } ?: purchase.accountId
+        if (paidToReverse > 0.0 && targetAccountId.isNullOrBlank()) {
+            throw IllegalStateException("لا يمكن إلغاء فاتورة الشراء لعدم وجود خزينة أو حساب مسجل لاسترداد الدفعة")
+        }
         if (paidToReverse > 0.0 && !targetAccountId.isNullOrBlank()) {
             db.accountDao().adjustAccountBalance(targetAccountId, paidToReverse)
             val poMethod = purchasePaymentTx?.paymentMethod?.takeIf { it.isNotBlank() }
@@ -805,14 +812,30 @@ internal class StoreSalesReturnsDelegate(
             if (item.quantity <= 0.0) {
                 throw IllegalArgumentException("كمية الصنف (${item.productName}) في فاتورة الشراء يجب أن تكون أكبر من الصفر")
             }
-            if (item.unitBuyPrice < 0.0) {
+            if (item.unitBuyPrice < 0.0 || item.subtotal < 0.0) {
                 throw IllegalArgumentException("سعر الشراء للصنف (${item.productName}) لا يمكن أن يكون سالباً")
+            }
+            val dbProd = db.productDao().getProductById(item.productId)
+            if (dbProd?.itemType == ItemType.SERVICE.name) {
+                throw IllegalArgumentException("الخدمات (${dbProd.name}) ليس لها مخزون للشراء")
             }
         }
 
+        val roundedDiscount = round2(purchase.discountAmount)
+        val roundedTax = round2(purchase.taxAmount)
+        val roundedShipping = round2(purchase.shippingCost)
+        if (roundedDiscount < 0.0 || roundedTax < 0.0 || roundedShipping < 0.0) {
+            throw IllegalArgumentException("الخصم أو الضريبة أو الشحن في فاتورة الشراء لا يمكن أن يكون سالباً")
+        }
+
+        val itemsSum = round2(items.sumOf { round2(it.subtotal) })
         val roundedPaid = round2(purchase.paidAmount)
         val roundedRemaining = round2(purchase.remainingAmount)
         val roundedFinal = round2(purchase.finalAmount)
+        val expectedFinal = round2(itemsSum - roundedDiscount + roundedTax + roundedShipping)
+        if (expectedFinal != roundedFinal) {
+            throw IllegalArgumentException("إجمالي فاتورة الشراء ($roundedFinal) لا يطابق صافي البنود ($expectedFinal)")
+        }
         if (roundedPaid < 0.0 || roundedRemaining < 0.0) {
             throw IllegalArgumentException("المبالغ المدفوعة أو المتبقية في فاتورة الشراء لا يمكن أن تكون سالبة")
         }

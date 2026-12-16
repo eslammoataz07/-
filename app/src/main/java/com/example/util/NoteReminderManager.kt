@@ -251,8 +251,7 @@ class NoteReminderWorker(
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
                 putExtra(NoteReminderScheduler.EXTRA_OPEN_NOTE_ID, noteId)
             }
-            val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or
-                (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0)
+            val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             val notifId = 5200 + (abs(noteId.hashCode()) % 10_000)
             val pendingIntent = PendingIntent.getActivity(
                 applicationContext,

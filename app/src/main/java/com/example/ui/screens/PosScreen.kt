@@ -16,6 +16,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -63,19 +64,19 @@ fun PosScreen(
     initialSelectedSale: SaleEntity? = null,
     onClearSelectedSale: () -> Unit = {}
 ) {
-    var selectedTab by remember { mutableIntStateOf(0) } // 0: POS, 1: History
-    var searchQuery by remember { mutableStateOf("") }
-    var selectedCategoryId by remember { mutableStateOf<String?>(null) }
-    var selectedTypeFilter by remember { mutableStateOf("ALL") } // ALL, PRODUCT, SERVICE
-    var showCartDialog by remember { mutableStateOf(false) }
-    var showCustomJobDialog by remember { mutableStateOf(false) }
+    var selectedTab by rememberSaveable { mutableIntStateOf(0) } // 0: POS, 1: History
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    var selectedCategoryId by rememberSaveable { mutableStateOf<String?>(null) }
+    var selectedTypeFilter by rememberSaveable { mutableStateOf("ALL") } // ALL, PRODUCT, SERVICE
+    var showCartDialog by rememberSaveable { mutableStateOf(false) }
+    var showCustomJobDialog by rememberSaveable { mutableStateOf(false) }
     var viewingSale by remember { mutableStateOf<SaleEntity?>(initialSelectedSale) }
-    var viewingSaleIsReprint by remember { mutableStateOf(true) }
-    var lastCheckoutTenderedAmount by remember { mutableStateOf<Double?>(null) }
-    var showBarcodeScanner by remember { mutableStateOf(false) }
+    var viewingSaleIsReprint by rememberSaveable { mutableStateOf(true) }
+    var lastCheckoutTenderedAmount by rememberSaveable { mutableStateOf<Double?>(null) }
+    var showBarcodeScanner by rememberSaveable { mutableStateOf(false) }
     var productForDirectQty by remember { mutableStateOf<ProductEntity?>(null) }
-    var showHeldSalesDialog by remember { mutableStateOf(false) }
-    var pendingResumeHeldSaleId by remember { mutableStateOf<String?>(null) }
+    var showHeldSalesDialog by rememberSaveable { mutableStateOf(false) }
+    var pendingResumeHeldSaleId by rememberSaveable { mutableStateOf<String?>(null) }
     var lastResumeSummary by remember { mutableStateOf<ResumeResult?>(null) }
 
     val context = LocalContext.current
@@ -93,7 +94,7 @@ fun PosScreen(
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             PosPrefs.load(context)
         }
-        viewModel.refreshHeldSales()
+        viewModel.refreshHeldSalesAsync()
     }
 
     LaunchedEffect(initialSelectedSale) {
@@ -115,7 +116,7 @@ fun PosScreen(
     val currency = settings?.currencySymbol ?: "ج.م"
 
     LaunchedEffect(customers) {
-        viewModel.refreshHeldSales()
+        viewModel.refreshHeldSalesAsync()
     }
 
     val isAnyDialogOpen = showCartDialog ||

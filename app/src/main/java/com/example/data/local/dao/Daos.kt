@@ -820,7 +820,7 @@ interface SaleDao {
         FROM sale_items si
         INNER JOIN sales s ON si.saleId = s.id
         LEFT JOIN products p ON si.productId = p.id
-        WHERE s.createdAt >= :startTime AND s.createdAt <= :endTime
+        WHERE s.createdAt >= :startTime AND s.createdAt <= :endTime AND s.status != 'VOIDED'
     """)
     fun getSaleItemsCogsAggregate(startTime: Long, endTime: Long): Flow<SaleItemsCogsAggregate>
 
@@ -842,7 +842,7 @@ interface SaleDao {
         FROM sale_items si
         INNER JOIN sales s ON si.saleId = s.id
         LEFT JOIN products p ON si.productId = p.id
-        WHERE s.createdAt >= :startTime AND s.createdAt <= :endTime
+        WHERE s.createdAt >= :startTime AND s.createdAt <= :endTime AND s.status != 'VOIDED'
     """)
     suspend fun getSaleItemsCogsAggregateSync(startTime: Long, endTime: Long): SaleItemsCogsAggregate
 

@@ -233,13 +233,7 @@ class LocalDirDestination(
         } catch (_: Exception) {
             0L
         }
-        if (statBytes > 0L) return statBytes
-        val usable = try {
-            dir.usableSpace
-        } catch (_: Exception) {
-            0L
-        }
-        return if (usable > 0L) usable else Long.MAX_VALUE
+        return if (statBytes > 0L) statBytes else Long.MAX_VALUE
     }
 
     override fun listFiles(): List<BackupFileMeta> {
@@ -730,7 +724,8 @@ class AutoBackupManager(
     private val db: AppDatabase,
     private val keyWrapper: BackupKeyWrapper = AndroidKeystoreBackupKeyWrapper(),
     private val clock: () -> Long = { System.currentTimeMillis() },
-    var customDestinationProvider: ((AutoBackupState) -> BackupDestination)? = null
+    var customDestinationProvider: ((AutoBackupState) -> BackupDestination)? = null,
+    deferInitialPrefsLoad: Boolean = false
 ) {
     companion object {
         const val PREFS_NAME = "matgari_backup_prefs"
@@ -817,14 +812,21 @@ class AutoBackupManager(
         }
     }
 
-    private val prefs: SharedPreferences =
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val prefs: SharedPreferences by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        (context.applicationContext ?: context).getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var periodicJob: Job? = null
 
-    private val _state = MutableStateFlow(loadStateFromPrefs())
+    private val _state = MutableStateFlow(
+        if (deferInitialPrefsLoad) AutoBackupState() else loadStateFromPrefs()
+    )
     val state: StateFlow<AutoBackupState> = _state.asStateFlow()
+
+    fun reloadFromPrefs() {
+        _state.value = loadStateFromPrefs().copy(isRunning = _state.value.isRunning)
+    }
 
     var minFreeSpaceOverrideForTest: Long? = null
 
@@ -1641,8 +1643,7 @@ class AutoBackupManager(
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
                 putExtra(EXTRA_OPEN_SCREEN, EXTRA_OPEN_SCREEN_BACKUP)
             }
-            val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or
-                (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0)
+            val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             val contentPendingIntent = PendingIntent.getActivity(
                 context,
                 NOTIFICATION_ID_FAILURE,
@@ -1681,9 +1682,18 @@ class AutoBackupWorker(
             return@withContext Result.retry()
         }
 
-        val manager = managerProviderForTesting?.invoke(applicationContext)
-            ?: (applicationContext as? MatgariApp)?.autoBackupManager
-            ?: AutoBackupManager(applicationContext, AppDatabase.getInstance(applicationContext))
+        val manager = try {
+            managerProviderForTesting?.invoke(applicationContext)
+                ?: (applicationContext as? MatgariApp)?.takeIf { it.isDatabaseReady() }?.autoBackupManager
+                ?: AutoBackupManager(applicationContext, AppDatabase.getInstance(applicationContext))
+        } catch (t: Throwable) {
+            LocalCrashLogger.recordWorkerError(
+                context = applicationContext,
+                workerName = "AutoBackupWorker",
+                throwable = t
+            )
+            return@withContext Result.failure()
+        }
 
         if (!manager.isAutoBackupEnabled()) {
             manager.cancelPeriodicAutoBackup()

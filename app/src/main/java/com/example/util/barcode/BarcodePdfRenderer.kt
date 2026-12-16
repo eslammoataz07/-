@@ -465,17 +465,31 @@ object BarcodePdfRenderer {
                         } else {
                             File(outputDir, "${cleanBase}_part$filePart.pdf")
                         }
-                        FileOutputStream(outFile).use { fos ->
-                            try {
-                                pdfDoc.writeTo(fos)
-                            } catch (t: Throwable) {
-                                if (!isRobo) throw t
+                        com.example.util.StorageSpaceHelper.ensureSufficientStorage(
+                            targetPath = outFile,
+                            actionLabelAr = "حفظ ملصقات الباركود PDF"
+                        )
+                        try {
+                            FileOutputStream(outFile).use { fos ->
+                                try {
+                                    pdfDoc.writeTo(fos)
+                                } catch (t: Throwable) {
+                                    if (!isRobo) throw t
+                                }
                             }
+                        } catch (t: Throwable) {
+                            runCatching { if (outFile.exists()) outFile.delete() }
+                            generatedFiles.forEach { f -> runCatching { if (f.exists()) f.delete() } }
+                            throw com.example.util.StorageSpaceHelper.toStorageIOException(t, "تعذر حفظ ملف ملصقات الباركود PDF")
                         }
                         if (isRobo && outFile.length() == 0L) {
                             // فقط في بيئة Robolectric JVM حيث nativeWriteTo غير مفعّل
                             val minimalPdf = "%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Count $pagesInCurrentPdf >> endobj\n%%EOF\n"
                             outFile.writeBytes(minimalPdf.toByteArray(Charsets.UTF_8))
+                        } else if (!isRobo && outFile.length() == 0L) {
+                            runCatching { if (outFile.exists()) outFile.delete() }
+                            generatedFiles.forEach { f -> runCatching { if (f.exists()) f.delete() } }
+                            throw java.io.IOException("ملف ملصقات الباركود الناتج فارغ؛ يرجى التحقق من مساحة التخزين.")
                         }
                         generatedFiles.add(outFile)
                     }

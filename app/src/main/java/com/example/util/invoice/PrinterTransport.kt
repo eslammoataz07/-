@@ -513,11 +513,7 @@ class BleTransport(
         mtuDeferred = mtuDef
 
         val bluetoothGatt = try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
-            } else {
-                device.connectGatt(context, false, gattCallback)
-            }
+            device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
         } catch (se: SecurityException) {
             throw PrinterPermissionDeniedException("تم رفض صلاحية الاتصال بطابعة BLE.")
         } ?: throw PrinterDisconnectedException("تعذر فتح اتصال GATT مع طابعة BLE.")
@@ -921,20 +917,16 @@ class UsbTransport(
             return devices
                 .filter { showAllDevices || isPrinterDevice(it) }
                 .map { dev ->
-                    val prodName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                        try {
-                            dev.productName?.takeIf { it.isNotBlank() }
-                        } catch (_: Exception) {
-                            null
-                        }
-                    } else null
-                    val mfgName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                        try {
-                            dev.manufacturerName?.takeIf { it.isNotBlank() }
-                        } catch (_: Exception) {
-                            null
-                        }
-                    } else null
+                    val prodName = try {
+                        dev.productName?.takeIf { it.isNotBlank() }
+                    } catch (_: Exception) {
+                        null
+                    }
+                    val mfgName = try {
+                        dev.manufacturerName?.takeIf { it.isNotBlank() }
+                    } catch (_: Exception) {
+                        null
+                    }
                     val vidPid = String.format("%04X:%04X", dev.vendorId, dev.productId)
                     val friendly = listOfNotNull(mfgName, prodName).joinToString(" ").ifBlank {
                         "جهاز USB ($vidPid)"
@@ -1002,11 +994,12 @@ class UsbTransport(
             }
 
             val filter = IntentFilter(ACTION_USB_PERMISSION)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                appContext.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
-            } else {
-                appContext.registerReceiver(receiver, filter)
-            }
+            androidx.core.content.ContextCompat.registerReceiver(
+                appContext,
+                receiver,
+                filter,
+                androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED
+            )
 
             // Explicit Intent targeting our own package with FLAG_MUTABLE on Android 12+
             val explicitIntent = Intent(ACTION_USB_PERMISSION).setPackage(appContext.packageName)

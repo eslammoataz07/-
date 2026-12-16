@@ -110,7 +110,7 @@ class HeldSalesStore(
     fun nextCounter(): Int {
         val sp = prefs()
         val next = sp.getInt(KEY_COUNTER, 0) + 1
-        sp.edit().putInt(KEY_COUNTER, next).commit()
+        sp.edit().putInt(KEY_COUNTER, next).apply()
         return next
     }
 
@@ -139,7 +139,7 @@ class HeldSalesStore(
 
         current.add(record)
         val sortedDesc = current.sortedByDescending { it.createdAt }
-        sp.edit().putString(KEY_HELD_SALES_JSON, encodeHeldSales(sortedDesc)).commit()
+        sp.edit().putString(KEY_HELD_SALES_JSON, encodeHeldSales(sortedDesc)).apply()
         return AddHeldSaleResult(
             savedRecord = record,
             droppedOldest = droppedOldest,
@@ -153,7 +153,7 @@ class HeldSalesStore(
         val current = decodeHeldSales(sp.getString(KEY_HELD_SALES_JSON, null), nowMs = now, filterExpired = true)
         val filtered = current.filterNot { it.id == id }
         val changed = filtered.size != current.size
-        sp.edit().putString(KEY_HELD_SALES_JSON, encodeHeldSales(filtered)).commit()
+        sp.edit().putString(KEY_HELD_SALES_JSON, encodeHeldSales(filtered)).apply()
         return changed
     }
 
@@ -171,26 +171,26 @@ class HeldSalesStore(
         const val EXPIRY_DURATION_MS = EXPIRY_DAYS * 24L * 60L * 60L * 1000L
 
         @Volatile
-        private var appContextRef: Context? = null
+        private var cachedSp: SharedPreferences? = null
 
         fun init(context: Context) {
-            appContextRef = context.applicationContext ?: context
+            if (cachedSp == null) {
+                val appCtx = context.applicationContext ?: context
+                cachedSp = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            }
         }
 
         fun clear(context: Context) {
             init(context)
-            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            (context.applicationContext ?: context)
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .clear()
-                .commit()
+                .apply()
         }
 
         fun clearIfInitialized() {
-            val ctx = appContextRef ?: return
-            ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .clear()
-                .commit()
+            cachedSp?.edit()?.clear()?.apply()
         }
 
         /**

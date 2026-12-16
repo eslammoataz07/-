@@ -1,6 +1,5 @@
 <resources>
     <string name="app_name">متجري</string>
-    <string name="cloud_backup_title">النسخ الاحتياطي السحابي (Google Drive)</string>
     <!--
         معرّف عميل الويب (Web Client ID) لتسجيل الدخول بحساب جوجل عبر Credential Manager.
         لا تضع هنا Client Secret أبداً. يمكنك ضبطه عبر Secrets (GOOGLE_WEB_CLIENT_ID) أو هنا عند التجهيز اليدوي.

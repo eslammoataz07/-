@@ -43,9 +43,6 @@ object PerfDiagnostics {
     const val SLOW_FRAME_MULTIPLIER = 1.5
 
     @Volatile
-    private var appContextRef: Context? = null
-
-    @Volatile
     private var cachedSp: SharedPreferences? = null
 
     private val _enabledState = MutableStateFlow(false)
@@ -80,7 +77,6 @@ object PerfDiagnostics {
         val existing = cachedSp
         if (existing != null) return existing
         val appCtx = context.applicationContext ?: context
-        appContextRef = appCtx
         return appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).also {
             cachedSp = it
         }
@@ -101,7 +97,7 @@ object PerfDiagnostics {
     }
 
     fun setEnabled(context: Context, enabled: Boolean) {
-        prefs(context).edit().putBoolean(KEY_PERF_DIAGNOSTICS_ENABLED, enabled).commit()
+        prefs(context).edit().putBoolean(KEY_PERF_DIAGNOSTICS_ENABLED, enabled).apply()
         _enabledState.value = enabled
         syncJankStatsTracking()
     }
@@ -214,15 +210,15 @@ object PerfDiagnostics {
 
     fun clear(context: Context) {
         resetStats()
-        prefs(context).edit().clear().commit()
+        prefs(context).edit().clear().apply()
         _enabledState.value = false
         syncJankStatsTracking()
     }
 
     fun clearIfInitialized() {
         resetStats()
-        val ctx = appContextRef ?: return
-        prefs(ctx).edit().clear().commit()
+        val sp = cachedSp ?: return
+        sp.edit().clear().apply()
         _enabledState.value = false
         syncJankStatsTracking()
     }

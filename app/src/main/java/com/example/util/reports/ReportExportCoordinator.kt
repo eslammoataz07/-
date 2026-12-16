@@ -62,6 +62,10 @@ object ReportExportCoordinator {
         targetFile.parentFile?.mkdirs()
 
         try {
+            com.example.util.StorageSpaceHelper.ensureSufficientStorage(
+                targetPath = targetFile,
+                actionLabelAr = "تصدير التقرير (${request.format.labelAr})"
+            )
             val (rowCount, pageOrSheetCount) = when (request.format) {
                 ReportExportFormat.EXCEL -> ReportExcelExporter.export(
                     db = db,
@@ -110,6 +114,9 @@ object ReportExportCoordinator {
             throw ce
         } catch (t: Throwable) {
             runCatching { if (targetFile.exists()) targetFile.delete() }
+            if (com.example.util.StorageSpaceHelper.isDiskFullThrowable(t)) {
+                throw com.example.util.StorageSpaceHelper.toStorageIOException(t, "مساحة التخزين ممتلئة؛ تعذر حفظ التقرير.")
+            }
             throw t
         }
     }

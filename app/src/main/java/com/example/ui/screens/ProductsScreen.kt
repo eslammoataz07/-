@@ -1827,7 +1827,7 @@ fun AddRecipeMaterialDialog(
     onAdd: (ProductEntity, Double) -> Unit
 ) {
     var selectedMat by remember { mutableStateOf<ProductEntity?>(materials.firstOrNull()) }
-    var qty by remember { mutableStateOf(1.0) }
+    var qty by remember { mutableDoubleStateOf(1.0) }
 
     Dialog(onDismissRequest = onDismiss) {
         Surface(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth().dialogMaxWidth()) {
@@ -1983,7 +1983,7 @@ fun StockAdjustmentDialog(
     onConfirm: (newStock: Double, reason: String) -> Unit
 ) {
     val allowDecimals = product.unit in listOf("متر", "سم", "كجم", "جرام", "لتر", "مل", "رول")
-    var currentAdjustedStock by remember { mutableStateOf(product.currentStock) }
+    var currentAdjustedStock by remember { mutableDoubleStateOf(product.currentStock) }
     var reason by remember { mutableStateOf("جرد فعلي للمخزن") }
 
     Dialog(onDismissRequest = onDismiss) {
