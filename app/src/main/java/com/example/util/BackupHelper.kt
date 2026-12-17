@@ -230,6 +230,8 @@ object BackupHelper {
                 put("finalAmount", p.finalAmount)
                 put("paidAmount", p.paidAmount)
                 put("remainingAmount", p.remainingAmount)
+                put("paidAtPurchase", p.paidAtPurchase)
+                put("creditAtPurchase", p.creditAtPurchase)
                 put("paymentMethod", p.paymentMethod)
                 put("accountId", p.accountId ?: JSONObject.NULL)
                 put("status", p.status)
@@ -1001,6 +1003,8 @@ object BackupHelper {
                             finalAmount = obj.optDouble("finalAmount", 0.0),
                             paidAmount = obj.optDouble("paidAmount", 0.0),
                             remainingAmount = obj.optDouble("remainingAmount", 0.0),
+                            paidAtPurchase = obj.optDouble("paidAtPurchase", obj.optDouble("paidAmount", 0.0)),
+                            creditAtPurchase = obj.optDouble("creditAtPurchase", obj.optDouble("remainingAmount", 0.0)),
                             paymentMethod = obj.optString("paymentMethod", "نقدي"),
                             accountId = if (obj.has("accountId") && !obj.isNull("accountId")) obj.getString("accountId") else null,
                             status = obj.optString("status", "COMPLETED"),

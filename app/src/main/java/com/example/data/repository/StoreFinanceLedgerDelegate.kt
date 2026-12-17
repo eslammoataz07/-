@@ -34,6 +34,32 @@ data class CustomerPaymentReceipt(
     val isVoided: Boolean = false
 )
 
+data class SupplierPaymentAllocation(
+    val purchaseId: String,
+    val invoiceNumber: Long,
+    val amountApplied: Double,
+    val purchaseRemainingAfter: Double
+)
+
+data class SupplierPaymentReceipt(
+    val voucherNumber: String,
+    val date: Long,
+    val supplierId: String,
+    val supplierName: String,
+    val supplierPhone: String,
+    val accountId: String,
+    val accountName: String,
+    val paymentMethod: String,
+    val totalAmount: Double,
+    val excessCreditAmount: Double,
+    val balanceBefore: Double,
+    val balanceAfter: Double,
+    val allocations: List<SupplierPaymentAllocation>,
+    val notes: String,
+    val userName: String,
+    val isVoided: Boolean = false
+)
+
 /**
  * Internal domain delegate for Treasury Accounts, Customer/Supplier Payments,
  * Personal Withdrawals/Deposits, Transfers, Expenses/Incomes, and Reconciliation.
@@ -602,32 +628,197 @@ internal class StoreFinanceLedgerDelegate(
         )
     }
 
-    // Supplier Debt Payment
+    internal suspend fun allocateNextSupplierPaymentNumber(deviceIdx: Int): String {
+        val idx = deviceIdx.coerceIn(
+            com.example.util.InvoiceNumbering.MIN_DEVICE_INDEX,
+            com.example.util.InvoiceNumbering.MAX_DEVICE_INDEX
+        )
+        val rangeStart = com.example.util.InvoiceNumbering.rangeStart(idx)
+        val normalRangeEnd = com.example.util.InvoiceNumbering.normalRangeEnd(idx)
+        val rangeLimit = com.example.util.InvoiceNumbering.rangeEnd(idx)
+        val maxNormalSeq = com.example.util.InvoiceNumbering.CONFLICT_SUBRANGE_OFFSET - 1L
+
+        val dao = db.supplierLedgerDao()
+        val maxInRange: Long? = if (idx == 0) {
+            dao.getMaxPaymentSeqInRange(
+                lowerBound = "PAY-SUPP-0",
+                upperBound = "PAY-SUPP-:",
+                substrStart = 10, // after "PAY-SUPP-"
+                minVal = rangeStart,
+                maxVal = normalRangeEnd
+            )
+        } else {
+            val upperPrefix = "PAY-SUPP-D$idx-"
+            val lowerPrefix = "PAY-SUPP-d$idx-"
+            val maxUpperSeq = dao.getMaxPaymentSeqInRange(
+                lowerBound = "${upperPrefix}0",
+                upperBound = "${upperPrefix}:",
+                substrStart = upperPrefix.length + 1,
+                minVal = 0L,
+                maxVal = maxNormalSeq
+            )?.let { com.example.util.InvoiceNumbering.compose(idx, it) }
+
+            val maxLowerSeq = dao.getMaxPaymentSeqInRange(
+                lowerBound = "${lowerPrefix}0",
+                upperBound = "${lowerPrefix}:",
+                substrStart = lowerPrefix.length + 1,
+                minVal = 0L,
+                maxVal = maxNormalSeq
+            )?.let { com.example.util.InvoiceNumbering.compose(idx, it) }
+
+            val maxRawNumeric = dao.getMaxPaymentSeqInRange(
+                lowerBound = "PAY-SUPP-$rangeStart",
+                upperBound = "PAY-SUPP-${normalRangeEnd + 1L}",
+                substrStart = 10,
+                minVal = rangeStart,
+                maxVal = normalRangeEnd
+            )
+
+            listOfNotNull(maxUpperSeq, maxLowerSeq, maxRawNumeric).maxOrNull()
+        }
+
+        var candidate = com.example.util.InvoiceNumbering.nextNumber(idx, maxInRange, 4000L)
+        while (dao.paymentRefExists("PAY-SUPP-${com.example.util.InvoiceNumbering.format(candidate)}")) {
+            candidate++
+            if (candidate > rangeLimit) {
+                throw IllegalStateException("نفدت أرقام سندات سداد الموردين المتاحة لنطاق الجهاز #$idx")
+            }
+        }
+        return "PAY-SUPP-${com.example.util.InvoiceNumbering.format(candidate)}"
+    }
+
+    // Supplier Debt Payment (backward-compatible wrapper delegating to full voucher flow)
     suspend fun recordSupplierPayment(
         supplierId: String,
         amount: Double,
         accountId: String,
         notes: String,
         currentUser: UserEntity?
-    ) = db.withTransaction {
-        repo.requireAuthorizedActor(currentUser, Permissions.SUPPLIERS_MANAGE, "سداد دفعة لمورد")
+    ) {
+        recordSupplierPaymentWithReceipt(
+            supplierId = supplierId,
+            amount = amount,
+            accountId = accountId,
+            notes = notes,
+            currentUser = currentUser
+        )
+    }
+
+    /**
+     * Records a supplier payment inside a single Room transaction:
+     * - Validates permission (`SUPPLIERS_MANAGE`), supplier existence, account existence, positive amount,
+     *   and non-future `paymentDate`.
+     * - Allocates a cross-device unique voucher number `PAY-SUPP-...` using InvoiceNumbering.
+     * - Pays `targetPurchaseId` first (if provided), then open purchases FIFO (`createdAt ASC, id ASC`),
+     *   posting one PAYMENT ledger entry per allocated purchase (`refId = purchase.id`, `refNumber = voucherNo`)
+     *   and updating `PurchaseEntity.paidAmount` / `remainingAmount`.
+     * - Posts excess advance credit (`refId = null`, `refNumber = voucherNo`) when amount exceeds open payables.
+     * - Inserts one `SUPPLIER_PAYMENT` financial transaction with `referenceNumber = voucherNo` and
+     *   stores the actual `paymentMethod` in `financial_transactions.paymentMethod` (not account name).
+     * - Logs a warning in `audit_logs` if the account balance becomes negative (< -0.005).
+     */
+    suspend fun recordSupplierPaymentWithReceipt(
+        supplierId: String,
+        amount: Double,
+        accountId: String,
+        notes: String,
+        currentUser: UserEntity?,
+        paymentDate: Long = System.currentTimeMillis(),
+        paymentMethod: String = "",
+        targetPurchaseId: String? = null
+    ): SupplierPaymentReceipt = db.withTransaction {
+        val actor = repo.requireAuthorizedActor(currentUser, Permissions.SUPPLIERS_MANAGE, "سداد دفعة لمورد")
         val roundedAmount = round2(amount)
-        require(roundedAmount > 0) { "مبلغ السداد يجب أن يكون أكبر من الصفر" }
+        require(roundedAmount > 0.0) { "مبلغ السداد يجب أن يكون أكبر من الصفر" }
         require(supplierId.isNotBlank()) { "يجب تحديد المورد لسداد الدفعة" }
         val supplier = db.supplierDao().getSupplierById(supplierId)
             ?: throw IllegalArgumentException("المورد المحدد غير موجود")
         require(accountId.isNotBlank()) { "يجب تحديد الخزينة أو الحساب لسداد الدفعة" }
         val payAccount = db.accountDao().getAccountById(accountId)
             ?: throw IllegalArgumentException("الخزينة أو الحساب المحدد غير موجود")
-        val cleanNotes = notes.trim()
-        repo.postSupplierEntry(
-            supplierId = supplierId,
-            type = SupplierLedgerType.PAYMENT.name,
-            debit = 0.0,
-            credit = roundedAmount,
-            userId = currentUser?.id ?: "",
-            notes = if (cleanNotes.isBlank()) "سداد دفعة للمورد" else "سداد دفعة للمورد: $cleanNotes"
+        val now = System.currentTimeMillis()
+        if (paymentDate > now + 60_000L) {
+            throw IllegalArgumentException("لا يمكن تسجيل دفعة سداد بتاريخ مستقبلي")
+        }
+
+        val balanceBefore = round2(supplier.balance)
+        val voucherNumber = allocateNextSupplierPaymentNumber(repo.currentDeviceIndex())
+        val effectiveMethod = com.example.util.SplitPaymentCalculator.cleanSingleMethodLabel(
+            paymentMethod,
+            defaultIfBlank = "نقدي"
         )
+        val cleanNotes = notes.trim()
+
+        val openPurchases = db.purchaseDao().getOpenPurchasesForSupplier(supplierId)
+        val orderedPurchases: List<PurchaseEntity> = if (!targetPurchaseId.isNullOrBlank()) {
+            val targetPurchase = openPurchases.firstOrNull { it.id == targetPurchaseId }
+                ?: throw IllegalArgumentException("فاتورة الشراء المحددة غير مفتوحة أو لا تخص هذا المورد")
+            listOf(targetPurchase) + openPurchases.filter { it.id != targetPurchaseId }
+        } else {
+            openPurchases
+        }
+
+        var remainingToDistribute = roundedAmount
+        val allocations = mutableListOf<SupplierPaymentAllocation>()
+        val methodSuffix = if (effectiveMethod.isNotBlank()) " ($effectiveMethod)" else ""
+        val noteSuffix = if (cleanNotes.isNotBlank()) " - $cleanNotes" else ""
+
+        for (purchase in orderedPurchases) {
+            if (remainingToDistribute <= 0.0001) break
+            val unpaidPurchaseRemaining = round2(maxOf(0.0, purchase.remainingAmount))
+            if (unpaidPurchaseRemaining > 0.0001) {
+                val payForThis = round2(minOf(unpaidPurchaseRemaining, remainingToDistribute))
+                val newPaid = round2(purchase.paidAmount + payForThis)
+                val newRemaining = round2(maxOf(0.0, purchase.remainingAmount - payForThis))
+                db.purchaseDao().updatePurchase(purchase.copy(paidAmount = newPaid, remainingAmount = newRemaining))
+
+                val poNumFormatted = com.example.util.InvoiceNumbering.format(purchase.invoiceNumber)
+                repo.postSupplierEntry(
+                    supplierId = supplierId,
+                    type = SupplierLedgerType.PAYMENT.name,
+                    debit = 0.0,
+                    credit = payForThis,
+                    refId = purchase.id,
+                    refNumber = voucherNumber,
+                    userId = actor.id,
+                    notes = "سداد فاتورة شراء #$poNumFormatted$methodSuffix$noteSuffix",
+                    date = paymentDate
+                )
+                allocations.add(
+                    SupplierPaymentAllocation(
+                        purchaseId = purchase.id,
+                        invoiceNumber = purchase.invoiceNumber,
+                        amountApplied = payForThis,
+                        purchaseRemainingAfter = newRemaining
+                    )
+                )
+                remainingToDistribute = round2(remainingToDistribute - payForThis)
+            }
+        }
+
+        val excessCredit = if (remainingToDistribute > 0.005) round2(remainingToDistribute) else 0.0
+        if (excessCredit > 0.0) {
+            repo.postSupplierEntry(
+                supplierId = supplierId,
+                type = SupplierLedgerType.PAYMENT.name,
+                debit = 0.0,
+                credit = excessCredit,
+                refId = null,
+                refNumber = voucherNumber,
+                userId = actor.id,
+                notes = if (allocations.isEmpty()) {
+                    "سداد دفعة مقدمة / على الحساب للمورد$methodSuffix$noteSuffix"
+                } else {
+                    "دفعة زائدة (رصيد مقدم لدى المورد) من سند $voucherNumber$methodSuffix$noteSuffix"
+                },
+                date = paymentDate
+            )
+        }
+
+        val balanceAfter = round2(db.supplierDao().getSupplierById(supplierId)?.balance ?: (balanceBefore - roundedAmount))
+
+        val accountBalanceBefore = round2(payAccount.balance)
+        val accountBalanceAfter = round2(accountBalanceBefore - roundedAmount)
         db.accountDao().adjustAccountBalance(accountId, -roundedAmount)
         db.accountDao().insertTransaction(
             FinancialTransactionEntity(
@@ -635,19 +826,275 @@ internal class StoreFinanceLedgerDelegate(
                 type = TransactionType.SUPPLIER_PAYMENT.name,
                 amount = roundedAmount,
                 referenceId = supplierId,
-                referenceNumber = "PAY-SUPP",
+                referenceNumber = voucherNumber,
                 category = "سداد مورد",
-                paymentMethod = payAccount.name,
-                notes = if (cleanNotes.isBlank()) "سداد دفعة للمورد ${supplier.name}" else "سداد دفعة للمورد ${supplier.name}: $cleanNotes",
-                userId = currentUser?.id ?: ""
+                paymentMethod = effectiveMethod,
+                notes = "سند دفع $voucherNumber للمورد ${supplier.name}$methodSuffix$noteSuffix",
+                date = paymentDate,
+                userId = actor.id
             )
         )
+
+        if (accountBalanceAfter < -0.005) {
+            db.auditLogDao().insertLog(
+                AuditLogEntity(
+                    userId = actor.id,
+                    userName = actor.fullName,
+                    action = "تحذير: سحب مالي برصيد سالب",
+                    details = "سند سداد مورد $voucherNumber: سحب $roundedAmount ج.م من «${payAccount.name}» للمورد ${supplier.name} (الرصيد السابق: $accountBalanceBefore ج.م -> الرصيد بعد السحب: $accountBalanceAfter ج.م)"
+                )
+            )
+        }
+
+        val allocSummary = if (allocations.isNotEmpty()) {
+            " | فواتير: " + allocations.joinToString("، ") { "#${com.example.util.InvoiceNumbering.format(it.invoiceNumber)} (${it.amountApplied})" }
+        } else ""
         db.auditLogDao().insertLog(
             AuditLogEntity(
-                userId = currentUser?.id ?: "",
-                userName = currentUser?.fullName ?: "النظام",
+                userId = actor.id,
+                userName = actor.fullName,
                 action = "سداد دفعة لمورد",
-                details = "سداد $roundedAmount ج.م للمورد ${supplier.name}"
+                details = "سند $voucherNumber: سداد $roundedAmount ج.م للمورد ${supplier.name} من ${payAccount.name} ($effectiveMethod)$allocSummary"
+            )
+        )
+
+        SupplierPaymentReceipt(
+            voucherNumber = voucherNumber,
+            date = paymentDate,
+            supplierId = supplier.id,
+            supplierName = supplier.name,
+            supplierPhone = supplier.phone,
+            accountId = payAccount.id,
+            accountName = payAccount.name,
+            paymentMethod = effectiveMethod,
+            totalAmount = roundedAmount,
+            excessCreditAmount = excessCredit,
+            balanceBefore = balanceBefore,
+            balanceAfter = balanceAfter,
+            allocations = allocations,
+            notes = cleanNotes,
+            userName = actor.fullName,
+            isVoided = false
+        )
+    }
+
+    /**
+     * Reconstructs a [SupplierPaymentReceipt] by voucherNumber from persisted ledger & treasury records.
+     */
+    suspend fun getSupplierPaymentByNumber(voucherNumber: String): SupplierPaymentReceipt? {
+        val cleanRef = voucherNumber.trim()
+        if (cleanRef.isEmpty()) return null
+        val entries = db.supplierLedgerDao().getEntriesByRefNumber(cleanRef)
+            .filter { it.type == SupplierLedgerType.PAYMENT.name }
+        if (entries.isEmpty()) return null
+
+        val supplierId = entries.first().supplierId
+        val supplier = db.supplierDao().getSupplierById(supplierId)
+        val totalAmount = sumMoney(entries.map { it.credit })
+        val excessCredit = sumMoney(entries.filter { it.refId.isNullOrBlank() }.map { it.credit })
+        val firstEntry = entries.first()
+        val lastEntry = entries.last()
+        val balanceAfter = round2(lastEntry.runningBalance)
+        val balanceBefore = round2(balanceAfter + totalAmount)
+
+        val tx = db.accountDao().getTransactionByTypeAndRef(TransactionType.SUPPLIER_PAYMENT.name, cleanRef)
+        val account = tx?.accountId?.let { db.accountDao().getAccountById(it) }
+        val user = firstEntry.userId.takeIf { it.isNotBlank() }?.let { db.userDao().getUserById(it) }
+        val isVoided = db.supplierLedgerDao().getEntriesByRefNumber("VOID-$cleanRef")
+            .any { it.type == SupplierLedgerType.VOID.name }
+
+        val allocations = entries.filter { !it.refId.isNullOrBlank() }.mapNotNull { entry ->
+            val purchase = entry.refId?.let { db.purchaseDao().getPurchaseById(it) }
+            if (purchase != null) {
+                SupplierPaymentAllocation(
+                    purchaseId = purchase.id,
+                    invoiceNumber = purchase.invoiceNumber,
+                    amountApplied = round2(entry.credit),
+                    purchaseRemainingAfter = round2(maxOf(0.0, purchase.remainingAmount))
+                )
+            } else null
+        }
+
+        return SupplierPaymentReceipt(
+            voucherNumber = cleanRef,
+            date = firstEntry.date,
+            supplierId = supplierId,
+            supplierName = supplier?.name ?: "مورد",
+            supplierPhone = supplier?.phone ?: "",
+            accountId = account?.id ?: tx?.accountId.orEmpty(),
+            accountName = account?.name ?: "الخزينة",
+            paymentMethod = tx?.paymentMethod?.takeIf { it.isNotBlank() } ?: "نقدي",
+            totalAmount = totalAmount,
+            excessCreditAmount = excessCredit,
+            balanceBefore = balanceBefore,
+            balanceAfter = balanceAfter,
+            allocations = allocations,
+            notes = firstEntry.notes,
+            userName = user?.fullName ?: "النظام",
+            isVoided = isVoided
+        )
+    }
+
+    /**
+     * Atomically voids a supplier payment voucher:
+     * - Requires `SUPPLIERS_MANAGE` permission and a non-blank reason.
+     * - Idempotent: rejects if already voided.
+     * - Posts reversing `VOID` ledger entries (`debit = entry.credit`, `refNumber = "VOID-$voucherNumber"`).
+     * - Deterministically recomputes `paidAmount` & `remainingAmount` across the supplier's open/non-voided purchases.
+     * - Reverses treasury via `adjustAccountBalance(accountId, +totalAmount)` + signed positive `ADJUSTMENT` transaction.
+     */
+    suspend fun voidSupplierPayment(
+        voucherNumber: String,
+        reason: String,
+        currentUser: UserEntity?
+    ) = db.withTransaction {
+        val actor = repo.requireAuthorizedActor(
+            currentUser,
+            Permissions.SUPPLIERS_MANAGE,
+            "إلغاء دفعة سداد مورد"
+        )
+        val cleanVoucher = voucherNumber.trim()
+        require(cleanVoucher.isNotEmpty()) { "رقم سند سداد المورد مطلوب" }
+        val cleanReason = reason.trim()
+        require(cleanReason.isNotEmpty()) { "سبب إلغاء سند السداد إجباري" }
+
+        val originalEntries = db.supplierLedgerDao().getEntriesByRefNumber(cleanVoucher)
+            .filter { it.type == SupplierLedgerType.PAYMENT.name }
+        if (originalEntries.isEmpty()) {
+            throw IllegalArgumentException("لم يتم العثور على سند سداد المورد ($cleanVoucher)")
+        }
+
+        val voidRef = "VOID-$cleanVoucher"
+        val existingVoids = db.supplierLedgerDao().getEntriesByRefNumber(voidRef)
+            .filter { it.type == SupplierLedgerType.VOID.name }
+        if (existingVoids.isNotEmpty()) {
+            throw IllegalStateException("تم إلغاء سند سداد المورد ($cleanVoucher) مسبقاً")
+        }
+
+        val supplierId = originalEntries.first().supplierId
+        val supplier = db.supplierDao().getSupplierById(supplierId)
+            ?: throw IllegalArgumentException("المورد المرتبط بالسند غير موجود")
+        val totalAmount = sumMoney(originalEntries.map { it.credit })
+        require(totalAmount > 0.0) { "قيمة السند غير صالحة للإلغاء" }
+
+        val originalTx = db.accountDao().getTransactionByTypeAndRef(
+            TransactionType.SUPPLIER_PAYMENT.name,
+            cleanVoucher
+        )
+
+        // 1. Post reversing VOID ledger entries mirroring each original PAYMENT entry
+        val now = System.currentTimeMillis()
+        for (entry in originalEntries) {
+            repo.postSupplierEntry(
+                supplierId = supplierId,
+                type = SupplierLedgerType.VOID.name,
+                debit = round2(entry.credit),
+                credit = 0.0,
+                refId = entry.refId,
+                refNumber = voidRef,
+                userId = actor.id,
+                notes = "إلغاء سند سداد مورد $cleanVoucher: $cleanReason",
+                date = now
+            )
+        }
+
+        // 2. Deterministically recompute paidAmount & remainingAmount across the supplier's purchases
+        val allSupplierLedger = db.supplierLedgerDao().getLedgerForSupplierSync(supplierId)
+        val directPaidByPurchaseId = mutableMapOf<String, Double>()
+        var unallocatedPool = 0.0
+        for (lEntry in allSupplierLedger) {
+            val isPayment = lEntry.type == SupplierLedgerType.PAYMENT.name
+            val isVoucherVoid = lEntry.type == SupplierLedgerType.VOID.name &&
+                (lEntry.refNumber.startsWith("VOID-PAY-SUPP-") || lEntry.refNumber == "VOID-PAY-SUPP")
+            if (!isPayment && !isVoucherVoid) continue
+            val delta = if (isPayment) round2(lEntry.credit) else -round2(lEntry.debit)
+            val refPurchaseId = lEntry.refId?.takeIf { it.isNotBlank() }
+            if (refPurchaseId != null) {
+                directPaidByPurchaseId[refPurchaseId] = round2((directPaidByPurchaseId[refPurchaseId] ?: 0.0) + delta)
+            } else {
+                unallocatedPool = round2(unallocatedPool + delta)
+            }
+        }
+        if (unallocatedPool < 0.0) unallocatedPool = 0.0
+
+        val voidedDirectByPurchaseId = mutableMapOf<String, Double>()
+        for (entry in originalEntries) {
+            val poId = entry.refId?.takeIf { it.isNotBlank() } ?: continue
+            voidedDirectByPurchaseId[poId] = round2((voidedDirectByPurchaseId[poId] ?: 0.0) + round2(entry.credit))
+        }
+
+        val supplierPurchases = db.purchaseDao().getPurchasesBySupplierAscSync(supplierId)
+        var remainingPool = unallocatedPool
+        for (purchase in supplierPurchases) {
+            if (purchase.status == "VOIDED") continue
+
+            val newPaid: Double
+            val newRemaining: Double
+            if (purchase.paidAtPurchase > 0.0 || purchase.creditAtPurchase > 0.0) {
+                val basePaid = round2(purchase.paidAtPurchase)
+                val baseCredit = round2(purchase.creditAtPurchase)
+                val allocatable = round2(maxOf(0.0, baseCredit))
+                val directForThis = round2((directPaidByPurchaseId[purchase.id] ?: 0.0).coerceIn(0.0, allocatable))
+                val remainingAllocatable = round2(maxOf(0.0, allocatable - directForThis))
+                val fifoForThis = if (remainingPool > 0.0001 && remainingAllocatable > 0.0001) {
+                    round2(minOf(remainingAllocatable, remainingPool)).also {
+                        remainingPool = round2(remainingPool - it)
+                    }
+                } else {
+                    0.0
+                }
+                val totalAppliedAfterPurchase = round2(directForThis + fifoForThis)
+                newPaid = round2(basePaid + totalAppliedAfterPurchase)
+                newRemaining = round2(maxOf(0.0, baseCredit - totalAppliedAfterPurchase))
+            } else {
+                val amountToRestore = voidedDirectByPurchaseId[purchase.id] ?: 0.0
+                if (amountToRestore > 0.0) {
+                    newPaid = round2(maxOf(0.0, purchase.paidAmount - amountToRestore))
+                    newRemaining = round2(minOf(purchase.finalAmount, purchase.remainingAmount + amountToRestore))
+                } else {
+                    newPaid = purchase.paidAmount
+                    newRemaining = purchase.remainingAmount
+                }
+            }
+
+            if (Math.abs(purchase.paidAmount - newPaid) > 0.001 ||
+                Math.abs(purchase.remainingAmount - newRemaining) > 0.001
+            ) {
+                db.purchaseDao().updatePurchase(
+                    purchase.copy(
+                        paidAmount = newPaid,
+                        remainingAmount = newRemaining
+                    )
+                )
+            }
+        }
+
+        // 3. Reverse treasury with positive ADJUSTMENT (+totalAmount restores withdrawn cash)
+        if (originalTx != null && originalTx.accountId.isNotBlank()) {
+            db.accountDao().adjustAccountBalance(originalTx.accountId, totalAmount)
+            db.accountDao().insertTransaction(
+                FinancialTransactionEntity(
+                    accountId = originalTx.accountId,
+                    type = TransactionType.ADJUSTMENT.name,
+                    amount = totalAmount,
+                    referenceId = supplierId,
+                    referenceNumber = voidRef,
+                    category = "إلغاء سداد مورد",
+                    paymentMethod = originalTx.paymentMethod,
+                    notes = "عكس إلغاء سند سداد $cleanVoucher للمورد ${supplier.name} - السبب: $cleanReason",
+                    date = now,
+                    userId = actor.id
+                )
+            )
+        }
+
+        // 4. Audit log
+        db.auditLogDao().insertLog(
+            AuditLogEntity(
+                userId = actor.id,
+                userName = actor.fullName,
+                action = "إلغاء دفعة سداد مورد",
+                details = "إلغاء سند $cleanVoucher بمبلغ $totalAmount ج.م للمورد ${supplier.name} - السبب: $cleanReason"
             )
         )
     }

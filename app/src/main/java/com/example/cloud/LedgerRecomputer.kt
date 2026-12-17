@@ -635,18 +635,102 @@ class LedgerRecomputer(private val db: AppDatabase) {
             }
         }
 
-        // 6. Purchases status from PURCHASE_VOID events
+        // 6. Purchases derived mutable fields (PURCHASE_VOID events + FIFO supplier payments)
+        val allPurchasesToRecompute = LinkedHashSet<String>(affected.purchaseIds)
+        for (supplierId in affected.supplierIds) {
+            sqliteDb.query("SELECT id FROM purchases WHERE supplierId = ?", arrayOf(supplierId)).use { c ->
+                while (c.moveToNext()) allPurchasesToRecompute.add(c.getString(0))
+            }
+        }
         val voidedPurchaseIds = db.syncDao().getEventsByType(SyncEventEntity.TYPE_PURCHASE_VOID)
             .map { it.targetId }
             .toSet()
-        for (purchaseId in affected.purchaseIds) {
-            if (db.purchaseDao().getPurchaseById(purchaseId) == null) continue
-            val derivedStatus = if (purchaseId in voidedPurchaseIds) "VOIDED" else "COMPLETED"
+
+        val purchasesBySupplier = linkedMapOf<String, MutableList<PurchaseEntity>>()
+        val standalonePurchases = mutableListOf<PurchaseEntity>()
+        for (purchaseId in allPurchasesToRecompute) {
+            val purchase = db.purchaseDao().getPurchaseById(purchaseId) ?: continue
+            if (!purchase.supplierId.isNullOrBlank()) {
+                purchasesBySupplier.getOrPut(purchase.supplierId) { mutableListOf() }.add(purchase)
+            } else {
+                standalonePurchases.add(purchase)
+            }
+        }
+
+        fun recomputeSinglePurchase(purchase: PurchaseEntity, fifoPaidExtra: Double) {
+            val isVoided = purchase.id in voidedPurchaseIds
+            val derivedStatus = if (isVoided) "VOIDED" else "COMPLETED"
+            val hasSnapshot = purchase.paidAtPurchase > 0.0 || purchase.creditAtPurchase > 0.0
+            val basePaid = if (hasSnapshot) purchase.paidAtPurchase else purchase.paidAmount
+            val baseCredit = if (hasSnapshot) purchase.creditAtPurchase else purchase.remainingAmount
+            val newPaid = round2(basePaid + fifoPaidExtra)
+            val newRemaining = round2(maxOf(0.0, baseCredit - fifoPaidExtra))
             sqliteDb.execSQL(
-                "UPDATE purchases SET status = ? WHERE id = ?",
-                arrayOf<Any>(derivedStatus, purchaseId)
+                "UPDATE purchases SET status = ?, paidAmount = ?, remainingAmount = ? WHERE id = ?",
+                arrayOf<Any>(derivedStatus, newPaid, newRemaining, purchase.id)
             )
             purchasesUpdated++
+        }
+
+        for (purchase in standalonePurchases) {
+            recomputeSinglePurchase(purchase, 0.0)
+        }
+
+        for ((supplierId, _) in purchasesBySupplier) {
+            val directPaidByPurchaseId = mutableMapOf<String, Double>()
+            var unallocatedPool = 0.0
+            sqliteDb.query(
+                """
+                SELECT type, refId, refNumber, debit, credit
+                FROM supplier_ledger
+                WHERE supplierId = ?
+                  AND (type = ? OR (type = ? AND (refNumber LIKE 'VOID-PAY-SUPP-%' OR refNumber = 'VOID-PAY-SUPP')))
+                ORDER BY date ASC, id ASC
+                """.trimIndent(),
+                arrayOf(supplierId, SupplierLedgerType.PAYMENT.name, SupplierLedgerType.VOID.name)
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val entryType = c.getString(0)
+                    val refId = if (c.isNull(1)) null else c.getString(1)?.takeIf { it.isNotBlank() }
+                    val debit = round2(c.getDouble(3))
+                    val credit = round2(c.getDouble(4))
+                    val delta = if (entryType == SupplierLedgerType.PAYMENT.name) credit else -debit
+                    if (refId != null) {
+                        directPaidByPurchaseId[refId] = round2((directPaidByPurchaseId[refId] ?: 0.0) + delta)
+                    } else {
+                        unallocatedPool = round2(unallocatedPool + delta)
+                    }
+                }
+            }
+            if (unallocatedPool < 0.0) unallocatedPool = 0.0
+
+            val allSupplierPurchases = mutableListOf<PurchaseEntity>()
+            sqliteDb.query(
+                "SELECT id FROM purchases WHERE supplierId = ? ORDER BY createdAt ASC, id ASC",
+                arrayOf(supplierId)
+            ).use { c ->
+                while (c.moveToNext()) {
+                    db.purchaseDao().getPurchaseById(c.getString(0))?.let { allSupplierPurchases.add(it) }
+                }
+            }
+
+            var remainingPool = unallocatedPool
+            for (purchase in allSupplierPurchases) {
+                val isVoided = purchase.id in voidedPurchaseIds
+                val hasSnapshot = purchase.paidAtPurchase > 0.0 || purchase.creditAtPurchase > 0.0
+                val baseCredit = if (hasSnapshot) purchase.creditAtPurchase else purchase.remainingAmount
+                val allocatable = if (!isVoided) round2(maxOf(0.0, baseCredit)) else 0.0
+                val directForThis = if (!isVoided) round2((directPaidByPurchaseId[purchase.id] ?: 0.0).coerceIn(0.0, allocatable)) else 0.0
+                val remainingAllocatable = round2(maxOf(0.0, allocatable - directForThis))
+                val fifoForThis = if (remainingPool > 0.0001 && remainingAllocatable > 0.0001) {
+                    round2(minOf(remainingAllocatable, remainingPool)).also {
+                        remainingPool = round2(remainingPool - it)
+                    }
+                } else {
+                    0.0
+                }
+                recomputeSinglePurchase(purchase, round2(directForThis + fifoForThis))
+            }
         }
 
         // 7. Orders: ORDER_STATUS + ORDER_EDIT resolution with conflict detection

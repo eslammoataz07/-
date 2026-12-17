@@ -170,6 +170,30 @@ class MainViewModel @JvmOverloads constructor(
     private val _isOrderSaving = MutableStateFlow(false)
     val isOrderSaving: StateFlow<Boolean> = _isOrderSaving.asStateFlow()
 
+    // Purchase Checkout concurrency guard & per-attempt idempotent purchaseId
+    private val purchaseCheckoutMutex = Mutex()
+    private val _isPurchaseCheckoutInProgress = MutableStateFlow(false)
+    val isPurchaseCheckoutInProgress: StateFlow<Boolean> = _isPurchaseCheckoutInProgress.asStateFlow()
+
+    // Supplier Payment concurrency guard
+    private val supplierPaymentMutex = Mutex()
+    private val _isSupplierPaymentInProgress = MutableStateFlow(false)
+    val isSupplierPaymentInProgress: StateFlow<Boolean> = _isSupplierPaymentInProgress.asStateFlow()
+
+    private val purchaseAttemptLock = Any()
+    @Volatile
+    private var currentPurchaseAttemptId: String? = null
+
+    internal fun getOrCreatePurchaseAttemptId(): String = synchronized(purchaseAttemptLock) {
+        currentPurchaseAttemptId ?: UUID.randomUUID().toString().also { currentPurchaseAttemptId = it }
+    }
+
+    internal fun invalidatePurchaseAttemptId() {
+        synchronized(purchaseAttemptLock) {
+            currentPurchaseAttemptId = null
+        }
+    }
+
     private val saleAttemptLock = Any()
     @Volatile
     private var currentSaleAttemptId: String? = null
@@ -1358,25 +1382,30 @@ class MainViewModel @JvmOverloads constructor(
             currentList.add(PurchaseCartItem(product = product, quantity = 1.0, unitBuyPrice = product.buyPrice))
         }
         _purchaseCart.value = currentList
+        invalidatePurchaseAttemptId()
     }
 
     fun updatePurchaseCartItem(productId: String, qty: Double, buyPrice: Double) {
         if (qty <= 0) {
             _purchaseCart.value = _purchaseCart.value.filterNot { it.product.id == productId }
+            invalidatePurchaseAttemptId()
             return
         }
         _purchaseCart.value = _purchaseCart.value.map {
             if (it.product.id == productId) it.copy(quantity = qty, unitBuyPrice = buyPrice) else it
         }
+        invalidatePurchaseAttemptId()
     }
 
     fun clearPurchaseCart() {
         _purchaseCart.value = emptyList()
         _selectedSupplier.value = null
+        invalidatePurchaseAttemptId()
     }
 
     fun selectSupplier(supplier: SupplierEntity?) {
         _selectedSupplier.value = supplier
+        invalidatePurchaseAttemptId()
     }
 
     fun checkoutPurchase(
@@ -1391,11 +1420,16 @@ class MainViewModel @JvmOverloads constructor(
             showMessage("قائمة المشتريات فارغة!")
             return
         }
+        // Atomic concurrency guard: ignore overlapping purchase checkout calls while one is running
+        if (!purchaseCheckoutMutex.tryLock()) {
+            return
+        }
+        _isPurchaseCheckoutInProgress.value = true
 
         viewModelScope.launch {
             try {
                 val subtotal = com.example.util.sumMoney(items.map { it.subtotal })
-                val purchaseId = UUID.randomUUID().toString()
+                val purchaseId = getOrCreatePurchaseAttemptId()
                 val purchaseItems = items.map { item ->
                     PurchaseItemEntity(
                         purchaseId = purchaseId,
@@ -1417,6 +1451,8 @@ class MainViewModel @JvmOverloads constructor(
                     finalAmount = subtotal,
                     paidAmount = roundedPaid,
                     remainingAmount = remaining,
+                    paidAtPurchase = roundedPaid,
+                    creditAtPurchase = remaining,
                     paymentMethod = paymentMethod,
                     accountId = accountId,
                     notes = notes
@@ -1428,6 +1464,11 @@ class MainViewModel @JvmOverloads constructor(
                 onSuccess()
             } catch (e: Exception) {
                 showMessage("حدث خطأ أثناء حفظ فاتورة الشراء: ${e.message}")
+            } finally {
+                _isPurchaseCheckoutInProgress.value = false
+                if (purchaseCheckoutMutex.isLocked) {
+                    purchaseCheckoutMutex.unlock()
+                }
             }
         }
     }
@@ -1803,16 +1844,72 @@ class MainViewModel @JvmOverloads constructor(
         }
     }
 
-    fun recordSupplierPayment(supplierId: String, amount: Double, accountId: String, notes: String) {
+    fun recordSupplierPayment(
+        supplierId: String,
+        amount: Double,
+        accountId: String,
+        notes: String,
+        paymentDate: Long = System.currentTimeMillis(),
+        paymentMethod: String = "",
+        targetPurchaseId: String? = null,
+        onReceipt: (com.example.data.repository.SupplierPaymentReceipt) -> Unit = {}
+    ) {
+        if (!supplierPaymentMutex.tryLock()) {
+            return
+        }
+        _isSupplierPaymentInProgress.value = true
         viewModelScope.launch {
             try {
-                repository.recordSupplierPayment(supplierId, amount, accountId, notes, currentUser.value)
-                showMessage("تم تسجيل دفعة المورد بنجاح بمبلغ $amount")
+                val receipt = repository.recordSupplierPaymentWithReceipt(
+                    supplierId = supplierId,
+                    amount = amount,
+                    accountId = accountId,
+                    notes = notes,
+                    currentUser = currentUser.value,
+                    paymentDate = paymentDate,
+                    paymentMethod = paymentMethod,
+                    targetPurchaseId = targetPurchaseId
+                )
+                showMessage("تم تسجيل دفعة المورد بنجاح (سند ${receipt.voucherNumber})")
+                onReceipt(receipt)
             } catch (e: Exception) {
                 showMessage("حدث خطأ في سداد المورد: ${e.message}")
+            } finally {
+                _isSupplierPaymentInProgress.value = false
+                if (supplierPaymentMutex.isLocked) {
+                    supplierPaymentMutex.unlock()
+                }
             }
         }
     }
+
+    suspend fun getSupplierPaymentByNumber(voucherNumber: String): com.example.data.repository.SupplierPaymentReceipt? =
+        repository.getSupplierPaymentByNumber(voucherNumber)
+
+    fun voidSupplierPayment(
+        voucherNumber: String,
+        reason: String,
+        onSuccess: () -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            try {
+                repository.voidSupplierPayment(voucherNumber, reason, currentUser.value)
+                showMessage("تم إلغاء سند سداد المورد ($voucherNumber) وعكس أثره بنجاح")
+                onSuccess()
+            } catch (e: Exception) {
+                showMessage("تعذر إلغاء سند السداد: ${e.message}")
+            }
+        }
+    }
+
+    fun getOpenPurchasesForSupplierFlow(supplierId: String) =
+        repository.getOpenPurchasesForSupplierFlow(supplierId)
+
+    fun getSupplierPaymentsPaged(supplierId: String, limit: Int = 50) =
+        repository.getSupplierPaymentsPaged(supplierId, limit)
+
+    fun getSupplierLedger(supplierId: String) =
+        repository.getSupplierLedger(supplierId)
 
     // Stock Adjustments
     fun adjustStock(productId: String, newStock: Double, reason: String, type: StockMovementType) {

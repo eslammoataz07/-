@@ -8,6 +8,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -26,16 +28,27 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.example.data.model.AccountEntity
+import com.example.data.model.Permissions
 import com.example.data.model.PurchaseEntity
+import com.example.data.model.StoreSettingsEntity
 import com.example.data.model.SupplierEntity
+import com.example.data.repository.SupplierPaymentReceipt
 import com.example.ui.MainViewModel
 import com.example.ui.components.EmptyState
 import com.example.ui.components.StatusBadge
 import com.example.ui.components.dialogMaxWidth
+import com.example.util.InvoiceNumbering
+import com.example.util.PhoneNumberFormatter
+import com.example.util.ShareHelper
+import com.example.util.SupplierReceiptGenerator
+import com.example.util.WhatsAppLauncher
+import com.example.util.round2
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.launch
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -50,9 +63,12 @@ fun SuppliersScreen(
     val suppliers by viewModel.suppliers.collectAsStateWithLifecycle()
     val accounts by viewModel.accounts.collectAsStateWithLifecycle()
     val settings by viewModel.storeSettings.collectAsStateWithLifecycle()
+    val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
+    val isSupplierPaymentInProgress by viewModel.isSupplierPaymentInProgress.collectAsStateWithLifecycle()
     val cloudSyncState by viewModel.cloudSyncManager.state.collectAsStateWithLifecycle()
     val pendingSupplierIds = cloudSyncState.pendingRowIdsByTable[com.example.cloud.SyncTableRegistry.TABLE_SUPPLIERS].orEmpty()
     val currency = settings?.currencySymbol ?: "ج.م"
+    val canManageSuppliers = currentUser?.hasPermission(Permissions.SUPPLIERS_MANAGE) == true
 
     var search by remember { mutableStateOf("") }
     var selectedActiveFilter by remember { mutableStateOf("ACTIVE") } // ACTIVE (default: نشط), ALL (الكل), INACTIVE (معطل)
@@ -61,6 +77,8 @@ fun SuppliersScreen(
     var showSupplierDialog by remember { mutableStateOf(false) }
     var supplierForPayment by remember { mutableStateOf<SupplierEntity?>(null) }
     var supplierForStatement by remember { mutableStateOf<SupplierEntity?>(null) }
+    var voucherToView by remember { mutableStateOf<SupplierPaymentReceipt?>(null) }
+    var voucherToVoid by remember { mutableStateOf<SupplierPaymentReceipt?>(null) }
 
     val coroutineScope = rememberCoroutineScope()
     var supplierToDeleteSafely by remember { mutableStateOf<SupplierEntity?>(null) }
@@ -279,14 +297,31 @@ fun SuppliersScreen(
     }
 
     supplierForPayment?.let { supplier ->
+        val openPurchasesForSupplier by remember(supplier.id) {
+            viewModel.getOpenPurchasesForSupplierFlow(supplier.id)
+        }.collectAsStateWithLifecycle(initialValue = emptyList())
+
         SupplierPaymentDialog(
             supplier = supplier,
             accounts = accounts,
             currency = currency,
+            openPurchases = openPurchasesForSupplier,
+            isSubmitting = isSupplierPaymentInProgress,
             onDismiss = { supplierForPayment = null },
-            onConfirm = { amount, accountId, notes ->
-                viewModel.recordSupplierPayment(supplier.id, amount, accountId, notes)
-                supplierForPayment = null
+            onConfirmWithDetails = { amount, accountId, notes, paymentMethod, paymentDateMillis, targetPurchaseId ->
+                viewModel.recordSupplierPayment(
+                    supplierId = supplier.id,
+                    amount = amount,
+                    accountId = accountId,
+                    notes = notes,
+                    paymentDate = paymentDateMillis,
+                    paymentMethod = paymentMethod,
+                    targetPurchaseId = targetPurchaseId,
+                    onReceipt = { receipt ->
+                        supplierForPayment = null
+                        voucherToView = receipt
+                    }
+                )
             }
         )
     }
@@ -296,7 +331,34 @@ fun SuppliersScreen(
             supplier = supplier,
             viewModel = viewModel,
             currency = currency,
+            onOpenVoucher = { voucher -> voucherToView = voucher },
             onDismiss = { supplierForStatement = null }
+        )
+    }
+
+    voucherToView?.let { receipt ->
+        SupplierPaymentReceiptDialog(
+            receipt = receipt,
+            settings = settings ?: StoreSettingsEntity(),
+            canVoid = canManageSuppliers,
+            onDismiss = { voucherToView = null },
+            onVoidRequested = { voucherToVoid = receipt },
+            onMessage = { viewModel.showMessage(it) }
+        )
+    }
+
+    voucherToVoid?.let { receipt ->
+        VoidSupplierPaymentReasonDialog(
+            voucherNumber = receipt.voucherNumber,
+            totalAmount = receipt.totalAmount,
+            currency = currency,
+            onDismiss = { voucherToVoid = null },
+            onConfirm = { reason ->
+                viewModel.voidSupplierPayment(receipt.voucherNumber, reason) {
+                    voucherToVoid = null
+                    voucherToView = null
+                }
+            }
         )
     }
 }
@@ -422,16 +484,14 @@ fun SupplierRowCard(
                                 },
                                 leadingIcon = { Icon(Icons.Default.AccountBalance, contentDescription = null) }
                             )
-                            if (supplier.balance > 0) {
-                                DropdownMenuItem(
-                                    text = { Text("سداد دفعة للمورد") },
-                                    onClick = {
-                                        menuExpanded = false
-                                        onPayment()
-                                    },
-                                    leadingIcon = { Icon(Icons.Default.Payment, contentDescription = null) }
-                                )
-                            }
+                            DropdownMenuItem(
+                                text = { Text(if (supplier.balance > 0) "سداد دفعة للمورد" else "تسجيل دفعة مقدمة للمورد") },
+                                onClick = {
+                                    menuExpanded = false
+                                    onPayment()
+                                },
+                                leadingIcon = { Icon(Icons.Default.Payment, contentDescription = null) }
+                            )
                             DropdownMenuItem(
                                 text = { Text("مراسلة WhatsApp") },
                                 onClick = {
@@ -573,18 +633,73 @@ fun SupplierPaymentDialog(
     supplier: SupplierEntity,
     accounts: List<AccountEntity>,
     currency: String,
+    openPurchases: List<PurchaseEntity> = emptyList(),
+    isSubmitting: Boolean = false,
     onDismiss: () -> Unit,
-    onConfirm: (amount: Double, accountId: String, notes: String) -> Unit
+    onConfirm: ((amount: Double, accountId: String, notes: String) -> Unit)? = null,
+    onConfirmWithDetails: ((amount: Double, accountId: String, notes: String, paymentMethod: String, paymentDateMillis: Long, targetPurchaseId: String?) -> Unit)? = null
 ) {
-    var amountInput by remember { mutableStateOf(supplier.balance.toString()) }
-    var selectedAccountId by remember { mutableStateOf(accounts.firstOrNull()?.id ?: "") }
+    val initialAmount = remember(supplier.id) {
+        val defaultAmt = maxOf(0.0, supplier.balance)
+        if (defaultAmt > 0.005) String.format(Locale.US, "%.2f", round2(defaultAmt)) else ""
+    }
+    var amountInput by remember(supplier.id) { mutableStateOf(initialAmount) }
+    var selectedAccountId by remember { mutableStateOf(accounts.firstOrNull { it.isDefault }?.id ?: accounts.firstOrNull()?.id ?: "") }
+    var paymentMethod by remember { mutableStateOf("نقدي") }
+    var selectedDateOffsetDays by remember { mutableIntStateOf(0) } // 0=اليوم، 1=أمس، 2=قبل يومين
+    var selectedPurchaseId by remember { mutableStateOf<String?>(null) }
     var notes by remember { mutableStateOf("سداد مستحقات توريد") }
+    var showExtraConfirmDialog by remember { mutableStateOf(false) }
 
-    Dialog(onDismissRequest = onDismiss) {
-        Surface(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth().dialogMaxWidth()) {
-            Column(modifier = Modifier.padding(18.dp)) {
+    val paymentMethods = remember { listOf("نقدي", "تحويل بنكي", "فودافون كاش", "إنستاباي", "شيك") }
+    val dateOptions = remember { listOf(0 to "اليوم", 1 to "أمس", 2 to "قبل يومين") }
+
+    val parsedAmount = round2(
+        PhoneNumberFormatter.normalizeArabicDigits(amountInput).toDoubleOrNull() ?: 0.0
+    )
+    val selectedAccount = remember(accounts, selectedAccountId) {
+        accounts.firstOrNull { it.id == selectedAccountId }
+    }
+    val openDue = round2(maxOf(0.0, supplier.balance))
+    val isOverpayment = parsedAmount > openDue + 0.005
+    val excessCreditPreview = if (isOverpayment) round2(parsedAmount - openDue) else 0.0
+    val projectedTreasuryAfter = if (selectedAccount != null) round2(selectedAccount.balance - parsedAmount) else 0.0
+    val wouldTurnTreasuryNegative = parsedAmount > 0.005 && selectedAccount != null && projectedTreasuryAfter < -0.005
+
+    fun dispatchConfirm() {
+        val dateMillis = System.currentTimeMillis() - (selectedDateOffsetDays * 24L * 60L * 60L * 1000L)
+        if (onConfirmWithDetails != null) {
+            onConfirmWithDetails(parsedAmount, selectedAccountId, notes, paymentMethod, dateMillis, selectedPurchaseId)
+        } else {
+            onConfirm?.invoke(parsedAmount, selectedAccountId, notes)
+        }
+    }
+
+    Dialog(onDismissRequest = { if (!isSubmitting) onDismiss() }) {
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .dialogMaxWidth()
+                .testTag("supplier_payment_dialog")
+        ) {
+            Column(
+                modifier = Modifier
+                    .padding(18.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
                 Text("سداد دفعة للمورد: ${supplier.name}", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold))
-                Text("إجمالي المستحق له: %.2f %s".format(supplier.balance, currency), color = Color.Red, style = MaterialTheme.typography.bodySmall)
+                Text(
+                    text = if (supplier.balance > 0.005) {
+                        "إجمالي المستحق له: %.2f %s".format(Locale.US, supplier.balance, currency)
+                    } else if (supplier.balance < -0.005) {
+                        "رصيد مقدم لدى المورد: %.2f %s".format(Locale.US, -supplier.balance, currency)
+                    } else {
+                        "الحساب خالص (0.00 $currency)"
+                    },
+                    color = if (supplier.balance > 0.005) Color.Red else Color(0xFF2E7D32),
+                    style = MaterialTheme.typography.bodySmall
+                )
 
                 Spacer(modifier = Modifier.height(12.dp))
 
@@ -592,8 +707,8 @@ fun SupplierPaymentDialog(
                     value = amountInput,
                     onValueChange = { amountInput = it },
                     label = { Text("المبلغ المسدد ($currency)") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.fillMaxWidth(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    modifier = Modifier.fillMaxWidth().testTag("supplier_payment_amount_input"),
                     singleLine = true
                 )
 
@@ -604,8 +719,84 @@ fun SupplierPaymentDialog(
                         FilterChip(
                             selected = selectedAccountId == acc.id,
                             onClick = { selectedAccountId = acc.id },
-                            label = { Text(acc.name) }
+                            label = { Text("${acc.name} (${String.format(Locale.US, "%.0f", acc.balance)})") }
                         )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
+                Text("طريقة الدفع:", style = MaterialTheme.typography.labelMedium)
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(vertical = 4.dp)) {
+                    items(paymentMethods) { method ->
+                        FilterChip(
+                            selected = paymentMethod == method,
+                            onClick = { paymentMethod = method },
+                            label = { Text(method, fontSize = 12.sp) }
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
+                Text("تاريخ السداد:", style = MaterialTheme.typography.labelMedium)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(vertical = 4.dp)) {
+                    dateOptions.forEach { (daysAgo, label) ->
+                        FilterChip(
+                            selected = selectedDateOffsetDays == daysAgo,
+                            onClick = { selectedDateOffsetDays = daysAgo },
+                            label = { Text(label, fontSize = 12.sp) }
+                        )
+                    }
+                }
+
+                if (openPurchases.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text("توزيع الدفعة على فواتير الشراء:", style = MaterialTheme.typography.labelMedium)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(vertical = 4.dp)) {
+                        item(key = "auto_fifo_po") {
+                            FilterChip(
+                                selected = selectedPurchaseId == null,
+                                onClick = { selectedPurchaseId = null },
+                                label = { Text("تلقائي (الأقدم أولاً)", fontSize = 11.sp) }
+                            )
+                        }
+                        items(openPurchases, key = { it.id }) { po ->
+                            FilterChip(
+                                selected = selectedPurchaseId == po.id,
+                                onClick = { selectedPurchaseId = po.id },
+                                label = {
+                                    Text(
+                                        "#${InvoiceNumbering.format(po.invoiceNumber)} (%.0f)".format(Locale.US, po.remainingAmount),
+                                        fontSize = 11.sp
+                                    )
+                                }
+                            )
+                        }
+                    }
+                }
+
+                if (isOverpayment || wouldTurnTreasuryNegative) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.65f),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            if (isOverpayment) {
+                                Text(
+                                    text = "تنبيه: المبلغ يتجاوز المستحق للمورد؛ سيتم تسجيل ${String.format(Locale.US, "%.2f", excessCreditPreview)} $currency كرصيد مقدم / دائن لدى المورد.",
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                            if (wouldTurnTreasuryNegative && selectedAccount != null) {
+                                Text(
+                                    text = "تنبيه: رصيد «${selectedAccount.name}» سيصبح سالباً (${String.format(Locale.US, "%.2f", projectedTreasuryAfter)} $currency).",
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -620,21 +811,70 @@ fun SupplierPaymentDialog(
 
                 Spacer(modifier = Modifier.height(16.dp))
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = onDismiss, modifier = Modifier.weight(1f)) { Text("إلغاء") }
+                    OutlinedButton(onClick = onDismiss, enabled = !isSubmitting, modifier = Modifier.weight(1f)) {
+                        Text("إلغاء")
+                    }
                     Button(
                         onClick = {
-                            val amount = amountInput.toDoubleOrNull() ?: 0.0
-                            if (amount > 0 && selectedAccountId.isNotBlank()) {
-                                onConfirm(amount, selectedAccountId, notes)
+                            if (parsedAmount > 0.0 && selectedAccountId.isNotBlank()) {
+                                if (isOverpayment || wouldTurnTreasuryNegative) {
+                                    showExtraConfirmDialog = true
+                                } else {
+                                    dispatchConfirm()
+                                }
                             }
                         },
-                        modifier = Modifier.weight(1.5f)
+                        enabled = parsedAmount > 0.0 && selectedAccountId.isNotBlank() && !isSubmitting,
+                        modifier = Modifier.weight(1.5f).testTag("confirm_supplier_payment_button")
                     ) {
-                        Text("تأكيد السداد")
+                        if (isSubmitting) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("جاري الحفظ...")
+                        } else {
+                            Text("تأكيد السداد")
+                        }
                     }
                 }
             }
         }
+    }
+
+    if (showExtraConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { showExtraConfirmDialog = false },
+            icon = { Icon(Icons.Default.Warning, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
+            title = { Text("تأكيد السداد", fontWeight = FontWeight.Bold) },
+            text = {
+                val lines = buildList {
+                    if (isOverpayment) {
+                        add("• المبلغ المسدد (${String.format(Locale.US, "%.2f", parsedAmount)} $currency) أكبر من المستحق للمورد (${String.format(Locale.US, "%.2f", openDue)} $currency). سيتم تسجيل الفائض (${String.format(Locale.US, "%.2f", excessCreditPreview)} $currency) كدفعة مقدمة.")
+                    }
+                    if (wouldTurnTreasuryNegative && selectedAccount != null) {
+                        add("• السحب من «${selectedAccount.name}» سيجعل رصيد الحساب سالباً (${String.format(Locale.US, "%.2f", projectedTreasuryAfter)} $currency).")
+                    }
+                }.joinToString("\n\n")
+                Text(lines)
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showExtraConfirmDialog = false
+                        dispatchConfirm()
+                    },
+                    enabled = !isSubmitting
+                ) {
+                    Text("تأكيد ومتابعة")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { showExtraConfirmDialog = false }) { Text("تراجع") }
+            }
+        )
     }
 }
 
@@ -644,8 +884,11 @@ fun SupplierStatementDialog(
     supplier: SupplierEntity,
     viewModel: MainViewModel,
     currency: String,
+    onOpenVoucher: (SupplierPaymentReceipt) -> Unit = {},
     onDismiss: () -> Unit
 ) {
+    val scope = rememberCoroutineScope()
+    var statementTab by remember { mutableIntStateOf(0) } // 0=فواتير التوريد، 1=سندات السداد
     var limit by remember(supplier.id) { mutableIntStateOf(200) }
     val queryParams by rememberUpdatedState(Pair(supplier.id, limit))
     val purchases by remember(viewModel) {
@@ -659,8 +902,14 @@ fun SupplierStatementDialog(
             .flatMapLatest { id -> viewModel.getSupplierPurchasesMatchingCount(id) }
     }.collectAsStateWithLifecycle(initialValue = 0)
 
+    val paymentVouchers by remember(supplier.id) {
+        viewModel.getSupplierPaymentsPaged(supplier.id, 100)
+    }.collectAsStateWithLifecycle(initialValue = emptyList())
+
+    val df = remember { SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.US) }
+
     Dialog(onDismissRequest = onDismiss) {
-        Surface(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth().dialogMaxWidth().fillMaxHeight(0.75f)) {
+        Surface(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth().dialogMaxWidth().fillMaxHeight(0.8f)) {
             Column(modifier = Modifier.padding(18.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -668,46 +917,121 @@ fun SupplierStatementDialog(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text("كشف حساب المورد", style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold))
-                    IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, contentDescription = null) }
+                    IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, contentDescription = "إغلاق") }
                 }
 
                 Text(supplier.name, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
-                Text("المتبقي له: %.2f %s".format(supplier.balance, currency), color = Color.Red, fontWeight = FontWeight.Bold)
+                Text(
+                    text = if (supplier.balance >= 0) {
+                        "المتبقي له: %.2f %s".format(Locale.US, supplier.balance, currency)
+                    } else {
+                        "رصيد مقدم لدينا: %.2f %s".format(Locale.US, -supplier.balance, currency)
+                    },
+                    color = if (supplier.balance > 0.005) Color.Red else Color(0xFF2E7D32),
+                    fontWeight = FontWeight.Bold
+                )
 
-                Spacer(modifier = Modifier.height(10.dp))
-                Divider()
+                Spacer(modifier = Modifier.height(8.dp))
+                TabRow(selectedTabIndex = statementTab) {
+                    Tab(
+                        selected = statementTab == 0,
+                        onClick = { statementTab = 0 },
+                        text = { Text("فواتير التوريد ($matchingCount)", fontSize = 12.sp) }
+                    )
+                    Tab(
+                        selected = statementTab == 1,
+                        onClick = { statementTab = 1 },
+                        text = { Text("سندات السداد (${paymentVouchers.size})", fontSize = 12.sp) }
+                    )
+                }
                 Spacer(modifier = Modifier.height(8.dp))
 
-                if (purchases.isEmpty()) {
-                    Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                        Text("لا توجد فواتير توريد مسجلة لهذا المورد", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                } else {
-                    LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        items(purchases, key = { it.id }, contentType = { "purchase" }) { p ->
-                            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))) {
-                                Row(
-                                    modifier = Modifier.padding(10.dp).fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Column {
-                                        Text("فاتورة شراء #${com.example.util.InvoiceNumbering.format(p.invoiceNumber)}", fontWeight = FontWeight.Bold)
-                                        Text("المدفوع: %.2f | المتبقي: %.2f".format(p.paidAmount, p.remainingAmount), style = MaterialTheme.typography.bodySmall)
+                if (statementTab == 0) {
+                    if (purchases.isEmpty()) {
+                        Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            Text("لا توجد فواتير توريد مسجلة لهذا المورد", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    } else {
+                        LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(purchases, key = { it.id }, contentType = { "purchase" }) { p ->
+                                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))) {
+                                    Row(
+                                        modifier = Modifier.padding(10.dp).fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                Text("فاتورة شراء #${InvoiceNumbering.format(p.invoiceNumber)}", fontWeight = FontWeight.Bold)
+                                                if (p.status == "VOIDED") {
+                                                    StatusBadge(text = "ملغاة", color = Color.Gray)
+                                                }
+                                            }
+                                            Text("المدفوع: %.2f | المتبقي: %.2f".format(Locale.US, p.paidAmount, p.remainingAmount), style = MaterialTheme.typography.bodySmall)
+                                        }
+                                        Text("%.2f %s".format(Locale.US, p.finalAmount, currency), fontWeight = FontWeight.Bold)
                                     }
-                                    Text("%.2f %s".format(p.finalAmount, currency), fontWeight = FontWeight.Bold)
+                                }
+                            }
+                            if (purchases.size < matchingCount) {
+                                item(key = "load_more_supplier_purchases") {
+                                    OutlinedButton(
+                                        onClick = { limit += 200 },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 8.dp)
+                                            .testTag("load_more_supplier_purchases_button")
+                                    ) {
+                                        Text("عرض المزيد (${purchases.size} من $matchingCount)")
+                                    }
                                 }
                             }
                         }
-                        if (purchases.size < matchingCount) {
-                            item(key = "load_more_supplier_purchases") {
-                                OutlinedButton(
-                                    onClick = { limit += 200 },
+                    }
+                } else {
+                    if (paymentVouchers.isEmpty()) {
+                        Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            Text("لا توجد سندات سداد مسجلة لهذا المورد", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    } else {
+                        LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(paymentVouchers, key = { it.refNumber }, contentType = { "supplier_voucher" }) { row ->
+                                val isVoided = row.isVoided == 1
+                                Card(
+                                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(vertical = 8.dp)
-                                        .testTag("load_more_supplier_purchases_button")
+                                        .clickable {
+                                            scope.launch {
+                                                val voucher = viewModel.getSupplierPaymentByNumber(row.refNumber)
+                                                if (voucher != null) {
+                                                    onOpenVoucher(voucher)
+                                                } else {
+                                                    viewModel.showMessage("تعذر تحميل تفاصيل السند ${row.refNumber}")
+                                                }
+                                            }
+                                        }
                                 ) {
-                                    Text("عرض المزيد (${purchases.size} من $matchingCount)")
+                                    Row(
+                                        modifier = Modifier.padding(10.dp).fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                Text(row.refNumber, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                                                if (isVoided) {
+                                                    StatusBadge(text = "ملغي", color = MaterialTheme.colorScheme.error)
+                                                }
+                                            }
+                                            Text(df.format(Date(row.date)), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        }
+                                        Text(
+                                            text = "%.2f %s".format(Locale.US, row.totalAmount, currency),
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (isVoided) Color.Gray else Color(0xFF2E7D32)
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -716,4 +1040,263 @@ fun SupplierStatementDialog(
             }
         }
     }
+}
+
+@Composable
+fun SupplierPaymentReceiptDialog(
+    receipt: SupplierPaymentReceipt,
+    settings: StoreSettingsEntity,
+    canVoid: Boolean = false,
+    onDismiss: () -> Unit,
+    onVoidRequested: (() -> Unit)? = null,
+    onMessage: (String) -> Unit = {}
+) {
+    val context = LocalContext.current
+    val currency = settings.currencySymbol.ifBlank { "ج.م" }
+    val dateStr = remember(receipt.date) {
+        SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.US).format(Date(receipt.date))
+    }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .dialogMaxWidth()
+                .testTag("supplier_payment_receipt_dialog")
+        ) {
+            Column(
+                modifier = Modifier
+                    .padding(18.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(
+                            Icons.Default.ReceiptLong,
+                            contentDescription = null,
+                            tint = if (receipt.isVoided) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                        )
+                        Column {
+                            Text(
+                                text = "سند سداد لمورد",
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                            )
+                            Text(
+                                text = receipt.voucherNumber,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                    if (receipt.isVoided) {
+                        StatusBadge(text = "ملغي", color = MaterialTheme.colorScheme.error)
+                    } else {
+                        IconButton(onClick = onDismiss) {
+                            Icon(Icons.Default.Close, contentDescription = "إغلاق")
+                        }
+                    }
+                }
+
+                HorizontalDivider()
+
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        SupplierReceiptInfoRow("المورد", receipt.supplierName)
+                        if (receipt.supplierPhone.isNotBlank()) SupplierReceiptInfoRow("الهاتف", receipt.supplierPhone)
+                        SupplierReceiptInfoRow("التاريخ", dateStr)
+                        SupplierReceiptInfoRow("الخزينة", receipt.accountName)
+                        if (receipt.paymentMethod.isNotBlank()) {
+                            SupplierReceiptInfoRow("طريقة الدفع", receipt.paymentMethod)
+                        }
+                        SupplierReceiptInfoRow("المسؤول", receipt.userName)
+                        HorizontalDivider()
+                        SupplierReceiptInfoRow(
+                            "المبلغ المسدد",
+                            "%.2f %s".format(Locale.US, receipt.totalAmount, currency),
+                            highlight = true
+                        )
+                        SupplierReceiptInfoRow("الرصيد قبل السداد", "%.2f %s".format(Locale.US, receipt.balanceBefore, currency))
+                        SupplierReceiptInfoRow("الرصيد بعد السداد", "%.2f %s".format(Locale.US, receipt.balanceAfter, currency), highlight = true)
+                    }
+                }
+
+                if (receipt.allocations.isNotEmpty()) {
+                    Text("فواتير الشراء المسددة:", style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold))
+                    receipt.allocations.forEach { alloc ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "فاتورة شراء #${InvoiceNumbering.format(alloc.invoiceNumber)}",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            Text(
+                                text = "%.2f %s".format(Locale.US, alloc.amountApplied, currency),
+                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
+                                color = Color(0xFF2E7D32)
+                            )
+                        }
+                    }
+                }
+
+                if (receipt.excessCreditAmount > 0.005) {
+                    Text(
+                        text = "دفعة مقدمة / رصيد زائد لدى المورد: %.2f %s".format(Locale.US, receipt.excessCreditAmount, currency),
+                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = Color(0xFF0288D1)
+                    )
+                }
+
+                if (receipt.notes.isNotBlank()) {
+                    Text(
+                        text = "ملاحظات: ${receipt.notes}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = {
+                            val msg = SupplierReceiptGenerator.formatWhatsAppVoucherText(receipt, settings)
+                            WhatsAppLauncher.openChat(
+                                context = context,
+                                rawPhone = receipt.supplierPhone,
+                                message = msg,
+                                defaultCountryCode = settings.defaultCountryCode,
+                                allowEmptyPhone = true,
+                                onError = onMessage
+                            )
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1B5E20)),
+                        modifier = Modifier.weight(1f).testTag("supplier_voucher_whatsapp_btn")
+                    ) {
+                        Icon(Icons.Default.Chat, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("واتساب", fontSize = 12.sp)
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            val file = SupplierReceiptGenerator.generatePaymentVoucherPdf(context, receipt, settings, thermal80mm = false)
+                            if (file != null) {
+                                ShareHelper.shareFile(context, file, "application/pdf", "سند ${receipt.voucherNumber}")
+                            } else {
+                                onMessage("تعذر إنشاء ملف PDF للسند")
+                            }
+                        },
+                        modifier = Modifier.weight(1f).testTag("supplier_voucher_pdf_btn")
+                    ) {
+                        Icon(Icons.Default.PictureAsPdf, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("PDF", fontSize = 12.sp)
+                    }
+                }
+
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            val file = SupplierReceiptGenerator.generatePaymentVoucherPdf(context, receipt, settings, thermal80mm = true)
+                            if (file != null) {
+                                ShareHelper.shareFile(context, file, "application/pdf", "سند حراري ${receipt.voucherNumber}")
+                            } else {
+                                onMessage("تعذر إنشاء السند الحراري")
+                            }
+                        },
+                        modifier = Modifier.weight(1f).testTag("supplier_voucher_thermal_btn")
+                    ) {
+                        Icon(Icons.Default.Print, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("حراري 80mm", fontSize = 12.sp)
+                    }
+
+                    if (canVoid && !receipt.isVoided && onVoidRequested != null && receipt.voucherNumber != "PAY-SUPP") {
+                        OutlinedButton(
+                            onClick = onVoidRequested,
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                            modifier = Modifier.weight(1f).testTag("supplier_voucher_void_btn")
+                        ) {
+                            Icon(Icons.Default.Cancel, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("إلغاء السند", fontSize = 12.sp)
+                        }
+                    } else {
+                        OutlinedButton(onClick = onDismiss, modifier = Modifier.weight(1f)) {
+                            Text("إغلاق")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SupplierReceiptInfoRow(label: String, value: String, highlight: Boolean = false) {
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Text(label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(
+            text = value,
+            style = if (highlight) MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold) else MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+            color = if (highlight) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+        )
+    }
+}
+
+@Composable
+fun VoidSupplierPaymentReasonDialog(
+    voucherNumber: String,
+    totalAmount: Double,
+    currency: String,
+    onDismiss: () -> Unit,
+    onConfirm: (reason: String) -> Unit
+) {
+    var reason by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        modifier = Modifier.testTag("void_supplier_payment_reason_dialog"),
+        icon = { Icon(Icons.Default.Warning, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
+        title = { Text("إلغاء سند سداد المورد ($voucherNumber)", fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "سيتم إرجاع مبلغ %.2f %s إلى الخزينة وإعادة فتح فواتير الشراء المسددة وتسجيل قيد عكسي في كشف حساب المورد.".format(Locale.US, totalAmount, currency),
+                    style = MaterialTheme.typography.bodySmall
+                )
+                OutlinedTextField(
+                    value = reason,
+                    onValueChange = { reason = it },
+                    label = { Text("سبب الإلغاء (إجباري) *") },
+                    singleLine = false,
+                    maxLines = 3,
+                    modifier = Modifier.fillMaxWidth().testTag("void_supplier_payment_reason_input")
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { if (reason.isNotBlank()) onConfirm(reason.trim()) },
+                enabled = reason.isNotBlank(),
+                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                modifier = Modifier.testTag("void_supplier_payment_confirm_btn")
+            ) {
+                Text("تأكيد الإلغاء")
+            }
+        },
+        dismissButton = {
+            OutlinedButton(onClick = onDismiss) { Text("تراجع") }
+        }
+    )
 }

@@ -187,15 +187,19 @@ class Point3ReceiptNumberPerformanceTest {
             sq.execSQL("DROP INDEX IF EXISTS `index_customer_ledger_refNumber`")
             sq.execSQL("DROP INDEX IF EXISTS `index_customers_phoneNormalized`")
             sq.execSQL("DROP INDEX IF EXISTS `index_financial_transactions_type_paymentMethod_date`")
-            // Re-create v21 versions of financial_transactions and customers (without v22 columns)
+            sq.execSQL("DROP INDEX IF EXISTS `index_purchases_supplierId_status_remainingAmount`")
+            sq.execSQL("DROP INDEX IF EXISTS `index_supplier_ledger_refNumber`")
+            // Re-create v21 versions of financial_transactions, customers, and purchases
             sq.execSQL("ALTER TABLE `customers` DROP COLUMN `phoneNormalized`")
             sq.execSQL("ALTER TABLE `financial_transactions` DROP COLUMN `paymentMethod`")
+            sq.execSQL("ALTER TABLE `purchases` DROP COLUMN `paidAtPurchase`")
+            sq.execSQL("ALTER TABLE `purchases` DROP COLUMN `creditAtPurchase`")
             sq.execSQL("PRAGMA user_version = 21")
         }
         initDb.close()
 
         val migratedDb = Room.databaseBuilder(context, AppDatabase::class.java, dbName)
-            .addMigrations(AppDatabase.MIGRATION_21_22)
+            .addMigrations(AppDatabase.MIGRATION_21_22, AppDatabase.MIGRATION_22_23)
             .allowMainThreadQueries()
             .build()
         try {

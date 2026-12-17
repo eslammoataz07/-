@@ -77,7 +77,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun syncDao(): SyncDao
 
     companion object {
-        const val CURRENT_DB_VERSION = 22
+        const val CURRENT_DB_VERSION = 23
 
         @Volatile
         private var INSTANCE: AppDatabase? = null
@@ -814,6 +814,35 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_22_23 = object : Migration(22, 23) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // 1. Add immutable creation snapshot columns to purchases (mirrors sales.paidAtSale/creditAtSale)
+                db.execSQL("ALTER TABLE `purchases` ADD COLUMN `paidAtPurchase` REAL NOT NULL DEFAULT 0.0")
+                db.execSQL("ALTER TABLE `purchases` ADD COLUMN `creditAtPurchase` REAL NOT NULL DEFAULT 0.0")
+                db.execSQL("""
+                    UPDATE `purchases`
+                    SET
+                        `creditAtPurchase` = ROUND(COALESCE(
+                            (SELECT `debit` FROM `supplier_ledger` WHERE `type` = 'PURCHASE' AND `refId` = `purchases`.`id` LIMIT 1),
+                            `remainingAmount`
+                        ), 2),
+                        `paidAtPurchase` = ROUND(COALESCE(
+                            (SELECT `amount` FROM `financial_transactions` WHERE `type` = 'PURCHASE_PAYMENT' AND `referenceId` = `purchases`.`id` LIMIT 1),
+                            MAX(0.0, `finalAmount` - COALESCE(
+                                (SELECT `debit` FROM `supplier_ledger` WHERE `type` = 'PURCHASE' AND `refId` = `purchases`.`id` LIMIT 1),
+                                `remainingAmount`
+                            ))
+                        ), 2)
+                """.trimIndent())
+
+                // 2. Indices for open-purchase FIFO allocation and fast supplier payment voucher SQL MAX lookup
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_purchases_supplierId_status_remainingAmount` ON `purchases` (`supplierId`, `status`, `remainingAmount`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_supplier_ledger_refNumber` ON `supplier_ledger` (`refNumber`)")
+
+                SyncTriggers.installAll(db, forceReinstall = true)
+            }
+        }
+
         val SYNC_TRIGGERS_CALLBACK = object : Callback() {
             override fun onOpen(db: SupportSQLiteDatabase) {
                 super.onOpen(db)
@@ -849,7 +878,8 @@ abstract class AppDatabase : RoomDatabase() {
                     MIGRATION_18_19,
                     MIGRATION_19_20,
                     MIGRATION_20_21,
-                    MIGRATION_21_22
+                    MIGRATION_21_22,
+                    MIGRATION_22_23
                 )
                 .addCallback(SYNC_TRIGGERS_CALLBACK)
                 .build()

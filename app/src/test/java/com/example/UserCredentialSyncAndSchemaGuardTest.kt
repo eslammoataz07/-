@@ -192,6 +192,9 @@ class UserCredentialSyncAndSchemaGuardTest {
 
         val salesSpec = SyncTableRegistry.BY_TABLE_NAME[SyncTableRegistry.TABLE_SALES]!!
         assertTrue(salesSpec.excludedColumns.containsAll(SyncTableRegistry.SALE_EXCLUDED_MUTABLE_COLUMNS))
+
+        val purchasesSpec = SyncTableRegistry.BY_TABLE_NAME[SyncTableRegistry.TABLE_PURCHASES]!!
+        assertTrue(purchasesSpec.excludedColumns.containsAll(SyncTableRegistry.PURCHASE_EXCLUDED_MUTABLE_COLUMNS))
     }
 
     // =========================================================================

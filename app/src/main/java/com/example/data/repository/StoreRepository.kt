@@ -985,6 +985,8 @@ class StoreRepository(
         if (abs(round2(supp.balance)) > 0.005) return true
         if (db.supplierDao().getPurchaseCountForSupplier(supplierId) > 0) return true
         if (db.supplierDao().getReturnCountForSupplier(supplierId) > 0) return true
+        if (db.supplierDao().getLedgerCountForSupplier(supplierId) > 0) return true
+        if (db.supplierDao().getTransactionCountForSupplier(supplierId) > 0) return true
         return false
     }
 
@@ -1371,6 +1373,14 @@ class StoreRepository(
             return@withTransaction
         }
         val actor = requireAuthorizedActor(currentUser, Permissions.SUPPLIERS_MANAGE, "إضافة مورد")
+        val defaultCountryCode = db.storeSettingsDao().getSettings()?.defaultCountryCode
+            ?: com.example.util.PhoneNumberFormatter.DEFAULT_COUNTRY_CODE
+        com.example.util.DuplicateGuard.validateSupplierPhoneUniqueness(
+            candidate = supplier,
+            existingSuppliers = db.supplierDao().getAllSuppliersList(),
+            isDeactivatingOnly = false,
+            defaultCountryCode = defaultCountryCode
+        )
         val normalizedSupplier = supplier.copy(balance = round2(supplier.balance))
         db.supplierDao().insertSupplier(normalizedSupplier)
         if (normalizedSupplier.balance != 0.0) {
@@ -1394,13 +1404,67 @@ class StoreRepository(
     suspend fun updateSupplier(supplier: SupplierEntity, currentUser: UserEntity?) = db.withTransaction {
         requireAuthorizedActor(currentUser, Permissions.SUPPLIERS_MANAGE, "تعديل بيانات مورد")
         val existing = db.supplierDao().getSupplierById(supplier.id)
+        val defaultCountryCode = db.storeSettingsDao().getSettings()?.defaultCountryCode
+            ?: com.example.util.PhoneNumberFormatter.DEFAULT_COUNTRY_CODE
+        val newNorm = com.example.util.PhoneNumberFormatter.normalizeForMatching(
+            rawPhone = supplier.phone,
+            rawWhatsapp = supplier.whatsapp,
+            defaultCountryCode = defaultCountryCode
+        )
+        val existingNorm = existing?.let {
+            com.example.util.PhoneNumberFormatter.normalizeForMatching(
+                rawPhone = it.phone,
+                rawWhatsapp = it.whatsapp,
+                defaultCountryCode = defaultCountryCode
+            )
+        }.orEmpty()
+        val isDeactivatingOnly = !supplier.isActive && (
+            existing == null ||
+            existing.isActive ||
+            existingNorm == newNorm
+        )
+        com.example.util.DuplicateGuard.validateSupplierPhoneUniqueness(
+            candidate = supplier,
+            existingSuppliers = db.supplierDao().getAllSuppliersList(),
+            isDeactivatingOnly = isDeactivatingOnly,
+            defaultCountryCode = defaultCountryCode
+        )
         val safeSupplier = supplier.copy(balance = existing?.balance ?: supplier.balance)
         db.supplierDao().updateSupplier(safeSupplier)
     }
 
-    suspend fun deleteSupplier(supplier: SupplierEntity, currentUser: UserEntity?) {
-        requireAuthorizedActor(currentUser, Permissions.SUPPLIERS_MANAGE, "حذف مورد")
-        db.supplierDao().deleteSupplier(supplier)
+    suspend fun deleteSupplier(supplier: SupplierEntity, currentUser: UserEntity?) = db.withTransaction {
+        val actor = requireAuthorizedActor(currentUser, Permissions.SUPPLIERS_MANAGE, "حذف مورد")
+        val fresh = db.supplierDao().getSupplierById(supplier.id) ?: return@withTransaction
+
+        val reasons = mutableListOf<String>()
+        if (abs(round2(fresh.balance)) > 0.005) {
+            reasons.add("رصيد غير صفري (${round2(fresh.balance)} ج.م)")
+        }
+        val purchasesCount = db.supplierDao().getPurchaseCountForSupplier(fresh.id)
+        if (purchasesCount > 0) reasons.add("$purchasesCount فاتورة شراء")
+        val returnsCount = db.supplierDao().getReturnCountForSupplier(fresh.id)
+        if (returnsCount > 0) reasons.add("$returnsCount مرتجع")
+        val ledgerCount = db.supplierDao().getLedgerCountForSupplier(fresh.id)
+        if (ledgerCount > 0) reasons.add("$ledgerCount قيد في كشف حساب المورد")
+        val txCount = db.supplierDao().getTransactionCountForSupplier(fresh.id)
+        if (txCount > 0) reasons.add("$txCount حركة خزينة مرتبطة")
+
+        if (reasons.isNotEmpty()) {
+            throw IllegalStateException(
+                "لا يمكن حذف المورد «${fresh.name}» لوجود سجلات مرتبطة به (${reasons.joinToString("، ")}). يُنصح باستخدام خيار «تعطيل المورد» بدلاً من الحذف حفاظاً على دقة الحسابات."
+            )
+        }
+
+        db.supplierDao().deleteSupplier(fresh)
+        db.auditLogDao().insertLog(
+            AuditLogEntity(
+                userId = actor.id,
+                userName = actor.fullName,
+                action = "حذف مورد",
+                details = "تم حذف المورد «${fresh.name}» (${fresh.phone.ifBlank { "بدون هاتف" }}) نهائياً"
+            )
+        )
     }
 
     fun getCustomerLedger(customerId: String) = db.customerLedgerDao().getLedgerForCustomer(customerId)
@@ -1628,6 +1692,41 @@ class StoreRepository(
         notes: String,
         currentUser: UserEntity?
     ) = financeLedgerDelegate.recordSupplierPayment(supplierId, amount, accountId, notes, currentUser)
+
+    suspend fun recordSupplierPaymentWithReceipt(
+        supplierId: String,
+        amount: Double,
+        accountId: String,
+        notes: String,
+        currentUser: UserEntity?,
+        paymentDate: Long = System.currentTimeMillis(),
+        paymentMethod: String = "",
+        targetPurchaseId: String? = null
+    ): SupplierPaymentReceipt = financeLedgerDelegate.recordSupplierPaymentWithReceipt(
+        supplierId = supplierId,
+        amount = amount,
+        accountId = accountId,
+        notes = notes,
+        currentUser = currentUser,
+        paymentDate = paymentDate,
+        paymentMethod = paymentMethod,
+        targetPurchaseId = targetPurchaseId
+    )
+
+    suspend fun getSupplierPaymentByNumber(voucherNumber: String): SupplierPaymentReceipt? =
+        financeLedgerDelegate.getSupplierPaymentByNumber(voucherNumber)
+
+    suspend fun voidSupplierPayment(
+        voucherNumber: String,
+        reason: String,
+        currentUser: UserEntity?
+    ) = financeLedgerDelegate.voidSupplierPayment(voucherNumber, reason, currentUser)
+
+    fun getOpenPurchasesForSupplierFlow(supplierId: String) =
+        db.purchaseDao().getOpenPurchasesForSupplierFlow(supplierId)
+
+    fun getSupplierPaymentsPaged(supplierId: String, limit: Int = 50) =
+        db.supplierLedgerDao().getSupplierPaymentsPaged(supplierId, limit)
 
     suspend fun recordPersonalWithdrawal(
         amount: Double,

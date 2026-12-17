@@ -2,6 +2,7 @@ package com.example.util
 
 import com.example.data.model.CustomerEntity
 import com.example.data.model.ProductEntity
+import com.example.data.model.SupplierEntity
 
 class DuplicateEntityException(message: String) : IllegalArgumentException(message)
 
@@ -128,6 +129,34 @@ object DuplicateGuard {
         }
         if (dupCustomer != null) {
             throw DuplicateEntityException("العميل مسجل من قبل (${dupCustomer.name})")
+        }
+    }
+
+    fun validateSupplierPhoneUniqueness(
+        candidate: SupplierEntity,
+        existingSuppliers: List<SupplierEntity>,
+        isDeactivatingOnly: Boolean = false,
+        defaultCountryCode: String = PhoneNumberFormatter.DEFAULT_COUNTRY_CODE
+    ) {
+        if (isDeactivatingOnly) return
+
+        val normPhone = PhoneNumberFormatter.normalizeForMatching(
+            rawPhone = candidate.phone,
+            rawWhatsapp = candidate.whatsapp,
+            defaultCountryCode = defaultCountryCode
+        )
+        if (normPhone.isEmpty()) return
+
+        val dupSupplier = existingSuppliers.firstOrNull {
+            val otherNorm = PhoneNumberFormatter.normalizeForMatching(
+                rawPhone = it.phone,
+                rawWhatsapp = it.whatsapp,
+                defaultCountryCode = defaultCountryCode
+            )
+            it.id != candidate.id && otherNorm == normPhone
+        }
+        if (dupSupplier != null) {
+            throw DuplicateEntityException("المورد مسجل من قبل (${dupSupplier.name})")
         }
     }
 }

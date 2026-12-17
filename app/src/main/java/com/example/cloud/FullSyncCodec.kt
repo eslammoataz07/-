@@ -185,7 +185,7 @@ object FullSyncCodec {
     )
 
     // -------------------------------------------------------------------------
-    // Purchases (status excluded — recomputed from PURCHASE_VOID events)
+    // Purchases (immutable creation fields; status/paidAmount/remainingAmount derived locally)
     // -------------------------------------------------------------------------
     fun encodePurchase(p: PurchaseEntity): JSONObject = JSONObject().apply {
         put("id", p.id)
@@ -197,8 +197,8 @@ object FullSyncCodec {
         put("taxAmount", p.taxAmount)
         put("shippingCost", p.shippingCost)
         put("finalAmount", p.finalAmount)
-        put("paidAmount", p.paidAmount)
-        put("remainingAmount", p.remainingAmount)
+        put("paidAtPurchase", p.paidAtPurchase)
+        put("creditAtPurchase", p.creditAtPurchase)
         put("paymentMethod", p.paymentMethod)
         put("accountId", p.accountId ?: JSONObject.NULL)
         put("notes", p.notes)
@@ -207,26 +207,40 @@ object FullSyncCodec {
         put("createdAt", p.createdAt)
     }
 
-    fun decodePurchase(obj: JSONObject): PurchaseEntity = PurchaseEntity(
-        id = obj.getString("id"),
-        invoiceNumber = obj.optLong("invoiceNumber", 0L),
-        supplierId = obj.optNullableString("supplierId"),
-        supplierName = obj.optString("supplierName", "مورد عام"),
-        totalAmount = obj.optDoubleSafe("totalAmount"),
-        discountAmount = obj.optDoubleSafe("discountAmount"),
-        taxAmount = obj.optDoubleSafe("taxAmount"),
-        shippingCost = obj.optDoubleSafe("shippingCost"),
-        finalAmount = obj.optDoubleSafe("finalAmount"),
-        paidAmount = obj.optDoubleSafe("paidAmount"),
-        remainingAmount = obj.optDoubleSafe("remainingAmount"),
-        paymentMethod = obj.optString("paymentMethod", "نقدي"),
-        accountId = obj.optNullableString("accountId"),
-        status = "COMPLETED",
-        notes = obj.optString("notes", ""),
-        userId = obj.optString("userId", ""),
-        userName = obj.optString("userName", ""),
-        createdAt = obj.optLong("createdAt", System.currentTimeMillis())
-    )
+    fun decodePurchase(obj: JSONObject): PurchaseEntity {
+        val paidAtPurchase = if (obj.has("paidAtPurchase")) {
+            obj.optDoubleSafe("paidAtPurchase")
+        } else {
+            obj.optDoubleSafe("paidAmount")
+        }
+        val creditAtPurchase = if (obj.has("creditAtPurchase")) {
+            obj.optDoubleSafe("creditAtPurchase")
+        } else {
+            obj.optDoubleSafe("remainingAmount")
+        }
+        return PurchaseEntity(
+            id = obj.getString("id"),
+            invoiceNumber = obj.optLong("invoiceNumber", 0L),
+            supplierId = obj.optNullableString("supplierId"),
+            supplierName = obj.optString("supplierName", "مورد عام"),
+            totalAmount = obj.optDoubleSafe("totalAmount"),
+            discountAmount = obj.optDoubleSafe("discountAmount"),
+            taxAmount = obj.optDoubleSafe("taxAmount"),
+            shippingCost = obj.optDoubleSafe("shippingCost"),
+            finalAmount = obj.optDoubleSafe("finalAmount"),
+            paidAmount = paidAtPurchase,
+            remainingAmount = creditAtPurchase,
+            paidAtPurchase = paidAtPurchase,
+            creditAtPurchase = creditAtPurchase,
+            paymentMethod = obj.optString("paymentMethod", "نقدي"),
+            accountId = obj.optNullableString("accountId"),
+            status = "COMPLETED",
+            notes = obj.optString("notes", ""),
+            userId = obj.optString("userId", ""),
+            userName = obj.optString("userName", ""),
+            createdAt = obj.optLong("createdAt", System.currentTimeMillis())
+        )
+    }
 
     // -------------------------------------------------------------------------
     // Purchase Items

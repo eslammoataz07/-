@@ -235,11 +235,14 @@ internal class StoreSalesReturnsDelegate(
         }
 
         // 2. Reverse account payment from PURCHASE_PAYMENT transaction (or paidAmount fallback)
+        val hasSnapshot = purchase.paidAtPurchase > 0.0 || purchase.creditAtPurchase > 0.0
         val purchasePaymentTx = db.accountDao().getTransactionByReference(
             type = TransactionType.PURCHASE_PAYMENT.name,
             referenceId = purchase.id
         )
-        val paidToReverse = round2(purchasePaymentTx?.amount ?: purchase.paidAmount)
+        val paidToReverse = round2(
+            purchasePaymentTx?.amount ?: if (hasSnapshot) purchase.paidAtPurchase else purchase.paidAmount
+        )
         val targetAccountId = purchasePaymentTx?.accountId?.takeIf { it.isNotBlank() } ?: purchase.accountId
         if (paidToReverse > 0.0 && targetAccountId.isNullOrBlank()) {
             throw IllegalStateException("لا يمكن إلغاء فاتورة الشراء لعدم وجود خزينة أو حساب مسجل لاسترداد الدفعة")
@@ -816,8 +819,19 @@ internal class StoreSalesReturnsDelegate(
                 throw IllegalArgumentException("سعر الشراء للصنف (${item.productName}) لا يمكن أن يكون سالباً")
             }
             val dbProd = db.productDao().getProductById(item.productId)
-            if (dbProd?.itemType == ItemType.SERVICE.name) {
+                ?: throw IllegalArgumentException("الصنف (${item.productName}) غير موجود في قاعدة البيانات")
+            if (!dbProd.isActive) {
+                throw IllegalArgumentException("الصنف (${dbProd.name}) معطل ولا يمكن شراؤه")
+            }
+            if (dbProd.itemType == ItemType.SERVICE.name) {
                 throw IllegalArgumentException("الخدمات (${dbProd.name}) ليس لها مخزون للشراء")
+            }
+            val expectedLineSubtotal = calcLineGross(item.unitBuyPrice, item.quantity)
+            val roundedItemSubtotal = round2(item.subtotal)
+            if (kotlin.math.abs(roundedItemSubtotal - expectedLineSubtotal) > 0.01) {
+                throw IllegalArgumentException(
+                    "إجمالي البند (${dbProd.name}) غير متطابق ($roundedItemSubtotal مقابل المتوقع $expectedLineSubtotal)"
+                )
             }
         }
 
@@ -828,29 +842,31 @@ internal class StoreSalesReturnsDelegate(
             throw IllegalArgumentException("الخصم أو الضريبة أو الشحن في فاتورة الشراء لا يمكن أن يكون سالباً")
         }
 
-        val itemsSum = round2(items.sumOf { round2(it.subtotal) })
+        val itemsSum = sumMoney(items.map { round2(it.subtotal) })
         val roundedPaid = round2(purchase.paidAmount)
         val roundedRemaining = round2(purchase.remainingAmount)
         val roundedFinal = round2(purchase.finalAmount)
         val expectedFinal = round2(itemsSum - roundedDiscount + roundedTax + roundedShipping)
-        if (expectedFinal != roundedFinal) {
+        if (kotlin.math.abs(roundedFinal - expectedFinal) > 0.01) {
             throw IllegalArgumentException("إجمالي فاتورة الشراء ($roundedFinal) لا يطابق صافي البنود ($expectedFinal)")
         }
         if (roundedPaid < 0.0 || roundedRemaining < 0.0) {
             throw IllegalArgumentException("المبالغ المدفوعة أو المتبقية في فاتورة الشراء لا يمكن أن تكون سالبة")
         }
-        if (round2(roundedPaid + roundedRemaining) != roundedFinal) {
+        if (kotlin.math.abs(round2(roundedPaid + roundedRemaining) - roundedFinal) > 0.01) {
             throw IllegalArgumentException("مجموع المدفوع ($roundedPaid) والمتبقي ($roundedRemaining) لا يطابق إجمالي فاتورة الشراء ($roundedFinal)")
         }
-        if (roundedPaid > roundedFinal) {
+        if (roundedPaid > roundedFinal + 0.01) {
             throw IllegalArgumentException("المبلغ المدفوع ($roundedPaid) أكبر من إجمالي فاتورة الشراء ($roundedFinal)")
         }
-        if (roundedPaid > 0.0) {
+        val payAccount: AccountEntity? = if (roundedPaid > 0.0) {
             if (purchase.accountId.isNullOrBlank()) {
                 throw IllegalArgumentException("يجب تحديد الخزينة أو الحساب عند سداد دفعة في فاتورة الشراء")
             }
             db.accountDao().getAccountById(purchase.accountId)
                 ?: throw IllegalArgumentException("الخزينة أو الحساب المحدد غير موجود")
+        } else {
+            null
         }
         if (roundedRemaining > 0.0) {
             if (purchase.supplierId.isNullOrBlank()) {
@@ -877,11 +893,20 @@ internal class StoreSalesReturnsDelegate(
             shippingCost = round2(purchase.shippingCost),
             paidAmount = roundedPaid,
             remainingAmount = roundedRemaining,
+            paidAtPurchase = roundedPaid,
+            creditAtPurchase = roundedRemaining,
             finalAmount = roundedFinal,
             userId = currentUser?.id ?: "",
             userName = currentUser?.fullName ?: "مسؤول المشتريات"
         )
-        db.purchaseDao().insertPurchase(finalPurchase)
+        val insertedPurchaseRow = db.purchaseDao().insertPurchaseIgnore(finalPurchase)
+        if (insertedPurchaseRow == -1L) {
+            val existingSameId = db.purchaseDao().getPurchaseById(finalPurchase.id)
+            if (existingSameId != null) {
+                throw IllegalStateException("تم حفظ هذه الفاتورة مسبقاً برقم #${existingSameId.invoiceNumber}")
+            }
+            throw IllegalStateException("تم حفظ هذه الفاتورة مسبقاً")
+        }
         db.purchaseDao().insertPurchaseItems(normalizedItems)
 
         // Increase inventory and record stock movements
@@ -918,8 +943,10 @@ internal class StoreSalesReturnsDelegate(
             )
         }
 
-        // Deduct payment from Account
+        // Deduct payment from Account (and warn in audit_logs if treasury drops negative)
         if (finalPurchase.paidAmount > 0 && !finalPurchase.accountId.isNullOrBlank()) {
+            val accountBalanceBefore = round2(payAccount?.balance ?: 0.0)
+            val accountBalanceAfter = round2(accountBalanceBefore - finalPurchase.paidAmount)
             db.accountDao().adjustAccountBalance(finalPurchase.accountId, -finalPurchase.paidAmount)
             val poPaymentMethod = com.example.util.SplitPaymentCalculator.cleanSingleMethodLabel(
                 finalPurchase.paymentMethod,
@@ -938,6 +965,16 @@ internal class StoreSalesReturnsDelegate(
                     userId = currentUser?.id ?: ""
                 )
             )
+            if (accountBalanceAfter < -0.005) {
+                db.auditLogDao().insertLog(
+                    AuditLogEntity(
+                        userId = currentUser?.id ?: "",
+                        userName = currentUser?.fullName ?: "النظام",
+                        action = "تحذير: سحب مالي برصيد سالب",
+                        details = "فاتورة شراء #${InvoiceNumbering.format(nextNumber)}: سحب ${finalPurchase.paidAmount} ج.م من «${payAccount?.name ?: finalPurchase.accountId}» (الرصيد السابق: $accountBalanceBefore ج.م -> الرصيد بعد السحب: $accountBalanceAfter ج.م)"
+                    )
+                )
+            }
         }
 
         // If remaining balance, post into Supplier Ledger (we owe them)

@@ -526,7 +526,8 @@ data class SaleItemEntity(
     indices = [
         androidx.room.Index(value = ["createdAt"]),
         androidx.room.Index(value = ["supplierId", "createdAt"]),
-        androidx.room.Index(value = ["invoiceNumber"])
+        androidx.room.Index(value = ["invoiceNumber"]),
+        androidx.room.Index(value = ["supplierId", "status", "remainingAmount"])
     ]
 )
 data class PurchaseEntity(
@@ -541,6 +542,8 @@ data class PurchaseEntity(
     val finalAmount: Double = 0.0,
     val paidAmount: Double = 0.0,
     val remainingAmount: Double = 0.0,
+    val paidAtPurchase: Double = 0.0,
+    val creditAtPurchase: Double = 0.0,
     val paymentMethod: String = "نقدي",
     val accountId: String? = null,
     val status: String = "COMPLETED", // COMPLETED, VOIDED
@@ -1039,7 +1042,8 @@ enum class SupplierLedgerType {
     indices = [
         androidx.room.Index(value = ["supplierId"]),
         androidx.room.Index(value = ["date"]),
-        androidx.room.Index(value = ["supplierId", "date"])
+        androidx.room.Index(value = ["supplierId", "date"]),
+        androidx.room.Index(value = ["refNumber"])
     ]
 )
 data class SupplierLedgerEntryEntity(

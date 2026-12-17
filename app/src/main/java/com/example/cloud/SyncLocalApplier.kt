@@ -918,6 +918,7 @@ class SyncLocalApplier(
                 )
                 db.supplierLedgerDao().insertEntry(decoded)
                 affected.supplierIds.add(decoded.supplierId)
+                decoded.refId?.let { affected.purchaseIds.add(it) }
                 SingleLineOutcome(true)
             }
 

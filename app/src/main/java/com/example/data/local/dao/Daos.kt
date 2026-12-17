@@ -455,6 +455,15 @@ data class CustomerReceiptRow(
     val isVoided: Int
 )
 
+data class SupplierPaymentRow(
+    val refNumber: String,
+    val date: Long,
+    val totalAmount: Double,
+    val entriesCount: Int,
+    val notes: String,
+    val isVoided: Int
+)
+
 @Dao
 interface SupplierDao {
     @Query("SELECT * FROM suppliers ORDER BY name ASC")
@@ -495,6 +504,16 @@ interface SupplierDao {
 
     @Query("SELECT COUNT(*) FROM returns WHERE entityId = :supplierId")
     suspend fun getReturnCountForSupplier(supplierId: String): Int
+
+    @Query("SELECT COUNT(*) FROM supplier_ledger WHERE supplierId = :supplierId")
+    suspend fun getLedgerCountForSupplier(supplierId: String): Int
+
+    @Query("""
+        SELECT COUNT(*) FROM financial_transactions
+        WHERE (referenceId = :supplierId AND type IN ('SUPPLIER_PAYMENT', 'ADJUSTMENT'))
+           OR referenceId IN (SELECT id FROM purchases WHERE supplierId = :supplierId)
+    """)
+    suspend fun getTransactionCountForSupplier(supplierId: String): Int
 
     @Query("SELECT COALESCE(SUM(balance), 0.0) FROM suppliers WHERE balance > 0")
     fun getTotalSupplierDebt(): Flow<Double?>
@@ -1158,8 +1177,32 @@ interface PurchaseDao {
     @Query("SELECT MAX(invoiceNumber) FROM purchases WHERE invoiceNumber BETWEEN :minVal AND :maxVal")
     suspend fun getMaxInvoiceNumberInRange(minVal: Long, maxVal: Long): Long?
 
+    @Query("SELECT * FROM purchases WHERE supplierId = :supplierId ORDER BY createdAt ASC, id ASC")
+    suspend fun getPurchasesBySupplierAscSync(supplierId: String): List<PurchaseEntity>
+
+    @Query("""
+        SELECT * FROM purchases
+        WHERE supplierId = :supplierId
+          AND status != 'VOIDED'
+          AND remainingAmount > 0.005
+        ORDER BY createdAt ASC, id ASC
+    """)
+    suspend fun getOpenPurchasesForSupplier(supplierId: String): List<PurchaseEntity>
+
+    @Query("""
+        SELECT * FROM purchases
+        WHERE supplierId = :supplierId
+          AND status != 'VOIDED'
+          AND remainingAmount > 0.005
+        ORDER BY createdAt ASC, id ASC
+    """)
+    fun getOpenPurchasesForSupplierFlow(supplierId: String): Flow<List<PurchaseEntity>>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertPurchase(purchase: PurchaseEntity): Long
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertPurchaseIgnore(purchase: PurchaseEntity): Long
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertPurchases(purchases: List<PurchaseEntity>)
@@ -2323,6 +2366,55 @@ interface SupplierLedgerDao {
 
     @Query("DELETE FROM supplier_ledger")
     suspend fun deleteAll()
+
+    @Query("SELECT * FROM supplier_ledger WHERE refNumber = :refNumber ORDER BY date ASC, id ASC")
+    suspend fun getEntriesByRefNumber(refNumber: String): List<SupplierLedgerEntryEntity>
+
+    @Query("""
+        SELECT MAX(CAST(SUBSTR(refNumber, :substrStart) AS INTEGER))
+        FROM supplier_ledger
+        WHERE refNumber >= :lowerBound
+          AND refNumber < :upperBound
+          AND LENGTH(SUBSTR(refNumber, :substrStart)) > 0
+          AND SUBSTR(refNumber, :substrStart) NOT GLOB '*[^0-9]*'
+          AND CAST(SUBSTR(refNumber, :substrStart) AS INTEGER) BETWEEN :minVal AND :maxVal
+    """)
+    suspend fun getMaxPaymentSeqInRange(
+        lowerBound: String,
+        upperBound: String,
+        substrStart: Int,
+        minVal: Long,
+        maxVal: Long
+    ): Long?
+
+    @Query("SELECT EXISTS(SELECT 1 FROM supplier_ledger WHERE refNumber = :refNumber)")
+    suspend fun paymentRefExists(refNumber: String): Boolean
+
+    @Query("""
+        SELECT
+            sl.refNumber AS refNumber,
+            MIN(sl.date) AS date,
+            COALESCE(SUM(sl.credit), 0.0) AS totalAmount,
+            COUNT(*) AS entriesCount,
+            MIN(sl.notes) AS notes,
+            CASE WHEN EXISTS (
+                SELECT 1 FROM supplier_ledger v
+                WHERE v.supplierId = :supplierId
+                  AND v.type = 'VOID'
+                  AND v.refNumber = ('VOID-' || sl.refNumber)
+            ) THEN 1 ELSE 0 END AS isVoided
+        FROM supplier_ledger sl
+        WHERE sl.supplierId = :supplierId
+          AND sl.type = 'PAYMENT'
+          AND (sl.refNumber LIKE 'PAY-SUPP-%' OR sl.refNumber = 'PAY-SUPP')
+        GROUP BY sl.refNumber
+        ORDER BY MIN(sl.date) DESC
+        LIMIT :limit
+    """)
+    fun getSupplierPaymentsPaged(supplierId: String, limit: Int): Flow<List<SupplierPaymentRow>>
+
+    @Query("UPDATE supplier_ledger SET runningBalance = :runningBalance WHERE id = :id")
+    suspend fun updateRunningBalance(id: String, runningBalance: Double)
 
     @Query("SELECT * FROM supplier_ledger WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
     suspend fun getEntriesPageAfterId(lastId: String, limit: Int): List<SupplierLedgerEntryEntity>

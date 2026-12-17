@@ -297,19 +297,28 @@ fun NewPurchaseForm(
     onSuccess: () -> Unit
 ) {
     val subtotal = remember(purchaseCart) { com.example.util.sumMoney(purchaseCart.map { it.subtotal }) }
+    val isCheckoutInProgress by viewModel.isPurchaseCheckoutInProgress.collectAsStateWithLifecycle()
     var paidAmountInput by remember { mutableStateOf(if (subtotal > 0) String.format(Locale.US, "%.2f", subtotal) else "") }
     var selectedAccountId by remember { mutableStateOf(accounts.firstOrNull { it.isDefault }?.id ?: accounts.firstOrNull()?.id) }
     var paymentMethod by remember { mutableStateOf("نقدي") }
     var notes by remember { mutableStateOf("") }
+    var showNegativeTreasuryConfirm by remember { mutableStateOf(false) }
 
     LaunchedEffect(subtotal) {
         paidAmountInput = String.format(Locale.US, "%.2f", subtotal)
     }
 
     val paidAmount = com.example.util.round2(
-        if (paidAmountInput.isBlank()) 0.0 else (paidAmountInput.toDoubleOrNull() ?: 0.0)
+        if (paidAmountInput.isBlank()) 0.0 else (com.example.util.PhoneNumberFormatter.normalizeArabicDigits(paidAmountInput).toDoubleOrNull() ?: 0.0)
     )
     val remaining = com.example.util.round2((subtotal - paidAmount).coerceAtLeast(0.0))
+    val selectedAccount = remember(accounts, selectedAccountId) {
+        accounts.firstOrNull { it.id == selectedAccountId }
+    }
+    val projectedAccountBalance = remember(selectedAccount, paidAmount) {
+        if (selectedAccount != null) com.example.util.round2(selectedAccount.balance - paidAmount) else 0.0
+    }
+    val wouldTurnTreasuryNegative = paidAmount > 0.005 && selectedAccount != null && projectedAccountBalance < -0.005
 
     Column(
         modifier = Modifier
@@ -475,27 +484,90 @@ fun NewPurchaseForm(
                 style = MaterialTheme.typography.bodySmall,
                 fontWeight = FontWeight.Bold
             )
+        } else if (wouldTurnTreasuryNegative && selectedAccount != null) {
+            Spacer(modifier = Modifier.height(6.dp))
+            Surface(
+                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f),
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier.fillMaxWidth().testTag("purchase_negative_balance_warning")
+            ) {
+                Text(
+                    text = "تنبيه: رصيد «${selectedAccount.name}» الحالي (${String.format(Locale.US, "%.2f", selectedAccount.balance)} $currency) أقل من المدفوع وسيصبح سالباً (${String.format(Locale.US, "%.2f", projectedAccountBalance)} $currency).",
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                )
+            }
         }
 
         Spacer(modifier = Modifier.height(10.dp))
 
         Button(
             onClick = {
-                viewModel.checkoutPurchase(
-                    paidAmount = paidAmount,
-                    paymentMethod = paymentMethod,
-                    accountId = selectedAccountId,
-                    notes = notes,
-                    onSuccess = onSuccess
-                )
+                if (wouldTurnTreasuryNegative) {
+                    showNegativeTreasuryConfirm = true
+                } else {
+                    viewModel.checkoutPurchase(
+                        paidAmount = paidAmount,
+                        paymentMethod = paymentMethod,
+                        accountId = selectedAccountId,
+                        notes = notes,
+                        onSuccess = onSuccess
+                    )
+                }
             },
-            enabled = purchaseCart.isNotEmpty() && purchaseValidationError == null,
+            enabled = purchaseCart.isNotEmpty() && purchaseValidationError == null && !isCheckoutInProgress,
             modifier = Modifier.fillMaxWidth().testTag("confirm_purchase_button")
         ) {
-            Icon(Icons.Default.Save, contentDescription = null)
-            Spacer(modifier = Modifier.width(8.dp))
-            Text("حفظ فاتورة الشراء وتحديث المخزون")
+            if (isCheckoutInProgress) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.onPrimary
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("جاري حفظ الفاتورة...")
+            } else {
+                Icon(Icons.Default.Save, contentDescription = null)
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("حفظ فاتورة الشراء وتحديث المخزون")
+            }
         }
+    }
+
+    if (showNegativeTreasuryConfirm && selectedAccount != null) {
+        AlertDialog(
+            onDismissRequest = { showNegativeTreasuryConfirm = false },
+            icon = { Icon(Icons.Default.Warning, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
+            title = { Text("تحذير: السحب سيجعل رصيد الحساب سالباً", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "رصيد «${selectedAccount.name}» الحالي (${String.format(Locale.US, "%.2f", selectedAccount.balance)} $currency) أقل من المبلغ المدفوع (${String.format(Locale.US, "%.2f", paidAmount)} $currency)، وسيصبح الرصيد ${String.format(Locale.US, "%.2f", projectedAccountBalance)} $currency.\n\nهل تريد المتابعة وتسجيل العملية؟"
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showNegativeTreasuryConfirm = false
+                        viewModel.checkoutPurchase(
+                            paidAmount = paidAmount,
+                            paymentMethod = paymentMethod,
+                            accountId = selectedAccountId,
+                            notes = notes,
+                            onSuccess = onSuccess
+                        )
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                ) {
+                    Text("متابعة وتسجيل السحب")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { showNegativeTreasuryConfirm = false }) {
+                    Text("تراجع")
+                }
+            }
+        )
     }
 }
 

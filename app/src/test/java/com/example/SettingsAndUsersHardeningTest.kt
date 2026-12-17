@@ -396,7 +396,9 @@ class SettingsAndUsersHardeningTest {
                 )
             )
         }
-        waitForIdle()
+        waitUntil(timeoutMillis = 5_000L) {
+            onAllNodes(hasTestTag("concurrent_settings_changed_banner")).fetchSemanticsNodes().isNotEmpty()
+        }
 
         // User's unsaved edit is preserved AND concurrent alert banner appears
         onNode(hasTestTag("concurrent_settings_changed_banner")).assertIsDisplayed()

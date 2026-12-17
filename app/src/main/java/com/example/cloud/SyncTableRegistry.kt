@@ -93,6 +93,13 @@ object SyncTableRegistry {
         "remainingAmount"
     )
 
+    /** الحقول المشتقة المتغيرة على `purchases` — لا تُزامَن بـ LWW بل يُعاد حسابها محلياً من المدفوعات وأحداث VOID. */
+    val PURCHASE_EXCLUDED_MUTABLE_COLUMNS: Set<String> = setOf(
+        "status",
+        "paidAmount",
+        "remainingAmount"
+    )
+
     val MASTER_TABLES: List<SyncTableSpec> = listOf(
         SyncTableSpec(
             tableName = TABLE_CATEGORIES,
@@ -168,7 +175,7 @@ object SyncTableRegistry {
             tableName = TABLE_PURCHASES,
             labelAr = "فواتير المشتريات",
             kind = SyncTableKind.OPERATIONAL,
-            excludedColumns = setOf("status")
+            excludedColumns = PURCHASE_EXCLUDED_MUTABLE_COLUMNS
         ),
         SyncTableSpec(
             tableName = TABLE_PURCHASE_ITEMS,
