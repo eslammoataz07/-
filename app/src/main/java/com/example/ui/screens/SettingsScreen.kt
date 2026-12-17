@@ -131,19 +131,24 @@ fun SettingsScreen(
         viewModel.hasRecoveryQuestions(currentUser?.id ?: "admin_user")
     }
 
-    var savedBaseline by remember(initial) { mutableStateOf(initial) }
-    var storeName by remember(initial) { mutableStateOf(initial.storeName) }
-    var phone by remember(initial) { mutableStateOf(initial.phone) }
-    var whatsapp by remember(initial) { mutableStateOf(initial.whatsapp) }
-    var address by remember(initial) { mutableStateOf(initial.address) }
-    var taxNumber by remember(initial) { mutableStateOf(initial.taxNumber) }
-    var currencySymbol by remember(initial) { mutableStateOf(initial.currencySymbol) }
-    var defaultCountryCode by remember(initial) { mutableStateOf(initial.defaultCountryCode) }
-    var paymentReminderTemplate by remember(initial) { mutableStateOf(initial.whatsappPaymentReminderTemplate) }
-    var showTax by remember(initial) { mutableStateOf(initial.showTax) }
-    var defaultTaxPercent by remember(initial) { mutableStateOf(initial.defaultTaxPercent.toString()) }
-    var allowSellingReservedStock by remember(initial) { mutableStateOf(initial.allowSellingReservedStock) }
-    var printDraft by remember(initial) { mutableStateOf(PrintSettingsDraft.fromSettings(initial)) }
+    var savedBaseline by remember { mutableStateOf(initial) }
+    var initializedFromStore by remember { mutableStateOf(false) }
+    var isSavingLocally by remember { mutableStateOf(false) }
+    var concurrentChangedFields by remember { mutableStateOf<List<String>>(emptyList()) }
+    var settingsSaveError by remember { mutableStateOf<String?>(null) }
+
+    var storeName by remember { mutableStateOf(initial.storeName) }
+    var phone by remember { mutableStateOf(initial.phone) }
+    var whatsapp by remember { mutableStateOf(initial.whatsapp) }
+    var address by remember { mutableStateOf(initial.address) }
+    var taxNumber by remember { mutableStateOf(initial.taxNumber) }
+    var currencySymbol by remember { mutableStateOf(initial.currencySymbol) }
+    var defaultCountryCode by remember { mutableStateOf(initial.defaultCountryCode) }
+    var paymentReminderTemplate by remember { mutableStateOf(initial.whatsappPaymentReminderTemplate) }
+    var showTax by remember { mutableStateOf(initial.showTax) }
+    var defaultTaxPercent by remember { mutableStateOf(initial.defaultTaxPercent.toString()) }
+    var allowSellingReservedStock by remember { mutableStateOf(initial.allowSellingReservedStock) }
+    var printDraft by remember { mutableStateOf(PrintSettingsDraft.fromSettings(initial)) }
 
     val hasUnsavedStoreChanges = storeName != savedBaseline.storeName ||
         phone != savedBaseline.phone ||
@@ -159,52 +164,193 @@ fun SettingsScreen(
 
     val hasUnsavedPrintChanges = printDraft != PrintSettingsDraft.fromSettings(savedBaseline)
 
+    LaunchedEffect(initial) {
+        if (!initializedFromStore) {
+            savedBaseline = initial
+            storeName = initial.storeName
+            phone = initial.phone
+            whatsapp = initial.whatsapp
+            address = initial.address
+            taxNumber = initial.taxNumber
+            currencySymbol = initial.currencySymbol
+            defaultCountryCode = initial.defaultCountryCode
+            paymentReminderTemplate = initial.whatsappPaymentReminderTemplate
+            showTax = initial.showTax
+            defaultTaxPercent = initial.defaultTaxPercent.toString()
+            allowSellingReservedStock = initial.allowSellingReservedStock
+            printDraft = PrintSettingsDraft.fromSettings(initial)
+            initializedFromStore = true
+            return@LaunchedEffect
+        }
+
+        if (initial == savedBaseline) return@LaunchedEffect
+
+        val oldBaseline = savedBaseline
+        val hadUnsaved = hasUnsavedStoreChanges || hasUnsavedPrintChanges
+        if (!hadUnsaved || isSavingLocally) {
+            savedBaseline = initial
+            storeName = initial.storeName
+            phone = initial.phone
+            whatsapp = initial.whatsapp
+            address = initial.address
+            taxNumber = initial.taxNumber
+            currencySymbol = initial.currencySymbol
+            defaultCountryCode = initial.defaultCountryCode
+            paymentReminderTemplate = initial.whatsappPaymentReminderTemplate
+            showTax = initial.showTax
+            defaultTaxPercent = initial.defaultTaxPercent.toString()
+            allowSellingReservedStock = initial.allowSellingReservedStock
+            printDraft = PrintSettingsDraft.fromSettings(initial)
+            return@LaunchedEffect
+        }
+
+        // Preserve unsaved user edits while merging non-conflicting incoming updates
+        val incomingDiffs = com.example.util.StoreSettingsValidator.computeDiffs(oldBaseline, initial)
+        if (incomingDiffs.isNotEmpty()) {
+            concurrentChangedFields = (concurrentChangedFields + incomingDiffs.map { it.labelAr }).distinct()
+        }
+        if (storeName == oldBaseline.storeName) storeName = initial.storeName
+        if (phone == oldBaseline.phone) phone = initial.phone
+        if (whatsapp == oldBaseline.whatsapp) whatsapp = initial.whatsapp
+        if (address == oldBaseline.address) address = initial.address
+        if (taxNumber == oldBaseline.taxNumber) taxNumber = initial.taxNumber
+        if (currencySymbol == oldBaseline.currencySymbol) currencySymbol = initial.currencySymbol
+        if (defaultCountryCode == oldBaseline.defaultCountryCode) defaultCountryCode = initial.defaultCountryCode
+        if (paymentReminderTemplate == oldBaseline.whatsappPaymentReminderTemplate) {
+            paymentReminderTemplate = initial.whatsappPaymentReminderTemplate
+        }
+        if (showTax == oldBaseline.showTax) showTax = initial.showTax
+        if (defaultTaxPercent == oldBaseline.defaultTaxPercent.toString()) {
+            defaultTaxPercent = initial.defaultTaxPercent.toString()
+        }
+        if (allowSellingReservedStock == oldBaseline.allowSellingReservedStock) {
+            allowSellingReservedStock = initial.allowSellingReservedStock
+        }
+        val oldPrintBase = PrintSettingsDraft.fromSettings(oldBaseline)
+        val newPrintBase = PrintSettingsDraft.fromSettings(initial)
+        if (printDraft == oldPrintBase) {
+            printDraft = newPrintBase
+        }
+        savedBaseline = initial
+    }
+
     var showUnsavedStoreChangesDialog by remember { mutableStateOf(false) }
     var pendingBackAction by remember { mutableStateOf<(() -> Unit)?>(null) }
 
+    val storeNameValidation = remember(storeName) {
+        com.example.util.StoreSettingsValidator.validateStoreName(storeName)
+    }
+    val currencyValidation = remember(currencySymbol) {
+        com.example.util.StoreSettingsValidator.validateCurrencySymbol(currencySymbol)
+    }
+    val taxPercentValidation = remember(defaultTaxPercent) {
+        com.example.util.StoreSettingsValidator.validateTaxPercentInput(defaultTaxPercent)
+    }
     val countryCodeValidation = remember(defaultCountryCode) {
-        com.example.util.PhoneNumberFormatter.validateCountryCode(defaultCountryCode)
+        com.example.util.StoreSettingsValidator.validateCountryCode(defaultCountryCode)
+    }
+    val invoiceTitleValidation = remember(printDraft.invoiceTitle) {
+        com.example.util.StoreSettingsValidator.validateInvoiceTitle(printDraft.invoiceTitle)
+    }
+    val invoicePrefixValidation = remember(printDraft.invoicePrefix) {
+        com.example.util.StoreSettingsValidator.validateInvoicePrefix(printDraft.invoicePrefix)
+    }
+    val invoiceAccentValidation = remember(printDraft.invoicePaperSize, printDraft.invoiceAccentColor) {
+        if (com.example.util.invoice.PaperSpec.fromCode(printDraft.invoicePaperSize).isThermal) {
+            com.example.util.StoreSettingsValidator.FieldValidationResult(
+                isValid = true,
+                value = printDraft.invoiceAccentColor
+            )
+        } else {
+            com.example.util.StoreSettingsValidator.validateAccentColor(printDraft.invoiceAccentColor)
+        }
     }
 
-    fun saveStoreSettings() {
-        val validation = com.example.util.PhoneNumberFormatter.validateCountryCode(defaultCountryCode)
-        if (!validation.isValid) {
-            viewModel.showMessage(validation.errorMessage ?: "كود الدولة غير صالح (مثال: +20)")
-            return
+    val isStoreFormValid = storeNameValidation.isValid &&
+        currencyValidation.isValid &&
+        taxPercentValidation.isValid &&
+        countryCodeValidation.isValid
+
+    val isPrintFormValid = invoiceTitleValidation.isValid &&
+        invoicePrefixValidation.isValid &&
+        invoiceAccentValidation.isValid
+
+    val isSaveButtonEnabled = when (settingsPage) {
+        SettingsPage.STORE -> isStoreFormValid
+        SettingsPage.PRINT -> isPrintFormValid
+        else -> isStoreFormValid && isPrintFormValid
+    }
+
+    fun saveStoreSettings(): Boolean {
+        val firstError = listOfNotNull(
+            storeNameValidation.errorMessage,
+            currencyValidation.errorMessage,
+            taxPercentValidation.errorMessage,
+            countryCodeValidation.errorMessage,
+            invoiceTitleValidation.errorMessage,
+            invoicePrefixValidation.errorMessage,
+            invoiceAccentValidation.errorMessage
+        ).firstOrNull()
+        if (firstError != null) {
+            settingsSaveError = firstError
+            viewModel.showMessage(firstError)
+            return false
         }
-        val cleanCode = validation.normalizedWithPlus
-        val parsedTax = defaultTaxPercent.toDoubleOrNull() ?: 14.0
+
         val cleanTemplate = paymentReminderTemplate.trim().ifBlank {
             com.example.data.model.StoreSettingsEntity.DEFAULT_WHATSAPP_PAYMENT_REMINDER_TEMPLATE
         }
-        val withStore = initial.copy(
-            storeName = storeName.trim(),
-            phone = phone.trim(),
-            whatsapp = whatsapp.trim(),
-            defaultCountryCode = cleanCode,
+        val baselineSnapshot = savedBaseline
+        val withStore = baselineSnapshot.copy(
+            storeName = storeNameValidation.value!!,
+            phone = com.example.util.StoreSettingsValidator.stripDirectionalAndControlChars(phone).trim(),
+            whatsapp = com.example.util.StoreSettingsValidator.stripDirectionalAndControlChars(whatsapp).trim(),
+            defaultCountryCode = countryCodeValidation.normalizedWithPlus,
             whatsappPaymentReminderTemplate = cleanTemplate,
-            address = address.trim(),
-            taxNumber = taxNumber.trim(),
-            currencySymbol = currencySymbol.trim(),
+            address = com.example.util.StoreSettingsValidator.stripDirectionalAndControlChars(address).trim(),
+            taxNumber = com.example.util.StoreSettingsValidator.stripDirectionalAndControlChars(taxNumber).trim(),
+            currencySymbol = currencyValidation.value!!,
             showTax = showTax,
-            defaultTaxPercent = parsedTax,
+            defaultTaxPercent = taxPercentValidation.value!!,
             allowSellingReservedStock = allowSellingReservedStock
         )
-        val updated = printDraft.applyTo(withStore)
-        savedBaseline = updated
-        storeName = updated.storeName
-        phone = updated.phone
-        whatsapp = updated.whatsapp
-        defaultCountryCode = updated.defaultCountryCode
-        paymentReminderTemplate = updated.whatsappPaymentReminderTemplate
-        address = updated.address
-        taxNumber = updated.taxNumber
-        currencySymbol = updated.currencySymbol
-        showTax = updated.showTax
-        defaultTaxPercent = updated.defaultTaxPercent.toString()
-        allowSellingReservedStock = updated.allowSellingReservedStock
-        printDraft = PrintSettingsDraft.fromSettings(updated)
-        viewModel.updateStoreSettings(updated)
+        val updated = printDraft.applyDraftValuesTo(withStore)
+        val fullValidation = com.example.util.StoreSettingsValidator.validateForSave(updated)
+        if (fullValidation.isFailure) {
+            val msg = fullValidation.exceptionOrNull()?.message ?: "يرجى مراجعة الحقول المدخلة"
+            settingsSaveError = msg
+            viewModel.showMessage(msg)
+            return false
+        }
+        val cleanUpdated = fullValidation.getOrThrow()
+        settingsSaveError = null
+        isSavingLocally = true
+        concurrentChangedFields = emptyList()
+        storeName = cleanUpdated.storeName
+        phone = cleanUpdated.phone
+        whatsapp = cleanUpdated.whatsapp
+        defaultCountryCode = cleanUpdated.defaultCountryCode
+        paymentReminderTemplate = cleanUpdated.whatsappPaymentReminderTemplate
+        address = cleanUpdated.address
+        taxNumber = cleanUpdated.taxNumber
+        currencySymbol = cleanUpdated.currencySymbol
+        showTax = cleanUpdated.showTax
+        defaultTaxPercent = cleanUpdated.defaultTaxPercent.toString()
+        allowSellingReservedStock = cleanUpdated.allowSellingReservedStock
+        printDraft = PrintSettingsDraft.fromSettings(cleanUpdated)
+        savedBaseline = cleanUpdated
+        viewModel.updateStoreSettings(
+            settings = cleanUpdated,
+            baseline = baselineSnapshot,
+            onError = { err ->
+                isSavingLocally = false
+                settingsSaveError = err
+            },
+            onSuccess = {
+                isSavingLocally = false
+            }
+        )
+        return true
     }
 
     fun resetStoreFieldsToInitial() {
@@ -220,6 +366,8 @@ fun SettingsScreen(
         defaultTaxPercent = savedBaseline.defaultTaxPercent.toString()
         allowSellingReservedStock = savedBaseline.allowSellingReservedStock
         printDraft = PrintSettingsDraft.fromSettings(savedBaseline)
+        settingsSaveError = null
+        concurrentChangedFields = emptyList()
     }
 
     fun handleBackNavigation() {
@@ -357,6 +505,7 @@ fun SettingsScreen(
                     Box(modifier = Modifier.padding(16.dp)) {
                         Button(
                             onClick = { saveStoreSettings() },
+                            enabled = isSaveButtonEnabled,
                             modifier = Modifier.fillMaxWidth().testTag("save_settings_button")
                         ) {
                             Icon(Icons.Default.Save, contentDescription = null)
@@ -477,6 +626,67 @@ fun SettingsScreen(
                                 }
                             }
 
+                            if (concurrentChangedFields.isNotEmpty()) {
+                                item {
+                                    Card(
+                                        colors = CardDefaults.cardColors(containerColor = Color(0xFFFFF7ED)),
+                                        border = BorderStroke(1.dp, Color(0xFFF59E0B)),
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("concurrent_settings_changed_banner")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(12.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Default.Sync,
+                                                contentDescription = null,
+                                                tint = Color(0xFFD97706)
+                                            )
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = "تم تحديث بعض الإعدادات من مصدر آخر أثناء التعديل",
+                                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                                    color = Color(0xFF92400E)
+                                                )
+                                                Text(
+                                                    text = "تم الاحتفاظ بتعديلاتك غير المحفوظة. الحقول المحدّثة: ${concurrentChangedFields.joinToString("، ")}",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = Color(0xFF78350F)
+                                                )
+                                            }
+                                            IconButton(onClick = { concurrentChangedFields = emptyList() }) {
+                                                Icon(
+                                                    Icons.Default.Close,
+                                                    contentDescription = "إخفاء التنبيه",
+                                                    tint = Color(0xFF92400E)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (settingsSaveError != null) {
+                                item {
+                                    Card(
+                                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.fillMaxWidth().testTag("settings_save_error_banner")
+                                    ) {
+                                        Text(
+                                            text = settingsSaveError!!,
+                                            color = MaterialTheme.colorScheme.onErrorContainer,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            modifier = Modifier.padding(12.dp)
+                                        )
+                                    }
+                                }
+                            }
+
                             item {
                                 Text(
                                     "بيانات المتجر الأساسية",
@@ -487,8 +697,21 @@ fun SettingsScreen(
                             item {
                                 OutlinedTextField(
                                     value = storeName,
-                                    onValueChange = { storeName = it },
+                                    onValueChange = {
+                                        storeName = it
+                                        settingsSaveError = null
+                                    },
                                     label = { Text("اسم المتجر أو المؤسسة *") },
+                                    isError = !storeNameValidation.isValid,
+                                    supportingText = {
+                                        if (!storeNameValidation.isValid) {
+                                            Text(
+                                                text = storeNameValidation.errorMessage ?: "اسم المتجر غير صالح",
+                                                color = MaterialTheme.colorScheme.error,
+                                                modifier = Modifier.testTag("store_name_error")
+                                            )
+                                        }
+                                    },
                                     modifier = Modifier.fillMaxWidth().testTag("store_name_input"),
                                     singleLine = true
                                 )
@@ -744,17 +967,43 @@ fun SettingsScreen(
                                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     OutlinedTextField(
                                         value = currencySymbol,
-                                        onValueChange = { currencySymbol = it },
-                                        label = { Text("رمز العملة الافتراضية") },
-                                        modifier = Modifier.weight(1f),
+                                        onValueChange = {
+                                            currencySymbol = it
+                                            settingsSaveError = null
+                                        },
+                                        label = { Text("رمز العملة الافتراضية *") },
+                                        isError = !currencyValidation.isValid,
+                                        supportingText = {
+                                            if (!currencyValidation.isValid) {
+                                                Text(
+                                                    text = currencyValidation.errorMessage ?: "رمز العملة غير صالح",
+                                                    color = MaterialTheme.colorScheme.error,
+                                                    modifier = Modifier.testTag("currency_symbol_error")
+                                                )
+                                            }
+                                        },
+                                        modifier = Modifier.weight(1f).testTag("currency_symbol_input"),
                                         singleLine = true
                                     )
                                     OutlinedTextField(
                                         value = defaultTaxPercent,
-                                        onValueChange = { defaultTaxPercent = it },
-                                        label = { Text("نسبة الضريبة %") },
-                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                        modifier = Modifier.weight(1f),
+                                        onValueChange = {
+                                            defaultTaxPercent = it
+                                            settingsSaveError = null
+                                        },
+                                        label = { Text("نسبة الضريبة % (0-100)") },
+                                        isError = !taxPercentValidation.isValid,
+                                        supportingText = {
+                                            if (!taxPercentValidation.isValid) {
+                                                Text(
+                                                    text = taxPercentValidation.errorMessage ?: "نسبة الضريبة غير صالحة",
+                                                    color = MaterialTheme.colorScheme.error,
+                                                    modifier = Modifier.testTag("tax_percent_error")
+                                                )
+                                            }
+                                        },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                        modifier = Modifier.weight(1f).testTag("tax_percent_input"),
                                         singleLine = true
                                     )
                                 }
@@ -1551,23 +1800,30 @@ fun SettingsScreen(
 
                     SettingsPage.PRINT -> {
                         val effectiveStoreBase = savedBaseline.copy(
-                            storeName = storeName.trim().ifBlank { savedBaseline.storeName },
-                            phone = phone.trim(),
-                            whatsapp = whatsapp.trim(),
-                            defaultCountryCode = defaultCountryCode.trim().ifBlank { "+20" },
+                            storeName = storeNameValidation.value ?: savedBaseline.storeName,
+                            phone = com.example.util.StoreSettingsValidator.stripDirectionalAndControlChars(phone).trim(),
+                            whatsapp = com.example.util.StoreSettingsValidator.stripDirectionalAndControlChars(whatsapp).trim(),
+                            defaultCountryCode = if (countryCodeValidation.isValid) {
+                                countryCodeValidation.normalizedWithPlus
+                            } else {
+                                savedBaseline.defaultCountryCode
+                            },
                             whatsappPaymentReminderTemplate = paymentReminderTemplate.trim().ifBlank {
                                 com.example.data.model.StoreSettingsEntity.DEFAULT_WHATSAPP_PAYMENT_REMINDER_TEMPLATE
                             },
-                            address = address.trim(),
-                            taxNumber = taxNumber.trim(),
-                            currencySymbol = currencySymbol.trim().ifBlank { "ج.م" },
+                            address = com.example.util.StoreSettingsValidator.stripDirectionalAndControlChars(address).trim(),
+                            taxNumber = com.example.util.StoreSettingsValidator.stripDirectionalAndControlChars(taxNumber).trim(),
+                            currencySymbol = currencyValidation.value ?: savedBaseline.currencySymbol,
                             showTax = showTax,
-                            defaultTaxPercent = defaultTaxPercent.toDoubleOrNull() ?: 14.0
+                            defaultTaxPercent = taxPercentValidation.value ?: savedBaseline.defaultTaxPercent
                         )
                         PrintSettingsPageContent(
                             baseSettings = effectiveStoreBase,
                             draft = printDraft,
-                            onDraftChange = { printDraft = it },
+                            onDraftChange = {
+                                printDraft = it
+                                settingsSaveError = null
+                            },
                             isWide = isWide,
                             onBack = { handleBackNavigation() },
                             onShowMessage = { viewModel.showMessage(it) }
@@ -2277,12 +2533,14 @@ fun SettingsScreen(
                     }
                     Button(
                         onClick = {
-                            saveStoreSettings()
-                            showUnsavedStoreChangesDialog = false
-                            val action = pendingBackAction
-                            pendingBackAction = null
-                            action?.invoke()
+                            if (saveStoreSettings()) {
+                                showUnsavedStoreChangesDialog = false
+                                val action = pendingBackAction
+                                pendingBackAction = null
+                                action?.invoke()
+                            }
                         },
+                        enabled = isSaveButtonEnabled,
                         modifier = Modifier.testTag("unsaved_changes_save_btn")
                     ) {
                         Text("حفظ")

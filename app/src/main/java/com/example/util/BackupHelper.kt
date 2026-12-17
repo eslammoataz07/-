@@ -1,7 +1,9 @@
 package com.example.util
 
 import android.content.Context
+import android.util.Log
 import androidx.room.withTransaction
+import com.example.core.security.AuthManager
 import com.example.data.local.AppDatabase
 import com.example.data.model.*
 import kotlinx.coroutines.Dispatchers
@@ -30,7 +32,8 @@ data class RestoreOutcome(
     val success: Boolean,
     val message: String,
     val safetyBackupPath: String? = null,
-    val requiresBackupPassword: Boolean = false
+    val requiresBackupPassword: Boolean = false,
+    val warnings: List<String> = emptyList()
 )
 
 object BackupHelper {
@@ -732,6 +735,7 @@ object BackupHelper {
             }
 
             // Step 3: Single atomic transaction for complete replacement
+            val restoreWarnings = mutableListOf<String>()
             try {
                 db.withTransaction {
                     // Suppress SQLite change-tracking triggers & tombstones while restoring snapshot
@@ -798,11 +802,15 @@ object BackupHelper {
 
                     // E. Restore Customers (recompute local derived phoneNormalized using restored defaultCountryCode)
                     if (root.has("customers")) {
-                        val restoredDefaultCountryCode = root.optJSONObject("store_settings")
+                        val rawCc = root.optJSONObject("store_settings")
                             ?.optString("defaultCountryCode", PhoneNumberFormatter.DEFAULT_COUNTRY_CODE)
-                            ?.trim()
-                            ?.ifBlank { PhoneNumberFormatter.DEFAULT_COUNTRY_CODE }
-                            ?: PhoneNumberFormatter.DEFAULT_COUNTRY_CODE
+                            .orEmpty()
+                        val ccValidation = PhoneNumberFormatter.validateCountryCode(rawCc)
+                        val restoredDefaultCountryCode = if (ccValidation.isValid) {
+                            ccValidation.normalizedWithPlus
+                        } else {
+                            PhoneNumberFormatter.DEFAULT_COUNTRY_CODE
+                        }
                         val custArray = root.getJSONArray("customers")
                         for (i in 0 until custArray.length()) {
                             val obj = custArray.getJSONObject(i)
@@ -1187,12 +1195,18 @@ object BackupHelper {
                     }
                 }
 
-                // U. Restore Store Settings
+                // U. Restore Store Settings (clamp out-of-range values safely instead of failing restore)
                 if (root.has("store_settings")) {
                     val setObj = root.getJSONObject("store_settings")
                     val current = db.storeSettingsDao().getSettings() ?: StoreSettingsEntity()
-                    val updated = EntityJsonCodec.decodeStoreSettings(setObj, existing = current)
-                    db.storeSettingsDao().updateSettings(updated)
+                    val decoded = EntityJsonCodec.decodeStoreSettings(setObj, existing = current)
+                    val sanitizedRes = StoreSettingsValidator.sanitizeForRestoreOrSync(decoded)
+                    if (sanitizedRes.adjustments.isNotEmpty()) {
+                        val warnMsg = "تم تصحيح قيم إعدادات متجاوزة للنطاق أثناء الاستعادة: ${sanitizedRes.adjustments.joinToString(" | ")}"
+                        restoreWarnings += warnMsg
+                        Log.w("BackupHelper", warnMsg)
+                    }
+                    db.storeSettingsDao().updateSettings(sanitizedRes.sanitized)
                 }
 
                 // V. Restore Orders & Items
@@ -1391,11 +1405,37 @@ object BackupHelper {
                     }
                 }
 
-                // X. Restore Users (Safety decision: preserve local credentials; add new users if missing)
+                // X. Restore Users (Safety decision: preserve local credentials; deduplicate usernames; add new users if missing)
                 if (root.has("users")) {
                     val usersArray = root.getJSONArray("users")
                     val existingUsers = db.userDao().getAllUsersList().associateBy { it.id }
                     val credExcluded = setOf("pinCode", "pinHash", "pinSalt", "mustChangePin")
+                    val usedNormalizedUsernames = existingUsers.values
+                        .map { AuthManager.normalizeUsername(it.username) }
+                        .filter { it.isNotEmpty() }
+                        .toMutableSet()
+
+                    fun deduplicateUsername(rawUsername: String, ownExistingUsername: String?): String {
+                        val baseNorm = AuthManager.normalizeUsername(rawUsername).ifEmpty { "user" }
+                        val ownNorm = ownExistingUsername?.let { AuthManager.normalizeUsername(it) }
+                        if (ownNorm == baseNorm) {
+                            usedNormalizedUsernames.add(baseNorm)
+                            return baseNorm
+                        }
+                        if (baseNorm !in usedNormalizedUsernames) {
+                            usedNormalizedUsernames.add(baseNorm)
+                            return baseNorm
+                        }
+                        var idx = 2
+                        while ("${baseNorm}_$idx" in usedNormalizedUsernames) {
+                            idx++
+                        }
+                        val resolved = "${baseNorm}_$idx"
+                        usedNormalizedUsernames.add(resolved)
+                        restoreWarnings += "تم تعديل اسم المستخدم المكرر أثناء الاستعادة من '$rawUsername' إلى '$resolved'"
+                        return resolved
+                    }
+
                     for (i in 0 until usersArray.length()) {
                         val obj = usersArray.getJSONObject(i)
                         val userId = obj.getString("id")
@@ -1404,10 +1444,13 @@ object BackupHelper {
                             // Non-existent user in current device: import with mandatory PIN change requirement
                             val salt = SecurityUtils.generateSalt()
                             val hash = SecurityUtils.hashPin("1234", salt)
-                            val newUser = EntityJsonCodec.decodeUserForSync(
+                            val decoded = EntityJsonCodec.decodeUserForSync(
                                 obj = obj,
                                 excludedFields = credExcluded
-                            ).copy(
+                            )
+                            val finalUsername = deduplicateUsername(decoded.username, null)
+                            val newUser = decoded.copy(
+                                username = finalUsername,
                                 pinSalt = salt,
                                 pinHash = hash,
                                 mustChangePin = true
@@ -1415,18 +1458,20 @@ object BackupHelper {
                             db.userDao().insertUser(newUser)
                         } else {
                             // Update non-credential metadata while preserving local PIN hash/salt
-                            val updatedUser = EntityJsonCodec.decodeUserForSync(
+                            val decoded = EntityJsonCodec.decodeUserForSync(
                                 obj = obj,
                                 existing = existing,
                                 excludedFields = credExcluded,
                                 overrideDeviceId = if (obj.has("deviceId")) null else existing.deviceId
                             )
+                            val finalUsername = deduplicateUsername(decoded.username, existing.username)
+                            val updatedUser = decoded.copy(username = finalUsername)
                             db.userDao().updateUser(updatedUser)
                         }
                     }
                 }
 
-                // Ensure an admin user and default cash drawer always exist
+                // Ensure an active admin user and default cash drawer always exist
                 if (db.userDao().getUserCount() == 0) {
                     val salt = SecurityUtils.generateSalt()
                     val hash = SecurityUtils.hashPin("1234", salt)
@@ -1441,6 +1486,42 @@ object BackupHelper {
                         permissions = Permissions.getAllPermissions().joinToString(",")
                     )
                     db.userDao().insertUser(adminUser)
+                } else if (db.userDao().getActiveAdminCount() == 0) {
+                    val allUsers = db.userDao().getAllUsersList()
+                    val existingAdminCandidate = allUsers.firstOrNull { it.id == "admin_user" }
+                        ?: allUsers.firstOrNull { it.role == UserRole.ADMIN.name }
+                    if (existingAdminCandidate != null) {
+                        db.userDao().updateUser(
+                            existingAdminCandidate.copy(
+                                role = UserRole.ADMIN.name,
+                                isActive = true,
+                                permissions = Permissions.getAllPermissions().joinToString(",")
+                            )
+                        )
+                        restoreWarnings += "تم تفعيل الحساب (${existingAdminCandidate.username}) إلى مدير نشط لعدم وجود مدير نشط في النسخة"
+                    } else {
+                        val usedNorms = allUsers.map { AuthManager.normalizeUsername(it.username) }.toSet()
+                        var adminUsername = "admin"
+                        if (adminUsername in usedNorms) {
+                            var idx = 2
+                            while ("admin_recovery_$idx" in usedNorms) idx++
+                            adminUsername = if ("admin_recovery" !in usedNorms) "admin_recovery" else "admin_recovery_$idx"
+                        }
+                        val salt = SecurityUtils.generateSalt()
+                        val hash = SecurityUtils.hashPin("1234", salt)
+                        val fallbackAdmin = UserEntity(
+                            id = "admin_user",
+                            username = adminUsername,
+                            pinHash = hash,
+                            pinSalt = salt,
+                            mustChangePin = true,
+                            fullName = "مدير المتجر",
+                            role = UserRole.ADMIN.name,
+                            permissions = Permissions.getAllPermissions().joinToString(",")
+                        )
+                        db.userDao().insertUser(fallbackAdmin)
+                        restoreWarnings += "تم إنشاء حساب مدير افتراضي ($adminUsername) لعدم وجود مدير نشط في النسخة"
+                    }
                 }
 
                 val cashAcc = db.accountDao().getAccountById("acc_cash")
@@ -1463,7 +1544,8 @@ object BackupHelper {
             RestoreOutcome(
                 success = true,
                 message = "تمت استعادة النسخة الاحتياطية بنجاح واستبدال البيانات السابقة بنظافة.",
-                safetyBackupPath = safetyBackupPath
+                safetyBackupPath = safetyBackupPath,
+                warnings = restoreWarnings
             )
         } catch (e: Exception) {
             e.printStackTrace()

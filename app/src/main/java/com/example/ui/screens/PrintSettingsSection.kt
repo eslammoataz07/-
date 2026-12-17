@@ -117,6 +117,44 @@ data class PrintSettingsDraft(
         )
     }
 
+    fun applyDraftValuesTo(base: StoreSettingsEntity): StoreSettingsEntity {
+        return base.copy(
+            invoicePaperSize = invoicePaperSize,
+            invoiceTitle = com.example.util.StoreSettingsValidator.stripDirectionalAndControlChars(invoiceTitle).trim(),
+            invoicePrefix = com.example.util.PhoneNumberFormatter.normalizeArabicDigits(
+                com.example.util.StoreSettingsValidator.stripDirectionalAndControlChars(invoicePrefix)
+            ).trim(),
+            invoiceHeaderNotes = invoiceHeaderNotes.trim(),
+            invoiceFooterNotes = invoiceFooterNotes.trim(),
+            invoiceTerms = invoiceTerms.trim(),
+            showInvoiceTerms = showInvoiceTerms,
+            showLogo = showLogo,
+            invoiceLogoBase64 = invoiceLogoBase64,
+            logoThreshold = logoThreshold,
+            invoiceQrMode = invoiceQrMode,
+            invoiceQrValue = invoiceQrValue.trim(),
+            invoiceQrCaption = invoiceQrCaption.trim(),
+            invoiceAccentColor = invoiceAccentColor.trim().uppercase(java.util.Locale.ROOT),
+            showCashierName = showCashierName,
+            showPartyDetails = showPartyDetails,
+            showItemCodes = showItemCodes,
+            showInvoiceBarcode = showInvoiceBarcode,
+            showReprintLabel = showReprintLabel,
+            printFontScale = printFontScale,
+            showStoreAddress = showStoreAddress,
+            showStorePhone = showStorePhone,
+            showTaxNumber = showTaxNumber,
+            showCommercialReg = showCommercialReg,
+            shippingCompaniesJson = shippingCompaniesJson,
+            waybillPaperSize = waybillPaperSize,
+            waybillShowLogo = waybillShowLogo,
+            waybillFooterNote = waybillFooterNote.trim(),
+            whatsappShippingTemplate = whatsappShippingTemplate.trim().ifBlank {
+                StoreSettingsEntity.DEFAULT_WHATSAPP_SHIPPING_TEMPLATE
+            }
+        )
+    }
+
     companion object {
         fun fromSettings(s: StoreSettingsEntity): PrintSettingsDraft {
             return PrintSettingsDraft(
@@ -521,11 +559,27 @@ private fun PrintSettingsFormList(
             }
 
         // ج) بيانات المتجر على الفاتورة + تخصيص الفواتير والطباعة
+        val invoiceTitleValidation = remember(draft.invoiceTitle) {
+            com.example.util.StoreSettingsValidator.validateInvoiceTitle(draft.invoiceTitle)
+        }
+        val invoicePrefixValidation = remember(draft.invoicePrefix) {
+            com.example.util.StoreSettingsValidator.validateInvoicePrefix(draft.invoicePrefix)
+        }
         SectionCard(title = "بيانات المتجر على الفاتورة", icon = Icons.Default.Storefront) {
                 OutlinedTextField(
                     value = draft.invoiceTitle,
                     onValueChange = { onDraftChange(draft.copy(invoiceTitle = it)) },
                     label = { Text("عنوان الفاتورة (مثال: فاتورة ضريبية مبسطة)") },
+                    isError = !invoiceTitleValidation.isValid,
+                    supportingText = {
+                        if (!invoiceTitleValidation.isValid) {
+                            Text(
+                                text = invoiceTitleValidation.errorMessage ?: "عنوان الفاتورة غير صالح",
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.testTag("invoice_title_error")
+                            )
+                        }
+                    },
                     singleLine = true,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -536,6 +590,16 @@ private fun PrintSettingsFormList(
                     value = draft.invoicePrefix,
                     onValueChange = { onDraftChange(draft.copy(invoicePrefix = it)) },
                     label = { Text("بادئة رقم الفاتورة (مثال: INV-)") },
+                    isError = !invoicePrefixValidation.isValid,
+                    supportingText = {
+                        if (!invoicePrefixValidation.isValid) {
+                            Text(
+                                text = invoicePrefixValidation.errorMessage ?: "بادئة الفاتورة غير صالحة",
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.testTag("invoice_prefix_error")
+                            )
+                        }
+                    },
                     singleLine = true,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -831,11 +895,24 @@ private fun PrintSettingsFormList(
                         }
                     }
 
+                    val accentValidation = remember(draft.invoiceAccentColor) {
+                        com.example.util.StoreSettingsValidator.validateAccentColor(draft.invoiceAccentColor)
+                    }
                     OutlinedTextField(
                         value = draft.invoiceAccentColor,
                         onValueChange = { onDraftChange(draft.copy(invoiceAccentColor = it)) },
                         label = { Text("كود اللون (HEX)") },
                         placeholder = { Text("#0B2A5B") },
+                        isError = !accentValidation.isValid,
+                        supportingText = {
+                            if (!accentValidation.isValid) {
+                                Text(
+                                    text = accentValidation.errorMessage ?: "كود اللون غير صالح",
+                                    color = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.testTag("invoice_accent_color_error")
+                                )
+                            }
+                        },
                         singleLine = true,
                         modifier = Modifier
                             .fillMaxWidth()

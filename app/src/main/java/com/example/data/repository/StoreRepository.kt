@@ -1,12 +1,14 @@
 package com.example.data.repository
 
 import androidx.room.withTransaction
+import com.example.core.security.AuthManager
 import com.example.data.local.AppDatabase
 import com.example.data.model.*
 import com.example.util.DuplicateGuard
 import com.example.util.InvoiceNumbering
 import com.example.util.round2
 import com.example.util.SecurityUtils
+import com.example.util.StoreSettingsValidator
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -445,15 +447,86 @@ class StoreRepository(
     suspend fun updateSettings(
         settings: StoreSettingsEntity,
         currentUser: UserEntity?,
-        onPhoneRecomputeProgress: ((processed: Int, total: Int) -> Unit)? = null
+        baseline: StoreSettingsEntity? = null,
+        onPhoneRecomputeProgress: ((processed: Int, total: Int) -> Unit)? = null,
+        onRemoteConcurrentChanges: ((changedFieldsAr: List<String>) -> Unit)? = null,
+        onNoOp: (() -> Unit)? = null
     ) {
-        requireAuthorizedActor(currentUser, Permissions.SETTINGS_EDIT, "تعديل إعدادات المتجر")
-        val previousCode = db.storeSettingsDao().getSettings()?.defaultCountryCode
-            ?: com.example.util.PhoneNumberFormatter.DEFAULT_COUNTRY_CODE
-        db.storeSettingsDao().updateSettings(settings)
-        val newCode = settings.defaultCountryCode.trim().ifBlank { com.example.util.PhoneNumberFormatter.DEFAULT_COUNTRY_CODE }
-        if (newCode != previousCode.trim()) {
-            recomputeAllCustomerNormalizedPhones(newCode, onPhoneRecomputeProgress)
+        val actor = requireAuthorizedActor(currentUser, Permissions.SETTINGS_EDIT, "تعديل إعدادات المتجر")
+        val validated = StoreSettingsValidator.validateForSave(settings).getOrThrow()
+
+        var countryCodeChanged = false
+        var newCountryCode = validated.defaultCountryCode
+        var remoteChangedFields: List<String> = emptyList()
+        var isNoOp = false
+
+        db.withTransaction {
+            val latest = db.storeSettingsDao().getSettings() ?: StoreSettingsEntity()
+            val normalizedBaseline = baseline?.let {
+                StoreSettingsValidator.sanitizeForRestoreOrSync(it).sanitized
+            }
+            val mergeOutcome = StoreSettingsValidator.mergeWithBaselineAndDiff(
+                latest = latest,
+                edited = validated,
+                baseline = normalizedBaseline
+            )
+            remoteChangedFields = mergeOutcome.remoteChangedFields
+
+            if (mergeOutcome.fieldDiffs.isEmpty()) {
+                isNoOp = true
+                return@withTransaction
+            }
+
+            val finalValidated = StoreSettingsValidator.validateForSave(mergeOutcome.merged).getOrThrow()
+            val now = System.currentTimeMillis()
+            val toSave = finalValidated.copy(
+                id = 1,
+                updatedAt = maxOf(now, latest.updatedAt + 1L)
+            )
+            db.storeSettingsDao().updateSettings(toSave)
+
+            countryCodeChanged = toSave.defaultCountryCode.trim() != latest.defaultCountryCode.trim()
+            newCountryCode = toSave.defaultCountryCode.trim().ifBlank {
+                com.example.util.PhoneNumberFormatter.DEFAULT_COUNTRY_CODE
+            }
+
+            val sensitiveDiffs = mergeOutcome.fieldDiffs.filter { it.isSensitive }
+            val regularDiffs = mergeOutcome.fieldDiffs.filterNot { it.isSensitive }
+            val summaryParts = buildList {
+                if (sensitiveDiffs.isNotEmpty()) {
+                    add(
+                        "حقول حساسة: " + sensitiveDiffs.joinToString(" | ") {
+                            "${it.labelAr}: [${it.oldValue}] -> [${it.newValue}]"
+                        }
+                    )
+                }
+                if (regularDiffs.isNotEmpty()) {
+                    add(
+                        "إعدادات عامة: " + regularDiffs.joinToString(" | ") {
+                            "${it.labelAr}: [${it.oldValue}] -> [${it.newValue}]"
+                        }
+                    )
+                }
+            }
+            db.auditLogDao().insertLog(
+                AuditLogEntity(
+                    userId = actor.id,
+                    userName = actor.fullName,
+                    action = "تعديل إعدادات المتجر",
+                    details = summaryParts.joinToString(" || ").take(1800)
+                )
+            )
+        }
+
+        if (remoteChangedFields.isNotEmpty()) {
+            onRemoteConcurrentChanges?.invoke(remoteChangedFields)
+        }
+        if (isNoOp) {
+            onNoOp?.invoke()
+            return
+        }
+        if (countryCodeChanged) {
+            recomputeAllCustomerNormalizedPhones(newCountryCode, onPhoneRecomputeProgress)
         }
     }
 
@@ -471,7 +544,13 @@ class StoreRepository(
         return validActor
     }
 
-    private suspend fun rejectPrivilegeEscalation(actor: UserEntity, details: String): Nothing {
+    private class PrivilegeEscalationSecurityException(message: String) : SecurityException(message)
+
+    private fun rejectPrivilegeEscalation(details: String): Nothing {
+        throw PrivilegeEscalationSecurityException(details)
+    }
+
+    private suspend fun logPrivilegeEscalationRejectionOutsideTx(actor: UserEntity, details: String) {
         db.auditLogDao().insertLog(
             AuditLogEntity(
                 userId = actor.id,
@@ -480,10 +559,9 @@ class StoreRepository(
                 details = details
             )
         )
-        throw SecurityException(details)
     }
 
-    private suspend fun validateUserPrivilegeEscalation(
+    private fun validateUserPrivilegeEscalation(
         actor: UserEntity,
         user: UserEntity,
         existing: UserEntity?,
@@ -495,14 +573,12 @@ class StoreRepository(
         if (actor.role != UserRole.ADMIN.name) {
             if (!isNew && existing?.role == UserRole.ADMIN.name) {
                 rejectPrivilegeEscalation(
-                    actor,
                     "رفض أمني: غير المدير العام (ADMIN) لا يملك صلاحية تعديل حساب مدير عام (${existing.fullName})"
                 )
             }
 
             if (user.role == UserRole.ADMIN.name) {
                 rejectPrivilegeEscalation(
-                    actor,
                     "رفض أمني: فقط المدير العام (ADMIN) يستطيع إنشاء أو تعيين دور مدير عام (ADMIN)"
                 )
             }
@@ -511,7 +587,6 @@ class StoreRepository(
                 val addedSelfPerms = targetPerms - existingPerms
                 if (addedSelfPerms.isNotEmpty() || (user.isActive && !existing.isActive)) {
                     rejectPrivilegeEscalation(
-                        actor,
                         "رفض أمني: لا يمكن للمستخدم زيادة صلاحيات حسابه الشخصي (${addedSelfPerms.joinToString(", ")})"
                     )
                 }
@@ -525,7 +600,6 @@ class StoreRepository(
             }
             if (adminOnlyTargets.isNotEmpty()) {
                 rejectPrivilegeEscalation(
-                    actor,
                     "رفض أمني: فقط المدير العام (ADMIN) يستطيع منح الصلاحيات السيادية أو الحذف (${adminOnlyTargets.joinToString(", ")})"
                 )
             }
@@ -533,7 +607,6 @@ class StoreRepository(
             val unownedPerms = targetPerms.filter { !actor.hasPermission(it) }
             if (unownedPerms.isNotEmpty()) {
                 rejectPrivilegeEscalation(
-                    actor,
                     "رفض أمني: لا يمكنك منح صلاحيات لا تملكها في حسابك (${unownedPerms.joinToString(", ")})"
                 )
             }
@@ -548,13 +621,11 @@ class StoreRepository(
         currentUser: UserEntity?
     ) {
         val actor = requireAuthorizedActor(currentUser, Permissions.USERS_MANAGE, "إدارة المستخدمين")
-        val existingBeforeTx = if (!isNew) {
-            db.userDao().getUserById(user.id) ?: throw IllegalArgumentException("المستخدم غير موجود")
-        } else {
-            null
+        val cleanFullName = StoreSettingsValidator.stripDirectionalAndControlChars(user.fullName).trim()
+        if (cleanFullName.isEmpty()) {
+            throw IllegalArgumentException("يرجى إدخال الاسم بالكامل")
         }
-
-        validateUserPrivilegeEscalation(actor, user, existingBeforeTx, isNew)
+        val normalizedUsername = AuthManager.validateUsername(user.username).getOrThrow()
 
         val normalizedPermissionsString = if (user.role == UserRole.ADMIN.name) {
             Permissions.getAllPermissions().joinToString(",")
@@ -562,189 +633,197 @@ class StoreRepository(
             user.getEffectivePermissions().joinToString(",")
         }
 
-        db.withTransaction {
-            val targetUser = if (isNew) {
-                val pinToUse = if (!newPin.isNullOrBlank()) newPin.trim() else "1234"
-                val salt = SecurityUtils.generateSalt()
-                val hash = SecurityUtils.hashPin(pinToUse, salt)
-                user.copy(
-                    pinCode = "", // Never store plaintext PIN
-                    pinSalt = salt,
-                    pinHash = hash,
-                    mustChangePin = (pinToUse == "1234"),
-                    permissions = normalizedPermissionsString
-                )
-            } else {
-                val existing = db.userDao().getUserById(user.id) ?: throw IllegalArgumentException("المستخدم غير موجود")
+        try {
+            db.withTransaction {
+                val existing = if (!isNew) {
+                    db.userDao().getUserById(user.id) ?: throw IllegalArgumentException("المستخدم غير موجود")
+                } else {
+                    null
+                }
 
-                // Protection: Check last active admin
-                if (existing.role == UserRole.ADMIN.name && existing.isActive) {
-                    if (user.role != UserRole.ADMIN.name || !user.isActive) {
-                        val activeAdmins = db.userDao().getActiveAdminCount()
-                        if (activeAdmins <= 1) {
-                            throw IllegalStateException("لا يمكن تعطيل أو تخفيض رتبة آخر مدير نشط في النظام")
+                // Check normalized username uniqueness across both active & inactive accounts
+                val existingUsers = db.userDao().getAllUsersList()
+                val duplicateUser = existingUsers.firstOrNull {
+                    it.id != user.id && AuthManager.normalizeUsername(it.username) == normalizedUsername
+                }
+                if (duplicateUser != null) {
+                    throw IllegalArgumentException(
+                        "اسم المستخدم «${duplicateUser.username}» مستخدم بالفعل لحساب آخر (حتى لو كان معطلاً)"
+                    )
+                }
+
+                validateUserPrivilegeEscalation(actor, user, existing, isNew)
+
+                val targetUser = if (isNew) {
+                    val validatedPin = AuthManager.validatePinStrength(newPin.orEmpty()).getOrThrow()
+                    val salt = SecurityUtils.generateSalt()
+                    val hash = SecurityUtils.hashPin(validatedPin, salt)
+                    user.copy(
+                        fullName = cleanFullName,
+                        username = normalizedUsername,
+                        pinCode = "", // Never store plaintext PIN
+                        pinSalt = salt,
+                        pinHash = hash,
+                        mustChangePin = true, // Force user to set personal PIN on first login
+                        permissions = normalizedPermissionsString
+                    )
+                } else {
+                    val nonNullExisting = existing!!
+                    // Protection: Check last active admin
+                    if (nonNullExisting.role == UserRole.ADMIN.name && nonNullExisting.isActive) {
+                        if (user.role != UserRole.ADMIN.name || !user.isActive) {
+                            val activeAdmins = db.userDao().getActiveAdminCount()
+                            if (activeAdmins <= 1) {
+                                throw IllegalStateException("لا يمكن تعطيل أو تخفيض رتبة آخر مدير نشط في النظام")
+                            }
                         }
+                    }
+
+                    var updatedSalt = nonNullExisting.pinSalt
+                    var updatedHash = nonNullExisting.pinHash
+                    var mustChange = nonNullExisting.mustChangePin
+
+                    if (!newPin.isNullOrBlank()) {
+                        val validatedPin = AuthManager.validatePinStrength(newPin).getOrThrow()
+                        val salt = SecurityUtils.generateSalt()
+                        val hash = SecurityUtils.hashPin(validatedPin, salt)
+                        updatedSalt = salt
+                        updatedHash = hash
+                        mustChange = true // Admin reset forces PIN change
+                    }
+
+                    val now = System.currentTimeMillis()
+                    user.copy(
+                        fullName = cleanFullName,
+                        username = normalizedUsername,
+                        pinCode = "",
+                        pinSalt = updatedSalt,
+                        pinHash = updatedHash,
+                        mustChangePin = mustChange,
+                        permissions = normalizedPermissionsString,
+                        updatedAt = maxOf(now, nonNullExisting.updatedAt + 1L)
+                    )
+                }
+
+                if (isNew) {
+                    db.userDao().insertUser(targetUser)
+                    db.auditLogDao().insertLog(
+                        AuditLogEntity(
+                            userId = actor.id,
+                            userName = actor.fullName,
+                            action = "إضافة مستخدم",
+                            details = "إضافة مستخدم: ${targetUser.fullName} (${targetUser.username} - ${targetUser.role})"
+                        )
+                    )
+                } else {
+                    db.userDao().updateUser(targetUser)
+                    db.auditLogDao().insertLog(
+                        AuditLogEntity(
+                            userId = actor.id,
+                            userName = actor.fullName,
+                            action = "تعديل مستخدم",
+                            details = "تعديل مستخدم: ${targetUser.fullName} (${targetUser.username} - ${targetUser.role})"
+                        )
+                    )
+                    if (!targetUser.isActive || targetUser.mustChangePin || !newPin.isNullOrBlank()) {
+                        onUserBiometricInvalidated?.invoke(targetUser.id)
+                        com.example.core.security.BiometricSettingsManager.peekInstance()?.clearPatternForUser(targetUser.id)
+                    }
+                }
+            }
+        } catch (e: PrivilegeEscalationSecurityException) {
+            logPrivilegeEscalationRejectionOutsideTx(actor, e.message ?: "محاولة رفع صلاحيات مرفوضة")
+            throw SecurityException(e.message)
+        }
+    }
+
+    suspend fun deleteOrDeactivateUser(user: UserEntity, currentUser: UserEntity?) {
+        val actor = requireAuthorizedActor(currentUser, Permissions.USERS_MANAGE, "حذف المستخدمين")
+        try {
+            db.withTransaction {
+                val target = db.userDao().getUserById(user.id) ?: user
+
+                if (target.id == actor.id) {
+                    throw IllegalStateException("لا يمكن للمستخدم حذف حسابه الشخصي")
+                }
+
+                if (target.role == UserRole.ADMIN.name && target.isActive) {
+                    val activeAdmins = db.userDao().getActiveAdminCount()
+                    if (activeAdmins <= 1) {
+                        throw IllegalStateException("لا يمكن حذف آخر مدير نشط في النظام")
                     }
                 }
 
-                var updatedSalt = existing.pinSalt
-                var updatedHash = existing.pinHash
-                var mustChange = existing.mustChangePin
-
-                if (!newPin.isNullOrBlank()) {
-                    val salt = SecurityUtils.generateSalt()
-                    val hash = SecurityUtils.hashPin(newPin.trim(), salt)
-                    updatedSalt = salt
-                    updatedHash = hash
-                    mustChange = true // Admin reset forces PIN change
+                if (actor.role != UserRole.ADMIN.name && target.role == UserRole.ADMIN.name) {
+                    rejectPrivilegeEscalation("رفض أمني: غير المدير العام (ADMIN) لا يملك صلاحية حذف أو تعطيل حساب مدير عام")
                 }
 
-                val now = System.currentTimeMillis()
-                user.copy(
-                    pinCode = "",
-                    pinSalt = updatedSalt,
-                    pinHash = updatedHash,
-                    mustChangePin = mustChange,
-                    permissions = normalizedPermissionsString,
-                    updatedAt = maxOf(now, existing.updatedAt + 1L)
-                )
-            }
+                val hasSales = db.saleDao().getSalesCountByUser(target.id) > 0
+                val hasAudit = db.auditLogDao().getLogsCountByUser(target.id) > 0
 
-            if (isNew) {
-                db.userDao().insertUser(targetUser)
-                db.auditLogDao().insertLog(
-                    AuditLogEntity(
-                        userId = actor.id,
-                        userName = actor.fullName,
-                        action = "إضافة مستخدم",
-                        details = "إضافة مستخدم: ${targetUser.fullName} (${targetUser.role})"
+                if (hasSales || hasAudit) {
+                    val now = System.currentTimeMillis()
+                    db.userDao().updateUser(target.copy(isActive = false, updatedAt = maxOf(now, target.updatedAt + 1L)))
+                    db.auditLogDao().insertLog(
+                        AuditLogEntity(
+                            userId = actor.id,
+                            userName = actor.fullName,
+                            action = "تعطيل مستخدم",
+                            details = "تم تعطيل حساب المستخدم ${target.fullName} لوجود سجلات مرتبطة به بدلاً من الحذف"
+                        )
                     )
-                )
-            } else {
-                db.userDao().updateUser(targetUser)
-                db.auditLogDao().insertLog(
-                    AuditLogEntity(
-                        userId = actor.id,
-                        userName = actor.fullName,
-                        action = "تعديل مستخدم",
-                        details = "تعديل مستخدم: ${targetUser.fullName} (${targetUser.role})"
+                } else {
+                    db.userDao().deleteUser(target)
+                    db.auditLogDao().insertLog(
+                        AuditLogEntity(
+                            userId = actor.id,
+                            userName = actor.fullName,
+                            action = "حذف مستخدم",
+                            details = "حذف المستخدم نهائياً: ${target.fullName}"
+                        )
                     )
-                )
-                if (!targetUser.isActive || targetUser.mustChangePin || !newPin.isNullOrBlank()) {
-                    onUserBiometricInvalidated?.invoke(targetUser.id)
-                    com.example.core.security.BiometricSettingsManager.peekInstance()?.clearPatternForUser(targetUser.id)
                 }
+                onUserBiometricInvalidated?.invoke(target.id)
+                com.example.core.security.BiometricSettingsManager.peekInstance()?.clearPatternForUser(target.id)
             }
+        } catch (e: PrivilegeEscalationSecurityException) {
+            logPrivilegeEscalationRejectionOutsideTx(actor, e.message ?: "محاولة رفع صلاحيات مرفوضة")
+            throw SecurityException(e.message)
         }
     }
 
-    suspend fun deleteOrDeactivateUser(user: UserEntity, currentUser: UserEntity?) = db.withTransaction {
-        requireAuthorizedActor(currentUser, Permissions.USERS_MANAGE, "حذف المستخدمين")
-
-        if (user.id == currentUser?.id) {
-            throw IllegalStateException("لا يمكن للمستخدم حذف حسابه الشخصي")
-        }
-
-        if (user.role == UserRole.ADMIN.name && user.isActive) {
-            val activeAdmins = db.userDao().getActiveAdminCount()
-            if (activeAdmins <= 1) {
-                throw IllegalStateException("لا يمكن حذف آخر مدير نشط في النظام")
-            }
-        }
-
-        if (currentUser?.role != UserRole.ADMIN.name && user.role == UserRole.ADMIN.name) {
-            throw SecurityException("رفض أمني: غير المدير العام (ADMIN) لا يملك صلاحية حذف أو تعطيل حساب مدير عام")
-        }
-
-        val hasSales = db.saleDao().getSalesCountByUser(user.id) > 0
-        val hasAudit = db.auditLogDao().getLogsCountByUser(user.id) > 0
-
-        if (hasSales || hasAudit) {
-            val now = System.currentTimeMillis()
-            db.userDao().updateUser(user.copy(isActive = false, updatedAt = maxOf(now, user.updatedAt + 1L)))
-            db.auditLogDao().insertLog(
-                AuditLogEntity(
-                    userId = currentUser?.id ?: "",
-                    userName = currentUser?.fullName ?: "المدير",
-                    action = "تعطيل مستخدم",
-                    details = "تم تعطيل حساب المستخدم ${user.fullName} لوجود سجلات مرتبطة به بدلاً من الحذف"
-                )
-            )
-        } else {
-            db.userDao().deleteUser(user)
-            db.auditLogDao().insertLog(
-                AuditLogEntity(
-                    userId = currentUser?.id ?: "",
-                    userName = currentUser?.fullName ?: "المدير",
-                    action = "حذف مستخدم",
-                    details = "حذف المستخدم نهائياً: ${user.fullName}"
-                )
-            )
-        }
-        onUserBiometricInvalidated?.invoke(user.id)
-        com.example.core.security.BiometricSettingsManager.peekInstance()?.clearPatternForUser(user.id)
-    }
-
+    @Deprecated(
+        message = "استخدم saveUser بدلاً من insertUser لضمان توحيد قواعد الحماية والتدقيق",
+        replaceWith = ReplaceWith("saveUser(user, user.pinCode.takeIf { it.isNotBlank() }, isNew = true, currentUser = currentUser)")
+    )
     suspend fun insertUser(user: UserEntity, currentUser: UserEntity?) {
-        val actor = requireAuthorizedActor(currentUser, Permissions.USERS_MANAGE, "إضافة مستخدم")
-        validateUserPrivilegeEscalation(actor, user, null, isNew = true)
-        val normalizedPerms = if (user.role == UserRole.ADMIN.name) {
-            Permissions.getAllPermissions().joinToString(",")
-        } else {
-            user.getEffectivePermissions().joinToString(",")
-        }
-        val userToInsert = if (user.pinHash.isBlank() && user.pinCode.isNotBlank()) {
-            val salt = SecurityUtils.generateSalt()
-            val hash = SecurityUtils.hashPin(user.pinCode, salt)
-            user.copy(pinCode = "", pinSalt = salt, pinHash = hash, permissions = normalizedPerms)
-        } else if (user.pinHash.isBlank()) {
-            val salt = SecurityUtils.generateSalt()
-            val hash = SecurityUtils.hashPin("1234", salt)
-            user.copy(pinCode = "", pinSalt = salt, pinHash = hash, mustChangePin = true, permissions = normalizedPerms)
-        } else {
-            user.copy(pinCode = "", permissions = normalizedPerms)
-        }
-        db.userDao().insertUser(userToInsert)
-        db.auditLogDao().insertLog(
-            AuditLogEntity(userId = actor.id, userName = actor.fullName, action = "إضافة مستخدم", details = "اسم المستخدم: ${userToInsert.fullName} (${userToInsert.role})")
+        saveUser(
+            user = user,
+            newPin = user.pinCode.takeIf { it.isNotBlank() },
+            isNew = true,
+            currentUser = currentUser
         )
     }
 
+    @Deprecated(
+        message = "استخدم saveUser بدلاً من updateUser لضمان توحيد قواعد الحماية والتدقيق",
+        replaceWith = ReplaceWith("saveUser(user, user.pinCode.takeIf { it.isNotBlank() }, isNew = false, currentUser = currentUser)")
+    )
     suspend fun updateUser(user: UserEntity, currentUser: UserEntity?) {
-        val actor = requireAuthorizedActor(currentUser, Permissions.USERS_MANAGE, "تعديل مستخدم")
-        val existing = db.userDao().getUserById(user.id)
-        validateUserPrivilegeEscalation(actor, user, existing, isNew = false)
-        val normalizedPerms = if (user.role == UserRole.ADMIN.name) {
-            Permissions.getAllPermissions().joinToString(",")
-        } else {
-            user.getEffectivePermissions().joinToString(",")
-        }
-        val now = System.currentTimeMillis()
-        val updatedUser = user.copy(
-            permissions = normalizedPerms,
-            updatedAt = maxOf(now, (existing?.updatedAt ?: user.updatedAt) + 1L)
+        saveUser(
+            user = user,
+            newPin = user.pinCode.takeIf { it.isNotBlank() },
+            isNew = false,
+            currentUser = currentUser
         )
-        db.userDao().updateUser(updatedUser)
-        db.auditLogDao().insertLog(
-            AuditLogEntity(userId = actor.id, userName = actor.fullName, action = "تعديل مستخدم", details = "المستخدم: ${updatedUser.fullName}")
-        )
-        if (!updatedUser.isActive || updatedUser.mustChangePin) {
-            onUserBiometricInvalidated?.invoke(updatedUser.id)
-            com.example.core.security.BiometricSettingsManager.peekInstance()?.clearPatternForUser(updatedUser.id)
-        }
     }
 
+    @Deprecated(
+        message = "استخدم deleteOrDeactivateUser بدلاً من deleteUser لضمان حماية آخر مدير وسجلات التدقيق",
+        replaceWith = ReplaceWith("deleteOrDeactivateUser(user, currentUser)")
+    )
     suspend fun deleteUser(user: UserEntity, currentUser: UserEntity?) {
-        val actor = requireAuthorizedActor(currentUser, Permissions.USERS_MANAGE, "حذف مستخدم")
-        if (actor.role != UserRole.ADMIN.name && user.role == UserRole.ADMIN.name) {
-            rejectPrivilegeEscalation(actor, "رفض أمني: غير المدير العام (ADMIN) لا يملك صلاحية حذف حساب مدير عام")
-        }
-        db.userDao().deleteUser(user)
-        db.auditLogDao().insertLog(
-            AuditLogEntity(userId = actor.id, userName = actor.fullName, action = "حذف مستخدم", details = "حذف: ${user.fullName}")
-        )
-        onUserBiometricInvalidated?.invoke(user.id)
-        com.example.core.security.BiometricSettingsManager.peekInstance()?.clearPatternForUser(user.id)
+        deleteOrDeactivateUser(user = user, currentUser = currentUser)
     }
 
     // Category Operations

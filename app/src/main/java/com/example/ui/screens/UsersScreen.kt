@@ -63,6 +63,7 @@ fun UsersScreen(
 
     var userToDelete by remember { mutableStateOf<UserEntity?>(null) }
     var showResetPinDialog by remember { mutableStateOf<UserEntity?>(null) }
+    var userFormServerError by remember { mutableStateOf<String?>(null) }
     val enabledBiometricUserIds by viewModel.biometricSettings.enabledUserIds.collectAsStateWithLifecycle()
     val globalBiometricEnabled by viewModel.biometricSettings.globalBiometricEnabled.collectAsStateWithLifecycle()
 
@@ -188,7 +189,9 @@ fun UsersScreen(
                                     if (currentUser?.role == UserRole.ADMIN.name) {
                                         IconButton(
                                             onClick = { showResetPinDialog = user },
-                                            modifier = Modifier.size(36.dp)
+                                            modifier = Modifier
+                                                .size(48.dp)
+                                                .testTag("reset_pin_btn_${user.username}")
                                         ) {
                                             Icon(
                                                 Icons.Default.Password,
@@ -207,9 +210,12 @@ fun UsersScreen(
                                             onClick = {
                                                 userToEdit = user
                                                 isNewUser = false
+                                                userFormServerError = null
                                                 showUserDialog = true
                                             },
-                                            modifier = Modifier.size(36.dp).testTag("edit_user_btn_${user.username}")
+                                            modifier = Modifier
+                                                .size(48.dp)
+                                                .testTag("edit_user_btn_${user.username}")
                                         ) {
                                             Icon(
                                                 Icons.Default.Edit,
@@ -224,7 +230,9 @@ fun UsersScreen(
                                     if (currentUser?.role == UserRole.ADMIN.name && user.id != currentUser?.id) {
                                         IconButton(
                                             onClick = { userToDelete = user },
-                                            modifier = Modifier.size(36.dp)
+                                            modifier = Modifier
+                                                .size(48.dp)
+                                                .testTag("delete_user_btn_${user.username}")
                                         ) {
                                             Icon(
                                                 Icons.Default.Delete,
@@ -295,9 +303,21 @@ fun UsersScreen(
             isNew = isNewUser,
             viewModel = viewModel,
             actorUser = currentUser,
-            onDismiss = { showUserDialog = false },
+            existingUsers = users,
+            externalError = userFormServerError,
+            onDismiss = {
+                userFormServerError = null
+                showUserDialog = false
+            },
             onSave = { updatedUser, newPin ->
-                viewModel.saveUser(updatedUser, newPin, wasNew) {
+                userFormServerError = null
+                viewModel.saveUser(
+                    user = updatedUser,
+                    newPin = newPin,
+                    isNew = wasNew,
+                    onError = { err -> userFormServerError = err }
+                ) {
+                    userFormServerError = null
                     showUserDialog = false
                     if (wasNew && !appLockEnabled) {
                         showUnprotectedUsersWarning = true
@@ -362,47 +382,89 @@ fun UsersScreen(
     // Admin Reset PIN Dialog
     if (showResetPinDialog != null) {
         val target = showResetPinDialog!!
-        var tempPin by remember { mutableStateOf("1234") }
-        var resetError by remember { mutableStateOf<String?>(null) }
+        var tempPin by remember(target.id) { mutableStateOf("") }
+        var serverError by remember(target.id) { mutableStateOf<String?>(null) }
+        var isResetting by remember(target.id) { mutableStateOf(false) }
+
+        val pinValidation = remember(tempPin) {
+            com.example.core.security.AuthManager.validatePinStrength(tempPin)
+        }
+        val livePinError = if (tempPin.isNotEmpty() && pinValidation.isFailure) {
+            pinValidation.exceptionOrNull()?.message
+        } else {
+            null
+        }
+        val displayedError = livePinError ?: serverError
 
         AlertDialog(
-            onDismissRequest = { showResetPinDialog = null },
+            onDismissRequest = {
+                if (!isResetting) showResetPinDialog = null
+            },
+            modifier = Modifier.testTag("reset_pin_dialog"),
             title = { Text("إعادة تعيين رمز PIN") },
             text = {
                 Column {
-                    Text("تعيين رمز PIN مؤقت للمستخدم ${target.fullName}. سيلتزم المستخدم بتغييره عند أول تسجيل دخول.")
+                    Text("تعيين رمز PIN مؤقت وقوي للمستخدم ${target.fullName}. سيلتزم المستخدم بتغييره عند أول تسجيل دخول.")
                     Spacer(modifier = Modifier.height(12.dp))
                     OutlinedTextField(
                         value = tempPin,
-                        onValueChange = {
-                            if (it.length <= 8 && it.all { c -> c.isDigit() }) tempPin = it
+                        onValueChange = { input ->
+                            if (input.length <= 8 && input.all { c -> c.isDigit() }) {
+                                tempPin = input
+                                serverError = null
+                            }
                         },
-                        label = { Text("رمز PIN المؤقت (4-8 أرقام)") },
+                        label = { Text("رمز PIN المؤقت (4-8 أرقام، غير مكرر أو متسلسل)") },
+                        isError = displayedError != null,
+                        supportingText = {
+                            if (displayedError != null) {
+                                Text(
+                                    text = displayedError,
+                                    color = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.testTag("reset_pin_error")
+                                )
+                            }
+                        },
                         singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("reset_pin_input")
                     )
-                    if (resetError != null) {
-                        Text(resetError!!, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-                    }
                 }
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        if (tempPin.length < 4) {
-                            resetError = "الرمز يجب ألا يقل عن 4 أرقام"
+                        val validRes = com.example.core.security.AuthManager.validatePinStrength(tempPin)
+                        if (validRes.isFailure) {
+                            serverError = validRes.exceptionOrNull()?.message
                             return@Button
                         }
-                        viewModel.saveUser(target, tempPin, false) {
+                        isResetting = true
+                        viewModel.saveUser(
+                            user = target,
+                            newPin = validRes.getOrThrow(),
+                            isNew = false,
+                            onError = { err ->
+                                isResetting = false
+                                serverError = err
+                            }
+                        ) {
+                            isResetting = false
                             showResetPinDialog = null
                         }
-                    }
+                    },
+                    enabled = pinValidation.isSuccess && !isResetting,
+                    modifier = Modifier.testTag("reset_pin_confirm_btn")
                 ) {
                     Text("إعادة التعيين")
                 }
             },
             dismissButton = {
-                OutlinedButton(onClick = { showResetPinDialog = null }) {
+                OutlinedButton(
+                    onClick = { showResetPinDialog = null },
+                    enabled = !isResetting
+                ) {
                     Text("إلغاء")
                 }
             }
@@ -416,6 +478,8 @@ fun UserFormDialog(
     isNew: Boolean,
     viewModel: MainViewModel? = null,
     actorUser: UserEntity? = viewModel?.currentUser?.collectAsState()?.value,
+    existingUsers: List<UserEntity> = viewModel?.users?.collectAsState()?.value ?: emptyList(),
+    externalError: String? = null,
     onDismiss: () -> Unit,
     onSave: (UserEntity, String?) -> Unit
 ) {
@@ -432,9 +496,43 @@ fun UserFormDialog(
 
     var fullName by remember(user.id) { mutableStateOf(user.fullName) }
     var username by remember(user.id) { mutableStateOf(user.username) }
-    var newPinInput by remember(user.id, isNew) { mutableStateOf(if (isNew) "1234" else "") }
+    var newPinInput by remember(user.id, isNew) { mutableStateOf("") }
+    var localError by remember(user.id) { mutableStateOf<String?>(null) }
     var selectedRole by remember(user.id, user.role) { mutableStateOf(user.role) }
     var isActive by remember(user.id, user.isActive) { mutableStateOf(user.isActive) }
+
+    val normalizedUsername = remember(username) {
+        com.example.core.security.AuthManager.normalizeUsername(username)
+    }
+    val usernameValidation = remember(username) {
+        com.example.core.security.AuthManager.validateUsername(username)
+    }
+    val duplicateUsernameUser = remember(normalizedUsername, existingUsers, user.id) {
+        if (normalizedUsername.isEmpty()) null
+        else existingUsers.firstOrNull {
+            it.id != user.id && com.example.core.security.AuthManager.normalizeUsername(it.username) == normalizedUsername
+        }
+    }
+    val usernameErrorMessage = when {
+        username.isNotBlank() && usernameValidation.isFailure -> usernameValidation.exceptionOrNull()?.message
+        duplicateUsernameUser != null -> "اسم المستخدم «${duplicateUsernameUser.username}» مستخدم بالفعل (حتى لو كان معطلاً)"
+        else -> null
+    }
+
+    val pinValidation = remember(newPinInput) {
+        com.example.core.security.AuthManager.validatePinStrength(newPinInput)
+    }
+    val pinErrorMessage = if ((isNew || newPinInput.isNotBlank()) && newPinInput.isNotEmpty() && pinValidation.isFailure) {
+        pinValidation.exceptionOrNull()?.message
+    } else {
+        null
+    }
+    val isPinValidForSave = if (isNew) pinValidation.isSuccess else (newPinInput.isBlank() || pinValidation.isSuccess)
+    val isFormValid = fullName.isNotBlank() &&
+        usernameValidation.isSuccess &&
+        duplicateUsernameUser == null &&
+        isPinValidForSave
+    val formError = localError ?: externalError
 
     // Track the base template role (SALES, WAREHOUSE, ACCOUNTANT) so we can show
     // "مخصص (معدّل من: ...)" and switch back if permissions match the template again.
@@ -515,10 +613,32 @@ fun UserFormDialog(
                         .testTag("user_form_scroll_list"),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
+                    if (formError != null) {
+                        item {
+                            Card(
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("user_form_error")
+                            ) {
+                                Text(
+                                    text = formError,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.padding(10.dp)
+                                )
+                            }
+                        }
+                    }
+
                     item {
                         OutlinedTextField(
                             value = fullName,
-                            onValueChange = { fullName = it },
+                            onValueChange = {
+                                fullName = it
+                                localError = null
+                            },
                             label = { Text("الاسم بالكامل *") },
                             modifier = Modifier.fillMaxWidth().testTag("user_fullname_input"),
                             singleLine = true
@@ -528,8 +648,21 @@ fun UserFormDialog(
                     item {
                         OutlinedTextField(
                             value = username,
-                            onValueChange = { username = it },
+                            onValueChange = {
+                                username = it
+                                localError = null
+                            },
                             label = { Text("اسم المستخدم (للدخول) *") },
+                            isError = usernameErrorMessage != null,
+                            supportingText = {
+                                if (usernameErrorMessage != null) {
+                                    Text(
+                                        text = usernameErrorMessage,
+                                        color = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.testTag("user_username_error")
+                                    )
+                                }
+                            },
                             modifier = Modifier.fillMaxWidth().testTag("user_username_input"),
                             singleLine = true
                         )
@@ -538,11 +671,26 @@ fun UserFormDialog(
                     item {
                         OutlinedTextField(
                             value = newPinInput,
-                            onValueChange = {
-                                if (it.length <= 8 && it.all { c -> c.isDigit() }) newPinInput = it
+                            onValueChange = { input ->
+                                if (input.length <= 8 && input.all { c -> c.isDigit() }) {
+                                    newPinInput = input
+                                    localError = null
+                                }
                             },
                             label = {
-                                Text(if (isNew) "رمز PIN الافتراضي (افتراضي 1234)" else "تعيين PIN جديد (اتركه فارغاً للإبقاء على الحالي)")
+                                Text(if (isNew) "رمز PIN المؤقت (4-8 أرقام، قوي) *" else "تعيين PIN جديد (اتركه فارغاً للإبقاء على الحالي)")
+                            },
+                            isError = pinErrorMessage != null,
+                            supportingText = {
+                                if (pinErrorMessage != null) {
+                                    Text(
+                                        text = pinErrorMessage,
+                                        color = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.testTag("user_pin_error")
+                                    )
+                                } else if (isNew || newPinInput.isNotBlank()) {
+                                    Text("سيُطلب من الموظف تغيير الرمز عند أول تسجيل دخول")
+                                }
                             },
                             modifier = Modifier.fillMaxWidth().testTag("user_pin_input"),
                             singleLine = true
@@ -889,28 +1037,33 @@ fun UserFormDialog(
                     }
                     Button(
                         onClick = {
-                            if (fullName.isNotBlank() && username.isNotBlank()) {
-                                val resolvedRole = if (selectedRole == UserRole.ADMIN.name) {
-                                    UserRole.ADMIN.name
-                                } else {
-                                    Permissions.resolveRoleForPermissions(currentPermissions, baseTemplateRole).name
-                                }
-                                val updatedPermissions = if (resolvedRole == UserRole.ADMIN.name) {
-                                    Permissions.getAllPermissions().joinToString(",")
-                                } else {
-                                    Permissions.normalize(currentPermissions).joinToString(",")
-                                }
-                                val updated = user.copy(
-                                    fullName = fullName.trim(),
-                                    username = username.trim(),
-                                    role = resolvedRole,
-                                    permissions = updatedPermissions,
-                                    isActive = isActive
-                                )
-                                onSave(updated, newPinInput.ifBlank { null })
+                            if (!isFormValid) {
+                                localError = usernameErrorMessage ?: pinErrorMessage ?: "يرجى استكمال الحقول المطلوبة بشكل صحيح"
+                                return@Button
                             }
+                            val resolvedRole = if (selectedRole == UserRole.ADMIN.name) {
+                                UserRole.ADMIN.name
+                            } else {
+                                Permissions.resolveRoleForPermissions(currentPermissions, baseTemplateRole).name
+                            }
+                            val updatedPermissions = if (resolvedRole == UserRole.ADMIN.name) {
+                                Permissions.getAllPermissions().joinToString(",")
+                            } else {
+                                Permissions.normalize(currentPermissions).joinToString(",")
+                            }
+                            val updated = user.copy(
+                                fullName = fullName.trim(),
+                                username = normalizedUsername,
+                                role = resolvedRole,
+                                permissions = updatedPermissions,
+                                isActive = isActive
+                            )
+                            val pinToSave = newPinInput.trim().ifBlank { null }?.let {
+                                com.example.util.PhoneNumberFormatter.normalizeArabicDigits(it)
+                            }
+                            onSave(updated, pinToSave)
                         },
-                        enabled = fullName.isNotBlank() && username.isNotBlank(),
+                        enabled = isFormValid,
                         modifier = Modifier.weight(1.5f).testTag("save_user_btn")
                     ) {
                         Text("حفظ المستخدم")

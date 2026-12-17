@@ -4336,6 +4336,8 @@ class ExampleRobolectricTest {
     }
 
     // 1. Checkboxes are enabled for SALES role (not disabled!)
+    onNode(androidx.compose.ui.test.hasTestTag("user_form_scroll_list"))
+        .performScrollToNode(androidx.compose.ui.test.hasTestTag("role_chip_SALES"))
     onNode(androidx.compose.ui.test.hasTestTag("role_chip_SALES")).assertIsSelected()
     onNode(androidx.compose.ui.test.hasTestTag("user_form_scroll_list"))
         .performScrollToNode(androidx.compose.ui.test.hasTestTag("perm_checkbox_${com.example.data.model.Permissions.POS_SELL}"))
@@ -4369,6 +4371,8 @@ class ExampleRobolectricTest {
     onNode(androidx.compose.ui.test.hasTestTag("custom_modified_from_label")).assertDoesNotExist()
 
     // 4. Select WAREHOUSE role -> checkboxes are enabled; clicking CUSTOM directly copies WAREHOUSE permissions instead of starting empty
+    onNode(androidx.compose.ui.test.hasTestTag("user_form_scroll_list"))
+        .performScrollToNode(androidx.compose.ui.test.hasTestTag("role_chip_WAREHOUSE"))
     onNode(androidx.compose.ui.test.hasTestTag("role_chip_WAREHOUSE")).performClick()
     waitForIdle()
     onNode(androidx.compose.ui.test.hasTestTag("role_chip_CUSTOM")).performClick()
@@ -4417,6 +4421,12 @@ class ExampleRobolectricTest {
         androidx.compose.ui.test.hasText("(3 من 4)"),
         useUnmergedTree = true
     ).assertExists()
+
+    // Enter strong PIN (required for new users) before saving
+    onNode(androidx.compose.ui.test.hasTestTag("user_form_scroll_list"))
+        .performScrollToNode(androidx.compose.ui.test.hasTestTag("user_pin_input"))
+    onNode(androidx.compose.ui.test.hasTestTag("user_pin_input")).performTextInput("2581")
+    waitForIdle()
 
     // Save preserves custom role and exact modified permissions
     onNode(androidx.compose.ui.test.hasTestTag("save_user_btn")).performClick()
@@ -4516,7 +4526,7 @@ class ExampleRobolectricTest {
         role = com.example.data.model.UserRole.CUSTOM.name,
         permissions = managerPerms.joinToString(",")
     )
-    repo.saveUser(subManager, "2222", isNew = true, currentUser = admin)
+    repo.saveUser(subManager, "2581", isNew = true, currentUser = admin)
 
     // Verify literal save & read of permission set
     val loadedSubManager = db.userDao().getUserById("u_sub_manager")!!
@@ -4532,7 +4542,7 @@ class ExampleRobolectricTest {
     )
     var createAdminRejected = false
     try {
-        repo.saveUser(fakeAdminAttempt, "3333", isNew = true, currentUser = loadedSubManager)
+        repo.saveUser(fakeAdminAttempt, "3692", isNew = true, currentUser = loadedSubManager)
     } catch (e: SecurityException) {
         createAdminRejected = true
     }
@@ -4549,7 +4559,7 @@ class ExampleRobolectricTest {
     )
     var unownedRejected = false
     try {
-        repo.saveUser(unownedPermUser, "3333", isNew = true, currentUser = loadedSubManager)
+        repo.saveUser(unownedPermUser, "3692", isNew = true, currentUser = loadedSubManager)
     } catch (e: SecurityException) {
         unownedRejected = true
     }
@@ -4566,7 +4576,7 @@ class ExampleRobolectricTest {
     )
     var sovereignGrantRejected = false
     try {
-        repo.saveUser(delegateUsersManageAttempt, "3333", isNew = true, currentUser = loadedSubManager)
+        repo.saveUser(delegateUsersManageAttempt, "3692", isNew = true, currentUser = loadedSubManager)
     } catch (e: SecurityException) {
         sovereignGrantRejected = true
     }
@@ -4613,7 +4623,7 @@ class ExampleRobolectricTest {
         role = com.example.data.model.UserRole.CUSTOM.name,
         permissions = allowedSubPerms.joinToString(",")
     )
-    repo.saveUser(cashierBySubMgr, "4444", isNew = true, currentUser = loadedSubManager)
+    repo.saveUser(cashierBySubMgr, "4719", isNew = true, currentUser = loadedSubManager)
     val savedCashier = db.userDao().getUserById("u_cashier_by_sub")
     org.junit.Assert.assertNotNull(savedCashier)
     org.junit.Assert.assertEquals(allowedSubPerms, savedCashier!!.getEffectivePermissions())
@@ -4626,13 +4636,13 @@ class ExampleRobolectricTest {
         role = com.example.data.model.UserRole.ADMIN.name,
         permissions = com.example.data.model.Permissions.getAllPermissions().joinToString(",")
     )
-    repo.saveUser(secondAdmin, "5555", isNew = true, currentUser = admin)
+    repo.saveUser(secondAdmin, "5826", isNew = true, currentUser = admin)
     org.junit.Assert.assertEquals(com.example.data.model.UserRole.ADMIN.name, db.userDao().getUserById("u_admin_2")?.role)
 
     // 9. Modifying permissions during an active user session takes effect immediately
     val authManager = com.example.core.security.AuthManager.createInstanceForTesting(context, db)
     authManager.setAppLockEnabled(true)
-    authManager.changePin(savedCashier.id, "6789")
+    authManager.changePin(savedCashier.id, "6839")
     val activeCashierBefore = db.userDao().getUserById(savedCashier.id)!!
     authManager.setCurrentUserForTesting(activeCashierBefore)
     org.junit.Assert.assertEquals("u_cashier_by_sub", authManager.currentUser.value?.id)

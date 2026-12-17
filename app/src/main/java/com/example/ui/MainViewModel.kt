@@ -1994,15 +1994,25 @@ class MainViewModel @JvmOverloads constructor(
     }
 
     // User Management
-    fun saveUser(user: UserEntity, newPin: String?, isNew: Boolean, onSuccess: () -> Unit) {
+    fun saveUser(
+        user: UserEntity,
+        newPin: String?,
+        isNew: Boolean,
+        onError: ((String) -> Unit)? = null,
+        onSuccess: () -> Unit
+    ) {
         viewModelScope.launch {
             try {
-                repository.saveUser(user, newPin, isNew, currentUser.value)
+                withContext(Dispatchers.IO) {
+                    repository.saveUser(user, newPin, isNew, currentUser.value)
+                }
                 authManager.syncSessionWithDatabase()
                 showMessage(if (isNew) "تمت إضافة المستخدم: ${user.fullName}" else "تم تحديث بيانات المستخدم: ${user.fullName}")
                 onSuccess()
             } catch (e: Exception) {
-                showMessage("خطأ: ${e.message}")
+                val msg = e.message ?: "تعذر حفظ بيانات المستخدم"
+                onError?.invoke(msg)
+                showMessage("خطأ: $msg")
             }
         }
     }
@@ -2010,7 +2020,9 @@ class MainViewModel @JvmOverloads constructor(
     fun deleteUser(user: UserEntity) {
         viewModelScope.launch {
             try {
-                repository.deleteOrDeactivateUser(user, currentUser.value)
+                withContext(Dispatchers.IO) {
+                    repository.deleteOrDeactivateUser(user, currentUser.value)
+                }
                 authManager.syncSessionWithDatabase()
                 showMessage("تم تنفيذ العملية بنجاح")
             } catch (e: Exception) {
@@ -2026,21 +2038,48 @@ class MainViewModel @JvmOverloads constructor(
         withContext(Dispatchers.IO) { repository.findDuplicateCustomerGroupsFromDb() }
 
     // Settings & Operational Data Management
-    fun updateStoreSettings(settings: StoreSettingsEntity) {
+    fun updateStoreSettings(
+        settings: StoreSettingsEntity,
+        baseline: StoreSettingsEntity? = null,
+        onError: ((String) -> Unit)? = null,
+        onSuccess: (() -> Unit)? = null
+    ) {
         viewModelScope.launch {
             try {
+                var concurrentFields: List<String> = emptyList()
+                var wasNoOp = false
                 withContext(Dispatchers.IO) {
                     repository.updateSettings(
                         settings = settings,
                         currentUser = currentUser.value,
+                        baseline = baseline,
                         onPhoneRecomputeProgress = { processed, total ->
                             _customerPhoneRecomputeProgress.value = processed to total
+                        },
+                        onRemoteConcurrentChanges = { fields ->
+                            concurrentFields = fields
+                        },
+                        onNoOp = {
+                            wasNoOp = true
                         }
                     )
                 }
-                showMessage("تم حفظ إعدادات المتجر بنجاح")
+                when {
+                    wasNoOp && concurrentFields.isEmpty() -> {
+                        showMessage("لا توجد تغييرات جديدة للحفظ")
+                    }
+                    concurrentFields.isNotEmpty() -> {
+                        showMessage("تم حفظ تعديلاتك مع الإبقاء على تحديثات متزامنة في: ${concurrentFields.joinToString("، ")}")
+                    }
+                    else -> {
+                        showMessage("تم حفظ إعدادات المتجر بنجاح")
+                    }
+                }
+                onSuccess?.invoke()
             } catch (e: Exception) {
-                showMessage("حدث خطأ في حفظ الإعدادات: ${e.message}")
+                val msg = e.message ?: "تعذر حفظ الإعدادات"
+                onError?.invoke(msg)
+                showMessage("حدث خطأ في حفظ الإعدادات: $msg")
             } finally {
                 _customerPhoneRecomputeProgress.value = null
             }

@@ -84,7 +84,11 @@ class SyncEngine(
     private val snapshotIntervalSegments: Int = DEFAULT_SNAPSHOT_INTERVAL_SEGMENTS,
     private val defaultSafetyBackupCreator: (suspend (reasonTag: String) -> String?)? = null
 ) {
-    val applier = SyncLocalApplier(db = db, currentUserIdProvider = currentUserIdProvider)
+    val applier = SyncLocalApplier(
+        db = db,
+        currentUserIdProvider = currentUserIdProvider,
+        syncLogStore = logStore
+    )
     val recomputer = LedgerRecomputer(db = db)
 
     private val syncMutex = Mutex()

@@ -1,10 +1,13 @@
 package com.example.cloud
 
+import android.util.Log
 import androidx.room.withTransaction
+import com.example.core.security.AuthManager
 import com.example.data.local.AppDatabase
 import com.example.data.model.*
 import com.example.util.EntityJsonCodec
 import com.example.util.InvoiceNumbering
+import com.example.util.StoreSettingsValidator
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
@@ -36,7 +39,8 @@ data class SourcedSyncSegment(
  */
 class SyncLocalApplier(
     private val db: AppDatabase,
-    private val currentUserIdProvider: () -> String? = { null }
+    private val currentUserIdProvider: () -> String? = { null },
+    private val syncLogStore: SyncLogStore? = null
 ) {
     @Volatile
     var isApplyingRemote: Boolean = false
@@ -671,10 +675,95 @@ class SyncLocalApplier(
                     existing = existing,
                     overrideDeviceId = line.deviceId
                 )
-                val finalUser = decoded.copy(
+                var finalUser = decoded.copy(
                     updatedAt = maxOf(line.updatedAt, payload.optLong("updatedAt", 0L)),
                     deviceId = line.deviceId
                 )
+
+                val allUsers = db.userDao().getAllUsersList()
+
+                // Last active ADMIN protection: refuse remote demotion or deactivation of the sole active admin
+                if (existing != null && existing.role == UserRole.ADMIN.name && existing.isActive) {
+                    if (finalUser.role != UserRole.ADMIN.name || !finalUser.isActive) {
+                        val otherActiveAdmins = allUsers.count {
+                            it.id != existing.id && it.role == UserRole.ADMIN.name && it.isActive
+                        }
+                        if (otherActiveAdmins == 0) {
+                            finalUser = finalUser.copy(
+                                role = UserRole.ADMIN.name,
+                                permissions = Permissions.getAllPermissions().joinToString(","),
+                                isActive = true
+                            )
+                            recordLastAdminProtectionConflict(
+                                adminUser = existing,
+                                actionDesc = "تعديل أو تعطيل آخر مدير نشط عن بُعد"
+                            )
+                            syncLogStore?.append(
+                                SyncTableRegistry.TABLE_USERS,
+                                "LAST_ADMIN_PROTECTED",
+                                "تم منع تخفيض أو تعطيل آخر مدير نشط (${existing.id})"
+                            )
+                            Log.w("SyncLocalApplier", "Blocked remote demotion/deactivation of sole active admin ${existing.id}")
+                        }
+                    }
+                }
+
+                // Normalized username collision resolution across distinct IDs:
+                // Older record by (updatedAt, deviceId, id) keeps original normalized username;
+                // newer record gets deterministic suffix (_2, _3, ...) without deleting either account.
+                val normalizedTarget = AuthManager.normalizeUsername(finalUser.username)
+                if (normalizedTarget.isNotEmpty()) {
+                    val colliding = allUsers.firstOrNull {
+                        it.id != finalUser.id && AuthManager.normalizeUsername(it.username) == normalizedTarget
+                    }
+                    if (colliding != null) {
+                        val usedNames = allUsers
+                            .map { AuthManager.normalizeUsername(it.username) }
+                            .filter { it.isNotEmpty() }
+                            .toMutableSet()
+                        val incomingWinsOriginal = isOlderOrTieWinner(
+                            aUpdatedAt = finalUser.updatedAt,
+                            aDeviceId = finalUser.deviceId,
+                            aId = finalUser.id,
+                            bUpdatedAt = colliding.updatedAt,
+                            bDeviceId = colliding.deviceId,
+                            bId = colliding.id
+                        )
+                        if (incomingWinsOriginal) {
+                            usedNames.add(normalizedTarget)
+                            val renamedExisting = nextAvailableUsername(normalizedTarget, usedNames)
+                            usedNames.add(renamedExisting)
+                            db.userDao().insertUser(colliding.copy(username = renamedExisting))
+                            recordDuplicateUsernameConflict(
+                                userId = colliding.id,
+                                originalUsername = colliding.username,
+                                renamedUsername = renamedExisting
+                            )
+                            syncLogStore?.append(
+                                SyncTableRegistry.TABLE_USERS,
+                                "USERNAME_COLLISION_RESOLVED",
+                                "إعادة تسمية ${colliding.id} من ${colliding.username} إلى $renamedExisting"
+                            )
+                            finalUser = finalUser.copy(username = normalizedTarget)
+                        } else {
+                            val renamedIncoming = nextAvailableUsername(normalizedTarget, usedNames)
+                            recordDuplicateUsernameConflict(
+                                userId = finalUser.id,
+                                originalUsername = finalUser.username.trim(),
+                                renamedUsername = renamedIncoming
+                            )
+                            syncLogStore?.append(
+                                SyncTableRegistry.TABLE_USERS,
+                                "USERNAME_COLLISION_RESOLVED",
+                                "إعادة تسمية ${finalUser.id} من ${finalUser.username.trim()} إلى $renamedIncoming"
+                            )
+                            finalUser = finalUser.copy(username = renamedIncoming)
+                        }
+                    } else {
+                        finalUser = finalUser.copy(username = normalizedTarget)
+                    }
+                }
+
                 db.userDao().insertUser(finalUser)
                 db.syncDao().deleteTombstonesByIds(line.table, listOf(line.id))
                 val activeId = currentUserIdProvider()
@@ -689,9 +778,20 @@ class SyncLocalApplier(
                 }
                 val decoded = EntityJsonCodec.decodeStoreSettings(payload, existing, excluded)
                     .copy(updatedAt = maxOf(line.updatedAt, payload.optLong("updatedAt", 0L)), deviceId = line.deviceId)
-                db.storeSettingsDao().updateSettings(decoded)
-                if (existing == null || existing.defaultCountryCode.trim() != decoded.defaultCountryCode.trim()) {
-                    recomputeAllCustomerPhoneNormalizedLocal(decoded.defaultCountryCode)
+                val sanitizedRes = StoreSettingsValidator.sanitizeForRestoreOrSync(decoded)
+                if (sanitizedRes.adjustments.isNotEmpty()) {
+                    val details = sanitizedRes.adjustments.joinToString(" | ")
+                    Log.w("SyncLocalApplier", "Sanitized store_settings from sync: $details")
+                    syncLogStore?.append(
+                        SyncTableRegistry.TABLE_STORE_SETTINGS,
+                        "SANITIZE_SETTINGS",
+                        details
+                    )
+                }
+                val finalSettings = sanitizedRes.sanitized
+                db.storeSettingsDao().updateSettings(finalSettings)
+                if (existing == null || existing.defaultCountryCode.trim() != finalSettings.defaultCountryCode.trim()) {
+                    recomputeAllCustomerPhoneNormalizedLocal(finalSettings.defaultCountryCode)
                 }
                 SingleLineOutcome(true)
             }
@@ -1483,6 +1583,69 @@ class SyncLocalApplier(
         )
     }
 
+    private fun isOlderOrTieWinner(
+        aUpdatedAt: Long,
+        aDeviceId: String?,
+        aId: String,
+        bUpdatedAt: Long,
+        bDeviceId: String?,
+        bId: String
+    ): Boolean {
+        if (aUpdatedAt != bUpdatedAt) return aUpdatedAt < bUpdatedAt
+        val aDev = aDeviceId ?: ""
+        val bDev = bDeviceId ?: ""
+        if (aDev != bDev) return aDev < bDev
+        return aId < bId
+    }
+
+    private fun nextAvailableUsername(baseNorm: String, usedNames: Set<String>): String {
+        var suffix = 2
+        while (true) {
+            val candidate = "${baseNorm}_$suffix"
+            if (candidate !in usedNames) return candidate
+            suffix++
+        }
+    }
+
+    private suspend fun recordDuplicateUsernameConflict(
+        userId: String,
+        originalUsername: String,
+        renamedUsername: String
+    ) {
+        val conflictId = "${SyncConflictEntity.TYPE_DUPLICATE_USERNAME_CONFLICT}:$userId:$renamedUsername"
+        db.syncDao().insertConflictIgnore(
+            SyncConflictEntity(
+                id = conflictId,
+                type = SyncConflictEntity.TYPE_DUPLICATE_USERNAME_CONFLICT,
+                entityType = SyncTableRegistry.TABLE_USERS,
+                entityId = userId,
+                titleAr = "تعارض اسم مستخدم أثناء المزامنة",
+                detailsAr = "تكرر اسم الدخول ($originalUsername) بين حسابين مختلفين أثناء العمل دون اتصال. احتفظ الحساب الأقدم بالاسم الأصلي، وتم تعديل اسم الحساب الأحدث تلقائياً إلى ($renamedUsername) دون حذف أي حساب.",
+                createdAt = System.currentTimeMillis(),
+                resolved = false
+            )
+        )
+    }
+
+    private suspend fun recordLastAdminProtectionConflict(
+        adminUser: UserEntity,
+        actionDesc: String
+    ) {
+        val conflictId = "${SyncConflictEntity.TYPE_LAST_ADMIN_PROTECTION_CONFLICT}:${adminUser.id}:${System.currentTimeMillis()}"
+        db.syncDao().insertConflictIgnore(
+            SyncConflictEntity(
+                id = conflictId,
+                type = SyncConflictEntity.TYPE_LAST_ADMIN_PROTECTION_CONFLICT,
+                entityType = SyncTableRegistry.TABLE_USERS,
+                entityId = adminUser.id,
+                titleAr = "حماية آخر مدير عام نشط",
+                detailsAr = "تم صد محاولة ($actionDesc) لحساب المدير الوحيد النشط (${adminUser.fullName} / ${adminUser.username}) لحماية النظام من الإغلاق الدائم.",
+                createdAt = System.currentTimeMillis(),
+                resolved = false
+            )
+        )
+    }
+
     private suspend fun applyMasterDelete(
         line: SyncLogLine,
         affected: AffectedEntities
@@ -1491,6 +1654,29 @@ class SyncLocalApplier(
         val id = line.id
         val sqliteDb = db.openHelper.writableDatabase
         if (table in SyncTableRegistry.TABLE_NAMES) {
+            // Protect the last active ADMIN from remote deletion via sync
+            if (table == SyncTableRegistry.TABLE_USERS) {
+                val localUser = db.userDao().getUserById(id)
+                if (localUser != null && localUser.role == UserRole.ADMIN.name && localUser.isActive) {
+                    val otherActiveAdmins = db.userDao().getAllUsersList().count {
+                        it.id != localUser.id && it.role == UserRole.ADMIN.name && it.isActive
+                    }
+                    if (otherActiveAdmins == 0) {
+                        recordLastAdminProtectionConflict(
+                            adminUser = localUser,
+                            actionDesc = "حذف آخر مدير نشط عن بُعد"
+                        )
+                        syncLogStore?.append(
+                            SyncTableRegistry.TABLE_USERS,
+                            "LAST_ADMIN_DELETE_BLOCKED",
+                            "تم رفض حذف آخر مدير نشط (${localUser.id}) عبر المزامنة"
+                        )
+                        Log.w("SyncLocalApplier", "Blocked remote deletion of sole active admin ${localUser.id}")
+                        return SingleLineOutcome(false)
+                    }
+                }
+            }
+
             var localUpdatedAt: Long? = null
             var localDeviceId: String? = null
             sqliteDb.query(

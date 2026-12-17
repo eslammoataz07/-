@@ -449,23 +449,7 @@ class AuthManager private constructor(
         _passwordResetNotice.value = null
     }
 
-    fun validatePinStrength(rawPin: String): Result<String> {
-        val pin = rawPin.trim()
-        if (pin.length !in 4..8 || !pin.all { it.isDigit() }) {
-            return Result.failure(IllegalArgumentException("رمز PIN يجب أن يتكون من 4 إلى 8 أرقام فقط"))
-        }
-        val weakPins = setOf(
-            "1234", "4321", "0123", "0000", "1111", "2222", "3333",
-            "4444", "5555", "6666", "7777", "8888", "9999", "123456", "012345", "654321"
-        )
-        if (pin in weakPins) {
-            return Result.failure(IllegalArgumentException("رمز PIN ضعيف جداً وسهل التخمين، الرجاء اختيار رمز أكثر أماناً"))
-        }
-        if (pin.toSet().size == 1) {
-            return Result.failure(IllegalArgumentException("لا يمكن استخدام أرقام متكررة متطابقة كرمز PIN"))
-        }
-        return Result.success(pin)
-    }
+    fun validatePinStrength(rawPin: String): Result<String> = Companion.validatePinStrength(rawPin)
 
     fun validateRecoveryQuestionsAndAnswers(
         question1: String,
@@ -885,7 +869,7 @@ class AuthManager private constructor(
             return Result.failure(IllegalStateException("اطلب من المدير تعيين رقمك"))
         }
 
-        val normalizedPin = pin.trim()
+        val normalizedPin = com.example.util.PhoneNumberFormatter.normalizeArabicDigits(pin).trim()
         val isValid = SecurityUtils.verifyPin(normalizedPin, user.pinSalt, user.pinHash)
         if (!isValid) {
             return recordFailedCredentialAttempt(
@@ -1822,6 +1806,44 @@ class AuthManager private constructor(
             prefsSuffix = prefsSuffix
         ).apply {
             currentTimeProvider = timeProvider
+        }
+
+        fun validatePinStrength(rawPin: String): Result<String> {
+            val pin = com.example.util.PhoneNumberFormatter.normalizeArabicDigits(rawPin).trim()
+            if (pin.length !in 4..8 || !pin.all { it in '0'..'9' }) {
+                return Result.failure(IllegalArgumentException("رمز PIN يجب أن يتكون من 4 إلى 8 أرقام فقط"))
+            }
+            if (pin.toSet().size == 1) {
+                return Result.failure(IllegalArgumentException("لا يمكن استخدام أرقام متكررة متطابقة كرمز PIN"))
+            }
+            val isAscending = pin.indices.drop(1).all { idx -> pin[idx] - pin[idx - 1] == 1 }
+            val isDescending = pin.indices.drop(1).all { idx -> pin[idx - 1] - pin[idx] == 1 }
+            val weakPins = setOf(
+                "1234", "4321", "0123", "0000", "1111", "2222", "3333",
+                "4444", "5555", "6666", "7777", "8888", "9999",
+                "123456", "012345", "654321", "1122", "2211", "1212", "2121"
+            )
+            if (pin in weakPins || isAscending || isDescending) {
+                return Result.failure(IllegalArgumentException("رمز PIN ضعيف جداً وسهل التخمين، الرجاء اختيار رمز أكثر أماناً"))
+            }
+            return Result.success(pin)
+        }
+
+        fun normalizeUsername(raw: String): String {
+            val stripped = com.example.util.StoreSettingsValidator.stripDirectionalAndControlChars(raw)
+            val asciiDigits = com.example.util.PhoneNumberFormatter.normalizeArabicDigits(stripped)
+            return asciiDigits.filter { !it.isWhitespace() }.lowercase(Locale.ROOT)
+        }
+
+        fun validateUsername(raw: String): Result<String> {
+            val normalized = normalizeUsername(raw)
+            if (normalized.isEmpty()) {
+                return Result.failure(IllegalArgumentException("يرجى إدخال اسم المستخدم"))
+            }
+            if (normalized.length > 60) {
+                return Result.failure(IllegalArgumentException("اسم المستخدم يجب ألا يتجاوز 60 حرفاً"))
+            }
+            return Result.success(normalized)
         }
 
         fun createInstanceForTesting(
