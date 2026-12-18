@@ -877,6 +877,8 @@ class ThermalPrintingHardeningTest {
                 }
             }
         }
+        onNode(hasTestTag("printer_ble_experimental_hint")).performScrollTo().assertIsDisplayed()
+        onNode(hasText("BLE تجريبي، يُنصح ببلوتوث كلاسيك أو Wi-Fi")).assertIsDisplayed()
         onNode(hasTestTag("printer_advanced_toggle")).performScrollTo().performClick()
         waitForIdle()
         onNode(hasTestTag("printer_connect_timeout_25")).performScrollTo().performClick()

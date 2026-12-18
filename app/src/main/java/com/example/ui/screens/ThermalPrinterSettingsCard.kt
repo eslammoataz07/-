@@ -434,6 +434,12 @@ fun ThermalPrinterSettingsCard(
                     )
                 }
             }
+            Text(
+                text = "BLE تجريبي، يُنصح ببلوتوث كلاسيك أو Wi-Fi",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.testTag("printer_ble_experimental_hint")
+            )
 
             // Receipt Connection Type Specific Controls
             when (printerPrefs.connectionType) {
