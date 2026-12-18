@@ -293,33 +293,26 @@ fun UnifiedQuantityStepper(
     var showDirectInputDialog by remember { mutableStateOf(false) }
 
     fun formatNumber(value: Double): String {
-        return if (allowDecimals || value % 1.0 != 0.0) {
-            if (value == value.toLong().toDouble()) {
-                value.toLong().toString()
-            } else {
-                String.format(Locale.US, "%.2f", value).trimEnd('0').trimEnd('.')
-            }
-        } else {
-            value.toLong().toString()
-        }
+        return com.example.util.UnitPolicy.formatQty(value)
     }
 
     Row(
         modifier = modifier,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        // Minus Button
+        // Minus Button (preserving >= 48.dp touch target)
         IconButton(
             onClick = {
                 if (quantity > minQuantity) {
-                    val next = (quantity - step).coerceAtLeast(minQuantity)
+                    val next = com.example.util.UnitPolicy.roundQty((quantity - step).coerceAtLeast(minQuantity))
                     onQuantityChange(next)
                 } else if (canDeleteWhenMin && onDelete != null) {
                     onDelete()
                 }
             },
             modifier = Modifier
-                .size(buttonSize)
+                .minimumInteractiveComponentSize()
+                .size(maxOf(buttonSize, 48.dp))
                 .testTag("stepper_minus_button")
         ) {
             val isAtMin = quantity <= minQuantity
@@ -340,23 +333,24 @@ fun UnifiedQuantityStepper(
             }
         }
 
-        Spacer(modifier = Modifier.width(4.dp))
+        Spacer(modifier = Modifier.width(2.dp))
 
-        // Clickable Quantity Display Box [ 10 ]
+        // Clickable Quantity Display Box [ 10 ] (preserving >= 48.dp min interactive size)
         Surface(
             shape = RoundedCornerShape(8.dp),
             color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
             border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
             modifier = Modifier
-                .height(34.dp)
-                .widthIn(min = 44.dp)
+                .minimumInteractiveComponentSize()
+                .heightIn(min = 36.dp)
+                .widthIn(min = 48.dp)
                 .clip(RoundedCornerShape(8.dp))
                 .clickable { showDirectInputDialog = true }
                 .testTag("stepper_number_box")
         ) {
             Box(
                 contentAlignment = Alignment.Center,
-                modifier = Modifier.padding(horizontal = 8.dp)
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
             ) {
                 Text(
                     text = formatNumber(quantity),
@@ -367,20 +361,21 @@ fun UnifiedQuantityStepper(
             }
         }
 
-        Spacer(modifier = Modifier.width(4.dp))
+        Spacer(modifier = Modifier.width(2.dp))
 
-        // Plus Button
+        // Plus Button (preserving >= 48.dp touch target)
         IconButton(
             onClick = {
-                val next = quantity + step
+                val next = com.example.util.UnitPolicy.roundQty(quantity + step)
                 if (maxStock != null && !allowExceedStock && next > maxStock) {
-                    onQuantityChange(maxStock)
+                    onQuantityChange(com.example.util.UnitPolicy.roundQty(maxStock))
                 } else {
                     onQuantityChange(next)
                 }
             },
             modifier = Modifier
-                .size(buttonSize)
+                .minimumInteractiveComponentSize()
+                .size(maxOf(buttonSize, 48.dp))
                 .testTag("stepper_plus_button")
         ) {
             Icon(
@@ -427,12 +422,7 @@ fun QuantityInputDialog(
     onDismiss: () -> Unit,
     onConfirm: (Double) -> Unit
 ) {
-    val initialText = if (allowDecimals || currentQuantity % 1.0 != 0.0) {
-        if (currentQuantity == currentQuantity.toLong().toDouble()) currentQuantity.toLong().toString()
-        else String.format(Locale.US, "%.2f", currentQuantity).trimEnd('0').trimEnd('.')
-    } else {
-        currentQuantity.toLong().toString()
-    }
+    val initialText = com.example.util.UnitPolicy.formatQty(currentQuantity)
 
     var textValue by remember {
         mutableStateOf(
@@ -443,7 +433,7 @@ fun QuantityInputDialog(
         )
     }
 
-    val parsedNumber = textValue.text.toDoubleOrNull()
+    val parsedNumber = com.example.util.UnitPolicy.parseQtyOrNull(textValue.text, allowDecimals)
     val isValidNumber = parsedNumber != null && parsedNumber >= minQuantity
     val exceedsStock = maxStock != null && parsedNumber != null && parsedNumber > maxStock
 
@@ -486,18 +476,17 @@ fun QuantityInputDialog(
                 OutlinedTextField(
                     value = textValue,
                     onValueChange = { newValue ->
-                        if (allowDecimals) {
-                            if (newValue.text.isEmpty() || newValue.text.matches(Regex("^\\d*\\.?\\d*$"))) {
-                                textValue = newValue
-                            }
-                        } else {
-                            if (newValue.text.isEmpty() || newValue.text.matches(Regex("^\\d*$"))) {
-                                textValue = newValue
-                            }
-                        }
+                        val sanitized = com.example.util.UnitPolicy.sanitizeDecimalFieldInput(
+                            raw = newValue.text,
+                            allowDecimals = allowDecimals
+                        )
+                        textValue = TextFieldValue(
+                            text = sanitized,
+                            selection = TextRange(sanitized.length)
+                        )
                     },
                     label = { Text("الكمية المطلوبة ($unit) *") },
-                    placeholder = { Text("مثال: 100") },
+                    placeholder = { Text(if (allowDecimals) "مثال: 1.5 أو ١٫٥" else "مثال: 100") },
                     keyboardOptions = KeyboardOptions(
                         keyboardType = if (allowDecimals) KeyboardType.Decimal else KeyboardType.Number,
                         imeAction = ImeAction.Done
@@ -517,7 +506,7 @@ fun QuantityInputDialog(
                 )
 
                 // Stock warning banner
-                if (exceedsStock) {
+                if (exceedsStock && maxStock != null) {
                     Spacer(modifier = Modifier.height(8.dp))
                     Surface(
                         shape = RoundedCornerShape(8.dp),
@@ -531,7 +520,7 @@ fun QuantityInputDialog(
                             Icon(Icons.Default.Warning, contentDescription = null, tint = Color(0xFFED6C02), modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = "تنبيه: المتاح حالياً بالمخزن هو $maxStock $unit فقط.",
+                                text = "تنبيه: المتاح حالياً بالمخزن هو ${com.example.util.UnitPolicy.formatQty(maxStock)} $unit فقط.",
                                 color = Color(0xFFED6C02),
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold
@@ -556,15 +545,15 @@ fun QuantityInputDialog(
                     listOf(5, 10, 50, 100).forEach { inc ->
                         OutlinedButton(
                             onClick = {
-                                val current = textValue.text.toDoubleOrNull() ?: 0.0
-                                val newVal = current + inc
-                                val str = if (allowDecimals || newVal % 1.0 != 0.0) newVal.toString() else newVal.toLong().toString()
+                                val current = com.example.util.UnitPolicy.parseQtyOrNull(textValue.text, allowDecimals) ?: 0.0
+                                val newVal = com.example.util.UnitPolicy.roundQty(current + inc)
+                                val str = com.example.util.UnitPolicy.formatQty(newVal)
                                 textValue = TextFieldValue(text = str, selection = TextRange(str.length))
                             },
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                             modifier = Modifier
                                 .weight(1f)
-                                .height(34.dp)
+                                .heightIn(min = 40.dp)
                         ) {
                             Text("+$inc", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                         }

@@ -1470,7 +1470,7 @@ fun CartItemRow(
                 }
 
                 // Unified Quantity Stepper (- [ qty ] +) with direct keyboard input
-                val allowDecimals = item.product.unit in listOf("متر", "سم", "كجم", "جرام", "لتر", "مل", "رول")
+                val allowDecimals = item.product.allowDecimalQty
                 val maxStock = if (!isService && !isCustomJob) item.product.currentStock else null
 
                 UnifiedQuantityStepper(

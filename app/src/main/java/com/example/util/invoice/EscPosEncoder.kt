@@ -377,6 +377,156 @@ object EscPosEncoder {
     }
 
     /**
+     * Streaming ESC/POS raster encoder with constant O(maxSliceRows * widthBytes) memory.
+     * Emits byte-for-byte identical header, raster slices, and footer as [encodeJob] without
+     * ever holding the full-height bitmap or ARGB array in memory.
+     */
+    class StreamingRasterEncoder(
+        widthPx: Int,
+        maxSliceRows: Int = DEFAULT_SLICE_ROWS,
+        private val feedLines: Int = DEFAULT_FEED_LINES,
+        private val cutPaper: Boolean = true,
+        private val openCashDrawer: Boolean = false,
+        threshold: Int = 128,
+        private val alignment: Alignment = Alignment.CENTER,
+        private val rasterMode: RasterCommandMode = RasterCommandMode.GS_V_0
+    ) {
+        val originalWidthPx: Int = widthPx.coerceAtLeast(1)
+        val paddedWidthPx: Int = padWidthToMultipleOf8(originalWidthPx)
+        val widthBytes: Int = paddedWidthPx / 8
+        private val clampedThreshold: Int = threshold.coerceIn(1, 254)
+        private val gsStepRows: Int = maxSliceRows.coerceIn(1, 1024)
+        private val bandCapacityRows: Int = if (rasterMode == RasterCommandMode.ESC_STAR_24) 24 else gsStepRows
+        private val rowBuffer: ByteArray = ByteArray(bandCapacityRows * widthBytes)
+        private var bufferedRows: Int = 0
+
+        fun buildHeaderBytes(): ByteArray {
+            val headerOut = ByteArrayOutputStream()
+            headerOut.write(initCommand())
+            if (openCashDrawer) {
+                headerOut.write(openCashDrawerCommand())
+            }
+            headerOut.write(alignCommand(alignment))
+            if (rasterMode == RasterCommandMode.ESC_STAR_24) {
+                headerOut.write(setLineSpacingDotsCommand(24))
+            }
+            return headerOut.toByteArray()
+        }
+
+        fun buildFooterBytes(): ByteArray {
+            val footerOut = ByteArrayOutputStream()
+            if (rasterMode == RasterCommandMode.ESC_STAR_24) {
+                footerOut.write(resetLineSpacingCommand())
+            }
+            if (feedLines > 0) {
+                footerOut.write(feedLinesCommand(feedLines))
+            }
+            if (cutPaper) {
+                footerOut.write(cutPaperCommand())
+            }
+            return footerOut.toByteArray()
+        }
+
+        fun appendArgbStrip(
+            argbPixels: IntArray,
+            stripWidth: Int,
+            stripHeight: Int,
+            onSliceReady: (ByteArray) -> Unit
+        ) {
+            if (stripHeight <= 0 || stripWidth <= 0) return
+            val usableW = min(stripWidth, originalWidthPx)
+            for (y in 0 until stripHeight) {
+                val srcRowOffset = y * stripWidth
+                val dstRowOffset = bufferedRows * widthBytes
+                rowBuffer.fill(0, dstRowOffset, dstRowOffset + widthBytes)
+                for (x in 0 until usableW) {
+                    val idx = srcRowOffset + x
+                    if (idx >= argbPixels.size) break
+                    val c = argbPixels[idx]
+                    val a = (c ushr 24) and 0xFF
+                    if (a >= 128) {
+                        val r = (c shr 16) and 0xFF
+                        val g = (c shr 8) and 0xFF
+                        val b = c and 0xFF
+                        val lum = ((299 * r + 587 * g + 114 * b) / 1000.0).roundToInt()
+                        if (lum < clampedThreshold) {
+                            val byteIndex = dstRowOffset + (x shr 3)
+                            val bitMask = 1 shl (7 - (x and 7))
+                            rowBuffer[byteIndex] = (rowBuffer[byteIndex].toInt() or bitMask).toByte()
+                        }
+                    }
+                }
+                bufferedRows++
+                if (bufferedRows == bandCapacityRows) {
+                    emitBufferedBand(paddedToFullBand = false, onSliceReady = onSliceReady)
+                }
+            }
+        }
+
+        fun finish(onSliceReady: (ByteArray) -> Unit) {
+            if (bufferedRows > 0) {
+                emitBufferedBand(paddedToFullBand = true, onSliceReady = onSliceReady)
+            }
+        }
+
+        private fun emitBufferedBand(paddedToFullBand: Boolean, onSliceReady: (ByteArray) -> Unit) {
+            val rowsToEmit = bufferedRows
+            if (rowsToEmit <= 0) return
+            when (rasterMode) {
+                RasterCommandMode.GS_V_0 -> {
+                    val data = if (rowsToEmit == rowBuffer.size / widthBytes) {
+                        rowBuffer.copyOf()
+                    } else {
+                        rowBuffer.copyOfRange(0, rowsToEmit * widthBytes)
+                    }
+                    onSliceReady(
+                        buildRasterSliceCommand(
+                            widthBytes = widthBytes,
+                            sliceHeight = rowsToEmit,
+                            sliceData = data,
+                            mode = 0
+                        )
+                    )
+                }
+                RasterCommandMode.ESC_STAR_24 -> {
+                    if (paddedToFullBand && rowsToEmit < 24) {
+                        rowBuffer.fill(0, rowsToEmit * widthBytes, 24 * widthBytes)
+                    }
+                    val cols = paddedWidthPx
+                    val nL = (cols and 0xFF).toByte()
+                    val nH = ((cols ushr 8) and 0xFF).toByte()
+                    val bandBytes = ByteArray(5 + cols * 3 + 1)
+                    bandBytes[0] = 0x1B
+                    bandBytes[1] = 0x2A
+                    bandBytes[2] = 33.toByte()
+                    bandBytes[3] = nL
+                    bandBytes[4] = nH
+
+                    var outIdx = 5
+                    for (x in 0 until cols) {
+                        val xByteOffset = x shr 3
+                        val bitMask = 1 shl (7 - (x and 7))
+                        for (byteIdx in 0 until 3) {
+                            var b = 0
+                            val baseRow = byteIdx * 8
+                            for (bit in 0 until 8) {
+                                val r = baseRow + bit
+                                if ((rowBuffer[r * widthBytes + xByteOffset].toInt() and bitMask) != 0) {
+                                    b = b or (1 shl (7 - bit))
+                                }
+                            }
+                            bandBytes[outIdx++] = b.toByte()
+                        }
+                    }
+                    bandBytes[outIdx] = 0x0A
+                    onSliceReady(bandBytes)
+                }
+            }
+            bufferedRows = 0
+        }
+    }
+
+    /**
      * Full ESC/POS job encoder from ARGB pixels supporting both GS_V_0 and ESC_STAR_24 modes.
      */
     fun encodeJob(

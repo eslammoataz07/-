@@ -307,7 +307,7 @@ class LedgerRecomputer(private val db: AppDatabase) {
             }
             var running = 0.0
             for ((movId, qtyChange) in movements) {
-                running += qtyChange
+                running = com.example.util.UnitPolicy.roundQty(running + qtyChange)
                 sqliteDb.execSQL(
                     "UPDATE stock_movements SET remainingStockAfter = ? WHERE id = ?",
                     arrayOf<Any>(running, movId)

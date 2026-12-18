@@ -87,8 +87,17 @@ class PrinterDisconnectedException(
 
 class PrinterWriteException(
     message: String = "خطأ أثناء الإرسال إلى الطابعة. تحقق من وجود الورق وإغلاق غطاء الطابعة.",
-    cause: Throwable? = null
+    cause: Throwable? = null,
+    val partialBytesSent: Int = 0
 ) : PrinterTransportException(message, cause)
+
+class PrinterCancelledException(
+    message: String = "تم إلغاء الطباعة."
+) : PrinterTransportException(message)
+
+class ThermalInvoiceTooLongException(
+    message: String = "الفاتورة طويلة جداً للطباعة الحرارية المباشرة. يُرجى طباعتها بصيغة PDF أو تقسيمها."
+) : PrinterTransportException(message)
 
 data class PairedBluetoothPrinterInfo(
     val name: String,
@@ -123,7 +132,9 @@ data class UsbPrinterDeviceInfo(
  */
 class BluetoothTransport(
     private val context: Context,
-    private val macAddress: String
+    private val macAddress: String,
+    private val connectTimeoutMs: Long = PrinterPrefs.DEFAULT_CONNECT_TIMEOUT_MS,
+    private val writeTimeoutMs: Long = PrinterPrefs.DEFAULT_SLICE_WRITE_TIMEOUT_MS
 ) : PrinterTransport {
 
     companion object {
@@ -183,11 +194,21 @@ class BluetoothTransport(
         }
     }
 
+    @Volatile
+    private var closed = false
+
+    @Volatile
+    private var pendingSocket: BluetoothSocket? = null
+
+    @Volatile
     private var socket: BluetoothSocket? = null
+
+    @Volatile
     private var outputStream: OutputStream? = null
 
     @SuppressLint("MissingPermission")
     override suspend fun connect() = withContext(Dispatchers.IO) {
+        if (closed) throw PrinterCancelledException()
         val cleanAddress = macAddress.trim()
         if (cleanAddress.isBlank()) {
             throw NoPrinterSelectedException("لم يتم اختيار طابعة بلوتوث. يرجى اختيار طابعة مقترنة.")
@@ -218,14 +239,18 @@ class BluetoothTransport(
         var connectedSocket: BluetoothSocket? = null
         var primarySocket: BluetoothSocket? = null
         try {
+            if (closed) throw PrinterCancelledException()
             primarySocket = targetDevice.createRfcommSocketToServiceRecord(SPP_UUID)
+            pendingSocket = primarySocket
             primarySocket.connect()
             connectedSocket = primarySocket
         } catch (primaryErr: Exception) {
-            // Explicitly close primarySocket before attempting reflection fallback createRfcommSocket(1)
             try {
                 primarySocket?.close()
             } catch (_: Throwable) {
+            }
+            if (closed) {
+                throw PrinterCancelledException()
             }
             try {
                 // Reflection fallback createRfcommSocket(1) for thermal printers with non-standard SDP tables
@@ -234,7 +259,9 @@ class BluetoothTransport(
                     Int::class.javaPrimitiveType
                 )
                 val fallbackSocket = fallbackMethod.invoke(targetDevice, 1) as BluetoothSocket
+                pendingSocket = fallbackSocket
                 try {
+                    if (closed) throw PrinterCancelledException()
                     fallbackSocket.connect()
                     connectedSocket = fallbackSocket
                 } catch (fallbackErr: Exception) {
@@ -242,6 +269,7 @@ class BluetoothTransport(
                         fallbackSocket.close()
                     } catch (_: Throwable) {
                     }
+                    if (closed) throw PrinterCancelledException()
                     throw PrinterConnectionTimeoutException(
                         "تعذر الاتصال بطابعة البلوتوث. تأكد من تشغيل الطابعة وأنها في وضع SPP وليست BLE فقط.",
                         fallbackErr
@@ -252,16 +280,27 @@ class BluetoothTransport(
             } catch (e: SecurityException) {
                 throw PrinterPermissionDeniedException("تم رفض صلاحية الاتصال بطابعة البلوتوث.")
             } catch (e: Exception) {
+                if (closed) throw PrinterCancelledException()
                 throw PrinterConnectionTimeoutException(
                     "تعذر الاتصال بطابعة البلوتوث. تأكد من تشغيل الطابعة وقربها من الجهاز.",
                     primaryErr
                 )
             }
+        } finally {
+            pendingSocket = null
+        }
+
+        if (closed) {
+            try {
+                connectedSocket?.close()
+            } catch (_: Throwable) {
+            }
+            throw PrinterCancelledException()
         }
 
         socket = connectedSocket
         outputStream = try {
-            connectedSocket.outputStream
+            connectedSocket?.outputStream
         } catch (e: IOException) {
             close()
             throw PrinterDisconnectedException("تعذر فتح قناة الإرسال لطابعة البلوتوث.", e)
@@ -269,24 +308,39 @@ class BluetoothTransport(
     }
 
     override suspend fun write(bytes: ByteArray) = withContext(Dispatchers.IO) {
+        if (closed) throw PrinterWriteException("تم إلغاء أو إغلاق اتصال طابعة البلوتوث.", partialBytesSent = 0)
         val out = outputStream ?: throw PrinterDisconnectedException("طابعة البلوتوث غير متصلة.")
+        var offset = 0
         try {
-            var offset = 0
             while (offset < bytes.size) {
+                if (closed) {
+                    throw PrinterWriteException(
+                        "انقطع الاتصال بطابعة البلوتوث أثناء الطباعة أو تم الإلغاء.",
+                        partialBytesSent = offset
+                    )
+                }
                 val len = min(WRITE_CHUNK_BYTES, bytes.size - offset)
                 out.write(bytes, offset, len)
                 offset += len
             }
             out.flush()
+        } catch (e: PrinterTransportException) {
+            throw e
         } catch (e: IOException) {
             throw PrinterWriteException(
                 "انقطع الاتصال بطابعة البلوتوث أثناء الطباعة أو نفد الورق.",
-                e
+                cause = e,
+                partialBytesSent = offset
             )
         }
     }
 
     override suspend fun close() = withContext(Dispatchers.IO) {
+        closed = true
+        try {
+            pendingSocket?.close()
+        } catch (_: Throwable) {
+        }
         try {
             outputStream?.flush()
         } catch (_: Throwable) {
@@ -299,6 +353,7 @@ class BluetoothTransport(
             socket?.close()
         } catch (_: Throwable) {
         }
+        pendingSocket = null
         outputStream = null
         socket = null
     }
@@ -313,7 +368,9 @@ class BluetoothTransport(
  */
 class BleTransport(
     private val context: Context,
-    private val macAddress: String
+    private val macAddress: String,
+    private val connectTimeoutMs: Long = PrinterPrefs.DEFAULT_CONNECT_TIMEOUT_MS,
+    private val writeTimeoutMs: Long = PrinterPrefs.DEFAULT_SLICE_WRITE_TIMEOUT_MS
 ) : PrinterTransport {
 
     companion object {
@@ -433,6 +490,9 @@ class BleTransport(
         }
     }
 
+    @Volatile
+    private var closed = false
+
     private var gatt: BluetoothGatt? = null
     private var writeCharacteristic: BluetoothGattCharacteristic? = null
     private var negotiatedMtu: Int = FALLBACK_MTU
@@ -486,6 +546,7 @@ class BleTransport(
 
     @SuppressLint("MissingPermission")
     override suspend fun connect() = withContext(Dispatchers.IO) {
+        if (closed) throw PrinterCancelledException()
         val cleanAddress = macAddress.trim()
         if (cleanAddress.isBlank()) {
             throw NoPrinterSelectedException("لم يتم اختيار طابعة BLE. يرجى البحث عن طابعة BLE واختيارها.")
@@ -520,10 +581,15 @@ class BleTransport(
 
         gatt = bluetoothGatt
 
-        val connected = withTimeoutOrNull(CONNECT_TIMEOUT_MS) { connDef.await() } ?: false
+        val effConnectTimeout = connectTimeoutMs.coerceIn(1000L, 60_000L)
+        val connected = withTimeoutOrNull(effConnectTimeout) { connDef.await() } ?: false
+        if (closed) {
+            close()
+            throw PrinterCancelledException()
+        }
         if (!connected) {
             close()
-            throw PrinterConnectionTimeoutException("انتهت مهلة الاتصال بطابعة BLE ($cleanAddress).")
+            throw PrinterConnectionTimeoutException("انتهت مهلة الاتصال بطابعة BLE ($cleanAddress). الطابعة لا تستجيب، تأكد من التشغيل.")
         }
 
         // Request MTU 247 (fallback 23)
@@ -539,7 +605,7 @@ class BleTransport(
 
         val discovered = try {
             if (bluetoothGatt.discoverServices()) {
-                withTimeoutOrNull(CONNECT_TIMEOUT_MS) { srvDef.await() } ?: false
+                withTimeoutOrNull(effConnectTimeout) { srvDef.await() } ?: false
             } else {
                 false
             }
@@ -547,6 +613,10 @@ class BleTransport(
             false
         }
 
+        if (closed) {
+            close()
+            throw PrinterCancelledException()
+        }
         if (!discovered) {
             close()
             throw PrinterDisconnectedException("تعذر اكتشاف خدمات GATT في طابعة BLE.")
@@ -573,6 +643,7 @@ class BleTransport(
 
     @SuppressLint("MissingPermission")
     override suspend fun write(bytes: ByteArray) = withContext(Dispatchers.IO) {
+        if (closed) throw PrinterWriteException("تم إلغاء أو إغلاق اتصال BLE.", partialBytesSent = 0)
         val activeGatt = gatt ?: throw PrinterDisconnectedException("طابعة BLE غير متصلة.")
         val characteristic = writeCharacteristic ?: throw PrinterDisconnectedException("قناة كتابة BLE غير مهيأة.")
 
@@ -580,9 +651,14 @@ class BleTransport(
         val supportsWriteWithResponse = (props and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0
         val useWriteNoResponse = !supportsWriteWithResponse &&
             ((props and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0)
+        val effWriteAckTimeout = writeTimeoutMs.coerceIn(1000L, 60_000L)
 
         val packets = EscPosEncoder.splitBlePackets(bytes, negotiatedMtu)
+        var sentInCall = 0
         for (packet in packets) {
+            if (closed) {
+                throw PrinterWriteException("انقطع اتصال BLE أو تم الإلغاء.", partialBytesSent = sentInCall)
+            }
             val ackDef = CompletableDeferred<Int>()
             writeAckDeferred = ackDef
 
@@ -599,27 +675,53 @@ class BleTransport(
             } catch (se: SecurityException) {
                 throw PrinterPermissionDeniedException("تم رفض صلاحية الإرسال عبر BLE.")
             } catch (t: Throwable) {
-                throw PrinterWriteException("تعذر إرسال حزمة البيانات عبر BLE.", t)
+                throw PrinterWriteException("تعذر إرسال حزمة البيانات عبر BLE.", cause = t, partialBytesSent = sentInCall)
             }
 
             if (!started) {
-                throw PrinterWriteException("رفضت طابعة BLE استقبال البيانات. تحقق من قرب الطابعة والورق.")
+                throw PrinterWriteException(
+                    "رفضت طابعة BLE استقبال البيانات. تحقق من قرب الطابعة والورق.",
+                    partialBytesSent = sentInCall
+                )
             }
 
             if (useWriteNoResponse) {
                 delay(WRITE_NO_RESPONSE_DELAY_MS)
+                sentInCall += packet.size
             } else {
-                val status = withTimeoutOrNull(WRITE_ACK_TIMEOUT_MS) { ackDef.await() }
-                    ?: throw PrinterWriteException("انتهت مهلة تأكيد الكتابة من طابعة BLE.")
-                if (status != BluetoothGatt.GATT_SUCCESS) {
-                    throw PrinterWriteException("فشلت كتابة حزمة BLE (رمز الحالة: $status).")
+                val status = try {
+                    withTimeoutOrNull(effWriteAckTimeout) { ackDef.await() }
+                } catch (t: Throwable) {
+                    throw PrinterWriteException(
+                        "انقطع اتصال BLE أثناء انتظار تأكيد الطباعة.",
+                        cause = t,
+                        partialBytesSent = sentInCall
+                    )
                 }
+                if (status == null) {
+                    throw PrinterWriteException(
+                        "انتهت مهلة تأكيد الكتابة من طابعة BLE. الطابعة لا تستجيب، تأكد من التشغيل والورق.",
+                        partialBytesSent = sentInCall
+                    )
+                }
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    throw PrinterWriteException(
+                        "فشلت كتابة حزمة BLE (رمز الحالة: $status).",
+                        partialBytesSent = sentInCall
+                    )
+                }
+                sentInCall += packet.size
             }
         }
     }
 
     @SuppressLint("MissingPermission")
     override suspend fun close() = withContext(Dispatchers.IO) {
+        closed = true
+        connectDeferred?.complete(false)
+        servicesDeferred?.complete(false)
+        mtuDeferred?.complete(FALLBACK_MTU)
+        writeAckDeferred?.completeExceptionally(PrinterCancelledException())
         try {
             gatt?.disconnect()
         } catch (_: Throwable) {
@@ -634,18 +736,29 @@ class BleTransport(
 }
 
 /**
- * Raw TCP Socket transport over Wi-Fi / LAN (default port 9100, 5s connect timeout).
+ * Raw TCP Socket transport over Wi-Fi / LAN (default port 9100).
  */
 class NetworkTransport(
     private val host: String,
     private val port: Int = PrinterPrefs.DEFAULT_WIFI_PORT,
-    private val connectTimeoutMs: Int = 5000
+    private val connectTimeoutMs: Int = PrinterPrefs.DEFAULT_CONNECT_TIMEOUT_MS.toInt(),
+    private val writeTimeoutMs: Int = PrinterPrefs.DEFAULT_SLICE_WRITE_TIMEOUT_MS.toInt()
 ) : PrinterTransport {
 
+    @Volatile
+    private var closed = false
+
+    @Volatile
+    private var pendingSocket: Socket? = null
+
+    @Volatile
     private var socket: Socket? = null
+
+    @Volatile
     private var outputStream: OutputStream? = null
 
     override suspend fun connect() = withContext(Dispatchers.IO) {
+        if (closed) throw PrinterCancelledException()
         val cleanHost = host.trim()
         if (cleanHost.isBlank()) {
             throw NoPrinterSelectedException("يرجى إدخال عنوان IP لطابعة الشبكة (Wi-Fi).")
@@ -654,16 +767,29 @@ class NetworkTransport(
             throw NoPrinterSelectedException("رقم منفذ الشبكة غير صالح ($port).")
         }
 
+        val s = Socket()
+        pendingSocket = s
         try {
-            val s = Socket()
-            s.soTimeout = connectTimeoutMs
-            s.connect(InetSocketAddress(cleanHost, port), connectTimeoutMs)
+            val safeConnectMs = connectTimeoutMs.coerceIn(1000, 60_000)
+            val safeWriteMs = writeTimeoutMs.coerceIn(1000, 120_000)
+            s.soTimeout = safeWriteMs
+            s.connect(InetSocketAddress(cleanHost, port), safeConnectMs)
+            if (closed) {
+                try {
+                    s.close()
+                } catch (_: Throwable) {
+                }
+                throw PrinterCancelledException()
+            }
             socket = s
             outputStream = s.getOutputStream()
+        } catch (e: PrinterTransportException) {
+            close()
+            throw e
         } catch (e: SocketTimeoutException) {
             close()
             throw PrinterConnectionTimeoutException(
-                "انتهت مهلة الاتصال بطابعة الشبكة ($cleanHost:$port). تأكد من تشغيل الطابعة واتصالها بنفس شبكة Wi-Fi.",
+                "انتهت مهلة الاتصال بطابعة الشبكة ($cleanHost:$port). الطابعة لا تستجيب، تأكد من التشغيل والورق واتصال Wi-Fi.",
                 e
             )
         } catch (e: ConnectException) {
@@ -674,27 +800,51 @@ class NetworkTransport(
             )
         } catch (e: IOException) {
             close()
+            if (closed) throw PrinterCancelledException()
             throw PrinterConnectionTimeoutException(
                 "تعذر الوصول إلى طابعة الشبكة ($cleanHost:$port). تحقق من اتصال Wi-Fi.",
                 e
             )
+        } finally {
+            pendingSocket = null
         }
     }
 
     override suspend fun write(bytes: ByteArray) = withContext(Dispatchers.IO) {
+        if (closed) throw PrinterWriteException("تم إلغاء أو إغلاق اتصال الشبكة.", partialBytesSent = 0)
         val out = outputStream ?: throw PrinterDisconnectedException("طابعة الشبكة غير متصلة.")
+        var offset = 0
         try {
-            out.write(bytes)
+            val chunkBytes = 4096
+            while (offset < bytes.size) {
+                if (closed) {
+                    throw PrinterWriteException(
+                        "انقطع الاتصال بطابعة الشبكة أو تم الإلغاء.",
+                        partialBytesSent = offset
+                    )
+                }
+                val len = min(chunkBytes, bytes.size - offset)
+                out.write(bytes, offset, len)
+                offset += len
+            }
             out.flush()
+        } catch (e: PrinterTransportException) {
+            throw e
         } catch (e: IOException) {
             throw PrinterWriteException(
                 "حدث خطأ أثناء إرسال الفاتورة لطابعة الشبكة. تحقق من الورق والاتصال.",
-                e
+                cause = e,
+                partialBytesSent = offset
             )
         }
     }
 
     override suspend fun close() = withContext(Dispatchers.IO) {
+        closed = true
+        try {
+            pendingSocket?.close()
+        } catch (_: Throwable) {
+        }
         try {
             outputStream?.flush()
         } catch (_: Throwable) {
@@ -707,6 +857,7 @@ class NetworkTransport(
             socket?.close()
         } catch (_: Throwable) {
         }
+        pendingSocket = null
         outputStream = null
         socket = null
     }
@@ -889,7 +1040,8 @@ class UsbTransport(
     private val context: Context,
     private val vendorId: Int,
     private val productId: Int,
-    private val deviceName: String = ""
+    private val deviceName: String = "",
+    private val transferTimeoutMs: Int = PrinterPrefs.DEFAULT_SLICE_WRITE_TIMEOUT_MS.toInt()
 ) : PrinterTransport {
 
     companion object {
@@ -1013,11 +1165,20 @@ class UsbTransport(
         }
     }
 
+    @Volatile
+    private var closed = false
+
+    @Volatile
     private var connection: UsbDeviceConnection? = null
+
+    @Volatile
     private var claimedInterface: UsbInterface? = null
+
+    @Volatile
     private var bulkOutEndpoint: UsbEndpoint? = null
 
     override suspend fun connect() = withContext(Dispatchers.IO) {
+        if (closed) throw PrinterCancelledException()
         if (vendorId <= 0 && productId <= 0 && deviceName.isBlank()) {
             throw NoPrinterSelectedException("لم يتم اختيار طابعة USB. يرجى اختيار الطابعة من القائمة.")
         }
@@ -1064,33 +1225,57 @@ class UsbTransport(
             throw PrinterDisconnectedException("تعذر حجز واجهة طابعة الـ USB (Interface Claim Failed).")
         }
 
+        if (closed) {
+            try {
+                conn.releaseInterface(selectedInterface)
+            } catch (_: Throwable) {
+            }
+            try {
+                conn.close()
+            } catch (_: Throwable) {
+            }
+            throw PrinterCancelledException()
+        }
+
         connection = conn
         claimedInterface = selectedInterface
         bulkOutEndpoint = selectedEndpoint
     }
 
     override suspend fun write(bytes: ByteArray) = withContext(Dispatchers.IO) {
+        if (closed) throw PrinterWriteException("تم إلغاء أو إغلاق اتصال USB.", partialBytesSent = 0)
         val conn = connection ?: throw PrinterDisconnectedException("طابعة الـ USB غير متصلة.")
         val endpoint = bulkOutEndpoint ?: throw PrinterDisconnectedException("منفذ إرسال الـ USB غير مهيأ.")
 
         val chunkSize = MAX_BULK_CHUNK_SIZE.coerceAtLeast(endpoint.maxPacketSize.coerceAtLeast(64))
+        val effectiveTimeoutMs = transferTimeoutMs.coerceIn(1000, 60_000)
         var offset = 0
         while (offset < bytes.size) {
+            if (closed) {
+                throw PrinterWriteException(
+                    "انقطع اتصال USB أو تم الإلغاء.",
+                    partialBytesSent = offset
+                )
+            }
             val len = min(chunkSize, bytes.size - offset)
             val chunk = if (offset == 0 && len == bytes.size) {
                 bytes
             } else {
                 bytes.copyOfRange(offset, offset + len)
             }
-            val transferred = conn.bulkTransfer(endpoint, chunk, chunk.size, TRANSFER_TIMEOUT_MS)
+            val transferred = conn.bulkTransfer(endpoint, chunk, chunk.size, effectiveTimeoutMs)
             if (transferred < 0) {
-                throw PrinterWriteException("فشل إرسال البيانات عبر USB إلى الطابعة. تحقق من الكابل والورق.")
+                throw PrinterWriteException(
+                    "فشل إرسال البيانات عبر USB إلى الطابعة. تحقق من الكابل والورق.",
+                    partialBytesSent = offset
+                )
             }
             offset += len
         }
     }
 
     override suspend fun close() = withContext(Dispatchers.IO) {
+        closed = true
         val conn = connection
         val intf = claimedInterface
         if (conn != null && intf != null) {

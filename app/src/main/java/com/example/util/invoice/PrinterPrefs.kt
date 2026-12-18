@@ -46,7 +46,10 @@ data class PrinterPreferencesData(
     val sliceHeight: Int = EscPosEncoder.DEFAULT_SLICE_ROWS,
     val sliceDelayMs: Long = PrinterPrefs.DEFAULT_SLICE_DELAY_MS,
     val closeDrainDelayMs: Long = PrinterPrefs.defaultCloseDrainDelayMsFor(connectionType),
-    val rasterCommandMode: RasterCommandMode = RasterCommandMode.GS_V_0
+    val rasterCommandMode: RasterCommandMode = RasterCommandMode.GS_V_0,
+    val connectTimeoutMs: Long = PrinterPrefs.DEFAULT_CONNECT_TIMEOUT_MS,
+    val sliceWriteTimeoutMs: Long = PrinterPrefs.DEFAULT_SLICE_WRITE_TIMEOUT_MS,
+    val jobTimeoutMs: Long = PrinterPrefs.DEFAULT_JOB_TIMEOUT_MS
 ) {
     /**
      * Returns true ONLY when the receipt printer slot is set to a direct thermal connection
@@ -80,6 +83,18 @@ object PrinterPrefs {
     const val DEFAULT_USB_DRAIN_DELAY_MS = 150L
     const val DEFAULT_WIFI_DRAIN_DELAY_MS = 0L
 
+    const val DEFAULT_CONNECT_TIMEOUT_MS = 12_000L
+    const val MIN_CONNECT_TIMEOUT_MS = 3_000L
+    const val MAX_CONNECT_TIMEOUT_MS = 60_000L
+
+    const val DEFAULT_SLICE_WRITE_TIMEOUT_MS = 15_000L
+    const val MIN_SLICE_WRITE_TIMEOUT_MS = 3_000L
+    const val MAX_SLICE_WRITE_TIMEOUT_MS = 60_000L
+
+    const val DEFAULT_JOB_TIMEOUT_MS = 60_000L
+    const val MIN_JOB_TIMEOUT_MS = 10_000L
+    const val MAX_JOB_TIMEOUT_MS = 300_000L
+
     // Legacy key (kept synchronized with receipt printer slot)
     const val KEY_CONNECTION_TYPE = "connection_type"
     // Separate slots for Receipt Printer (Thermal) and Document Printer (A4/A5/A6)
@@ -105,6 +120,9 @@ object PrinterPrefs {
     private const val KEY_SLICE_DELAY_MS = "slice_delay_ms"
     private const val KEY_CLOSE_DRAIN_DELAY_MS = "close_drain_delay_ms"
     private const val KEY_RASTER_COMMAND_MODE = "raster_command_mode"
+    private const val KEY_CONNECT_TIMEOUT_MS = "connect_timeout_ms"
+    private const val KEY_SLICE_WRITE_TIMEOUT_MS = "slice_write_timeout_ms"
+    private const val KEY_JOB_TIMEOUT_MS = "job_timeout_ms"
 
     fun defaultCloseDrainDelayMsFor(type: PrinterConnectionType): Long {
         return when (type) {
@@ -196,6 +214,13 @@ object PrinterPrefs {
             RasterCommandMode.GS_V_0
         }
 
+        val connectTimeout = sp.getLong(KEY_CONNECT_TIMEOUT_MS, DEFAULT_CONNECT_TIMEOUT_MS)
+            .coerceIn(MIN_CONNECT_TIMEOUT_MS, MAX_CONNECT_TIMEOUT_MS)
+        val sliceWriteTimeout = sp.getLong(KEY_SLICE_WRITE_TIMEOUT_MS, DEFAULT_SLICE_WRITE_TIMEOUT_MS)
+            .coerceIn(MIN_SLICE_WRITE_TIMEOUT_MS, MAX_SLICE_WRITE_TIMEOUT_MS)
+        val jobTimeout = sp.getLong(KEY_JOB_TIMEOUT_MS, DEFAULT_JOB_TIMEOUT_MS)
+            .coerceIn(MIN_JOB_TIMEOUT_MS, MAX_JOB_TIMEOUT_MS)
+
         return PrinterPreferencesData(
             connectionType = receiptConnType,
             documentConnectionType = docConnType,
@@ -216,7 +241,10 @@ object PrinterPrefs {
             sliceHeight = sp.getInt(KEY_SLICE_HEIGHT, EscPosEncoder.DEFAULT_SLICE_ROWS).coerceIn(32, 512),
             sliceDelayMs = sp.getLong(KEY_SLICE_DELAY_MS, DEFAULT_SLICE_DELAY_MS).coerceIn(0L, 200L),
             closeDrainDelayMs = drainDelay,
-            rasterCommandMode = rasterMode
+            rasterCommandMode = rasterMode,
+            connectTimeoutMs = connectTimeout,
+            sliceWriteTimeoutMs = sliceWriteTimeout,
+            jobTimeoutMs = jobTimeout
         )
     }
 
@@ -254,6 +282,18 @@ object PrinterPrefs {
             .putLong(KEY_SLICE_DELAY_MS, data.sliceDelayMs.coerceIn(0L, 200L))
             .putLong(KEY_CLOSE_DRAIN_DELAY_MS, data.closeDrainDelayMs.coerceIn(0L, 5000L))
             .putString(KEY_RASTER_COMMAND_MODE, data.rasterCommandMode.name)
+            .putLong(
+                KEY_CONNECT_TIMEOUT_MS,
+                data.connectTimeoutMs.coerceIn(MIN_CONNECT_TIMEOUT_MS, MAX_CONNECT_TIMEOUT_MS)
+            )
+            .putLong(
+                KEY_SLICE_WRITE_TIMEOUT_MS,
+                data.sliceWriteTimeoutMs.coerceIn(MIN_SLICE_WRITE_TIMEOUT_MS, MAX_SLICE_WRITE_TIMEOUT_MS)
+            )
+            .putLong(
+                KEY_JOB_TIMEOUT_MS,
+                data.jobTimeoutMs.coerceIn(MIN_JOB_TIMEOUT_MS, MAX_JOB_TIMEOUT_MS)
+            )
             .apply()
     }
 

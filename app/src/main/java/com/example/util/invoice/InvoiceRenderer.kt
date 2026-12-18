@@ -254,18 +254,34 @@ object InvoiceRenderer {
     ): EscPosEncoder.EncodedEscPosJob {
         val w = bitmap.width.coerceAtLeast(1)
         val h = bitmap.height.coerceAtLeast(1)
-        val pixels = IntArray(w * h)
-        bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
-        return EscPosEncoder.encodeJob(
-            argbPixels = pixels,
-            width = w,
-            height = h,
+        val encoder = EscPosEncoder.StreamingRasterEncoder(
+            widthPx = w,
             maxSliceRows = maxSliceRows,
             feedLines = feedLines,
             cutPaper = cutPaper,
             openCashDrawer = openCashDrawer,
             threshold = threshold,
             rasterMode = rasterMode
+        )
+        val chunkRows = min(maxSliceRows.coerceIn(32, 512), h)
+        val chunkPixels = IntArray(w * chunkRows)
+        val slices = mutableListOf<ByteArray>()
+        var y = 0
+        while (y < h) {
+            val rowsInChunk = min(chunkRows, h - y)
+            bitmap.getPixels(chunkPixels, 0, w, 0, y, w, rowsInChunk)
+            encoder.appendArgbStrip(chunkPixels, w, rowsInChunk) { slice ->
+                slices.add(slice)
+            }
+            y += rowsInChunk
+        }
+        encoder.finish { slice ->
+            slices.add(slice)
+        }
+        return EscPosEncoder.EncodedEscPosJob(
+            headerBytes = encoder.buildHeaderBytes(),
+            rasterSlices = slices,
+            footerBytes = encoder.buildFooterBytes()
         )
     }
 
@@ -671,6 +687,310 @@ object InvoiceRenderer {
         return pdf
     }
 
+    const val DEFAULT_THERMAL_STRIP_HEIGHT_PX = 1536
+    const val MIN_THERMAL_STRIP_HEIGHT_PX = 256
+    const val MAX_THERMAL_STRIP_HEIGHT_PX = 2048
+    const val MAX_SINGLE_THERMAL_BITMAP_HEIGHT_PX = 16_384
+    const val MAX_THERMAL_STREAM_HEIGHT_PX = 120_000
+
+    internal data class ThermalItemSpan(
+        val startY: Float,
+        val bottomY: Float,
+        val nextY: Float
+    )
+
+    internal data class ThermalLayoutPlan(
+        val width: Int,
+        val totalHeight: Int,
+        val itemSpans: List<ThermalItemSpan>,
+        val safeCutRows: List<Int>,
+        val stripBounds: List<IntRange>,
+        val ditheredLogo: Bitmap?,
+        val qrBitmap: Bitmap?,
+        val barcodeBitmap: Bitmap?
+    ) {
+        fun recycleTransientBitmaps() {
+            runCatching { ditheredLogo?.recycle() }
+            runCatching { qrBitmap?.recycle() }
+            runCatching { barcodeBitmap?.recycle() }
+        }
+    }
+
+    internal fun computeThermalStripBounds(
+        totalHeight: Int,
+        safeCutRows: List<Int>,
+        maxStripHeightPx: Int = DEFAULT_THERMAL_STRIP_HEIGHT_PX
+    ): List<IntRange> {
+        val clampedTotal = totalHeight.coerceAtLeast(1)
+        val maxH = maxStripHeightPx.coerceIn(MIN_THERMAL_STRIP_HEIGHT_PX, MAX_THERMAL_STRIP_HEIGHT_PX)
+        if (clampedTotal <= maxH) {
+            return listOf(0 until clampedTotal)
+        }
+        val sortedCuts = safeCutRows.asSequence()
+            .filter { it in 1 until clampedTotal }
+            .distinct()
+            .sorted()
+            .toList()
+
+        val bounds = mutableListOf<IntRange>()
+        var stripStart = 0
+        var cutIdx = 0
+        while (stripStart < clampedTotal) {
+            if (clampedTotal - stripStart <= maxH) {
+                bounds.add(stripStart until clampedTotal)
+                break
+            }
+            val limit = stripStart + maxH
+            while (cutIdx < sortedCuts.size && sortedCuts[cutIdx] <= stripStart) {
+                cutIdx++
+            }
+            var bestCut: Int? = null
+            var scan = cutIdx
+            while (scan < sortedCuts.size && sortedCuts[scan] <= limit) {
+                bestCut = sortedCuts[scan]
+                scan++
+            }
+            val stripEnd = bestCut ?: limit
+            bounds.add(stripStart until stripEnd)
+            stripStart = stripEnd
+        }
+        return bounds
+    }
+
+    fun measureThermalHeight(
+        context: Context?,
+        document: InvoiceDocument,
+        settings: StoreSettingsEntity,
+        spec: PaperSpec = PaperSpec.THERMAL_80,
+        customDotsWidth: Int = 0
+    ): Int {
+        val targetWidth = EscPosEncoder.padWidthToMultipleOf8(
+            EscPosEncoder.resolveDotsWidth(spec.code, customDotsWidth)
+        )
+        val fonts = loadFonts(context)
+        return processThermalLayout(
+            canvas = null,
+            clipTopY = null,
+            clipBottomY = null,
+            fonts = fonts,
+            document = document,
+            settings = settings,
+            spec = spec,
+            overrideDotsWidth = targetWidth
+        ).roundToInt().coerceAtLeast(220)
+    }
+
+    internal fun planThermalLayout(
+        context: Context?,
+        document: InvoiceDocument,
+        settings: StoreSettingsEntity,
+        spec: PaperSpec = PaperSpec.THERMAL_80,
+        customDotsWidth: Int = 0,
+        maxStripHeightPx: Int = DEFAULT_THERMAL_STRIP_HEIGHT_PX,
+        maxTotalHeightPx: Int = MAX_THERMAL_STREAM_HEIGHT_PX
+    ): ThermalLayoutPlan {
+        val targetWidth = EscPosEncoder.padWidthToMultipleOf8(
+            EscPosEncoder.resolveDotsWidth(spec.code, customDotsWidth)
+        )
+        val fonts = loadFonts(context)
+        val itemSpans = ArrayList<ThermalItemSpan>(document.items.size)
+        val safeCutRows = ArrayList<Int>(document.items.size + 32)
+        val measuredHeight = processThermalLayout(
+            canvas = null,
+            clipTopY = null,
+            clipBottomY = null,
+            fonts = fonts,
+            document = document,
+            settings = settings,
+            spec = spec,
+            overrideDotsWidth = targetWidth,
+            itemSpansOut = itemSpans,
+            safeCutRowsOut = safeCutRows
+        ).roundToInt().coerceAtLeast(220)
+
+        if (measuredHeight > maxTotalHeightPx) {
+            throw ThermalInvoiceTooLongException(
+                "الفاتورة طويلة جداً للطباعة الحرارية المباشرة (الارتفاع $measuredHeight نقطة يتجاوز الحد الأقصى $maxTotalHeightPx). يُرجى طباعتها بصيغة PDF أو تقسيمها."
+            )
+        }
+
+        val scale = computeThermalScale(targetWidth, spec, settings)
+        val pad = (16f * scale).roundToInt().coerceAtLeast(8)
+        val contentWidth = (targetWidth - pad * 2).coerceAtLeast(160)
+
+        val ditheredLogo = if (settings.showLogo && settings.invoiceLogoBase64.isNotBlank()) {
+            val rawLogo = decodeLogoBitmap(settings.invoiceLogoBase64)
+            if (rawLogo != null) {
+                val maxLogoW = (contentWidth * 0.65f).roundToInt().coerceAtMost(384).coerceAtLeast(64)
+                val maxLogoH = (140f * scale).roundToInt().coerceAtLeast(48)
+                val ratio = min(
+                    maxLogoW.toFloat() / rawLogo.width.coerceAtLeast(1),
+                    maxLogoH.toFloat() / rawLogo.height.coerceAtLeast(1)
+                )
+                val targetW = (rawLogo.width * ratio).roundToInt().coerceAtLeast(1)
+                val targetH = (rawLogo.height * ratio).roundToInt().coerceAtLeast(1)
+                val scaled = Bitmap.createScaledBitmap(rawLogo, targetW, targetH, false)
+                val dithered = applyFloydSteinbergLogoDither(scaled, settings.logoThreshold)
+                if (scaled !== rawLogo && scaled !== dithered) {
+                    runCatching { scaled.recycle() }
+                }
+                if (rawLogo !== dithered) {
+                    runCatching { rawLogo.recycle() }
+                }
+                dithered
+            } else null
+        } else null
+
+        val qrPayload = buildQrPayload(settings, document)
+        val qrBitmap = if (qrPayload != null) {
+            val qrSize = (180f * scale).roundToInt().coerceIn(100, contentWidth)
+            generateQrBitmap(qrPayload, qrSize, monochrome = true)
+        } else null
+
+        val barcodeBitmap = if (settings.showInvoiceBarcode) {
+            val bcW = (contentWidth * 0.85f).roundToInt().coerceAtLeast(140)
+            val bcH = (56f * scale).roundToInt().coerceAtLeast(36)
+            val invCode = document.formattedNumber.ifBlank {
+                com.example.util.InvoiceNumbering.format(document.invoiceNumber)
+            }
+            generateCode128Bitmap(invCode, bcW, bcH)
+        } else null
+
+        val stripBounds = computeThermalStripBounds(
+            totalHeight = measuredHeight,
+            safeCutRows = safeCutRows,
+            maxStripHeightPx = maxStripHeightPx
+        )
+
+        return ThermalLayoutPlan(
+            width = targetWidth,
+            totalHeight = measuredHeight,
+            itemSpans = itemSpans,
+            safeCutRows = safeCutRows,
+            stripBounds = stripBounds,
+            ditheredLogo = ditheredLogo,
+            qrBitmap = qrBitmap,
+            barcodeBitmap = barcodeBitmap
+        )
+    }
+
+    /**
+     * Renders and encodes a thermal invoice in constant-memory vertical strips (`1024..2048` px),
+     * streaming each ESC/POS slice via [onSliceBytes] without ever allocating a full-height bitmap.
+     */
+    suspend fun streamThermalEscPosJob(
+        context: Context?,
+        document: InvoiceDocument,
+        settings: StoreSettingsEntity,
+        spec: PaperSpec = PaperSpec.THERMAL_80,
+        customDotsWidth: Int = 0,
+        maxStripHeightPx: Int = DEFAULT_THERMAL_STRIP_HEIGHT_PX,
+        maxSliceRows: Int = EscPosEncoder.DEFAULT_SLICE_ROWS,
+        feedLines: Int = EscPosEncoder.DEFAULT_FEED_LINES,
+        cutPaper: Boolean = true,
+        openCashDrawer: Boolean = false,
+        threshold: Int = 128,
+        rasterMode: RasterCommandMode = RasterCommandMode.GS_V_0,
+        onHeaderBytes: suspend (ByteArray) -> Unit,
+        onSliceBytes: suspend (ByteArray) -> Unit,
+        onFooterBytes: suspend (ByteArray) -> Unit
+    ) {
+        val fonts = loadFonts(context)
+        val plan = planThermalLayout(
+            context = context,
+            document = document,
+            settings = settings,
+            spec = spec,
+            customDotsWidth = customDotsWidth,
+            maxStripHeightPx = maxStripHeightPx,
+            maxTotalHeightPx = MAX_THERMAL_STREAM_HEIGHT_PX
+        )
+        val maxAllocatedStripH = plan.stripBounds.maxOfOrNull { it.last - it.first + 1 }
+            ?.coerceAtLeast(1) ?: 1
+        val stripBitmap = Bitmap.createBitmap(plan.width, maxAllocatedStripH, Bitmap.Config.ARGB_8888)
+        val sliceChunkRows = min(maxSliceRows.coerceIn(32, 512), maxAllocatedStripH)
+        val chunkPixels = IntArray(plan.width * sliceChunkRows)
+        val encoder = EscPosEncoder.StreamingRasterEncoder(
+            widthPx = plan.width,
+            maxSliceRows = maxSliceRows,
+            feedLines = feedLines,
+            cutPaper = cutPaper,
+            openCashDrawer = openCashDrawer,
+            threshold = threshold,
+            rasterMode = rasterMode
+        )
+
+        val pendingSlices = ArrayList<ByteArray>(16)
+        try {
+            val header = encoder.buildHeaderBytes()
+            if (header.isNotEmpty()) {
+                onHeaderBytes(header)
+            }
+
+            val stripCanvas = Canvas(stripBitmap)
+            for (stripRange in plan.stripBounds) {
+                val stripStart = stripRange.first
+                val stripEnd = stripRange.last + 1
+                val stripH = stripEnd - stripStart
+                if (stripH <= 0) continue
+
+                stripBitmap.eraseColor(Color.WHITE)
+                stripCanvas.save()
+                stripCanvas.clipRect(0, 0, plan.width, stripH)
+                processThermalLayout(
+                    canvas = stripCanvas,
+                    clipTopY = stripStart.toFloat(),
+                    clipBottomY = stripEnd.toFloat(),
+                    canvasYOffset = -stripStart.toFloat(),
+                    fonts = fonts,
+                    document = document,
+                    settings = settings,
+                    spec = spec,
+                    overrideDotsWidth = plan.width,
+                    precomputedItems = plan.itemSpans,
+                    preDecodedDitheredLogo = plan.ditheredLogo,
+                    preGeneratedQr = plan.qrBitmap,
+                    preGeneratedBarcode = plan.barcodeBitmap
+                )
+                stripCanvas.restore()
+
+                var rowOffset = 0
+                while (rowOffset < stripH) {
+                    val rowsInChunk = min(sliceChunkRows, stripH - rowOffset)
+                    stripBitmap.getPixels(chunkPixels, 0, plan.width, 0, rowOffset, plan.width, rowsInChunk)
+                    encoder.appendArgbStrip(chunkPixels, plan.width, rowsInChunk) { slice ->
+                        pendingSlices.add(slice)
+                    }
+                    if (pendingSlices.isNotEmpty()) {
+                        for (s in pendingSlices) {
+                            onSliceBytes(s)
+                        }
+                        pendingSlices.clear()
+                    }
+                    rowOffset += rowsInChunk
+                }
+            }
+
+            encoder.finish { slice ->
+                pendingSlices.add(slice)
+            }
+            if (pendingSlices.isNotEmpty()) {
+                for (s in pendingSlices) {
+                    onSliceBytes(s)
+                }
+                pendingSlices.clear()
+            }
+
+            val footer = encoder.buildFooterBytes()
+            if (footer.isNotEmpty()) {
+                onFooterBytes(footer)
+            }
+        } finally {
+            runCatching { stripBitmap.recycle() }
+            plan.recycleTransientBitmaps()
+        }
+    }
+
     fun renderThermalBitmap(
         context: Context?,
         document: InvoiceDocument,
@@ -678,30 +998,45 @@ object InvoiceRenderer {
         spec: PaperSpec = PaperSpec.THERMAL_80,
         customDotsWidth: Int = 0
     ): Bitmap {
-        val targetWidth = EscPosEncoder.padWidthToMultipleOf8(
-            EscPosEncoder.resolveDotsWidth(spec.code, customDotsWidth)
-        )
         val fonts = loadFonts(context)
-        val measuredHeight = drawOrMeasureThermal(
-            canvas = null,
-            fonts = fonts,
+        val plan = planThermalLayout(
+            context = context,
             document = document,
             settings = settings,
             spec = spec,
-            overrideDotsWidth = targetWidth
-        ).roundToInt().coerceAtLeast(220)
-        val bitmap = Bitmap.createBitmap(targetWidth, measuredHeight, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(bitmap)
-        canvas.drawColor(Color.WHITE)
-        drawOrMeasureThermal(
-            canvas = canvas,
-            fonts = fonts,
-            document = document,
-            settings = settings,
-            spec = spec,
-            overrideDotsWidth = targetWidth
+            customDotsWidth = customDotsWidth,
+            maxStripHeightPx = DEFAULT_THERMAL_STRIP_HEIGHT_PX,
+            maxTotalHeightPx = MAX_SINGLE_THERMAL_BITMAP_HEIGHT_PX
         )
-        return bitmap
+        try {
+            val bitmap = Bitmap.createBitmap(plan.width, plan.totalHeight, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bitmap)
+            canvas.drawColor(Color.WHITE)
+            for (stripRange in plan.stripBounds) {
+                val stripStart = stripRange.first
+                val stripEnd = stripRange.last + 1
+                canvas.save()
+                canvas.clipRect(0, stripStart, plan.width, stripEnd)
+                processThermalLayout(
+                    canvas = canvas,
+                    clipTopY = stripStart.toFloat(),
+                    clipBottomY = stripEnd.toFloat(),
+                    fonts = fonts,
+                    document = document,
+                    settings = settings,
+                    spec = spec,
+                    overrideDotsWidth = plan.width,
+                    precomputedItems = plan.itemSpans,
+                    preDecodedDitheredLogo = plan.ditheredLogo,
+                    preGeneratedQr = plan.qrBitmap,
+                    preGeneratedBarcode = plan.barcodeBitmap
+                )
+                canvas.restore()
+            }
+            return bitmap
+        } finally {
+            plan.recycleTransientBitmaps()
+        }
     }
 
     fun renderASeriesPageBitmap(
@@ -1439,9 +1774,19 @@ object InvoiceRenderer {
 
     private fun valPaintX(x: Float): Float = x
 
-    // =========================================================================
-    // THERMAL (80mm = 576px / 58mm = 384px) 2-PASS LAYOUT & RENDERING
-    // =========================================================================
+    private fun computeThermalScale(
+        width: Int,
+        spec: PaperSpec,
+        settings: StoreSettingsEntity,
+        hasOverrideWidth: Boolean = true
+    ): Float {
+        val baseScale = when {
+            hasOverrideWidth -> (width / 576f).coerceIn(0.60f, 1.35f)
+            spec == PaperSpec.THERMAL_58 -> 0.78f
+            else -> 1.0f
+        }
+        return baseScale * fontScaleMultiplier(settings.printFontScale)
+    }
 
     private fun drawOrMeasureThermal(
         canvas: Canvas?,
@@ -1451,18 +1796,64 @@ object InvoiceRenderer {
         spec: PaperSpec,
         overrideDotsWidth: Int = 0
     ): Float {
+        return processThermalLayout(
+            canvas = canvas,
+            clipTopY = null,
+            clipBottomY = null,
+            fonts = fonts,
+            document = document,
+            settings = settings,
+            spec = spec,
+            overrideDotsWidth = overrideDotsWidth
+        )
+    }
+
+    private fun processThermalLayout(
+        canvas: Canvas?,
+        clipTopY: Float?,
+        clipBottomY: Float?,
+        fonts: FontPack,
+        document: InvoiceDocument,
+        settings: StoreSettingsEntity,
+        spec: PaperSpec,
+        overrideDotsWidth: Int = 0,
+        canvasYOffset: Float = 0f,
+        itemSpansOut: MutableList<ThermalItemSpan>? = null,
+        safeCutRowsOut: MutableList<Int>? = null,
+        precomputedItems: List<ThermalItemSpan>? = null,
+        preDecodedDitheredLogo: Bitmap? = null,
+        preGeneratedQr: Bitmap? = null,
+        preGeneratedBarcode: Bitmap? = null
+    ): Float {
         val width = if (overrideDotsWidth > 0) overrideDotsWidth else spec.width
-        val baseScale = when {
-            overrideDotsWidth > 0 -> (width / 576f).coerceIn(0.60f, 1.35f)
-            spec == PaperSpec.THERMAL_58 -> 0.78f
-            else -> 1.0f
-        }
-        val scale = baseScale * fontScaleMultiplier(settings.printFontScale)
+        val scale = computeThermalScale(width, spec, settings, hasOverrideWidth = overrideDotsWidth > 0)
         val pad = (16f * scale).roundToInt().coerceAtLeast(8)
         val contentWidth = (width - pad * 2).coerceAtLeast(160)
         val left = pad.toFloat()
         val right = (width - pad).toFloat()
         val currency = settings.currencySymbol.ifBlank { "ج.م" }
+
+        fun shouldDrawRange(topY: Float, bottomY: Float): Boolean {
+            if (canvas == null) return false
+            val ct = clipTopY ?: return true
+            val cb = clipBottomY ?: return true
+            return bottomY >= ct - 1f && topY <= cb + 1f
+        }
+
+        fun thermalDrawLayout(layout: StaticLayout, x: Float, yPos: Float): Float {
+            return drawLayout(canvas, layout, x, yPos + canvasYOffset)
+        }
+
+        fun recordCut(cutY: Float) {
+            safeCutRowsOut?.add(cutY.roundToInt())
+        }
+
+        fun recordLayoutLineCuts(startY: Float, layout: StaticLayout) {
+            if (safeCutRowsOut == null || layout.lineCount <= 1) return
+            for (lineIdx in 0 until layout.lineCount - 1) {
+                safeCutRowsOut.add((startY + layout.getLineBottom(lineIdx)).roundToInt())
+            }
+        }
 
         // Pure black on white, no anti-aliasing for thermal crispness
         fun thermalTextPaint(sizePx: Float, isBold: Boolean): TextPaint {
@@ -1483,7 +1874,9 @@ object InvoiceRenderer {
         }
 
         fun drawDivider(yPos: Float): Float {
-            canvas?.drawLine(left, yPos + 6f, right, yPos + 6f, dividerPaint)
+            if (shouldDrawRange(yPos, yPos + 14f)) {
+                canvas?.drawLine(left, yPos + 6f + canvasYOffset, right, yPos + 6f + canvasYOffset, dividerPaint)
+            }
             return 14f
         }
 
@@ -1493,32 +1886,56 @@ object InvoiceRenderer {
         if (document.isReprint && settings.showReprintLabel) {
             val reprintPaint = thermalTextPaint(20f, true)
             val layout = buildStaticLayout("*** نسخة ***", reprintPaint, contentWidth, Layout.Alignment.ALIGN_CENTER)
-            y += drawLayout(canvas, layout, left, y) + 6f * scale
+            val endY = y + layout.height
+            if (shouldDrawRange(y, endY)) {
+                thermalDrawLayout(layout, left, y)
+            }
+            y = endY + 6f * scale
+            recordCut((endY + y) / 2f)
         }
 
         // 2. Centered 1-bit Logo (Floyd–Steinberg dithered for logo only)
         if (settings.showLogo && settings.invoiceLogoBase64.isNotBlank()) {
-            val rawLogo = decodeLogoBitmap(settings.invoiceLogoBase64)
-            if (rawLogo != null) {
-                val maxLogoW = (contentWidth * 0.65f).roundToInt().coerceAtMost(384).coerceAtLeast(64)
-                val maxLogoH = (140f * scale).roundToInt().coerceAtLeast(48)
-                val ratio = min(
-                    maxLogoW.toFloat() / rawLogo.width.coerceAtLeast(1),
-                    maxLogoH.toFloat() / rawLogo.height.coerceAtLeast(1)
-                )
-                val targetW = (rawLogo.width * ratio).roundToInt().coerceAtLeast(1)
-                val targetH = (rawLogo.height * ratio).roundToInt().coerceAtLeast(1)
-                if (canvas != null) {
-                    val scaled = Bitmap.createScaledBitmap(rawLogo, targetW, targetH, false)
-                    val bwLogo = applyFloydSteinbergLogoDither(scaled, settings.logoThreshold)
+            val maxLogoW = (contentWidth * 0.65f).roundToInt().coerceAtMost(384).coerceAtLeast(64)
+            val maxLogoH = (140f * scale).roundToInt().coerceAtLeast(48)
+            val cachedLogo = preDecodedDitheredLogo
+            if (cachedLogo != null) {
+                val targetW = cachedLogo.width
+                val targetH = cachedLogo.height
+                val endY = y + targetH
+                if (shouldDrawRange(y, endY)) {
                     val logoLeft = (width - targetW) / 2f
                     val bmpPaint = Paint().apply {
                         isAntiAlias = false
                         isFilterBitmap = false
                     }
-                    canvas.drawBitmap(bwLogo, logoLeft, y, bmpPaint)
+                    canvas?.drawBitmap(cachedLogo, logoLeft, y + canvasYOffset, bmpPaint)
                 }
-                y += targetH + 8f * scale
+                y = endY + 8f * scale
+                recordCut((endY + y) / 2f)
+            } else {
+                val rawLogo = decodeLogoBitmap(settings.invoiceLogoBase64)
+                if (rawLogo != null) {
+                    val ratio = min(
+                        maxLogoW.toFloat() / rawLogo.width.coerceAtLeast(1),
+                        maxLogoH.toFloat() / rawLogo.height.coerceAtLeast(1)
+                    )
+                    val targetW = (rawLogo.width * ratio).roundToInt().coerceAtLeast(1)
+                    val targetH = (rawLogo.height * ratio).roundToInt().coerceAtLeast(1)
+                    val endY = y + targetH
+                    if (shouldDrawRange(y, endY)) {
+                        val scaled = Bitmap.createScaledBitmap(rawLogo, targetW, targetH, false)
+                        val bwLogo = applyFloydSteinbergLogoDither(scaled, settings.logoThreshold)
+                        val logoLeft = (width - targetW) / 2f
+                        val bmpPaint = Paint().apply {
+                            isAntiAlias = false
+                            isFilterBitmap = false
+                        }
+                        canvas?.drawBitmap(bwLogo, logoLeft, y + canvasYOffset, bmpPaint)
+                    }
+                    y = endY + 8f * scale
+                    recordCut((endY + y) / 2f)
+                }
             }
         }
 
@@ -1526,32 +1943,69 @@ object InvoiceRenderer {
         if (settings.storeName.isNotBlank()) {
             val storePaint = thermalTextPaint(26f, true)
             val l = buildStaticLayout(settings.storeName, storePaint, contentWidth, Layout.Alignment.ALIGN_CENTER)
-            y += drawLayout(canvas, l, left, y) + 4f * scale
+            recordLayoutLineCuts(y, l)
+            val endY = y + l.height
+            if (shouldDrawRange(y, endY)) {
+                thermalDrawLayout(l, left, y)
+            }
+            y = endY + 4f * scale
+            recordCut((endY + y) / 2f)
         }
 
         val infoPaint = thermalTextPaint(18f, false)
         if (settings.showStoreAddress && settings.address.isNotBlank()) {
             val l = buildStaticLayout(settings.address, infoPaint, contentWidth, Layout.Alignment.ALIGN_CENTER)
-            y += drawLayout(canvas, l, left, y) + 2f * scale
+            recordLayoutLineCuts(y, l)
+            val endY = y + l.height
+            if (shouldDrawRange(y, endY)) {
+                thermalDrawLayout(l, left, y)
+            }
+            y = endY + 2f * scale
+            recordCut((endY + y) / 2f)
         }
         if (settings.showStorePhone && settings.phone.isNotBlank()) {
             val l = buildStaticLayout("هاتف: ${settings.phone}", infoPaint, contentWidth, Layout.Alignment.ALIGN_CENTER)
-            y += drawLayout(canvas, l, left, y) + 2f * scale
+            recordLayoutLineCuts(y, l)
+            val endY = y + l.height
+            if (shouldDrawRange(y, endY)) {
+                thermalDrawLayout(l, left, y)
+            }
+            y = endY + 2f * scale
+            recordCut((endY + y) / 2f)
         }
         if (settings.showTaxNumber && settings.taxNumber.isNotBlank()) {
             val l = buildStaticLayout("الرقم الضريبي: ${settings.taxNumber}", infoPaint, contentWidth, Layout.Alignment.ALIGN_CENTER)
-            y += drawLayout(canvas, l, left, y) + 2f * scale
+            recordLayoutLineCuts(y, l)
+            val endY = y + l.height
+            if (shouldDrawRange(y, endY)) {
+                thermalDrawLayout(l, left, y)
+            }
+            y = endY + 2f * scale
+            recordCut((endY + y) / 2f)
         }
         if (settings.showCommercialReg && settings.commercialRegistration.isNotBlank()) {
             val l = buildStaticLayout("س.ت: ${settings.commercialRegistration}", infoPaint, contentWidth, Layout.Alignment.ALIGN_CENTER)
-            y += drawLayout(canvas, l, left, y) + 2f * scale
+            recordLayoutLineCuts(y, l)
+            val endY = y + l.height
+            if (shouldDrawRange(y, endY)) {
+                thermalDrawLayout(l, left, y)
+            }
+            y = endY + 2f * scale
+            recordCut((endY + y) / 2f)
         }
         if (settings.invoiceHeaderNotes.isNotBlank()) {
             val l = buildStaticLayout(settings.invoiceHeaderNotes, infoPaint, contentWidth, Layout.Alignment.ALIGN_CENTER)
-            y += drawLayout(canvas, l, left, y) + 2f * scale
+            recordLayoutLineCuts(y, l)
+            val endY = y + l.height
+            if (shouldDrawRange(y, endY)) {
+                thermalDrawLayout(l, left, y)
+            }
+            y = endY + 2f * scale
+            recordCut((endY + y) / 2f)
         }
 
         y += drawDivider(y)
+        recordCut(y)
 
         // 4. Invoice Title & Metadata
         val effectiveTitle = when {
@@ -1566,7 +2020,13 @@ object InvoiceRenderer {
             contentWidth,
             Layout.Alignment.ALIGN_CENTER
         )
-        y += drawLayout(canvas, titleLayout, left, y) + 4f * scale
+        recordLayoutLineCuts(y, titleLayout)
+        val titleEndY = y + titleLayout.height
+        if (shouldDrawRange(y, titleEndY)) {
+            thermalDrawLayout(titleLayout, left, y)
+        }
+        y = titleEndY + 4f * scale
+        recordCut((titleEndY + y) / 2f)
 
         val metaLines = mutableListOf<String>()
         metaLines.add("التاريخ: ${formatDate(document.dateMillis)}")
@@ -1585,47 +2045,71 @@ object InvoiceRenderer {
         metaLines.add("الدفع: ${document.paymentMethod}")
 
         val metaLayout = buildStaticLayout(metaLines.joinToString("\n"), infoPaint, contentWidth)
-        y += drawLayout(canvas, metaLayout, left, y) + 4f * scale
+        recordLayoutLineCuts(y, metaLayout)
+        val metaEndY = y + metaLayout.height
+        if (shouldDrawRange(y, metaEndY)) {
+            thermalDrawLayout(metaLayout, left, y)
+        }
+        y = metaEndY + 4f * scale
+        recordCut((metaEndY + y) / 2f)
 
         y += drawDivider(y)
+        recordCut(y)
 
         // 5. Items (2 lines per item: Line 1 = wrapped name [+ code], Line 2 = qty x price ..... subtotal)
         val itemNamePaint = thermalTextPaint(19f, true)
-        val itemNumPaint = thermalTextPaint(18f, false)
         val itemSubPaint = thermalTextPaint(18f, true).apply { textAlign = Paint.Align.LEFT }
         val itemQtyPaint = thermalTextPaint(18f, false).apply { textAlign = Paint.Align.RIGHT }
+        val lineH = (22f * scale).coerceAtLeast(16f)
 
         for ((idx, item) in document.items.withIndex()) {
+            val preSpan = precomputedItems?.getOrNull(idx)
+            if (preSpan != null && !shouldDrawRange(preSpan.startY, preSpan.bottomY)) {
+                y = preSpan.nextY
+                continue
+            }
+
+            val itemStartY = y
             val codeSuffix = if (settings.showItemCodes && item.code.isNotBlank()) " [${item.code}]" else ""
             val nameText = "${idx + 1}. ${item.name}$codeSuffix"
             val nameLayout = buildStaticLayout(nameText, itemNamePaint, contentWidth)
-            y += drawLayout(canvas, nameLayout, left, y) + 2f * scale
+            recordLayoutLineCuts(y, nameLayout)
+            val nameH = nameLayout.height.toFloat()
+            val priceTopY = itemStartY + nameH + 2f * scale
+            val itemBottomY = priceTopY + lineH
+            val nextItemY = itemBottomY + 4f * scale
 
-            val lineH = (22f * scale).coerceAtLeast(16f)
-            if (canvas != null) {
+            if (shouldDrawRange(itemStartY, itemBottomY)) {
+                thermalDrawLayout(nameLayout, left, itemStartY)
                 val qtyPriceStr = "${formatQty(item.quantity)} × ${formatMoney(item.unitPrice)}"
                 val subStr = "${formatMoney(item.subtotal)} $currency"
-                val baseline = y + lineH * 0.78f
-                canvas.drawText(qtyPriceStr, right, baseline, itemQtyPaint)
-                canvas.drawText(subStr, left, baseline, itemSubPaint)
+                val baseline = priceTopY + lineH * 0.78f + canvasYOffset
+                canvas?.drawText(qtyPriceStr, right, baseline, itemQtyPaint)
+                canvas?.drawText(subStr, left, baseline, itemSubPaint)
             }
-            y += lineH + 4f * scale
+
+            itemSpansOut?.add(ThermalItemSpan(startY = itemStartY, bottomY = itemBottomY, nextY = nextItemY))
+            recordCut((itemBottomY + nextItemY) / 2f)
+            y = nextItemY
         }
 
         y += drawDivider(y)
+        recordCut(y)
 
         // 6. Totals
         fun drawTotalRow(label: String, value: String, bold: Boolean = false, big: Boolean = false) {
             val sz = if (big) 22f else 18f
             val rowH = ((sz + 6f) * scale).coerceAtLeast(18f)
-            if (canvas != null) {
+            val rowEndY = y + rowH
+            if (shouldDrawRange(y, rowEndY)) {
                 val rPaint = thermalTextPaint(sz, bold).apply { textAlign = Paint.Align.RIGHT }
                 val lPaint = thermalTextPaint(sz, bold).apply { textAlign = Paint.Align.LEFT }
-                val baseline = y + rowH * 0.78f
-                canvas.drawText(label, right, baseline, rPaint)
-                canvas.drawText(value, left, baseline, lPaint)
+                val baseline = y + rowH * 0.78f + canvasYOffset
+                canvas?.drawText(label, right, baseline, rPaint)
+                canvas?.drawText(value, left, baseline, lPaint)
             }
-            y += rowH + 2f * scale
+            y = rowEndY + 2f * scale
+            recordCut((rowEndY + y) / 2f)
         }
 
         drawTotalRow("المجموع الفرعي:", "${formatMoney(document.subtotal)} $currency")
@@ -1658,18 +2142,26 @@ object InvoiceRenderer {
         if (qrPayload != null) {
             y += 8f * scale
             val qrSize = (180f * scale).roundToInt().coerceIn(100, contentWidth)
-            if (canvas != null) {
-                val qrBmp = generateQrBitmap(qrPayload, qrSize, monochrome = true)
+            val qrEndY = y + qrSize
+            if (shouldDrawRange(y, qrEndY)) {
+                val qrBmp = preGeneratedQr ?: generateQrBitmap(qrPayload, qrSize, monochrome = true)
                 if (qrBmp != null) {
                     val qrX = (width - qrSize) / 2f
-                    canvas.drawBitmap(qrBmp, qrX, y, Paint().apply { isAntiAlias = false; isFilterBitmap = false })
+                    canvas?.drawBitmap(qrBmp, qrX, y + canvasYOffset, Paint().apply { isAntiAlias = false; isFilterBitmap = false })
                 }
             }
-            y += qrSize + 4f * scale
+            y = qrEndY + 4f * scale
+            recordCut((qrEndY + y) / 2f)
             if (settings.invoiceQrCaption.isNotBlank()) {
                 val capPaint = thermalTextPaint(16f, false)
                 val capLayout = buildStaticLayout(settings.invoiceQrCaption, capPaint, contentWidth, Layout.Alignment.ALIGN_CENTER)
-                y += drawLayout(canvas, capLayout, left, y) + 4f * scale
+                recordLayoutLineCuts(y, capLayout)
+                val capEndY = y + capLayout.height
+                if (shouldDrawRange(y, capEndY)) {
+                    thermalDrawLayout(capLayout, left, y)
+                }
+                y = capEndY + 4f * scale
+                recordCut((capEndY + y) / 2f)
             }
         }
 
@@ -1679,25 +2171,38 @@ object InvoiceRenderer {
             val bcW = (contentWidth * 0.85f).roundToInt().coerceAtLeast(140)
             val bcH = (56f * scale).roundToInt().coerceAtLeast(36)
             val invCode = document.formattedNumber.ifBlank { com.example.util.InvoiceNumbering.format(document.invoiceNumber) }
-            if (canvas != null) {
-                val bcBmp = generateCode128Bitmap(invCode, bcW, bcH)
+            val bcEndY = y + bcH
+            if (shouldDrawRange(y, bcEndY)) {
+                val bcBmp = preGeneratedBarcode ?: generateCode128Bitmap(invCode, bcW, bcH)
                 if (bcBmp != null) {
                     val bcX = (width - bcW) / 2f
-                    canvas.drawBitmap(bcBmp, bcX, y, Paint().apply { isAntiAlias = false; isFilterBitmap = false })
+                    canvas?.drawBitmap(bcBmp, bcX, y + canvasYOffset, Paint().apply { isAntiAlias = false; isFilterBitmap = false })
                 }
             }
-            y += bcH + 2f * scale
+            y = bcEndY + 2f * scale
             val bcTextPaint = thermalTextPaint(15f, false)
             val bcLayout = buildStaticLayout(invCode, bcTextPaint, contentWidth, Layout.Alignment.ALIGN_CENTER)
-            y += drawLayout(canvas, bcLayout, left, y) + 4f * scale
+            val bcTxtEndY = y + bcLayout.height
+            if (shouldDrawRange(y, bcTxtEndY)) {
+                thermalDrawLayout(bcLayout, left, y)
+            }
+            y = bcTxtEndY + 4f * scale
+            recordCut((bcTxtEndY + y) / 2f)
         }
 
         // 9. Terms & Conditions
         if (settings.showInvoiceTerms && settings.invoiceTerms.isNotBlank()) {
             y += drawDivider(y)
+            recordCut(y)
             val termsPaint = thermalTextPaint(15f, false)
             val termsLayout = buildStaticLayout(settings.invoiceTerms, termsPaint, contentWidth, Layout.Alignment.ALIGN_CENTER)
-            y += drawLayout(canvas, termsLayout, left, y) + 4f * scale
+            recordLayoutLineCuts(y, termsLayout)
+            val termsEndY = y + termsLayout.height
+            if (shouldDrawRange(y, termsEndY)) {
+                thermalDrawLayout(termsLayout, left, y)
+            }
+            y = termsEndY + 4f * scale
+            recordCut((termsEndY + y) / 2f)
         }
 
         // 10. Footer Notes
@@ -1705,7 +2210,13 @@ object InvoiceRenderer {
             y += 4f * scale
             val footerPaint = thermalTextPaint(16f, true)
             val footerLayout = buildStaticLayout(settings.invoiceFooterNotes, footerPaint, contentWidth, Layout.Alignment.ALIGN_CENTER)
-            y += drawLayout(canvas, footerLayout, left, y) + 8f * scale
+            recordLayoutLineCuts(y, footerLayout)
+            val footerEndY = y + footerLayout.height
+            if (shouldDrawRange(y, footerEndY)) {
+                thermalDrawLayout(footerLayout, left, y)
+            }
+            y = footerEndY + 8f * scale
+            recordCut((footerEndY + y) / 2f)
         }
 
         y += 16f * scale

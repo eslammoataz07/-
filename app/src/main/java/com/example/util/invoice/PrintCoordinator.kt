@@ -11,11 +11,20 @@ import android.print.PrintDocumentAdapter
 import android.print.PrintDocumentInfo
 import android.print.PrintManager
 import android.widget.Toast
+import com.example.data.local.AppDatabase
+import com.example.data.model.SaleEntity
+import com.example.data.model.SaleItemEntity
 import com.example.data.model.StoreSettingsEntity
+import com.example.data.repository.StoreRepository
 import com.example.util.ShareHelper
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -30,6 +39,8 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.net.ConnectException
 import java.net.SocketTimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 enum class PrintRoute {
     DIRECT_THERMAL,
@@ -48,14 +59,18 @@ data class PrintJobResult(
     val success: Boolean,
     val message: String,
     val error: Throwable? = null,
-    val retryAction: (suspend () -> PrintJobResult)? = null
+    val retryAction: (suspend () -> PrintJobResult)? = null,
+    val partialBytesSent: Int = 0,
+    val mayDuplicateOnRetry: Boolean = false
 )
 
 data class FailedPrintState(
     val message: String,
     val document: InvoiceDocument,
     val settings: StoreSettingsEntity,
-    val retry: () -> Unit
+    val retry: () -> Unit,
+    val mayDuplicateOnRetry: Boolean = false,
+    val partialBytesSent: Int = 0
 )
 
 class PrintCoordinator(
@@ -66,6 +81,17 @@ class PrintCoordinator(
     companion object {
         val printMutex = Mutex()
         private val coordinatorScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+        private data class ActivePrintHandle(
+            val ioJob: Job?,
+            val cancelledFlag: AtomicBoolean,
+            val transport: PrinterTransport? = null
+        )
+
+        private val cancelLock = Any()
+
+        @Volatile
+        private var activeHandle: ActivePrintHandle? = null
 
         private val _failedPrintState = MutableStateFlow<FailedPrintState?>(null)
         val failedPrintState: StateFlow<FailedPrintState?> = _failedPrintState.asStateFlow()
@@ -78,6 +104,22 @@ class PrintCoordinator(
 
         fun dismissFailedPrintState() {
             _failedPrintState.value = null
+        }
+
+        /**
+         * Cancels the active direct thermal print job (if any) and closes its transport
+         * immediately so any blocking socket connect/write unblocks cleanly.
+         */
+        fun cancelCurrentPrint(): Boolean {
+            val handle = synchronized(cancelLock) { activeHandle } ?: return false
+            handle.cancelledFlag.set(true)
+            handle.transport?.let { t ->
+                coordinatorScope.launch(Dispatchers.IO) {
+                    runCatching { t.close() }
+                }
+            }
+            handle.ioJob?.cancel(CancellationException("تم إلغاء الطباعة."))
+            return true
         }
 
         /**
@@ -133,9 +175,27 @@ class PrintCoordinator(
                 is PrinterPermissionDeniedException, is SecurityException ->
                     error.message?.takeIf { it.isNotBlank() && it.contains("صلاحية") }
                         ?: "تم رفض صلاحية الاتصال بالطابعة. يرجى منح الصلاحية المطلوبة."
-                is PrinterConnectionTimeoutException, is SocketTimeoutException, is ConnectException ->
-                    error.message?.takeIf { it.isNotBlank() && (it.contains("مهلة") || it.contains("رفض") || it.contains("الاتصال")) }
-                        ?: "تعذر الاتصال بالطابعة أو انتهاء مهلة الاتصال أو رفض الاتصال. تأكد من تشغيل الطابعة وعنوانها."
+                is PrinterCancelledException ->
+                    error.message?.takeIf { it.isNotBlank() }
+                        ?: "تم إلغاء الطباعة."
+                is ThermalInvoiceTooLongException ->
+                    error.message?.takeIf { it.isNotBlank() }
+                        ?: "الفاتورة طويلة جداً للطباعة الحرارية المباشرة. يُرجى طباعتها بصيغة PDF أو تقسيمها."
+                is PrinterConnectionTimeoutException, is SocketTimeoutException ->
+                    error.message?.takeIf {
+                        it.isNotBlank() && (
+                            it.contains("لا تستجيب") ||
+                                it.contains("مهلة")
+                            )
+                    } ?: "الطابعة لا تستجيب، تأكد من التشغيل والورق. تعذر الاتصال بالطابعة أو انتهت مهلة الاتصال."
+                is ConnectException ->
+                    error.message?.takeIf {
+                        it.isNotBlank() && (
+                            it.contains("رفض") ||
+                                it.contains("لا تستجيب") ||
+                                it.contains("الاتصال")
+                            )
+                    } ?: "تم رفض الاتصال بالطابعة. تأكد من تشغيل الطابعة وصحة العنوان والمنفذ."
                 is PrinterDisconnectedException ->
                     error.message?.takeIf { it.isNotBlank() && it.contains("غير متصلة") }
                         ?: "الطابعة غير متصلة أو غير موجودة. تحقق من توصيل الطابعة وتشغيلها."
@@ -157,25 +217,46 @@ class PrintCoordinator(
                 if (prefs.bluetoothAddress.isBlank()) {
                     throw NoPrinterSelectedException("لا توجد طابعة مختارة عبر البلوتوث. يرجى اختيار طابعة مقترنة من إعدادات الطباعة.")
                 }
-                BluetoothTransport(context, prefs.bluetoothAddress)
+                BluetoothTransport(
+                    context = context,
+                    macAddress = prefs.bluetoothAddress,
+                    connectTimeoutMs = prefs.connectTimeoutMs,
+                    writeTimeoutMs = prefs.sliceWriteTimeoutMs
+                )
             }
             PrinterConnectionType.BLE -> {
                 if (prefs.bleAddress.isBlank()) {
                     throw NoPrinterSelectedException("لا توجد طابعة مختارة عبر BLE. يرجى البحث عن طابعة BLE واختيارها من إعدادات الطباعة.")
                 }
-                BleTransport(context, prefs.bleAddress)
+                BleTransport(
+                    context = context,
+                    macAddress = prefs.bleAddress,
+                    connectTimeoutMs = prefs.connectTimeoutMs,
+                    writeTimeoutMs = prefs.sliceWriteTimeoutMs
+                )
             }
             PrinterConnectionType.WIFI -> {
                 if (prefs.wifiHost.isBlank()) {
                     throw NoPrinterSelectedException("لا توجد طابعة مختارة عبر الشبكة. يرجى إدخال عنوان IP للطابعة.")
                 }
-                NetworkTransport(prefs.wifiHost, prefs.wifiPort)
+                NetworkTransport(
+                    host = prefs.wifiHost,
+                    port = prefs.wifiPort,
+                    connectTimeoutMs = prefs.connectTimeoutMs.toInt(),
+                    writeTimeoutMs = prefs.sliceWriteTimeoutMs.toInt()
+                )
             }
             PrinterConnectionType.USB -> {
                 if (prefs.usbVendorId <= 0 && prefs.usbProductId <= 0 && prefs.usbDeviceName.isBlank()) {
                     throw NoPrinterSelectedException("لا توجد طابعة مختارة عبر USB. يرجى اختيار طابعة USB من إعدادات الطباعة.")
                 }
-                UsbTransport(context, prefs.usbVendorId, prefs.usbProductId, prefs.usbDeviceName)
+                UsbTransport(
+                    context = context,
+                    vendorId = prefs.usbVendorId,
+                    productId = prefs.usbProductId,
+                    deviceName = prefs.usbDeviceName,
+                    transferTimeoutMs = prefs.sliceWriteTimeoutMs.toInt()
+                )
             }
             PrinterConnectionType.SYSTEM, PrinterConnectionType.EXTERNAL_APP -> {
                 throw NoPrinterSelectedException("لا توجد طابعة حرارية مباشرة مختارة. اختر بلوتوث أو BLE أو Wi-Fi أو USB من إعدادات الطابعة.")
@@ -183,10 +264,383 @@ class PrintCoordinator(
         }
     }
 
+    private suspend fun <T> runBlockingIoWithTimeout(
+        timeoutMs: Long,
+        transport: PrinterTransport,
+        cancelledFlag: AtomicBoolean,
+        stepTimedOutFlag: AtomicBoolean,
+        overallTimedOutFlag: AtomicBoolean,
+        onTimeoutException: () -> Throwable,
+        block: suspend () -> T
+    ): T {
+        if (cancelledFlag.get()) throw PrinterCancelledException()
+        if (overallTimedOutFlag.get() || stepTimedOutFlag.get()) throw onTimeoutException()
+
+        return coroutineScope {
+            val worker = async(Dispatchers.IO) {
+                runCatching { block() }
+            }
+            val watchdog = launch(Dispatchers.Default) {
+                delay(timeoutMs.coerceAtLeast(1L))
+                if (worker.isActive) {
+                    stepTimedOutFlag.set(true)
+                    runCatching {
+                        withContext(NonCancellable + Dispatchers.IO) {
+                            transport.close()
+                        }
+                    }
+                    worker.cancel(CancellationException("PRINT_STEP_TIMEOUT"))
+                }
+            }
+            try {
+                val res = worker.await()
+                if (cancelledFlag.get()) throw PrinterCancelledException()
+                if (overallTimedOutFlag.get() || stepTimedOutFlag.get()) {
+                    val underlying = res.exceptionOrNull()
+                    if (underlying is PrinterWriteException && underlying.partialBytesSent > 0) {
+                        val baseTimeout = onTimeoutException()
+                        throw PrinterWriteException(
+                            message = baseTimeout.message ?: "الطابعة لا تستجيب، تأكد من التشغيل والورق.",
+                            cause = underlying,
+                            partialBytesSent = underlying.partialBytesSent
+                        )
+                    }
+                    throw onTimeoutException()
+                }
+                res.getOrThrow()
+            } catch (ce: CancellationException) {
+                when {
+                    cancelledFlag.get() -> throw PrinterCancelledException()
+                    overallTimedOutFlag.get() || stepTimedOutFlag.get() -> throw onTimeoutException()
+                    else -> throw ce
+                }
+            } catch (t: Throwable) {
+                if (cancelledFlag.get()) throw PrinterCancelledException()
+                if (overallTimedOutFlag.get() || stepTimedOutFlag.get()) {
+                    if (t is PrinterWriteException && t.partialBytesSent > 0) {
+                        val baseTimeout = onTimeoutException()
+                        throw PrinterWriteException(
+                            message = baseTimeout.message ?: "الطابعة لا تستجيب، تأكد من التشغيل والورق.",
+                            cause = t,
+                            partialBytesSent = t.partialBytesSent
+                        )
+                    }
+                    throw onTimeoutException()
+                }
+                throw t
+            } finally {
+                watchdog.cancel()
+                if (worker.isActive) {
+                    worker.cancel()
+                }
+            }
+        }
+    }
+
+    private suspend fun runThermalSession(
+        prefs: PrinterPreferencesData,
+        overrideTransport: PrinterTransport?,
+        prepareBeforeConnect: suspend () -> Unit = {},
+        streamAndWrite: suspend (copies: Int, sliceDelay: Long, writeChunk: suspend (ByteArray) -> Unit) -> Unit,
+        successMessage: (copies: Int) -> String,
+        failedStateFactory: ((arabicError: String, mayDuplicate: Boolean, partialBytes: Int) -> FailedPrintState?)? = null,
+        retryActionFactory: () -> (suspend () -> PrintJobResult)
+    ): PrintJobResult {
+        val connectTimeoutMs = prefs.connectTimeoutMs.coerceIn(
+            PrinterPrefs.MIN_CONNECT_TIMEOUT_MS,
+            PrinterPrefs.MAX_CONNECT_TIMEOUT_MS
+        )
+        val sliceWriteTimeoutMs = prefs.sliceWriteTimeoutMs.coerceIn(
+            PrinterPrefs.MIN_SLICE_WRITE_TIMEOUT_MS,
+            PrinterPrefs.MAX_SLICE_WRITE_TIMEOUT_MS
+        )
+        val jobTimeoutMs = prefs.jobTimeoutMs.coerceIn(
+            PrinterPrefs.MIN_JOB_TIMEOUT_MS,
+            PrinterPrefs.MAX_JOB_TIMEOUT_MS
+        )
+        val totalCopies = prefs.copies.coerceIn(1, 5)
+        val sliceDelay = prefs.sliceDelayMs.coerceIn(0L, 200L)
+        val drainDelay = prefs.closeDrainDelayMs.coerceIn(0L, 5000L)
+
+        return printMutex.withLock {
+            _isPrinting.value = true
+            val startTime = System.currentTimeMillis()
+            val bytesSentCounter = AtomicInteger(0)
+            val connectStarted = AtomicBoolean(false)
+            val writeStarted = AtomicBoolean(false)
+            val cancelledFlag = AtomicBoolean(false)
+            val stepTimedOutFlag = AtomicBoolean(false)
+            val overallTimedOutFlag = AtomicBoolean(false)
+            var transport: PrinterTransport? = null
+
+            synchronized(cancelLock) {
+                activeHandle = ActivePrintHandle(
+                    ioJob = null,
+                    cancelledFlag = cancelledFlag,
+                    transport = null
+                )
+            }
+
+            try {
+                prepareBeforeConnect()
+                if (cancelledFlag.get()) throw PrinterCancelledException()
+
+                val createdTransport = overrideTransport ?: createTransport(prefs)
+                transport = createdTransport
+                synchronized(cancelLock) {
+                    activeHandle = ActivePrintHandle(null, cancelledFlag, createdTransport)
+                }
+                if (cancelledFlag.get()) throw PrinterCancelledException()
+
+                coroutineScope {
+                    val ioJob = launch(Dispatchers.IO) {
+                        try {
+                            connectStarted.set(true)
+                            runBlockingIoWithTimeout(
+                                timeoutMs = connectTimeoutMs,
+                                transport = createdTransport,
+                                cancelledFlag = cancelledFlag,
+                                stepTimedOutFlag = stepTimedOutFlag,
+                                overallTimedOutFlag = overallTimedOutFlag,
+                                onTimeoutException = {
+                                    PrinterConnectionTimeoutException(
+                                        "الطابعة لا تستجيب، تأكد من التشغيل والورق (انتهت مهلة الاتصال)."
+                                    )
+                                }
+                            ) {
+                                createdTransport.connect()
+                            }
+
+                            if (cancelledFlag.get()) throw PrinterCancelledException()
+                            if (overallTimedOutFlag.get()) {
+                                throw PrinterConnectionTimeoutException(
+                                    "الطابعة لا تستجيب، تأكد من التشغيل والورق (انتهت مهلة مهمة الطباعة)."
+                                )
+                            }
+
+                            writeStarted.set(true)
+                            val sendChunk: suspend (ByteArray) -> Unit = { chunk ->
+                                if (chunk.isNotEmpty()) {
+                                    if (cancelledFlag.get()) throw PrinterCancelledException()
+                                    if (overallTimedOutFlag.get()) {
+                                        throw PrinterWriteException(
+                                            "الطابعة لا تستجيب، تأكد من التشغيل والورق (انتهت مهلة مهمة الطباعة)."
+                                        )
+                                    }
+                                    try {
+                                        runBlockingIoWithTimeout(
+                                            timeoutMs = sliceWriteTimeoutMs,
+                                            transport = createdTransport,
+                                            cancelledFlag = cancelledFlag,
+                                            stepTimedOutFlag = stepTimedOutFlag,
+                                            overallTimedOutFlag = overallTimedOutFlag,
+                                            onTimeoutException = {
+                                                PrinterWriteException(
+                                                    "الطابعة لا تستجيب، تأكد من التشغيل والورق (انتهت مهلة الإرسال)."
+                                                )
+                                            }
+                                        ) {
+                                            createdTransport.write(chunk)
+                                        }
+                                        bytesSentCounter.addAndGet(chunk.size)
+                                    } catch (pwe: PrinterWriteException) {
+                                        if (pwe.partialBytesSent > 0) {
+                                            bytesSentCounter.addAndGet(pwe.partialBytesSent)
+                                        }
+                                        throw pwe
+                                    }
+                                }
+                            }
+
+                            streamAndWrite(totalCopies, sliceDelay, sendChunk)
+
+                            if (cancelledFlag.get()) throw PrinterCancelledException()
+                            lastAppliedDrainDelayMs = drainDelay
+                            if (drainDelay > 0L) {
+                                delay(drainDelay)
+                            }
+                        } catch (ce: CancellationException) {
+                            when {
+                                cancelledFlag.get() -> throw PrinterCancelledException()
+                                overallTimedOutFlag.get() -> {
+                                    if (writeStarted.get()) {
+                                        throw PrinterWriteException("الطابعة لا تستجيب، تأكد من التشغيل والورق (انتهت مهلة مهمة الطباعة).")
+                                    } else {
+                                        throw PrinterConnectionTimeoutException("الطابعة لا تستجيب، تأكد من التشغيل والورق (انتهت مهلة مهمة الطباعة).")
+                                    }
+                                }
+                                stepTimedOutFlag.get() -> {
+                                    if (writeStarted.get()) {
+                                        throw PrinterWriteException("الطابعة لا تستجيب، تأكد من التشغيل والورق (انتهت مهلة الإرسال).")
+                                    } else {
+                                        throw PrinterConnectionTimeoutException("الطابعة لا تستجيب، تأكد من التشغيل والورق (انتهت مهلة الاتصال).")
+                                    }
+                                }
+                                else -> throw ce
+                            }
+                        }
+                    }
+
+                    synchronized(cancelLock) {
+                        activeHandle = ActivePrintHandle(
+                            ioJob = ioJob,
+                            cancelledFlag = cancelledFlag,
+                            transport = createdTransport
+                        )
+                    }
+                    if (cancelledFlag.get()) {
+                        runCatching {
+                            withContext(NonCancellable + Dispatchers.IO) {
+                                createdTransport.close()
+                            }
+                        }
+                        ioJob.cancel(CancellationException("تم إلغاء الطباعة."))
+                    }
+
+                    val jobWatchdog = launch(Dispatchers.Default) {
+                        delay(jobTimeoutMs)
+                        if (ioJob.isActive) {
+                            overallTimedOutFlag.set(true)
+                            runCatching {
+                                withContext(NonCancellable + Dispatchers.IO) {
+                                    createdTransport.close()
+                                }
+                            }
+                            ioJob.cancel(CancellationException("PRINT_JOB_TIMEOUT"))
+                        }
+                    }
+
+                    try {
+                        ioJob.join()
+                    } finally {
+                        jobWatchdog.cancel()
+                    }
+                }
+
+                val duration = (System.currentTimeMillis() - startTime).coerceAtLeast(0L)
+                val totalSent = bytesSentCounter.get()
+                PrintDiagnosticLogger.record(
+                    context = context,
+                    route = PrintRoute.DIRECT_THERMAL,
+                    connectionType = prefs.connectionType,
+                    bytesSent = totalSent,
+                    durationMs = duration,
+                    error = null,
+                    phase = "COMPLETED"
+                )
+                if (failedStateFactory != null) {
+                    _failedPrintState.value = null
+                }
+                PrintJobResult(
+                    success = true,
+                    message = successMessage(totalCopies),
+                    partialBytesSent = totalSent,
+                    mayDuplicateOnRetry = false
+                )
+            } catch (t: Throwable) {
+                val duration = (System.currentTimeMillis() - startTime).coerceAtLeast(0L)
+                val totalSent = bytesSentCounter.get()
+                val isCancelled = cancelledFlag.get() || t is PrinterCancelledException
+                if (!isCancelled && t is CancellationException) {
+                    // External cancellation of the caller coroutine itself: ensure clean diagnostic and rethrow
+                    PrintDiagnosticLogger.record(
+                        context = context,
+                        route = PrintRoute.DIRECT_THERMAL,
+                        connectionType = prefs.connectionType,
+                        bytesSent = totalSent,
+                        durationMs = duration,
+                        error = PrinterCancelledException(),
+                        phase = "CANCELLED"
+                    )
+                    throw t
+                }
+
+                val mappedError = when {
+                    isCancelled -> PrinterCancelledException()
+                    overallTimedOutFlag.get() || stepTimedOutFlag.get() -> {
+                        if (writeStarted.get()) {
+                            if (t is PrinterWriteException && t.message?.contains("لا تستجيب") == true) {
+                                t
+                            } else {
+                                PrinterWriteException(
+                                    message = "الطابعة لا تستجيب، تأكد من التشغيل والورق (انتهت مهلة الإرسال).",
+                                    cause = t
+                                )
+                            }
+                        } else {
+                            if (t is PrinterConnectionTimeoutException && t.message?.contains("لا تستجيب") == true) {
+                                t
+                            } else {
+                                PrinterConnectionTimeoutException(
+                                    message = "الطابعة لا تستجيب، تأكد من التشغيل والورق (انتهت مهلة الاتصال).",
+                                    cause = t
+                                )
+                            }
+                        }
+                    }
+                    else -> t
+                }
+                val phase = when {
+                    isCancelled -> "CANCELLED"
+                    writeStarted.get() && totalSent > 0 -> "WRITE_PARTIAL"
+                    writeStarted.get() -> "WRITE"
+                    connectStarted.get() -> "CONNECT"
+                    else -> "PREPARE"
+                }
+
+                PrintDiagnosticLogger.record(
+                    context = context,
+                    route = PrintRoute.DIRECT_THERMAL,
+                    connectionType = prefs.connectionType,
+                    bytesSent = totalSent,
+                    durationMs = duration,
+                    error = mappedError,
+                    phase = phase
+                )
+
+                val baseArabicError = mapExceptionToArabicMessage(mappedError)
+                val mayDuplicate = !isCancelled && writeStarted.get() && totalSent > 0
+                val finalArabicError = if (mayDuplicate && !baseArabicError.contains("قد تُطبع نسخة مكررة عند الإعادة")) {
+                    "$baseArabicError — تنبيه: قد تُطبع نسخة مكررة عند الإعادة"
+                } else {
+                    baseArabicError
+                }
+
+                if (failedStateFactory != null) {
+                    _failedPrintState.value = if (isCancelled) {
+                        null
+                    } else {
+                        failedStateFactory(finalArabicError, mayDuplicate, totalSent)
+                    }
+                }
+
+                PrintJobResult(
+                    success = false,
+                    message = finalArabicError,
+                    error = mappedError,
+                    retryAction = if (isCancelled) null else retryActionFactory(),
+                    partialBytesSent = totalSent,
+                    mayDuplicateOnRetry = mayDuplicate
+                )
+            } finally {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    try {
+                        transport?.close()
+                    } catch (_: Throwable) {
+                    }
+                }
+                synchronized(cancelLock) {
+                    activeHandle = null
+                }
+                _isPrinting.value = false
+            }
+        }
+    }
+
     /**
      * Suspending direct thermal print execution serialized by a single Mutex.
-     * Connects, writes 1..copies sequentially (with slice delay), waits `closeDrainDelayMs`
-     * after the final write, and then closes the transport.
+     * Validates height, connects with timeout, streams vertical strips slice-by-slice in
+     * constant O(1) memory, waits `closeDrainDelayMs` after final write, and closes cleanly.
      */
     suspend fun executeThermalPrint(
         document: InvoiceDocument,
@@ -194,122 +648,85 @@ class PrintCoordinator(
         prefs: PrinterPreferencesData = PrinterPrefs.load(context),
         overrideTransport: PrinterTransport? = null
     ): PrintJobResult {
-        return printMutex.withLock {
-            _isPrinting.value = true
-            val startTime = System.currentTimeMillis()
-            var totalBytesSent = 0
-            var transport: PrinterTransport? = null
-            try {
-                transport = overrideTransport ?: createTransport(prefs)
-                val spec = PaperSpec.fromCode(settings.invoicePaperSize)
-
-                val job = withContext(Dispatchers.Default) {
-                    val bitmap = InvoiceRenderer.renderThermalBitmap(
+        val spec = PaperSpec.fromCode(settings.invoicePaperSize)
+        return runThermalSession(
+            prefs = prefs,
+            overrideTransport = overrideTransport,
+            prepareBeforeConnect = {
+                withContext(Dispatchers.Default) {
+                    val measured = InvoiceRenderer.measureThermalHeight(
                         context = context,
                         document = document,
                         settings = settings,
                         spec = spec,
                         customDotsWidth = prefs.customDotsWidth
                     )
-                    InvoiceRenderer.encodeBitmapToEscPosJob(
-                        bitmap = bitmap,
+                    if (measured > InvoiceRenderer.MAX_THERMAL_STREAM_HEIGHT_PX) {
+                        throw ThermalInvoiceTooLongException(
+                            "الفاتورة طويلة جداً للطباعة الحرارية المباشرة (الارتفاع $measured نقطة يتجاوز الحد الأقصى ${InvoiceRenderer.MAX_THERMAL_STREAM_HEIGHT_PX}). يُرجى طباعتها بصيغة PDF أو تقسيمها."
+                        )
+                    }
+                }
+            },
+            streamAndWrite = { totalCopies, sliceDelay, writeChunk ->
+                for (copyIndex in 1..totalCopies) {
+                    var sentAnySliceInCopy = false
+                    InvoiceRenderer.streamThermalEscPosJob(
+                        context = context,
+                        document = document,
+                        settings = settings,
+                        spec = spec,
+                        customDotsWidth = prefs.customDotsWidth,
+                        maxStripHeightPx = InvoiceRenderer.DEFAULT_THERMAL_STRIP_HEIGHT_PX,
                         maxSliceRows = prefs.sliceHeight,
                         feedLines = EscPosEncoder.DEFAULT_FEED_LINES,
                         cutPaper = prefs.cutPaper,
                         openCashDrawer = prefs.openCashDrawer,
-                        rasterMode = prefs.rasterCommandMode
-                    )
-                }
-
-                val totalCopies = prefs.copies.coerceIn(1, 5)
-                val sliceDelay = prefs.sliceDelayMs.coerceIn(0L, 200L)
-                val drainDelay = prefs.closeDrainDelayMs.coerceIn(0L, 5000L)
-
-                withContext(Dispatchers.IO) {
-                    transport.connect()
-                    for (copyIndex in 1..totalCopies) {
-                        if (job.headerBytes.isNotEmpty()) {
-                            transport.write(job.headerBytes)
-                            totalBytesSent += job.headerBytes.size
-                        }
-                        for ((sliceIdx, sliceBytes) in job.rasterSlices.withIndex()) {
-                            transport.write(sliceBytes)
-                            totalBytesSent += sliceBytes.size
-                            if (sliceDelay > 0L && sliceIdx < job.rasterSlices.lastIndex) {
+                        rasterMode = prefs.rasterCommandMode,
+                        onHeaderBytes = { headerBytes ->
+                            writeChunk(headerBytes)
+                        },
+                        onSliceBytes = { sliceBytes ->
+                            if (sentAnySliceInCopy && sliceDelay > 0L) {
                                 delay(sliceDelay)
                             }
+                            writeChunk(sliceBytes)
+                            sentAnySliceInCopy = true
+                        },
+                        onFooterBytes = { footerBytes ->
+                            writeChunk(footerBytes)
                         }
-                        if (job.footerBytes.isNotEmpty()) {
-                            transport.write(job.footerBytes)
-                            totalBytesSent += job.footerBytes.size
-                        }
-                        if (copyIndex < totalCopies && sliceDelay > 0L) {
-                            delay(sliceDelay * 2)
-                        }
-                    }
-                    // Wait closeDrainDelayMs after the last write and BEFORE close()
-                    // so the final lines and cut command are not truncated.
-                    lastAppliedDrainDelayMs = drainDelay
-                    if (drainDelay > 0L) {
-                        delay(drainDelay)
+                    )
+                    if (copyIndex < totalCopies && sliceDelay > 0L) {
+                        delay(sliceDelay * 2)
                     }
                 }
-
-                val duration = (System.currentTimeMillis() - startTime).coerceAtLeast(0L)
-                PrintDiagnosticLogger.record(
-                    context = context,
-                    route = PrintRoute.DIRECT_THERMAL,
-                    connectionType = prefs.connectionType,
-                    bytesSent = totalBytesSent,
-                    durationMs = duration,
-                    error = null
-                )
-
-                _failedPrintState.value = null
-                val msg = if (totalCopies > 1) {
+            },
+            successMessage = { totalCopies ->
+                if (totalCopies > 1) {
                     "تمت طباعة الفاتورة بنجاح ($totalCopies نسخ)"
                 } else {
                     "تمت طباعة الفاتورة بنجاح"
                 }
-                PrintJobResult(success = true, message = msg)
-            } catch (t: Throwable) {
-                val duration = (System.currentTimeMillis() - startTime).coerceAtLeast(0L)
-                PrintDiagnosticLogger.record(
-                    context = context,
-                    route = PrintRoute.DIRECT_THERMAL,
-                    connectionType = prefs.connectionType,
-                    bytesSent = totalBytesSent,
-                    durationMs = duration,
-                    error = t
-                )
-                val arabicError = mapExceptionToArabicMessage(t)
-                val retryLambda: suspend () -> PrintJobResult = {
-                    executeThermalPrint(document, settings, prefs, overrideTransport)
-                }
-                _failedPrintState.value = FailedPrintState(
+            },
+            failedStateFactory = { arabicError, mayDuplicate, partialBytes ->
+                FailedPrintState(
                     message = arabicError,
                     document = document,
                     settings = settings,
+                    mayDuplicateOnRetry = mayDuplicate,
+                    partialBytesSent = partialBytes,
                     retry = {
                         coordinatorScope.launch {
                             executeThermalPrint(document, settings, prefs, overrideTransport)
                         }
                     }
                 )
-                PrintJobResult(
-                    success = false,
-                    message = arabicError,
-                    error = t,
-                    retryAction = retryLambda
-                )
-            } finally {
-                try {
-                    transport?.close()
-                } catch (_: Throwable) {
-                }
-                _isPrinting.value = false
+            },
+            retryActionFactory = {
+                { executeThermalPrint(document, settings, prefs, overrideTransport) }
             }
-        }
+        )
     }
 
     /**
@@ -345,13 +762,10 @@ class PrintCoordinator(
             }
         }
 
-        return printMutex.withLock {
-            _isPrinting.value = true
-            val startTime = System.currentTimeMillis()
-            var totalBytesSent = 0
-            var transport: PrinterTransport? = null
-            try {
-                transport = overrideTransport ?: createTransport(prefs)
+        return runThermalSession(
+            prefs = prefs,
+            overrideTransport = overrideTransport,
+            streamAndWrite = { _, sliceDelay, writeChunk ->
                 val job = withContext(Dispatchers.Default) {
                     InvoiceRenderer.encodeBitmapToEscPosJob(
                         bitmap = calBitmap,
@@ -362,65 +776,21 @@ class PrintCoordinator(
                         rasterMode = prefs.rasterCommandMode
                     )
                 }
-                val sliceDelay = prefs.sliceDelayMs.coerceIn(0L, 200L)
-                val drainDelay = prefs.closeDrainDelayMs.coerceIn(0L, 5000L)
-
-                withContext(Dispatchers.IO) {
-                    transport.connect()
-                    if (job.headerBytes.isNotEmpty()) {
-                        transport.write(job.headerBytes)
-                        totalBytesSent += job.headerBytes.size
-                    }
-                    for ((sliceIdx, sliceBytes) in job.rasterSlices.withIndex()) {
-                        transport.write(sliceBytes)
-                        totalBytesSent += sliceBytes.size
-                        if (sliceDelay > 0L && sliceIdx < job.rasterSlices.lastIndex) {
-                            delay(sliceDelay)
-                        }
-                    }
-                    if (job.footerBytes.isNotEmpty()) {
-                        transport.write(job.footerBytes)
-                        totalBytesSent += job.footerBytes.size
-                    }
-                    lastAppliedDrainDelayMs = drainDelay
-                    if (drainDelay > 0L) {
-                        delay(drainDelay)
+                writeChunk(job.headerBytes)
+                for ((sliceIdx, sliceBytes) in job.rasterSlices.withIndex()) {
+                    writeChunk(sliceBytes)
+                    if (sliceDelay > 0L && sliceIdx < job.rasterSlices.lastIndex) {
+                        delay(sliceDelay)
                     }
                 }
-
-                val duration = (System.currentTimeMillis() - startTime).coerceAtLeast(0L)
-                PrintDiagnosticLogger.record(
-                    context = context,
-                    route = PrintRoute.DIRECT_THERMAL,
-                    connectionType = prefs.connectionType,
-                    bytesSent = totalBytesSent,
-                    durationMs = duration,
-                    error = null
-                )
-                PrintJobResult(
-                    success = true,
-                    message = "تمت طباعة صفحة المعايرة ($activeDots نقطة) بنجاح"
-                )
-            } catch (t: Throwable) {
-                val duration = (System.currentTimeMillis() - startTime).coerceAtLeast(0L)
-                PrintDiagnosticLogger.record(
-                    context = context,
-                    route = PrintRoute.DIRECT_THERMAL,
-                    connectionType = prefs.connectionType,
-                    bytesSent = totalBytesSent,
-                    durationMs = duration,
-                    error = t
-                )
-                val arabicError = mapExceptionToArabicMessage(t)
-                PrintJobResult(success = false, message = arabicError, error = t)
-            } finally {
-                try {
-                    transport?.close()
-                } catch (_: Throwable) {
-                }
-                _isPrinting.value = false
+                writeChunk(job.footerBytes)
+            },
+            successMessage = { "تمت طباعة صفحة المعايرة ($activeDots نقطة) بنجاح" },
+            failedStateFactory = null,
+            retryActionFactory = {
+                { printCalibrationPage(settings, prefs, overrideTransport) }
             }
-        }
+        )
     }
 
     /**
@@ -556,6 +926,61 @@ class PrintCoordinator(
             val err = mapExceptionToArabicMessage(t)
             onMessage?.invoke(err)
             PrintJobResult(success = false, message = err, error = t)
+        }
+    }
+
+    /**
+     * Runs post-sale automatic thermal printing in [coordinatorScope] (independent of caller
+     * ViewModel lifecycle), so leaving POS or clearing the ViewModel never aborts an active print.
+     * Never throws or fails the sale.
+     */
+    fun launchAutoPrintAfterSale(
+        database: AppDatabase,
+        repository: StoreRepository,
+        sale: SaleEntity,
+        saleItems: List<SaleItemEntity>,
+        settings: StoreSettingsEntity,
+        customerPhone: String,
+        prefs: PrinterPreferencesData = PrinterPrefs.load(context),
+        onMessage: ((String) -> Unit)? = null
+    ): Job {
+        return coordinatorScope.launch(Dispatchers.IO) {
+            try {
+                val itemProductIds = saleItems.map { it.productId }.filter { it.isNotBlank() }.distinct()
+                val productsById = if (itemProductIds.isEmpty()) {
+                    emptyMap()
+                } else {
+                    database.productDao().getProductsByIds(itemProductIds).associateBy { it.id }
+                }
+                val savedBreakdown = repository.getSalePaymentBreakdown(sale.id).map {
+                    InvoicePaymentLine(
+                        method = it.method,
+                        accountName = it.accountName,
+                        amount = it.amount
+                    )
+                }
+                val doc = InvoiceDocument.fromSale(
+                    sale = sale,
+                    items = saleItems,
+                    settings = settings,
+                    customerPhone = customerPhone,
+                    productsById = productsById,
+                    isReprint = false,
+                    paymentLines = savedBreakdown
+                )
+                val printRes = autoPrintAfterSaleIfEnabled(
+                    document = doc,
+                    settings = settings,
+                    prefs = prefs
+                )
+                if (printRes != null && !printRes.success) {
+                    onMessage?.invoke(printRes.message)
+                }
+            } catch (printErr: Throwable) {
+                if (printErr !is CancellationException) {
+                    onMessage?.invoke(mapExceptionToArabicMessage(printErr))
+                }
+            }
         }
     }
 
@@ -712,97 +1137,58 @@ class PrintCoordinator(
         prefs: PrinterPreferencesData = PrinterPrefs.load(context),
         overrideTransport: PrinterTransport? = null
     ): PrintJobResult {
-        return printMutex.withLock {
-            _isPrinting.value = true
-            val startTime = System.currentTimeMillis()
-            var totalBytesSent = 0
-            var transport: PrinterTransport? = null
-            try {
-                transport = overrideTransport ?: createTransport(prefs)
-                val job = withContext(Dispatchers.Default) {
+        var encodedJob: EscPosEncoder.EncodedEscPosJob? = null
+        return runThermalSession(
+            prefs = prefs,
+            overrideTransport = overrideTransport,
+            prepareBeforeConnect = {
+                encodedJob = withContext(Dispatchers.Default) {
                     val bitmap = doc.renderBitmap(context, paper, prefs.customDotsWidth)
-                    InvoiceRenderer.encodeBitmapToEscPosJob(
-                        bitmap = bitmap,
-                        maxSliceRows = prefs.sliceHeight,
-                        feedLines = EscPosEncoder.DEFAULT_FEED_LINES,
-                        cutPaper = prefs.cutPaper,
-                        openCashDrawer = false,
-                        rasterMode = prefs.rasterCommandMode
-                    )
-                }
-
-                val totalCopies = prefs.copies.coerceIn(1, 5)
-                val sliceDelay = prefs.sliceDelayMs.coerceIn(0L, 200L)
-                val drainDelay = prefs.closeDrainDelayMs.coerceIn(0L, 5000L)
-
-                withContext(Dispatchers.IO) {
-                    transport.connect()
-                    for (copyIndex in 1..totalCopies) {
-                        if (job.headerBytes.isNotEmpty()) {
-                            transport.write(job.headerBytes)
-                            totalBytesSent += job.headerBytes.size
-                        }
-                        for ((sliceIdx, sliceBytes) in job.rasterSlices.withIndex()) {
-                            transport.write(sliceBytes)
-                            totalBytesSent += sliceBytes.size
-                            if (sliceDelay > 0L && sliceIdx < job.rasterSlices.lastIndex) {
-                                delay(sliceDelay)
-                            }
-                        }
-                        if (job.footerBytes.isNotEmpty()) {
-                            transport.write(job.footerBytes)
-                            totalBytesSent += job.footerBytes.size
-                        }
-                        if (copyIndex < totalCopies && sliceDelay > 0L) {
-                            delay(sliceDelay * 2)
+                    try {
+                        InvoiceRenderer.encodeBitmapToEscPosJob(
+                            bitmap = bitmap,
+                            maxSliceRows = prefs.sliceHeight,
+                            feedLines = EscPosEncoder.DEFAULT_FEED_LINES,
+                            cutPaper = prefs.cutPaper,
+                            openCashDrawer = false,
+                            rasterMode = prefs.rasterCommandMode
+                        )
+                    } finally {
+                        if (!bitmap.isRecycled) {
+                            runCatching { bitmap.recycle() }
                         }
                     }
-                    lastAppliedDrainDelayMs = drainDelay
-                    if (drainDelay > 0L) {
-                        delay(drainDelay)
+                }
+            },
+            streamAndWrite = { totalCopies, sliceDelay, writeChunk ->
+                val job = checkNotNull(encodedJob)
+                for (copyIndex in 1..totalCopies) {
+                    writeChunk(job.headerBytes)
+                    for ((sliceIdx, sliceBytes) in job.rasterSlices.withIndex()) {
+                        writeChunk(sliceBytes)
+                        if (sliceDelay > 0L && sliceIdx < job.rasterSlices.lastIndex) {
+                            delay(sliceDelay)
+                        }
+                    }
+                    writeChunk(job.footerBytes)
+                    if (copyIndex < totalCopies && sliceDelay > 0L) {
+                        delay(sliceDelay * 2)
                     }
                 }
+            },
 
-                val duration = (System.currentTimeMillis() - startTime).coerceAtLeast(0L)
-                PrintDiagnosticLogger.record(
-                    context = context,
-                    route = PrintRoute.DIRECT_THERMAL,
-                    connectionType = prefs.connectionType,
-                    bytesSent = totalBytesSent,
-                    durationMs = duration,
-                    error = null
-                )
-                val msg = if (totalCopies > 1) {
-                    "تمت الطباعة بنجاح ($totalCopies نسخ)"
+            successMessage = { totalCopies ->
+                if (totalCopies > 1) {
+                    "تمت طباعة المستند بنجاح ($totalCopies نسخ)"
                 } else {
-                    "تمت الطباعة بنجاح"
+                    "تمت طباعة المستند بنجاح"
                 }
-                PrintJobResult(success = true, message = msg)
-            } catch (t: Throwable) {
-                val duration = (System.currentTimeMillis() - startTime).coerceAtLeast(0L)
-                PrintDiagnosticLogger.record(
-                    context = context,
-                    route = PrintRoute.DIRECT_THERMAL,
-                    connectionType = prefs.connectionType,
-                    bytesSent = totalBytesSent,
-                    durationMs = duration,
-                    error = t
-                )
-                val arabicError = mapExceptionToArabicMessage(t)
-                PrintJobResult(
-                    success = false,
-                    message = arabicError,
-                    error = t,
-                    retryAction = { executeThermalPrintDocument(doc, paper, prefs, overrideTransport) }
-                )
-            } finally {
-                try {
-                    transport?.close()
-                } catch (_: Throwable) {
-                }
-                _isPrinting.value = false
+            },
+            failedStateFactory = null,
+            retryActionFactory = {
+                { executeThermalPrintDocument(doc, paper, prefs, overrideTransport) }
             }
-        }
+        )
     }
 
     fun printDocumentViaExternalApp(

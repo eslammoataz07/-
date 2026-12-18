@@ -23,6 +23,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.model.ProductEntity
 import com.example.data.model.StockMovementEntity
@@ -31,8 +32,8 @@ import com.example.ui.MainViewModel
 import com.example.ui.components.BarcodeScannerDialog
 import com.example.ui.components.EmptyState
 import com.example.ui.components.StatusBadge
-import com.example.ui.components.UnifiedQuantityStepper
 import com.example.ui.components.dialogMaxWidth
+import com.example.util.UnitPolicy
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -52,6 +53,7 @@ fun InventoryScreen(
     val canViewCost = currentUser == null || currentUser?.hasPermission(com.example.data.model.Permissions.PRODUCTS_VIEW_COST) == true
 
     val products by viewModel.products.collectAsStateWithLifecycle()
+    val categories by viewModel.categories.collectAsStateWithLifecycle()
     val lowStockProducts by viewModel.lowStockProducts.collectAsStateWithLifecycle()
     val settings by viewModel.storeSettings.collectAsStateWithLifecycle()
     val currency = settings?.currencySymbol ?: "ج.م"
@@ -288,14 +290,14 @@ fun InventoryScreen(
                                         }
                                     }
                                     Text(
-                                        text = if (canViewCost) "الحد الأدنى: ${product.minStock} ${product.unit} • تكلفة الوحدة: ${product.buyPrice} $currency"
-                                        else "الحد الأدنى: ${product.minStock} ${product.unit}",
+                                        text = if (canViewCost) "الحد الأدنى: ${UnitPolicy.formatQty(product.minStock)} ${product.unit} • تكلفة الوحدة: ${product.buyPrice} $currency"
+                                        else "الحد الأدنى: ${UnitPolicy.formatQty(product.minStock)} ${product.unit}",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                     if (reserved > 0.001) {
                                         Text(
-                                            text = "الرصيد: ${product.currentStock} • محجوز: $reserved • متاح: $available ${product.unit}",
+                                            text = "الرصيد: ${UnitPolicy.formatQty(product.currentStock)} • محجوز: ${UnitPolicy.formatQty(reserved)} • متاح: ${UnitPolicy.formatQty(available)} ${product.unit}",
                                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                                             color = Color(0xFFED6C02)
                                         )
@@ -305,10 +307,10 @@ fun InventoryScreen(
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     StatusBadge(
                                         text = when {
-                                            reserved > 0.001 -> if (isOut) "🔴 متاح $available" else if (isLow) "🟠 متاح $available" else "🟢 متاح $available"
+                                            reserved > 0.001 -> if (isOut) "🔴 متاح ${UnitPolicy.formatQty(available)}" else if (isLow) "🟠 متاح ${UnitPolicy.formatQty(available)}" else "🟢 متاح ${UnitPolicy.formatQty(available)}"
                                             isOut -> "🔴 نفد"
-                                            isLow -> "🟠 ${product.currentStock} ${product.unit}"
-                                            else -> "🟢 ${product.currentStock} ${product.unit}"
+                                            isLow -> "🟠 ${UnitPolicy.formatQty(product.currentStock)} ${product.unit}"
+                                            else -> "🟢 ${UnitPolicy.formatQty(product.currentStock)} ${product.unit}"
                                         },
                                         color = when {
                                             isOut -> Color.Red
@@ -319,8 +321,7 @@ fun InventoryScreen(
                                     if (canAdjustInventory) {
                                         Spacer(modifier = Modifier.width(8.dp))
                                         IconButton(
-                                            onClick = { productForAdjustment = product },
-                                            modifier = Modifier.size(32.dp)
+                                            onClick = { productForAdjustment = product }
                                         ) {
                                             Icon(Icons.Default.Tune, contentDescription = "تسوية", tint = MaterialTheme.colorScheme.primary)
                                         }
@@ -424,24 +425,23 @@ fun InventoryScreen(
         )
     }
 
-    // Actual Count Sheet Dialog
+    // Actual Count Sheet Full-Screen Modal
     if (showActualCountSheet) {
-        Dialog(onDismissRequest = { showActualCountSheet = false }) {
-            Surface(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth().dialogMaxWidth().fillMaxHeight(0.9f)) {
-                ActualStockCountSheet(
-                    products = inventoryItems,
-                    onApproveCount = { adjustments: List<Pair<ProductEntity, Double>> ->
-                        val adjustmentsMap = adjustments.associate { it.first.id to it.second }
-                        viewModel.approveInventoryCount(
-                            adjustments = adjustmentsMap,
-                            title = "اعتماد جرد المخزن الدوري"
-                        ) {
-                            showActualCountSheet = false
-                        }
-                    },
-                    onDismiss = { showActualCountSheet = false }
-                )
-            }
+        Dialog(
+            onDismissRequest = {},
+            properties = DialogProperties(
+                dismissOnBackPress = false,
+                dismissOnClickOutside = false,
+                usePlatformDefaultWidth = false
+            )
+        ) {
+            ActualStockCountSheet(
+                viewModel = viewModel,
+                products = inventoryItems,
+                categories = categories,
+                currency = currency,
+                onDismiss = { showActualCountSheet = false }
+            )
         }
     }
 
@@ -451,7 +451,7 @@ fun InventoryScreen(
             products = products,
             onProductFound = { foundProduct ->
                 searchQuery = foundProduct.barcode.ifBlank { foundProduct.sku.ifBlank { foundProduct.name } }
-                viewModel.showMessage("✓ تم العثور على: ${foundProduct.name} (الرصيد: ${foundProduct.currentStock} ${foundProduct.unit})")
+                viewModel.showMessage("✓ تم العثور على: ${foundProduct.name} (الرصيد: ${UnitPolicy.formatQty(foundProduct.currentStock)} ${foundProduct.unit})")
                 showBarcodeScanner = false
             },
             onBarcodeScanned = { code ->
@@ -466,91 +466,5 @@ fun InventoryScreen(
             },
             onDismiss = { showBarcodeScanner = false }
         )
-    }
-}
-
-@Composable
-fun ActualStockCountSheet(
-    products: List<ProductEntity>,
-    onApproveCount: (List<Pair<ProductEntity, Double>>) -> Unit,
-    onDismiss: () -> Unit
-) {
-    val countsMap = remember {
-        mutableStateMapOf<String, String>().apply {
-            products.forEach { this[it.id] = it.currentStock.toString() }
-        }
-    }
-
-    Column(modifier = Modifier.padding(16.dp).fillMaxSize()) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column {
-                Text("الجرد الفعلي للمخزون", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold))
-                Text("أدخل الكميات الفعلية الموجودة على الرف", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, contentDescription = null) }
-        }
-
-        Spacer(modifier = Modifier.height(10.dp))
-
-        LazyColumn(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            items(products, key = { it.id }, contentType = { "inventory_product" }) { prod ->
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
-                ) {
-                    Row(
-                        modifier = Modifier.padding(10.dp).fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(prod.name, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodyMedium)
-                            Text("المسجل بالبرنامج: ${prod.currentStock} ${prod.unit}", style = MaterialTheme.typography.labelSmall)
-                        }
-
-                        val currentVal = countsMap[prod.id]?.toDoubleOrNull() ?: prod.currentStock
-                        val allowDec = prod.unit in listOf("متر", "سم", "كجم", "جرام", "لتر", "مل", "رول")
-                        UnifiedQuantityStepper(
-                            quantity = currentVal,
-                            onQuantityChange = { newQ ->
-                                countsMap[prod.id] = if (allowDec) {
-                                    String.format(Locale.US, "%.2f", newQ).trimEnd('0').trimEnd('.')
-                                } else {
-                                    newQ.toLong().toString()
-                                }
-                            },
-                            unit = prod.unit,
-                            title = "الجرد الفعلي: ${prod.name}",
-                            allowDecimals = allowDec,
-                            minQuantity = 0.0,
-                            canDeleteWhenMin = false
-                        )
-                    }
-                }
-            }
-        }
-
-        Spacer(modifier = Modifier.height(12.dp))
-        Button(
-            onClick = {
-                val adjustments = products.map { prod ->
-                    val actual = countsMap[prod.id]?.toDoubleOrNull() ?: prod.currentStock
-                    Pair(prod, actual)
-                }
-                onApproveCount(adjustments)
-            },
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Icon(Icons.Default.Check, contentDescription = null)
-            Spacer(modifier = Modifier.width(8.dp))
-            Text("اعتماد نتائج الجرد وتحديث المخزون")
-        }
     }
 }

@@ -1311,9 +1311,29 @@ fun ProductFormDialog(
     var buyPrice by remember { mutableStateOf(if (product.buyPrice > 0) product.buyPrice.toString() else "") }
     var sellPrice by remember { mutableStateOf(if (product.sellPrice > 0) product.sellPrice.toString() else "") }
     var wholesalePrice by remember { mutableStateOf(if (product.wholesalePrice > 0) product.wholesalePrice.toString() else "") }
-    var currentStock by remember { mutableStateOf(if (product.currentStock > 0) product.currentStock.toString() else if (isNew && itemType != ItemType.SERVICE.name) "10" else "0") }
-    var minStock by remember { mutableStateOf(product.minStock.toString()) }
+    var currentStock by remember {
+        mutableStateOf(
+            if (product.currentStock > 0) com.example.util.UnitPolicy.formatQty(product.currentStock)
+            else if (isNew && itemType != ItemType.SERVICE.name) "10"
+            else "0"
+        )
+    }
+    var minStock by remember { mutableStateOf(com.example.util.UnitPolicy.formatQty(product.minStock)) }
     var unit by remember { mutableStateOf(product.unit.ifBlank { if (itemType == ItemType.MATERIAL.name) "ورقة" else "قطعة" }) }
+    var allowDecimalQty by remember {
+        mutableStateOf(
+            when {
+                itemType == ItemType.SERVICE.name -> false
+                isNew -> com.example.util.UnitPolicy.allowsDecimal(unit)
+                else -> product.allowDecimalQty
+            }
+        )
+    }
+    var allowDecimalManuallyToggled by remember { mutableStateOf(false) }
+    var isCustomUnit by remember {
+        mutableStateOf(unit.isNotBlank() && unit !in com.example.util.UnitPolicy.SUGGESTED_UNITS)
+    }
+    var customUnitText by remember { mutableStateOf(if (isCustomUnit) unit else "") }
     var description by remember { mutableStateOf(product.description) }
     var recipeNotes by remember { mutableStateOf(product.recipeNotes) }
     var showAdvancedOptions by remember { mutableStateOf(!isNew && (product.wholesalePrice > 0 || product.minStock != 5.0)) }
@@ -1334,7 +1354,7 @@ fun ProductFormDialog(
     }
 
     // Suggested units for materials & products
-    val suggestedUnits = listOf("ورقة", "قطعة", "متر", "سم", "كجم", "جرام", "لتر", "مل", "عبوة", "رول", "أخرى")
+    val suggestedUnits = com.example.util.UnitPolicy.SUGGESTED_UNITS + "أخرى"
 
     // Estimated recipe cost per unit
     val calculatedRecipeCost = remember(recipeList, allProducts) {
@@ -1344,6 +1364,17 @@ fun ProductFormDialog(
             r.quantityPerUnit * unitCost
         }
     }
+
+    val parsedCurrentStock = if (itemType == ItemType.SERVICE.name) 0.0
+        else com.example.util.UnitPolicy.parseQtyOrNull(currentStock.ifBlank { "0" }, allowDecimals = allowDecimalQty)
+    val parsedMinStock = if (itemType == ItemType.SERVICE.name) 0.0
+        else com.example.util.UnitPolicy.parseQtyOrNull(minStock.ifBlank { "5" }, allowDecimals = allowDecimalQty)
+    val stockValidationError = if (itemType != ItemType.SERVICE.name && currentStock.isNotBlank() && parsedCurrentStock == null) {
+        if (allowDecimalQty) "صيغة الكمية غير صالحة" else "الوحدة لا تقبل الكسور — فعّل الكسور أو أدخل رقماً صحيحاً"
+    } else null
+    val minStockValidationError = if (itemType != ItemType.SERVICE.name && minStock.isNotBlank() && parsedMinStock == null) {
+        if (allowDecimalQty) "صيغة حد التنبيه غير صالحة" else "حد التنبيه يجب أن يكون رقماً صحيحاً ما لم تُفعّل الكسور"
+    } else null
 
     Dialog(onDismissRequest = onDismiss) {
         Surface(
@@ -1370,7 +1401,13 @@ fun ProductFormDialog(
                             selected = itemType == ItemType.PRODUCT.name,
                             onClick = {
                                 itemType = ItemType.PRODUCT.name
-                                if (unit == "ورقة") unit = "قطعة"
+                                if (unit == "ورقة") {
+                                    unit = "قطعة"
+                                    isCustomUnit = false
+                                }
+                                if (!allowDecimalManuallyToggled) {
+                                    allowDecimalQty = com.example.util.UnitPolicy.allowsDecimal(unit)
+                                }
                             },
                             label = { Text("📦 منتج", fontWeight = FontWeight.Bold) },
                             modifier = Modifier.weight(1f)
@@ -1380,6 +1417,7 @@ fun ProductFormDialog(
                             onClick = {
                                 itemType = ItemType.SERVICE.name
                                 currentStock = "0"
+                                allowDecimalQty = false
                             },
                             label = { Text("🛠️ خدمة", fontWeight = FontWeight.Bold) },
                             modifier = Modifier.weight(1f)
@@ -1388,7 +1426,13 @@ fun ProductFormDialog(
                             selected = itemType == ItemType.MATERIAL.name,
                             onClick = {
                                 itemType = ItemType.MATERIAL.name
-                                if (unit == "قطعة") unit = "ورقة"
+                                if (unit == "قطعة") {
+                                    unit = "ورقة"
+                                    isCustomUnit = false
+                                }
+                                if (!allowDecimalManuallyToggled) {
+                                    allowDecimalQty = com.example.util.UnitPolicy.allowsDecimal(unit)
+                                }
                             },
                             label = { Text("🧱 خامة", fontWeight = FontWeight.Bold) },
                             modifier = Modifier.weight(1f)
@@ -1481,7 +1525,8 @@ fun ProductFormDialog(
                                         )
                                     } else {
                                         recipeList.forEachIndexed { index, recipeItem ->
-                                            val allowDecimals = recipeItem.unit in listOf("متر", "سم", "كجم", "جرام", "لتر", "مل", "رول")
+                                            val allowDecimals = allProducts.find { it.id == recipeItem.materialId }?.allowDecimalQty
+                                                ?: com.example.util.UnitPolicy.allowsDecimal(recipeItem.unit)
                                             Surface(
                                                 shape = RoundedCornerShape(8.dp),
                                                 color = MaterialTheme.colorScheme.surface,
@@ -1507,7 +1552,7 @@ fun ProductFormDialog(
                                                             unit = recipeItem.unit,
                                                             title = "كمية خامة: ${recipeItem.materialName}",
                                                             allowDecimals = allowDecimals,
-                                                            minQuantity = if (allowDecimals) 0.01 else 1.0,
+                                                            minQuantity = if (allowDecimals) 0.001 else 1.0,
                                                             canDeleteWhenMin = true,
                                                             onDelete = {
                                                                 recipeList = recipeList.filterIndexed { i, _ -> i != index }
@@ -1552,17 +1597,38 @@ fun ProductFormDialog(
                             Text("وحدة القياس للخامة:", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold))
                             LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 items(suggestedUnits, key = { it }, contentType = { "unit" }) { u ->
+                                    val selected = if (u == "أخرى") isCustomUnit else (!isCustomUnit && unit == u)
                                     FilterChip(
-                                        selected = unit == u,
-                                        onClick = { unit = u },
+                                        selected = selected,
+                                        onClick = {
+                                            if (u == "أخرى") {
+                                                isCustomUnit = true
+                                                unit = customUnitText
+                                                if (!allowDecimalManuallyToggled) {
+                                                    allowDecimalQty = com.example.util.UnitPolicy.allowsDecimal(customUnitText)
+                                                }
+                                            } else {
+                                                isCustomUnit = false
+                                                unit = u
+                                                if (!allowDecimalManuallyToggled) {
+                                                    allowDecimalQty = com.example.util.UnitPolicy.allowsDecimal(u)
+                                                }
+                                            }
+                                        },
                                         label = { Text(u) }
                                     )
                                 }
                             }
-                            if (unit == "أخرى") {
+                            if (isCustomUnit) {
                                 OutlinedTextField(
-                                    value = unit,
-                                    onValueChange = { unit = it },
+                                    value = customUnitText,
+                                    onValueChange = {
+                                        customUnitText = it
+                                        unit = it
+                                        if (!allowDecimalManuallyToggled) {
+                                            allowDecimalQty = com.example.util.UnitPolicy.allowsDecimal(it)
+                                        }
+                                    },
                                     label = { Text("اكتب وحدة القياس المخصصة") },
                                     modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
                                     singleLine = true
@@ -1576,16 +1642,20 @@ fun ProductFormDialog(
                                     value = buyPrice,
                                     onValueChange = { buyPrice = it },
                                     label = { Text("تكلفة الوحدة ($currency) *") },
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                     modifier = Modifier.weight(1f).testTag("product_buy_price_input"),
                                     singleLine = true
                                 )
                                 OutlinedTextField(
                                     value = currentStock,
-                                    onValueChange = { currentStock = it },
+                                    onValueChange = { currentStock = com.example.util.UnitPolicy.sanitizeDecimalFieldInput(it, allowDecimalQty) },
                                     label = { Text("الكمية المتوفرة بالمخزن *") },
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                    modifier = Modifier.weight(1f),
+                                    keyboardOptions = KeyboardOptions(
+                                        keyboardType = if (allowDecimalQty) KeyboardType.Decimal else KeyboardType.Number
+                                    ),
+                                    isError = stockValidationError != null,
+                                    supportingText = stockValidationError?.let { err -> { Text(err) } },
+                                    modifier = Modifier.weight(1f).testTag("product_current_stock_input"),
                                     singleLine = true
                                 )
                             }
@@ -1594,12 +1664,43 @@ fun ProductFormDialog(
                         item {
                             OutlinedTextField(
                                 value = minStock,
-                                onValueChange = { minStock = it },
+                                onValueChange = { minStock = com.example.util.UnitPolicy.sanitizeDecimalFieldInput(it, allowDecimalQty) },
                                 label = { Text("حد التنبيه عند نقص المخزون ($unit)") },
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = if (allowDecimalQty) KeyboardType.Decimal else KeyboardType.Number
+                                ),
+                                isError = minStockValidationError != null,
+                                supportingText = minStockValidationError?.let { err -> { Text(err) } },
                                 modifier = Modifier.fillMaxWidth(),
                                 singleLine = true
                             )
+                        }
+
+                        item {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("السماح بالكميات العشرية (كسور)", style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold))
+                                        Text("يُفعّل تلقائياً لوحدات الوزن والطول والحجم (مثل كجم، جم، لتر، متر)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                    Switch(
+                                        checked = allowDecimalQty,
+                                        onCheckedChange = {
+                                            allowDecimalManuallyToggled = true
+                                            allowDecimalQty = it
+                                        },
+                                        modifier = Modifier.testTag("product_allow_decimal_switch")
+                                    )
+                                }
+                            }
                         }
                     }
 
@@ -1611,7 +1712,7 @@ fun ProductFormDialog(
                                     value = sellPrice,
                                     onValueChange = { sellPrice = it },
                                     label = { Text("سعر البيع ($currency) *") },
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                     modifier = Modifier.weight(1f).testTag("product_sell_price_input"),
                                     singleLine = true
                                 )
@@ -1619,7 +1720,7 @@ fun ProductFormDialog(
                                     value = buyPrice,
                                     onValueChange = { buyPrice = it },
                                     label = { Text("سعر الشراء / التكلفة") },
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                     modifier = Modifier.weight(1f).testTag("product_buy_price_input"),
                                     singleLine = true
                                 )
@@ -1630,10 +1731,14 @@ fun ProductFormDialog(
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedTextField(
                                     value = currentStock,
-                                    onValueChange = { currentStock = it },
+                                    onValueChange = { currentStock = com.example.util.UnitPolicy.sanitizeDecimalFieldInput(it, allowDecimalQty) },
                                     label = { Text("الكمية بالمخزن *") },
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                    modifier = Modifier.weight(1f),
+                                    keyboardOptions = KeyboardOptions(
+                                        keyboardType = if (allowDecimalQty) KeyboardType.Decimal else KeyboardType.Number
+                                    ),
+                                    isError = stockValidationError != null,
+                                    supportingText = stockValidationError?.let { err -> { Text(err) } },
+                                    modifier = Modifier.weight(1f).testTag("product_current_stock_input"),
                                     singleLine = true
                                 )
                                 OutlinedTextField(
@@ -1653,6 +1758,33 @@ fun ProductFormDialog(
                                     },
                                     singleLine = true
                                 )
+                            }
+                        }
+
+                        item {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("السماح بالكميات العشرية (كسور)", style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold))
+                                        Text("مثال: بيع بالوزن أو المتر أو الكسر العشري", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                    Switch(
+                                        checked = allowDecimalQty,
+                                        onCheckedChange = {
+                                            allowDecimalManuallyToggled = true
+                                            allowDecimalQty = it
+                                        },
+                                        modifier = Modifier.testTag("product_allow_decimal_switch")
+                                    )
+                                }
                             }
                         }
                     }
@@ -1710,8 +1842,15 @@ fun ProductFormDialog(
                                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     OutlinedTextField(
                                         value = unit,
-                                        onValueChange = { unit = it },
-                                        label = { Text("الوحدة (قطعة، علبة...)") },
+                                        onValueChange = {
+                                            unit = it
+                                            isCustomUnit = it.isNotBlank() && it !in com.example.util.UnitPolicy.SUGGESTED_UNITS
+                                            if (isCustomUnit) customUnitText = it
+                                            if (!allowDecimalManuallyToggled) {
+                                                allowDecimalQty = com.example.util.UnitPolicy.allowsDecimal(it)
+                                            }
+                                        },
+                                        label = { Text("الوحدة (قطعة، علبة، كجم...)") },
                                         modifier = Modifier.weight(1f),
                                         singleLine = true
                                     )
@@ -1719,7 +1858,7 @@ fun ProductFormDialog(
                                         value = wholesalePrice,
                                         onValueChange = { wholesalePrice = it },
                                         label = { Text("سعر الجملة") },
-                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                         modifier = Modifier.weight(1f),
                                         singleLine = true
                                     )
@@ -1737,9 +1876,13 @@ fun ProductFormDialog(
                                     )
                                     OutlinedTextField(
                                         value = minStock,
-                                        onValueChange = { minStock = it },
+                                        onValueChange = { minStock = com.example.util.UnitPolicy.sanitizeDecimalFieldInput(it, allowDecimalQty) },
                                         label = { Text("حد التنبيه عند النفاد") },
-                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        keyboardOptions = KeyboardOptions(
+                                            keyboardType = if (allowDecimalQty) KeyboardType.Decimal else KeyboardType.Number
+                                        ),
+                                        isError = minStockValidationError != null,
+                                        supportingText = minStockValidationError?.let { err -> { Text(err) } },
                                         modifier = Modifier.weight(1f),
                                         singleLine = true
                                     )
@@ -1758,7 +1901,10 @@ fun ProductFormDialog(
                     Button(
                         onClick = {
                             if (name.isBlank()) return@Button
+                            if (stockValidationError != null || minStockValidationError != null) return@Button
                             val costPrice = if (itemType == ItemType.SERVICE.name) calculatedRecipeCost else (buyPrice.toDoubleOrNull() ?: 0.0)
+                            val finalUnit = unit.trim().ifBlank { if (itemType == ItemType.MATERIAL.name) "ورقة" else "قطعة" }
+                            val finalAllowDecimal = if (itemType == ItemType.SERVICE.name) false else allowDecimalQty
                             val updated = product.copy(
                                 name = name.trim(),
                                 sku = sku.trim().ifBlank { "SKU-${(100..999).random()}" },
@@ -1767,16 +1913,17 @@ fun ProductFormDialog(
                                 buyPrice = costPrice,
                                 sellPrice = sellPrice.toDoubleOrNull() ?: 0.0,
                                 wholesalePrice = wholesalePrice.toDoubleOrNull() ?: 0.0,
-                                currentStock = if (itemType == ItemType.SERVICE.name) 0.0 else (currentStock.toDoubleOrNull() ?: product.currentStock),
-                                minStock = minStock.toDoubleOrNull() ?: 5.0,
-                                unit = unit.ifBlank { if (itemType == ItemType.MATERIAL.name) "ورقة" else "قطعة" },
+                                currentStock = if (itemType == ItemType.SERVICE.name) 0.0 else (parsedCurrentStock ?: product.currentStock),
+                                minStock = if (itemType == ItemType.SERVICE.name) 0.0 else (parsedMinStock ?: 5.0),
+                                unit = finalUnit,
+                                allowDecimalQty = finalAllowDecimal,
                                 itemType = itemType,
                                 description = description.trim(),
                                 recipeNotes = if (itemType == ItemType.SERVICE.name && recipeList.isNotEmpty()) "${recipeList.size} خامات مستخدمة" else ""
                             )
                             onSaveWithRecipe(updated, recipeList)
                         },
-                        enabled = name.isNotBlank(),
+                        enabled = name.isNotBlank() && stockValidationError == null && minStockValidationError == null,
                         modifier = Modifier.weight(2f).testTag("save_product_button")
                     ) {
                         Text(if (isNew) "حفظ الصنف" else "تحديث الصنف")
@@ -1868,7 +2015,7 @@ fun AddRecipeMaterialDialog(
                     Spacer(modifier = Modifier.height(12.dp))
 
                     selectedMat?.let { mat ->
-                        val allowDec = mat.unit in listOf("متر", "سم", "كجم", "جرام", "لتر", "مل", "رول") || true
+                        val allowDec = mat.allowDecimalQty
                         Text("الكمية المستهلكة لكل وحدة (${mat.unit}):", style = MaterialTheme.typography.labelMedium)
                         Spacer(modifier = Modifier.height(6.dp))
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
@@ -1878,7 +2025,7 @@ fun AddRecipeMaterialDialog(
                                 unit = mat.unit,
                                 title = "كمية خامة: ${mat.name}",
                                 allowDecimals = allowDec,
-                                minQuantity = 0.01,
+                                minQuantity = if (allowDec) 0.001 else 1.0,
                                 canDeleteWhenMin = false
                             )
                         }
@@ -1982,7 +2129,7 @@ fun StockAdjustmentDialog(
     onDismiss: () -> Unit,
     onConfirm: (newStock: Double, reason: String) -> Unit
 ) {
-    val allowDecimals = product.unit in listOf("متر", "سم", "كجم", "جرام", "لتر", "مل", "رول")
+    val allowDecimals = product.allowDecimalQty
     var currentAdjustedStock by remember { mutableDoubleStateOf(product.currentStock) }
     var reason by remember { mutableStateOf("جرد فعلي للمخزن") }
 
@@ -1991,7 +2138,7 @@ fun StockAdjustmentDialog(
             Column(modifier = Modifier.padding(18.dp)) {
                 Text("تسوية وتعديل مخزون: ${product.name}", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold))
                 Spacer(modifier = Modifier.height(4.dp))
-                Text("الكمية الحالية المسجلة بالنظام: ${product.currentStock} ${product.unit}", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("الكمية الحالية المسجلة بالنظام: ${com.example.util.UnitPolicy.formatQty(product.currentStock)} ${product.unit}", color = MaterialTheme.colorScheme.onSurfaceVariant)
 
                 Spacer(modifier = Modifier.height(14.dp))
                 Text("الكمية الفعلية الجديدة (${product.unit}):", style = MaterialTheme.typography.labelMedium)

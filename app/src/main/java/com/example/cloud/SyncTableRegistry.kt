@@ -290,7 +290,9 @@ object SyncTableRegistry {
         "sync_tombstones",
         "sync_state",
         "sync_outbox",
-        "sync_conflicts"
+        "sync_conflicts",
+        "inventory_count_drafts",
+        "inventory_count_draft_items"
     )
 
     fun pushCursorKey(tableName: String): String = "push_cursor_$tableName"

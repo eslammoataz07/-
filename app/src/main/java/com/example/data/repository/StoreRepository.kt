@@ -6,6 +6,7 @@ import com.example.data.local.AppDatabase
 import com.example.data.model.*
 import com.example.util.DuplicateGuard
 import com.example.util.InvoiceNumbering
+import com.example.util.UnitPolicy
 import com.example.util.round2
 import com.example.util.SecurityUtils
 import com.example.util.StoreSettingsValidator
@@ -215,6 +216,66 @@ class StoreRepository(
         db.stockMovementDao().getMovementsForProductPaged(productId, limit)
     fun getMovementsCountForProduct(productId: String): Flow<Int> =
         db.stockMovementDao().getMovementsCountForProduct(productId)
+
+    // Local-only inventory count draft operations
+    fun getActiveInventoryDraftFlow(): Flow<InventoryCountDraftEntity?> =
+        db.inventoryCountDao().getActiveDraftFlow()
+
+    suspend fun getActiveInventoryDraftSync(): InventoryCountDraftEntity? =
+        db.inventoryCountDao().getActiveDraftSync()
+
+    fun getInventoryDraftItemsFlow(draftId: String): Flow<List<InventoryCountDraftItemEntity>> =
+        db.inventoryCountDao().getDraftItemsFlow(draftId)
+
+    suspend fun getInventoryDraftItemsSync(draftId: String): List<InventoryCountDraftItemEntity> =
+        db.inventoryCountDao().getDraftItemsSync(draftId)
+
+    suspend fun saveInventoryCountDraft(
+        draft: InventoryCountDraftEntity,
+        items: List<InventoryCountDraftItemEntity>
+    ) = db.withTransaction {
+        db.inventoryCountDao().upsertDraft(draft)
+        db.inventoryCountDao().deleteDraftItemsForDraft(draft.id)
+        if (items.isNotEmpty()) {
+            db.inventoryCountDao().upsertDraftItems(items.map { it.copy(draftId = draft.id) })
+        }
+    }
+
+    suspend fun deleteInventoryCountDraft(draftId: String) = db.withTransaction {
+        db.inventoryCountDao().deleteDraftItemsForDraft(draftId)
+        db.inventoryCountDao().deleteDraftById(draftId)
+    }
+
+    suspend fun getPostCountStockChanges(
+        lines: List<InventoryCountLineInput>
+    ): Map<String, PostCountStockChangeSummary> {
+        if (lines.isEmpty()) return emptyMap()
+        val deduped = lines.associateBy { it.productId }.values.toList()
+        val productIds = deduped.map { it.productId }
+        val minCountedAt = deduped.minOf { it.countedAt }
+        val movements = db.stockMovementDao().getMovementsForProductsSince(productIds, minCountedAt)
+        val movementsByProduct = movements.groupBy { it.productId }
+        val productsById = db.productDao().getProductsByIds(productIds).associateBy { it.id }
+
+        val result = linkedMapOf<String, PostCountStockChangeSummary>()
+        for (line in deduped) {
+            val prod = productsById[line.productId] ?: continue
+            val currentStock = UnitPolicy.roundQty(prod.currentStock)
+            val afterMoves = movementsByProduct[line.productId].orEmpty()
+                .filter { it.date > line.countedAt }
+            val netAfterMoves = UnitPolicy.roundQty(afterMoves.sumOf { it.quantityChange })
+            val stockDrift = UnitPolicy.roundQty(currentStock - line.systemQtyAtCount)
+            if (afterMoves.isNotEmpty() || abs(stockDrift) > UnitPolicy.QTY_EPSILON) {
+                result[line.productId] = PostCountStockChangeSummary(
+                    productId = line.productId,
+                    movementCount = maxOf(afterMoves.size, 1),
+                    netChangeAfterCount = if (afterMoves.isNotEmpty()) netAfterMoves else stockDrift,
+                    currentSystemStock = currentStock
+                )
+            }
+        }
+        return result
+    }
 
     fun getAuditLogsPaged(limit: Int): Flow<List<AuditLogEntity>> =
         db.auditLogDao().getLogsPaged(limit)
@@ -868,33 +929,40 @@ class StoreRepository(
             newProduct
         }
         val existingSelf = existingProducts.firstOrNull { it.id == product.id }
-        DuplicateGuard.validateProductUniqueness(product, existingProducts, isDeactivatingOnly = false)
-        db.productDao().insertProduct(product)
-        if (product.itemType == ItemType.SERVICE.name && recipe.isNotEmpty()) {
-            val mapped = recipe.map { it.copy(serviceId = product.id) }
+        val normalizedProduct = product.copy(
+            minStock = UnitPolicy.roundQty(product.minStock),
+            maxStock = UnitPolicy.roundQty(product.maxStock),
+            currentStock = UnitPolicy.roundQty(product.currentStock)
+        )
+        DuplicateGuard.validateProductUniqueness(normalizedProduct, existingProducts, isDeactivatingOnly = false)
+        db.productDao().insertProduct(normalizedProduct)
+        if (normalizedProduct.itemType == ItemType.SERVICE.name && recipe.isNotEmpty()) {
+            val mapped = recipe.map {
+                it.copy(serviceId = normalizedProduct.id, quantityPerUnit = UnitPolicy.roundQty(it.quantityPerUnit))
+            }
             db.serviceRecipeItemDao().insertRecipeItems(mapped)
         }
-        if (existingSelf == null && product.itemType != ItemType.SERVICE.name && abs(product.currentStock) > 0.0001) {
+        if (existingSelf == null && normalizedProduct.itemType != ItemType.SERVICE.name && abs(normalizedProduct.currentStock) > UnitPolicy.QTY_EPSILON) {
             db.stockMovementDao().insertMovement(
                 StockMovementEntity(
-                    productId = product.id,
-                    productName = product.name,
+                    productId = normalizedProduct.id,
+                    productName = normalizedProduct.name,
                     type = StockMovementType.INITIAL_STOCK.name,
-                    quantityChange = product.currentStock,
-                    remainingStockAfter = product.currentStock,
+                    quantityChange = normalizedProduct.currentStock,
+                    remainingStockAfter = normalizedProduct.currentStock,
                     notes = "رصيد افتتاحي عند إضافة الصنف",
                     userId = actor.id,
-                    referenceNumber = product.sku
+                    referenceNumber = normalizedProduct.sku
                 )
             )
         }
-        val typeArabic = ItemType.fromString(product.itemType).getArabicName()
+        val typeArabic = ItemType.fromString(normalizedProduct.itemType).getArabicName()
         db.auditLogDao().insertLog(
             AuditLogEntity(
                 userId = actor.id,
                 userName = actor.fullName,
                 action = "إضافة $typeArabic",
-                details = "${product.name} (نوع: $typeArabic - سعر: ${product.sellPrice})"
+                details = "${normalizedProduct.name} (نوع: $typeArabic - سعر: ${normalizedProduct.sellPrice})"
             )
         )
     }
@@ -911,40 +979,47 @@ class StoreRepository(
         val actor = requireAuthorizedActor(currentUser, Permissions.PRODUCTS_EDIT, "تعديل صنف")
         val existingProducts = db.productDao().getAllProductsList()
         val existingSelf = existingProducts.firstOrNull { it.id == product.id }
-        val isDeactivatingOnly = !product.isActive && (
+        val normalizedProduct = product.copy(
+            minStock = UnitPolicy.roundQty(product.minStock),
+            maxStock = UnitPolicy.roundQty(product.maxStock),
+            currentStock = UnitPolicy.roundQty(product.currentStock)
+        )
+        val isDeactivatingOnly = !normalizedProduct.isActive && (
             existingSelf == null ||
             existingSelf.isActive ||
-            (DuplicateGuard.normalizeProductName(existingSelf.name) == DuplicateGuard.normalizeProductName(product.name) &&
-             DuplicateGuard.normalizeCode(existingSelf.barcode) == DuplicateGuard.normalizeCode(product.barcode) &&
-             DuplicateGuard.normalizeCode(existingSelf.sku) == DuplicateGuard.normalizeCode(product.sku))
+            (DuplicateGuard.normalizeProductName(existingSelf.name) == DuplicateGuard.normalizeProductName(normalizedProduct.name) &&
+             DuplicateGuard.normalizeCode(existingSelf.barcode) == DuplicateGuard.normalizeCode(normalizedProduct.barcode) &&
+             DuplicateGuard.normalizeCode(existingSelf.sku) == DuplicateGuard.normalizeCode(normalizedProduct.sku))
         )
-        DuplicateGuard.validateProductUniqueness(product, existingProducts, isDeactivatingOnly = isDeactivatingOnly)
-        db.productDao().updateProduct(product)
-        if (existingSelf != null && product.itemType != ItemType.SERVICE.name) {
-            val stockDelta = product.currentStock - existingSelf.currentStock
-            if (abs(stockDelta) > 0.0001) {
+        DuplicateGuard.validateProductUniqueness(normalizedProduct, existingProducts, isDeactivatingOnly = isDeactivatingOnly)
+        db.productDao().updateProduct(normalizedProduct)
+        if (existingSelf != null && normalizedProduct.itemType != ItemType.SERVICE.name) {
+            val stockDelta = UnitPolicy.roundQty(normalizedProduct.currentStock - existingSelf.currentStock)
+            if (abs(stockDelta) > UnitPolicy.QTY_EPSILON) {
                 db.stockMovementDao().insertMovement(
                     StockMovementEntity(
-                        productId = product.id,
-                        productName = product.name,
+                        productId = normalizedProduct.id,
+                        productName = normalizedProduct.name,
                         type = if (stockDelta > 0) {
                             StockMovementType.ADJUSTMENT_INCREASE.name
                         } else {
                             StockMovementType.ADJUSTMENT_DECREASE.name
                         },
                         quantityChange = stockDelta,
-                        remainingStockAfter = product.currentStock,
+                        remainingStockAfter = normalizedProduct.currentStock,
                         notes = "تعديل رصيد المخزون من بيانات الصنف",
                         userId = actor.id,
-                        referenceNumber = product.sku
+                        referenceNumber = normalizedProduct.sku
                     )
                 )
             }
         }
-        if (product.itemType == ItemType.SERVICE.name) {
-            db.serviceRecipeItemDao().deleteRecipeForService(product.id)
+        if (normalizedProduct.itemType == ItemType.SERVICE.name) {
+            db.serviceRecipeItemDao().deleteRecipeForService(normalizedProduct.id)
             if (recipe.isNotEmpty()) {
-                val mapped = recipe.map { it.copy(serviceId = product.id) }
+                val mapped = recipe.map {
+                    it.copy(serviceId = normalizedProduct.id, quantityPerUnit = UnitPolicy.roundQty(it.quantityPerUnit))
+                }
                 db.serviceRecipeItemDao().insertRecipeItems(mapped)
             }
         }
@@ -1766,35 +1841,64 @@ class StoreRepository(
         type: StockMovementType,
         currentUser: UserEntity?
     ) = db.withTransaction {
-        requireAuthorizedActor(currentUser, Permissions.INVENTORY_ADJUST, "تعديل المخزون")
+        val actor = requireAuthorizedActor(currentUser, Permissions.INVENTORY_ADJUST, "تعديل المخزون")
         val prod = db.productDao().getProductById(productId) ?: return@withTransaction
         if (prod.itemType == ItemType.SERVICE.name) {
             throw IllegalArgumentException("الخدمات (${prod.name}) ليس لها مخزون لتعديله")
         }
+        if (newStock.isNaN() || newStock.isInfinite()) {
+            throw IllegalArgumentException("قيمة المخزون الجديدة غير صالحة")
+        }
+        val roundedNewStock = UnitPolicy.roundQty(newStock)
         val allowNegativeStock = db.storeSettingsDao().getSettings()?.allowNegativeStock ?: false
-        if (!allowNegativeStock && newStock < 0.0) {
+        if (!allowNegativeStock && roundedNewStock < -UnitPolicy.QTY_EPSILON) {
             throw IllegalArgumentException("لا يمكن تعيين رصيد مخزون سالب عند إيقاف البيع بالسالب")
         }
-        val delta = newStock - prod.currentStock
-        db.productDao().setStock(productId, newStock)
+        val previousStock = UnitPolicy.roundQty(prod.currentStock)
+        val delta = UnitPolicy.roundQty(roundedNewStock - previousStock)
+        if (abs(delta) <= UnitPolicy.QTY_EPSILON) return@withTransaction
+
+        db.productDao().adjustStock(productId, delta)
+        val updatedProd = db.productDao().getProductById(productId)
+        val remainingAfter = UnitPolicy.roundQty(updatedProd?.currentStock ?: (previousStock + delta))
         db.stockMovementDao().insertMovement(
             StockMovementEntity(
                 productId = productId,
                 productName = prod.name,
                 type = type.name,
                 quantityChange = delta,
-                remainingStockAfter = newStock,
+                remainingStockAfter = remainingAfter,
                 notes = "تسوية مخزون: $reason",
-                userId = currentUser?.id ?: ""
+                userId = actor.id
             )
         )
         db.auditLogDao().insertLog(
             AuditLogEntity(
-                userId = currentUser?.id ?: "",
-                userName = currentUser?.fullName ?: "النظام",
+                userId = actor.id,
+                userName = actor.fullName,
                 action = "تسوية مخزون",
-                details = "${prod.name}: تعديل من ${prod.currentStock} إلى $newStock ($reason)"
+                details = "${prod.name}: تعديل من ${UnitPolicy.formatQty(previousStock)} إلى ${UnitPolicy.formatQty(remainingAfter)} ($reason)"
             )
+        )
+    }
+
+    suspend fun approveInventoryCount(
+        lines: List<InventoryCountLineInput>,
+        title: String = "جرد فعلي للمخزون",
+        notes: String = "",
+        currentUser: UserEntity?,
+        countId: String = UUID.randomUUID().toString(),
+        draftIdToDelete: String? = null,
+        categoryId: String? = null
+    ): InventoryCountEntity = db.withTransaction {
+        approveInventoryCountInternal(
+            lines = lines,
+            title = title,
+            notes = notes,
+            currentUser = currentUser,
+            countId = countId,
+            draftIdToDelete = draftIdToDelete,
+            categoryId = categoryId
         )
     }
 
@@ -1804,50 +1908,156 @@ class StoreRepository(
         notes: String = "",
         currentUser: UserEntity?
     ): InventoryCountEntity = db.withTransaction {
-        val actor = requireAuthorizedActor(currentUser, Permissions.INVENTORY_ADJUST, "اعتماد الجرد الفعلي للمخزون")
         if (adjustments.isEmpty()) {
             throw IllegalArgumentException("قائمة الجرد الفعلي فارغة")
         }
-        val countId = UUID.randomUUID().toString()
+        val now = System.currentTimeMillis()
+        val productsById = db.productDao().getProductsByIds(adjustments.keys.toList()).associateBy { it.id }
+        val lines = adjustments.mapNotNull { (productId, actualQty) ->
+            val prod = productsById[productId] ?: return@mapNotNull null
+            InventoryCountLineInput(
+                productId = productId,
+                actualQty = actualQty,
+                systemQtyAtCount = UnitPolicy.roundQty(prod.currentStock),
+                countedAt = now
+            )
+        }
+        approveInventoryCountInternal(
+            lines = lines,
+            title = title,
+            notes = notes,
+            currentUser = currentUser,
+            countId = UUID.randomUUID().toString(),
+            draftIdToDelete = null,
+            categoryId = null
+        )
+    }
+
+    private suspend fun approveInventoryCountInternal(
+        lines: List<InventoryCountLineInput>,
+        title: String,
+        notes: String,
+        currentUser: UserEntity?,
+        countId: String,
+        draftIdToDelete: String?,
+        categoryId: String?
+    ): InventoryCountEntity {
+        val actor = requireAuthorizedActor(currentUser, Permissions.INVENTORY_ADJUST, "اعتماد الجرد الفعلي للمخزون")
+
+        // Idempotency check inside the transaction
+        val existingCount = db.inventoryCountDao().getCountById(countId)
+        if (existingCount != null) {
+            if (!draftIdToDelete.isNullOrBlank()) {
+                db.inventoryCountDao().deleteDraftItemsForDraft(draftIdToDelete)
+                db.inventoryCountDao().deleteDraftById(draftIdToDelete)
+            }
+            return existingCount
+        }
+
+        if (lines.isEmpty()) {
+            throw IllegalArgumentException("قائمة الجرد الفعلي فارغة")
+        }
+
+        // Preserve order and deduplicate by productId (keeping latest entry)
+        val dedupedMap = LinkedHashMap<String, InventoryCountLineInput>(lines.size)
+        for (line in lines) {
+            dedupedMap[line.productId] = line
+        }
+        val dedupedLines = dedupedMap.values.toList()
+
+        for (line in dedupedLines) {
+            if (line.actualQty.isNaN() || line.actualQty.isInfinite() || line.actualQty < 0.0 ||
+                line.systemQtyAtCount.isNaN() || line.systemQtyAtCount.isInfinite()
+            ) {
+                throw IllegalArgumentException("الكمية الفعلية للجرد لا يمكن أن تكون سالبة أو غير صالحة")
+            }
+        }
+
+        val productsById = db.productDao().getProductsByIds(dedupedLines.map { it.productId }).associateBy { it.id }
+        val allowNegativeStock = db.storeSettingsDao().getSettings()?.allowNegativeStock ?: false
+
+        data class PreparedLine(
+            val product: ProductEntity,
+            val systemQtyAtCount: Double,
+            val actualQty: Double,
+            val delta: Double
+        )
+
+        val prepared = mutableListOf<PreparedLine>()
+        val negativeViolations = mutableListOf<String>()
+
+        for (line in dedupedLines) {
+            val prod = productsById[line.productId] ?: continue
+            if (prod.itemType == ItemType.SERVICE.name) continue
+            val roundedActual = UnitPolicy.roundQty(line.actualQty)
+            val roundedSystemAtCount = UnitPolicy.roundQty(line.systemQtyAtCount)
+            val delta = UnitPolicy.roundQty(roundedActual - roundedSystemAtCount)
+
+            val projectedStock = UnitPolicy.roundQty(prod.currentStock + delta)
+            if (!allowNegativeStock && abs(delta) > UnitPolicy.QTY_EPSILON && projectedStock < -UnitPolicy.QTY_EPSILON) {
+                negativeViolations.add(
+                    "${prod.name} (الحالي: ${UnitPolicy.formatQty(prod.currentStock)}، التسوية: ${UnitPolicy.formatSignedQty(delta)}، الناتج: ${UnitPolicy.formatQty(projectedStock)})"
+                )
+            }
+
+            prepared.add(
+                PreparedLine(
+                    product = prod,
+                    systemQtyAtCount = roundedSystemAtCount,
+                    actualQty = roundedActual,
+                    delta = delta
+                )
+            )
+        }
+
+        if (prepared.isEmpty()) {
+            throw IllegalArgumentException("لا توجد أصناف مخزنية صالحة لاعتماد الجرد")
+        }
+
+        if (negativeViolations.isNotEmpty()) {
+            throw IllegalStateException(
+                "لا يمكن اعتماد الجرد لأن التسوية ستؤدي لمخزون سالب للأصناف التالية مع إيقاف البيع بالسالب:\n" +
+                    negativeViolations.joinToString("\n• ", prefix = "• ")
+            )
+        }
+
         val countItems = mutableListOf<InventoryCountItemEntity>()
         var totalSystem = 0.0
         var totalActual = 0.0
         var totalVariance = 0.0
+        var totalVarianceCost = 0.0
 
-        for ((productId, rawActualQty) in adjustments) {
-            if (rawActualQty < 0.0 || rawActualQty.isNaN() || rawActualQty.isInfinite()) {
-                throw IllegalArgumentException("الكمية الفعلية للجرد لا يمكن أن تكون سالبة")
-            }
-            val prod = db.productDao().getProductById(productId) ?: continue
-            if (prod.itemType == ItemType.SERVICE.name) continue
-            val systemQty = prod.currentStock
-            val variance = round2(rawActualQty - systemQty)
-            totalSystem = round2(totalSystem + systemQty)
-            totalActual = round2(totalActual + rawActualQty)
-            totalVariance = round2(totalVariance + variance)
+        for (entry in prepared) {
+            val prod = entry.product
+            totalSystem = UnitPolicy.roundQty(totalSystem + entry.systemQtyAtCount)
+            totalActual = UnitPolicy.roundQty(totalActual + entry.actualQty)
+            totalVariance = UnitPolicy.roundQty(totalVariance + entry.delta)
+            totalVarianceCost = round2(totalVarianceCost + round2(entry.delta * prod.buyPrice))
 
             countItems.add(
                 InventoryCountItemEntity(
                     countId = countId,
                     productId = prod.id,
                     productName = prod.name,
-                    systemQty = systemQty,
-                    actualQty = rawActualQty,
-                    varianceQty = variance,
+                    systemQty = entry.systemQtyAtCount,
+                    actualQty = entry.actualQty,
+                    varianceQty = entry.delta,
                     unitCost = prod.buyPrice
                 )
             )
 
-            if (variance != 0.0) {
-                val movementType = if (variance > 0) StockMovementType.INVENTORY_SURPLUS else StockMovementType.INVENTORY_DEFICIT
-                db.productDao().setStock(prod.id, rawActualQty)
+            if (abs(entry.delta) > UnitPolicy.QTY_EPSILON) {
+                val movementType = if (entry.delta > 0) StockMovementType.INVENTORY_SURPLUS else StockMovementType.INVENTORY_DEFICIT
+                db.productDao().adjustStock(prod.id, entry.delta)
+                val updatedProd = db.productDao().getProductById(prod.id)
+                val remainingAfter = UnitPolicy.roundQty(updatedProd?.currentStock ?: (prod.currentStock + entry.delta))
                 db.stockMovementDao().insertMovement(
                     StockMovementEntity(
                         productId = prod.id,
                         productName = prod.name,
                         type = movementType.name,
-                        quantityChange = variance,
-                        remainingStockAfter = rawActualQty,
+                        quantityChange = entry.delta,
+                        remainingStockAfter = remainingAfter,
                         referenceId = countId,
                         notes = "تسوية جرد فعلي ($title)",
                         userId = actor.id
@@ -1856,13 +2066,10 @@ class StoreRepository(
             }
         }
 
-        if (countItems.isEmpty()) {
-            throw IllegalArgumentException("لا توجد أصناف مخزنية صالحة لاعتماد الجرد")
-        }
-
         val countEntity = InventoryCountEntity(
             id = countId,
             title = title,
+            categoryId = categoryId,
             totalSystemQty = totalSystem,
             totalActualQty = totalActual,
             totalVarianceQty = totalVariance,
@@ -1872,15 +2079,19 @@ class StoreRepository(
         )
         db.inventoryCountDao().insertCount(countEntity)
         db.inventoryCountDao().insertCountItems(countItems)
+        if (!draftIdToDelete.isNullOrBlank()) {
+            db.inventoryCountDao().deleteDraftItemsForDraft(draftIdToDelete)
+            db.inventoryCountDao().deleteDraftById(draftIdToDelete)
+        }
         db.auditLogDao().insertLog(
             AuditLogEntity(
                 userId = actor.id,
                 userName = actor.fullName,
                 action = "اعتماد جرد مخزون",
-                details = "$title: عدد الأصناف ${countItems.size}، إجمالي الفروقات $totalVariance"
+                details = "$title: عدد الأصناف ${countItems.size}، إجمالي الفروقات ${UnitPolicy.formatSignedQty(totalVariance)}، قيمة الفروقات بالتكلفة ${round2(totalVarianceCost)}"
             )
         )
-        countEntity
+        return countEntity
     }
 
     // Orders & Shipments Management (delegated to StoreOrdersDelegate)
@@ -2326,6 +2537,8 @@ class StoreRepository(
         db.stockMovementDao().deleteAllStockMovements()
         db.inventoryCountDao().deleteAllInventoryCountItems()
         db.inventoryCountDao().deleteAllInventoryCounts()
+        db.inventoryCountDao().deleteAllDraftItems()
+        db.inventoryCountDao().deleteAllDrafts()
         db.accountDao().deleteAllTransactions()
         db.expenseDao().deleteAllExpenses()
         db.incomeDao().deleteAllIncomes()

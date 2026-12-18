@@ -1841,6 +1841,9 @@ interface StockMovementDao {
 
     @Query("SELECT * FROM stock_movements WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
     suspend fun getMovementsPageAfterId(lastId: String, limit: Int): List<StockMovementEntity>
+
+    @Query("SELECT * FROM stock_movements WHERE productId IN (:productIds) AND date > :minDate ORDER BY date ASC")
+    suspend fun getMovementsForProductsSince(productIds: List<String>, minDate: Long): List<StockMovementEntity>
 }
 
 @Dao
@@ -1880,6 +1883,37 @@ interface InventoryCountDao {
 
     @Query("SELECT * FROM inventory_count_items WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
     suspend fun getCountItemsPageAfterId(lastId: String, limit: Int): List<InventoryCountItemEntity>
+
+    // Local-only inventory count drafts
+    @Query("SELECT * FROM inventory_count_drafts ORDER BY updatedAt DESC LIMIT 1")
+    fun getActiveDraftFlow(): Flow<InventoryCountDraftEntity?>
+
+    @Query("SELECT * FROM inventory_count_drafts ORDER BY updatedAt DESC LIMIT 1")
+    suspend fun getActiveDraftSync(): InventoryCountDraftEntity?
+
+    @Upsert
+    suspend fun upsertDraft(draft: InventoryCountDraftEntity)
+
+    @Query("SELECT * FROM inventory_count_draft_items WHERE draftId = :draftId")
+    fun getDraftItemsFlow(draftId: String): Flow<List<InventoryCountDraftItemEntity>>
+
+    @Query("SELECT * FROM inventory_count_draft_items WHERE draftId = :draftId")
+    suspend fun getDraftItemsSync(draftId: String): List<InventoryCountDraftItemEntity>
+
+    @Upsert
+    suspend fun upsertDraftItems(items: List<InventoryCountDraftItemEntity>)
+
+    @Query("DELETE FROM inventory_count_draft_items WHERE draftId = :draftId")
+    suspend fun deleteDraftItemsForDraft(draftId: String)
+
+    @Query("DELETE FROM inventory_count_drafts WHERE id = :draftId")
+    suspend fun deleteDraftById(draftId: String)
+
+    @Query("DELETE FROM inventory_count_draft_items")
+    suspend fun deleteAllDraftItems()
+
+    @Query("DELETE FROM inventory_count_drafts")
+    suspend fun deleteAllDrafts()
 }
 
 @Dao

@@ -299,18 +299,23 @@ class Section5AuditFixesTest {
         val stockProd = ProductEntity(id = "p_s", name = "قميص صيفي", itemType = ItemType.PRODUCT.name, currentStock = 5.0)
         val svcProd = ProductEntity(id = "p_sv", name = "خدمة كي", itemType = ItemType.SERVICE.name, currentStock = 0.0)
 
+        val app = ApplicationProvider.getApplicationContext<MatgariApp>()
+        val vm = MainViewModel(app)
         setContent {
             MatgariTheme {
                 // Only non-service items passed by InventoryScreen -> ActualStockCountSheet
                 ActualStockCountSheet(
                     products = listOf(stockProd, svcProd).filter { it.itemType != ItemType.SERVICE.name },
-                    onApproveCount = {},
+                    categories = emptyList(),
+                    currency = "ج.م",
+                    viewModel = vm,
                     onDismiss = {}
                 )
             }
         }
         waitForIdle()
         onNode(hasText("قميص صيفي")).assertExists()
+        onNode(hasText("غير مجرود")).assertExists()
         assertEquals(0, onAllNodesWithText("خدمة كي").fetchSemanticsNodes().size)
     }
 

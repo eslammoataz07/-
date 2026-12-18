@@ -467,6 +467,7 @@ fun InvoiceDetailsDialog(
                 val failedPrintState by PrintCoordinator.failedPrintState.collectAsStateWithLifecycle()
 
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    ThermalPrintingProgressBanner()
                     if (failedPrintState != null) {
                         FailedPrintRetryBanner(
                             failedState = failedPrintState!!,
@@ -685,6 +686,7 @@ fun CreateSaleReturnDialog(
 ) {
     val accounts by viewModel.accounts.collectAsStateWithLifecycle()
     val activeCustomers by viewModel.activeCustomers.collectAsStateWithLifecycle()
+    val allProducts by viewModel.products.collectAsStateWithLifecycle()
     val isReturnInProgress by viewModel.isReturnInProgress.collectAsStateWithLifecycle()
     val customer = remember(activeCustomers, sale.customerId) {
         activeCustomers.find { it.id == sale.customerId }
@@ -844,18 +846,21 @@ fun CreateSaleReturnDialog(
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
+                                    val matchedProd = allProducts.find { it.id == item.productId }
+                                    val itemUnit = matchedProd?.unit ?: "قطعة"
+                                    val allowItemDecimals = matchedProd?.allowDecimalQty ?: com.example.util.UnitPolicy.hasFractionalPart(item.quantity)
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(item.productName, fontWeight = FontWeight.Bold)
                                         if (remainingToReturn <= 0.0) {
                                             Text(
-                                                text = "تم إرجاع كامل الكمية سابقاً (${item.quantity} من ${item.quantity})",
+                                                text = "تم إرجاع كامل الكمية سابقاً (${com.example.util.UnitPolicy.formatQty(item.quantity)} من ${com.example.util.UnitPolicy.formatQty(item.quantity)})",
                                                 fontSize = 11.sp,
                                                 fontWeight = FontWeight.Bold,
                                                 color = Color(0xFFD32F2F)
                                             )
                                         } else {
                                             Text(
-                                                text = "الكمية بالفاتورة: ${item.quantity} • المتاح للإرجاع: $remainingToReturn • سعر الوحدة: ${item.unitPrice} $currency",
+                                                text = "الكمية بالفاتورة: ${com.example.util.UnitPolicy.formatQty(item.quantity)} • المتاح للإرجاع: ${com.example.util.UnitPolicy.formatQty(remainingToReturn)} • سعر الوحدة: ${item.unitPrice} $currency",
                                                 fontSize = 11.sp,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                                             )
@@ -866,12 +871,12 @@ fun CreateSaleReturnDialog(
                                             quantity = currentReturnQty,
                                             onQuantityChange = { newQ ->
                                                 if (!isReturnInProgress) {
-                                                    returnQuantities[item.id] = newQ.coerceIn(0.0, remainingToReturn)
+                                                    returnQuantities[item.id] = com.example.util.UnitPolicy.roundQty(newQ.coerceIn(0.0, remainingToReturn))
                                                 }
                                             },
-                                            unit = "قطعة",
+                                            unit = itemUnit,
                                             title = "كمية المرتجع: ${item.productName}",
-                                            allowDecimals = false,
+                                            allowDecimals = allowItemDecimals,
                                             minQuantity = 0.0,
                                             maxStock = remainingToReturn,
                                             allowExceedStock = false,

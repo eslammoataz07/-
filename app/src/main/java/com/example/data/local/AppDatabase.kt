@@ -29,6 +29,8 @@ import com.example.data.model.*
         StockMovementEntity::class,
         InventoryCountEntity::class,
         InventoryCountItemEntity::class,
+        InventoryCountDraftEntity::class,
+        InventoryCountDraftItemEntity::class,
         AuditLogEntity::class,
         StoreSettingsEntity::class,
         OrderEntity::class,
@@ -77,7 +79,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun syncDao(): SyncDao
 
     companion object {
-        const val CURRENT_DB_VERSION = 23
+        const val CURRENT_DB_VERSION = 24
 
         @Volatile
         private var INSTANCE: AppDatabase? = null
@@ -843,6 +845,69 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_23_24 = object : Migration(23, 24) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // 1. Add allowDecimalQty column to products (without touching currentStock)
+                db.execSQL("ALTER TABLE `products` ADD COLUMN `allowDecimalQty` INTEGER NOT NULL DEFAULT 0")
+
+                // Backfill allowDecimalQty = 1 for recognized decimal units in batches (without modifying currentStock)
+                val idsToEnable = mutableListOf<String>()
+                db.query("SELECT `id`, `unit` FROM `products`").use { cursor ->
+                    while (cursor.moveToNext()) {
+                        val id = cursor.getString(0)
+                        val unit = cursor.getString(1)
+                        if (com.example.util.UnitPolicy.allowsDecimal(unit)) {
+                            idsToEnable.add(id)
+                        }
+                    }
+                }
+                val chunkSize = 200
+                var offset = 0
+                while (offset < idsToEnable.size) {
+                    val end = minOf(offset + chunkSize, idsToEnable.size)
+                    val chunk = idsToEnable.subList(offset, end)
+                    val placeholders = chunk.joinToString(",") { "?" }
+                    db.execSQL(
+                        "UPDATE `products` SET `allowDecimalQty` = 1 WHERE `id` IN ($placeholders)",
+                        chunk.toTypedArray<Any>()
+                    )
+                    offset = end
+                }
+
+                // 2. Local-only inventory count draft tables
+                db.execSQL("""
+                    CREATE TABLE IF NOT EXISTS `inventory_count_drafts` (
+                        `id` TEXT NOT NULL PRIMARY KEY,
+                        `title` TEXT NOT NULL DEFAULT '',
+                        `notes` TEXT NOT NULL DEFAULT '',
+                        `categoryId` TEXT,
+                        `searchQuery` TEXT NOT NULL DEFAULT '',
+                        `filterMode` TEXT NOT NULL DEFAULT 'ALL',
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        `userId` TEXT NOT NULL DEFAULT ''
+                    )
+                """.trimIndent())
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_inventory_count_drafts_updatedAt` ON `inventory_count_drafts` (`updatedAt`)")
+
+                db.execSQL("""
+                    CREATE TABLE IF NOT EXISTS `inventory_count_draft_items` (
+                        `id` TEXT NOT NULL PRIMARY KEY,
+                        `draftId` TEXT NOT NULL,
+                        `productId` TEXT NOT NULL,
+                        `actualQty` REAL NOT NULL,
+                        `systemQtyAtCount` REAL NOT NULL,
+                        `countedAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL
+                    )
+                """.trimIndent())
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_inventory_count_draft_items_draftId` ON `inventory_count_draft_items` (`draftId`)")
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_inventory_count_draft_items_draftId_productId` ON `inventory_count_draft_items` (`draftId`, `productId`)")
+
+                SyncTriggers.installAll(db, forceReinstall = true)
+            }
+        }
+
         val SYNC_TRIGGERS_CALLBACK = object : Callback() {
             override fun onOpen(db: SupportSQLiteDatabase) {
                 super.onOpen(db)
@@ -879,7 +944,8 @@ abstract class AppDatabase : RoomDatabase() {
                     MIGRATION_19_20,
                     MIGRATION_20_21,
                     MIGRATION_21_22,
-                    MIGRATION_22_23
+                    MIGRATION_22_23,
+                    MIGRATION_23_24
                 )
                 .addCallback(SYNC_TRIGGERS_CALLBACK)
                 .build()

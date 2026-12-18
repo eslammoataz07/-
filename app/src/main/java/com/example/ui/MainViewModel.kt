@@ -180,6 +180,22 @@ class MainViewModel @JvmOverloads constructor(
     private val _isSupplierPaymentInProgress = MutableStateFlow(false)
     val isSupplierPaymentInProgress: StateFlow<Boolean> = _isSupplierPaymentInProgress.asStateFlow()
 
+    // Inventory Count approval concurrency guard & draft auto-save state
+    private val approveInventoryCountMutex = Mutex()
+    private val _isApprovingInventoryCount = MutableStateFlow(false)
+    val isApprovingInventoryCount: StateFlow<Boolean> = _isApprovingInventoryCount.asStateFlow()
+    private var inventoryDraftSaveJob: kotlinx.coroutines.Job? = null
+
+    val activeInventoryDraft: StateFlow<InventoryCountDraftEntity?> = repository.getActiveInventoryDraftFlow()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    val activeInventoryDraftItems: StateFlow<List<InventoryCountDraftItemEntity>> = repository.getActiveInventoryDraftFlow()
+        .flatMapLatest { draft ->
+            if (draft == null) flowOf(emptyList()) else repository.getInventoryDraftItemsFlow(draft.id)
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     private val purchaseAttemptLock = Any()
     @Volatile
     private var currentPurchaseAttemptId: String? = null
@@ -830,18 +846,21 @@ class MainViewModel @JvmOverloads constructor(
     }
 
     fun updateCartItemQuantity(productId: String, newQty: Double) {
-        if (newQty <= 0) {
+        val roundedQty = com.example.util.UnitPolicy.roundQty(newQty)
+        if (roundedQty <= 0.0) {
             removeFromCart(productId)
             return
         }
         _cart.value = _cart.value.map { item ->
             if (item.product.id == productId) {
                 val oldQty = if (item.quantity > 0) item.quantity else 1.0
-                val ratio = newQty / oldQty
+                val ratio = roundedQty / oldQty
                 val scaledMats = if (item.itemType == ItemType.SERVICE.name && item.customMaterials.isNotEmpty()) {
-                    item.customMaterials.map { it.copy(quantity = it.quantity * ratio) }
+                    item.customMaterials.map {
+                        it.copy(quantity = com.example.util.UnitPolicy.roundQty(it.quantity * ratio))
+                    }
                 } else item.customMaterials
-                item.copy(quantity = newQty, customMaterials = scaledMats)
+                item.copy(quantity = roundedQty, customMaterials = scaledMats)
             } else item
         }
         invalidateSaleAttemptId()
@@ -1175,6 +1194,9 @@ class MainViewModel @JvmOverloads constructor(
 
     var customPrinterTransportFactory: ((com.example.util.invoice.PrinterPreferencesData) -> com.example.util.invoice.PrinterTransport)? = null
 
+    @Volatile
+    var lastAutoPrintJob: kotlinx.coroutines.Job? = null
+
     // Complete POS Sale
     fun checkoutSale(
         paidAmount: Double,
@@ -1307,7 +1329,7 @@ class MainViewModel @JvmOverloads constructor(
                 }
                 onSuccess(savedSale)
 
-                // Non-blocking auto-print after sale if enabled in PrinterPrefs (DIRECT_THERMAL only)
+                // Non-blocking auto-print after sale in PrintCoordinator.coordinatorScope (independent of viewModelScope)
                 val appCtx = getApplication<android.app.Application>()
                 val printerPrefs = com.example.util.invoice.PrinterPrefs.load(appCtx)
                 val spec = com.example.util.invoice.PaperSpec.fromCode(settings.invoicePaperSize)
@@ -1317,48 +1339,20 @@ class MainViewModel @JvmOverloads constructor(
                     forAutoPrint = true
                 )
                 if (autoRoute == com.example.util.invoice.PrintRoute.DIRECT_THERMAL) {
-                    viewModelScope.launch {
-                        try {
-                            val itemProductIds = saleItems.map { it.productId }.filter { it.isNotBlank() }.distinct()
-                            val productsById = withContext(Dispatchers.IO) {
-                                if (itemProductIds.isEmpty()) emptyMap()
-                                else db.productDao().getProductsByIds(itemProductIds).associateBy { it.id }
-                            }
-                            val savedBreakdown = withContext(Dispatchers.IO) {
-                                repository.getSalePaymentBreakdown(savedSale.id)
-                            }.map {
-                                com.example.util.invoice.InvoicePaymentLine(
-                                    method = it.method,
-                                    accountName = it.accountName,
-                                    amount = it.amount
-                                )
-                            }
-                            val doc = com.example.util.invoice.InvoiceDocument.fromSale(
-                                sale = savedSale,
-                                items = saleItems,
-                                settings = settings,
-                                customerPhone = customerPhoneForPrint,
-                                productsById = productsById,
-                                isReprint = false,
-                                paymentLines = savedBreakdown
-                            )
-                            val coordinator = com.example.util.invoice.PrintCoordinator(
-                                context = appCtx,
-                                transportFactory = customPrinterTransportFactory
-                            )
-                            val printRes = coordinator.autoPrintAfterSaleIfEnabled(
-                                document = doc,
-                                settings = settings,
-                                prefs = printerPrefs
-                            )
-                            if (printRes != null && !printRes.success) {
-                                showMessage(printRes.message)
-                            }
-                        } catch (printErr: Throwable) {
-                            // Never fail the sale on print error
-                            showMessage(com.example.util.invoice.PrintCoordinator.mapExceptionToArabicMessage(printErr))
-                        }
-                    }
+                    val weakVm = java.lang.ref.WeakReference(this@MainViewModel)
+                    lastAutoPrintJob = com.example.util.invoice.PrintCoordinator(
+                        context = appCtx,
+                        transportFactory = customPrinterTransportFactory
+                    ).launchAutoPrintAfterSale(
+                        database = db,
+                        repository = repository,
+                        sale = savedSale,
+                        saleItems = saleItems,
+                        settings = settings,
+                        customerPhone = customerPhoneForPrint,
+                        prefs = printerPrefs,
+                        onMessage = { msg -> weakVm.get()?.showMessage(msg) }
+                    )
                 }
             } catch (e: Exception) {
                 showMessage("حدث خطأ أثناء حفظ الفاتورة: ${e.message}")
@@ -1392,7 +1386,7 @@ class MainViewModel @JvmOverloads constructor(
             return
         }
         _purchaseCart.value = _purchaseCart.value.map {
-            if (it.product.id == productId) it.copy(quantity = qty, unitBuyPrice = buyPrice) else it
+            if (it.product.id == productId) it.copy(quantity = com.example.util.UnitPolicy.roundQty(qty), unitBuyPrice = buyPrice) else it
         }
         invalidatePurchaseAttemptId()
     }
@@ -1923,7 +1917,97 @@ class MainViewModel @JvmOverloads constructor(
         }
     }
 
+    // Inventory Count Drafts & Approval
+    suspend fun getActiveInventoryDraftSnapshot(): Pair<InventoryCountDraftEntity?, List<InventoryCountDraftItemEntity>> =
+        withContext(Dispatchers.IO) {
+            val draft = repository.getActiveInventoryDraftSync() ?: return@withContext null to emptyList()
+            val items = repository.getInventoryDraftItemsSync(draft.id)
+            draft to items
+        }
+
+    fun scheduleSaveInventoryDraft(
+        draft: InventoryCountDraftEntity,
+        items: List<InventoryCountDraftItemEntity>
+    ) {
+        inventoryDraftSaveJob?.cancel()
+        inventoryDraftSaveJob = viewModelScope.launch(Dispatchers.IO) {
+            kotlinx.coroutines.delay(400L)
+            runCatching {
+                repository.saveInventoryCountDraft(draft, items)
+            }
+        }
+    }
+
+    suspend fun saveInventoryDraftNow(
+        draft: InventoryCountDraftEntity,
+        items: List<InventoryCountDraftItemEntity>
+    ) {
+        inventoryDraftSaveJob?.cancel()
+        withContext(Dispatchers.IO) {
+            repository.saveInventoryCountDraft(draft, items)
+        }
+    }
+
+    fun discardInventoryDraft(draftId: String, onDone: () -> Unit = {}) {
+        inventoryDraftSaveJob?.cancel()
+        viewModelScope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    repository.deleteInventoryCountDraft(draftId)
+                }
+            }
+            onDone()
+        }
+    }
+
+    suspend fun getPostCountStockChanges(
+        lines: List<InventoryCountLineInput>
+    ): Map<String, PostCountStockChangeSummary> = withContext(Dispatchers.IO) {
+        repository.getPostCountStockChanges(lines)
+    }
+
+    fun approveInventoryCountLines(
+        lines: List<InventoryCountLineInput>,
+        title: String = "جرد فعلي للمخزون",
+        notes: String = "",
+        countId: String = UUID.randomUUID().toString(),
+        draftIdToDelete: String? = null,
+        categoryId: String? = null,
+        onError: (String) -> Unit = {},
+        onSuccess: (InventoryCountEntity) -> Unit = {}
+    ) {
+        if (!approveInventoryCountMutex.tryLock()) return
+        _isApprovingInventoryCount.value = true
+        inventoryDraftSaveJob?.cancel()
+        viewModelScope.launch {
+            try {
+                val result = repository.approveInventoryCount(
+                    lines = lines,
+                    title = title,
+                    notes = notes,
+                    currentUser = currentUser.value,
+                    countId = countId,
+                    draftIdToDelete = draftIdToDelete,
+                    categoryId = categoryId
+                )
+                showMessage("تم اعتماد الجرد الفعلي وتسوية الفروقات بنجاح")
+                onSuccess(result)
+            } catch (e: Exception) {
+                val msg = e.message ?: "خطأ غير متوقع"
+                showMessage("حدث خطأ أثناء اعتماد الجرد: $msg")
+                onError(msg)
+            } finally {
+                _isApprovingInventoryCount.value = false
+                if (approveInventoryCountMutex.isLocked) {
+                    approveInventoryCountMutex.unlock()
+                }
+            }
+        }
+    }
+
     fun approveInventoryCount(adjustments: Map<String, Double>, title: String = "جرد فعلي للمخزون", notes: String = "", onSuccess: () -> Unit = {}) {
+        if (!approveInventoryCountMutex.tryLock()) return
+        _isApprovingInventoryCount.value = true
         viewModelScope.launch {
             try {
                 repository.approveInventoryCount(adjustments, title, notes, currentUser.value)
@@ -1931,6 +2015,11 @@ class MainViewModel @JvmOverloads constructor(
                 onSuccess()
             } catch (e: Exception) {
                 showMessage("حدث خطأ أثناء اعتماد الجرد: ${e.message}")
+            } finally {
+                _isApprovingInventoryCount.value = false
+                if (approveInventoryCountMutex.isLocked) {
+                    approveInventoryCountMutex.unlock()
+                }
             }
         }
     }

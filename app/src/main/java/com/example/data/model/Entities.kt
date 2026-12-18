@@ -348,6 +348,8 @@ data class ProductEntity(
     val maxStock: Double = 1000.0,
     val currentStock: Double = 0.0,
     val unit: String = "قطعة", // piece, kg, box, meter, sheet...
+    @androidx.room.ColumnInfo(defaultValue = "0")
+    val allowDecimalQty: Boolean = false,
     val supplierId: String? = null,
     val isActive: Boolean = true,
     val hasExpiry: Boolean = false,
@@ -795,6 +797,55 @@ data class InventoryCountItemEntity(
     val actualQty: Double,
     val varianceQty: Double,
     val unitCost: Double
+)
+
+@Entity(
+    tableName = "inventory_count_drafts",
+    indices = [
+        androidx.room.Index(value = ["updatedAt"])
+    ]
+)
+data class InventoryCountDraftEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val title: String = "",
+    val notes: String = "",
+    val categoryId: String? = null,
+    val searchQuery: String = "",
+    val filterMode: String = "ALL",
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis(),
+    val userId: String = ""
+)
+
+@Entity(
+    tableName = "inventory_count_draft_items",
+    indices = [
+        androidx.room.Index(value = ["draftId"]),
+        androidx.room.Index(value = ["draftId", "productId"], unique = true)
+    ]
+)
+data class InventoryCountDraftItemEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val draftId: String,
+    val productId: String,
+    val actualQty: Double,
+    val systemQtyAtCount: Double,
+    val countedAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+data class InventoryCountLineInput(
+    val productId: String,
+    val actualQty: Double,
+    val systemQtyAtCount: Double,
+    val countedAt: Long = System.currentTimeMillis()
+)
+
+data class PostCountStockChangeSummary(
+    val productId: String,
+    val movementCount: Int,
+    val netChangeAfterCount: Double,
+    val currentSystemStock: Double
 )
 
 @Entity(

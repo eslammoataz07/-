@@ -667,10 +667,11 @@ object ProductExcelManager {
                             val itemType = row.itemType ?: ItemType.PRODUCT.name
                             val buyPrice = if (canViewCost) (row.buyPrice ?: 0.0) else 0.0
                             val targetStock = if (canAdjustStock && itemType != ItemType.SERVICE.name) {
-                                row.currentStock ?: 0.0
+                                com.example.util.UnitPolicy.roundQty(row.currentStock ?: 0.0)
                             } else {
                                 0.0
                             }
+                            val resolvedUnit = row.unit?.takeIf { it.isNotBlank() } ?: "قطعة"
                             val entity = ProductEntity(
                                 id = row.targetId,
                                 name = row.name,
@@ -684,10 +685,11 @@ object ProductExcelManager {
                                 wholesalePrice = row.wholesalePrice ?: 0.0,
                                 specialPrice = row.specialPrice ?: 0.0,
                                 minAllowedPrice = row.minAllowedPrice ?: 0.0,
-                                minStock = row.minStock ?: 5.0,
-                                maxStock = row.maxStock ?: 1000.0,
+                                minStock = com.example.util.UnitPolicy.roundQty(row.minStock ?: 5.0),
+                                maxStock = com.example.util.UnitPolicy.roundQty(row.maxStock ?: 1000.0),
                                 currentStock = targetStock,
-                                unit = row.unit?.takeIf { it.isNotBlank() } ?: "قطعة",
+                                unit = resolvedUnit,
+                                allowDecimalQty = com.example.util.UnitPolicy.allowsDecimal(resolvedUnit),
                                 supplierId = supplierId,
                                 isActive = row.isActive ?: true,
                                 hasExpiry = row.hasExpiry ?: (row.expiryDate != null),
@@ -724,9 +726,15 @@ object ProductExcelManager {
                                 existing.buyPrice
                             }
                             val newStock = if (canAdjustStock && row.currentStockPresent && row.currentStock != null && itemType != ItemType.SERVICE.name) {
-                                row.currentStock
+                                com.example.util.UnitPolicy.roundQty(row.currentStock)
                             } else {
-                                existing.currentStock
+                                com.example.util.UnitPolicy.roundQty(existing.currentStock)
+                            }
+                            val resolvedUnit = if (row.unitPresent && !row.unit.isNullOrBlank()) row.unit else existing.unit
+                            val resolvedAllowDecimalQty = if (row.unitPresent && !row.unit.isNullOrBlank()) {
+                                existing.allowDecimalQty || com.example.util.UnitPolicy.allowsDecimal(resolvedUnit)
+                            } else {
+                                existing.allowDecimalQty
                             }
                             val updated = existing.copy(
                                 name = if (row.name.isNotBlank()) row.name else existing.name,
@@ -740,10 +748,11 @@ object ProductExcelManager {
                                 wholesalePrice = if (row.wholesalePricePresent && row.wholesalePrice != null) row.wholesalePrice else existing.wholesalePrice,
                                 specialPrice = if (row.specialPricePresent && row.specialPrice != null) row.specialPrice else existing.specialPrice,
                                 minAllowedPrice = if (row.minAllowedPricePresent && row.minAllowedPrice != null) row.minAllowedPrice else existing.minAllowedPrice,
-                                minStock = if (row.minStockPresent && row.minStock != null) row.minStock else existing.minStock,
-                                maxStock = if (row.maxStockPresent && row.maxStock != null) row.maxStock else existing.maxStock,
+                                minStock = if (row.minStockPresent && row.minStock != null) com.example.util.UnitPolicy.roundQty(row.minStock) else existing.minStock,
+                                maxStock = if (row.maxStockPresent && row.maxStock != null) com.example.util.UnitPolicy.roundQty(row.maxStock) else existing.maxStock,
                                 currentStock = newStock,
-                                unit = if (row.unitPresent && !row.unit.isNullOrBlank()) row.unit else existing.unit,
+                                unit = resolvedUnit,
+                                allowDecimalQty = resolvedAllowDecimalQty,
                                 supplierId = if (row.supplierPresent) supplierId else existing.supplierId,
                                 isActive = if (row.isActivePresent && row.isActive != null) row.isActive else existing.isActive,
                                 hasExpiry = if (row.hasExpiryPresent && row.hasExpiry != null) row.hasExpiry else existing.hasExpiry,
@@ -756,8 +765,8 @@ object ProductExcelManager {
                             toUpdateProducts.add(updated)
 
                             if (canAdjustStock && row.currentStockPresent && row.currentStock != null && itemType != ItemType.SERVICE.name) {
-                                val delta = newStock - existing.currentStock
-                                if (abs(delta) > 0.0001) {
+                                val delta = com.example.util.UnitPolicy.roundQty(newStock - existing.currentStock)
+                                if (abs(delta) > com.example.util.UnitPolicy.QTY_EPSILON) {
                                     toInsertMovements.add(
                                         StockMovementEntity(
                                             productId = updated.id,

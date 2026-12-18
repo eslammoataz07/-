@@ -155,7 +155,7 @@ fun CustomJobDialog(
                                     )
                                 } else {
                                     usedMaterials.forEachIndexed { index, mat ->
-                                        val allowDec = mat.unit in listOf("متر", "سم", "كجم", "جرام", "لتر", "مل", "رول")
+                                        val allowDec = materials.find { it.id == mat.materialId }?.allowDecimalQty ?: com.example.util.UnitPolicy.allowsDecimal(mat.unit)
                                         Surface(
                                             shape = RoundedCornerShape(8.dp),
                                             color = MaterialTheme.colorScheme.surface,
@@ -345,7 +345,7 @@ fun AddMaterialToJobDialog(
                     Spacer(modifier = Modifier.height(12.dp))
 
                     selectedMat?.let { mat ->
-                        val allowDec = mat.unit in listOf("متر", "سم", "كجم", "جرام", "لتر", "مل", "رول") || true
+                        val allowDec = mat.allowDecimalQty
                         Text("الكمية المستهلكة بالعملية (${mat.unit}):", style = MaterialTheme.typography.labelMedium)
                         Spacer(modifier = Modifier.height(6.dp))
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
@@ -355,7 +355,7 @@ fun AddMaterialToJobDialog(
                                 unit = mat.unit,
                                 title = "كمية خامة: ${mat.name}",
                                 allowDecimals = allowDec,
-                                minQuantity = 0.01,
+                                minQuantity = if (allowDec) 0.001 else 1.0,
                                 canDeleteWhenMin = false
                             )
                         }
@@ -432,7 +432,7 @@ fun EditCartItemMaterialsDialog(
                 } else {
                     LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         items(mats, key = { it.materialId }, contentType = { "material" }) { m ->
-                            val allowDec = m.unit in listOf("متر", "سم", "كجم", "جرام", "لتر", "مل", "رول")
+                            val allowDec = availableMaterials.find { it.id == m.materialId }?.allowDecimalQty ?: com.example.util.UnitPolicy.allowsDecimal(m.unit)
                             Surface(
                                 shape = RoundedCornerShape(8.dp),
                                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),

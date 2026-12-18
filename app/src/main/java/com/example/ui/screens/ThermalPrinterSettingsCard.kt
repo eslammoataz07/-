@@ -349,7 +349,29 @@ fun ThermalPrinterSettingsCard(
                         )
                     }
                     if (isPrinting) {
-                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                            OutlinedButton(
+                                onClick = {
+                                    PrintCoordinator.cancelCurrentPrint()
+                                    statusText = "جاري إلغاء الطباعة..."
+                                },
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    contentColor = MaterialTheme.colorScheme.error
+                                ),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("cancel_print_button")
+                            ) {
+                                Icon(Icons.Default.Cancel, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("إلغاء الطباعة", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
                     }
                 }
             }
@@ -744,10 +766,11 @@ fun ThermalPrinterSettingsCard(
                 }
             }
 
-            // Advanced Settings: Custom Dots Width (320..832) & Slice Height
+            // Advanced Settings: Custom Dots Width (320..832), Slice Height & Timeouts
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(min = 48.dp)
                     .clickable { showAdvanced = !showAdvanced }
                     .padding(vertical = 4.dp)
                     .testTag("printer_advanced_toggle"),
@@ -755,7 +778,7 @@ fun ThermalPrinterSettingsCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "إعدادات متقدمة (عرض النقاط وحجم الشريحة)",
+                    text = "إعدادات متقدمة (عرض النقاط وحجم الشريحة والمهل)",
                     style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                     color = MaterialTheme.colorScheme.primary
                 )
@@ -807,7 +830,9 @@ fun ThermalPrinterSettingsCard(
                                 customDotsText = ""
                                 updatePrefsImmediately { it.copy(customDotsWidth = 0) }
                             },
-                            modifier = Modifier.testTag("printer_dots_auto_button")
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("printer_dots_auto_button")
                         ) {
                             Text("تلقائي")
                         }
@@ -822,7 +847,69 @@ fun ThermalPrinterSettingsCard(
                                     updatePrefsImmediately { it.copy(sliceHeight = rows) }
                                 },
                                 label = { Text("$rows صف") },
-                                modifier = Modifier.testTag("printer_slice_height_$rows")
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("printer_slice_height_$rows")
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "مهلة الاتصال بالطابعة (الحد الآمن ${PrinterPrefs.MIN_CONNECT_TIMEOUT_MS / 1000} - ${PrinterPrefs.MAX_CONNECT_TIMEOUT_MS / 1000} ث):",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(6, 12, 25).forEach { sec ->
+                            val targetMs = sec * 1000L
+                            FilterChip(
+                                selected = printerPrefs.connectTimeoutMs == targetMs,
+                                onClick = {
+                                    updatePrefsImmediately { it.copy(connectTimeoutMs = targetMs) }
+                                },
+                                label = { Text("$sec ث") },
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("printer_connect_timeout_$sec")
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "مهلة إرسال الشريحة الواحدة (${PrinterPrefs.MIN_SLICE_WRITE_TIMEOUT_MS / 1000} - ${PrinterPrefs.MAX_SLICE_WRITE_TIMEOUT_MS / 1000} ث):",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(8, 15, 30).forEach { sec ->
+                            val targetMs = sec * 1000L
+                            FilterChip(
+                                selected = printerPrefs.sliceWriteTimeoutMs == targetMs,
+                                onClick = {
+                                    updatePrefsImmediately { it.copy(sliceWriteTimeoutMs = targetMs) }
+                                },
+                                label = { Text("$sec ث") },
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("printer_slice_timeout_$sec")
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "المهلة الكاملة لمهمة الطباعة (${PrinterPrefs.MIN_JOB_TIMEOUT_MS / 1000} - ${PrinterPrefs.MAX_JOB_TIMEOUT_MS / 1000} ث):",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(30, 60, 120).forEach { sec ->
+                            val targetMs = sec * 1000L
+                            FilterChip(
+                                selected = printerPrefs.jobTimeoutMs == targetMs,
+                                onClick = {
+                                    updatePrefsImmediately { it.copy(jobTimeoutMs = targetMs) }
+                                },
+                                label = { Text("$sec ث") },
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("printer_job_timeout_$sec")
                             )
                         }
                     }
@@ -1451,6 +1538,59 @@ private fun PrinterToggleRow(
 }
 
 @Composable
+fun ThermalPrintingProgressBanner(
+    modifier: Modifier = Modifier
+) {
+    val isPrinting by PrintCoordinator.isPrinting.collectAsStateWithLifecycle()
+    if (!isPrinting) return
+
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("active_print_banner")
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f)
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "جاري الطباعة الحرارية المباشرة...",
+                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                )
+            }
+            OutlinedButton(
+                onClick = { PrintCoordinator.cancelCurrentPrint() },
+                colors = ButtonDefaults.outlinedButtonColors(
+                    contentColor = MaterialTheme.colorScheme.error
+                ),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("active_print_cancel_button")
+            ) {
+                Icon(Icons.Default.Cancel, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("إلغاء الطباعة", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+}
+
+@Composable
 fun FailedPrintRetryBanner(
     failedState: FailedPrintState,
     onDismiss: () -> Unit,
@@ -1492,14 +1632,45 @@ fun FailedPrintRetryBanner(
                 }
                 IconButton(
                     onClick = onDismiss,
-                    modifier = Modifier.size(28.dp)
+                    modifier = Modifier.testTag("printer_error_dismiss_button")
                 ) {
                     Icon(
                         Icons.Default.Close,
                         contentDescription = "إغلاق",
                         tint = MaterialTheme.colorScheme.onErrorContainer,
-                        modifier = Modifier.size(16.dp)
+                        modifier = Modifier.size(18.dp)
                     )
+                }
+            }
+            if (failedState.mayDuplicateOnRetry) {
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.7f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("printer_duplicate_warning")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.Warning,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = if (failedState.partialBytesSent > 0) {
+                                "قد تُطبع نسخة مكررة عند الإعادة (تم إرسال ${failedState.partialBytesSent} بايت قبل التوقف)."
+                            } else {
+                                "قد تُطبع نسخة مكررة عند الإعادة."
+                            },
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                    }
                 }
             }
             Row(
@@ -1512,12 +1683,12 @@ fun FailedPrintRetryBanner(
                         containerColor = MaterialTheme.colorScheme.error,
                         contentColor = MaterialTheme.colorScheme.onError
                     ),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
                     modifier = Modifier
-                        .height(32.dp)
+                        .heightIn(min = 48.dp)
                         .testTag("printer_retry_button")
                 ) {
-                    Icon(Icons.Default.Replay, contentDescription = null, modifier = Modifier.size(15.dp))
+                    Icon(Icons.Default.Replay, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(4.dp))
                     Text("إعادة المحاولة", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                 }

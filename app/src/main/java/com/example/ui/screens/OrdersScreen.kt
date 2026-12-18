@@ -1268,7 +1268,7 @@ fun CreateOrderDialog(
                                                         color = MaterialTheme.colorScheme.secondary
                                                     )
                                                     itemMats.forEach { mat ->
-                                                        val qtyStr = if (mat.quantity % 1.0 == 0.0) mat.quantity.toInt().toString() else String.format(Locale.US, "%.2f", mat.quantity)
+                                                        val qtyStr = com.example.util.UnitPolicy.formatQty(mat.quantity)
                                                         Text(
                                                             text = "• ${mat.materialName}: $qtyStr ${mat.unit}",
                                                             fontSize = 10.sp,
@@ -1288,6 +1288,7 @@ fun CreateOrderDialog(
                                         }
                                     }
 
+                                    val matchedProd = (products + materials).find { it.id == item.productId }
                                     UnifiedQuantityStepper(
                                         quantity = item.quantity,
                                         onQuantityChange = { newQ ->
@@ -1324,9 +1325,9 @@ fun CreateOrderDialog(
                                                 }
                                             }
                                         },
-                                        unit = "قطعة",
+                                        unit = matchedProd?.unit ?: "قطعة",
                                         title = "كمية: ${item.productName}",
-                                        allowDecimals = isCustom,
+                                        allowDecimals = isCustom || (matchedProd?.allowDecimalQty == true),
                                         canDeleteWhenMin = true,
                                         onDelete = {
                                             orderItems.remove(item)
@@ -1845,7 +1846,7 @@ fun AddCustomJobDialog(
                                     )
                                 } else {
                                     usedMaterials.forEachIndexed { index, mat ->
-                                        val allowDec = mat.unit in listOf("متر", "سم", "كجم", "جرام", "لتر", "مل", "رول")
+                                        val allowDec = materials.find { it.id == mat.materialId }?.allowDecimalQty ?: com.example.util.UnitPolicy.allowsDecimal(mat.unit)
                                         Surface(
                                             shape = RoundedCornerShape(8.dp),
                                             color = MaterialTheme.colorScheme.surface,
@@ -1877,7 +1878,7 @@ fun AddCustomJobDialog(
                                                         unit = mat.unit,
                                                         title = "خامة: ${mat.materialName}",
                                                         allowDecimals = allowDec,
-                                                        minQuantity = if (allowDec) 0.01 else 1.0,
+                                                        minQuantity = if (allowDec) 0.001 else 1.0,
                                                         canDeleteWhenMin = true,
                                                         onDelete = {
                                                             val updated = usedMaterials.filterIndexed { i, _ -> i != index }
@@ -2197,7 +2198,7 @@ fun OrderDetailsDialog(
                                     val matsForThisItem = orderItemMaterials.filter { it.orderItemId == item.id }
                                     if (matsForThisItem.isNotEmpty()) {
                                         matsForThisItem.forEach { m ->
-                                            val qtyStr = if (m.quantity % 1.0 == 0.0) m.quantity.toInt().toString() else String.format(Locale.US, "%.2f", m.quantity)
+                                            val qtyStr = com.example.util.UnitPolicy.formatQty(m.quantity)
                                             Text(
                                                 text = "• ${m.materialName}: $qtyStr ${m.unit}",
                                                 fontSize = 10.sp,
@@ -2232,11 +2233,7 @@ fun OrderDetailsDialog(
                                 color = MaterialTheme.colorScheme.onTertiaryContainer
                             )
                             deductedMaterials.forEach { mat ->
-                                val qtyStr = if (mat.quantityConsumed % 1.0 == 0.0) {
-                                    mat.quantityConsumed.toInt().toString()
-                                } else {
-                                    String.format(Locale.US, "%.2f", mat.quantityConsumed)
-                                }
+                                val qtyStr = com.example.util.UnitPolicy.formatQty(mat.quantityConsumed)
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,

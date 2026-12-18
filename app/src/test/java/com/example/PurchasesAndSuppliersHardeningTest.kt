@@ -260,12 +260,15 @@ class PurchasesAndSuppliersHardeningTest {
             sq.execSQL("DROP INDEX IF EXISTS `index_supplier_ledger_refNumber`")
             sq.execSQL("ALTER TABLE `purchases` DROP COLUMN `paidAtPurchase`")
             sq.execSQL("ALTER TABLE `purchases` DROP COLUMN `creditAtPurchase`")
+            sq.execSQL("DROP TABLE IF EXISTS `inventory_count_draft_items`")
+            sq.execSQL("DROP TABLE IF EXISTS `inventory_count_drafts`")
+            sq.execSQL("ALTER TABLE `products` DROP COLUMN `allowDecimalQty`")
             sq.execSQL("PRAGMA user_version = 22")
         }
         initDb.close()
 
         val upgradedDb = Room.databaseBuilder(context, AppDatabase::class.java, dbName)
-            .addMigrations(AppDatabase.MIGRATION_22_23)
+            .addMigrations(AppDatabase.MIGRATION_22_23, AppDatabase.MIGRATION_23_24)
             .addCallback(AppDatabase.SYNC_TRIGGERS_CALLBACK)
             .allowMainThreadQueries()
             .build()

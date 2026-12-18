@@ -915,10 +915,10 @@ internal class StoreOrdersDelegate(
                         val recipe = db.serviceRecipeItemDao().getRecipeForServiceSync(item.productId)
                         var recipeCost = 0.0
                         for (r in recipe) {
-                            val consumed = r.quantityPerUnit * item.quantity
+                            val consumed = com.example.util.UnitPolicy.roundQty(r.quantityPerUnit * item.quantity)
                             db.productDao().adjustStock(r.materialId, -consumed)
                             val updatedMat = db.productDao().getProductById(r.materialId)
-                            val remStock = updatedMat?.currentStock ?: 0.0
+                            val remStock = com.example.util.UnitPolicy.roundQty(updatedMat?.currentStock ?: 0.0)
                             db.stockMovementDao().insertMovement(
                                 StockMovementEntity(
                                     productId = r.materialId,
@@ -951,15 +951,16 @@ internal class StoreOrdersDelegate(
                         if (item.quantity > 0) unitCost = round2(recipeCost / item.quantity)
                     }
                     ItemType.PRODUCT.name -> {
-                        db.productDao().adjustStock(item.productId, -item.quantity)
+                        val deductQty = com.example.util.UnitPolicy.roundQty(item.quantity)
+                        db.productDao().adjustStock(item.productId, -deductQty)
                         val updated = db.productDao().getProductById(item.productId)
                         db.stockMovementDao().insertMovement(
                             StockMovementEntity(
                                 productId = item.productId,
                                 productName = item.productName,
                                 type = StockMovementType.SALE.name,
-                                quantityChange = -item.quantity,
-                                remainingStockAfter = updated?.currentStock ?: 0.0,
+                                quantityChange = -deductQty,
+                                remainingStockAfter = com.example.util.UnitPolicy.roundQty(updated?.currentStock ?: 0.0),
                                 referenceId = sale.id,
                                 referenceNumber = "ORD-${order.orderNumber}",
                                 notes = "تسليم طلب #${order.orderNumber}",
@@ -968,15 +969,16 @@ internal class StoreOrdersDelegate(
                         )
                     }
                     ItemType.MATERIAL.name -> {
-                        db.productDao().adjustStock(item.productId, -item.quantity)
+                        val deductQty = com.example.util.UnitPolicy.roundQty(item.quantity)
+                        db.productDao().adjustStock(item.productId, -deductQty)
                         val updated = db.productDao().getProductById(item.productId)
                         db.stockMovementDao().insertMovement(
                             StockMovementEntity(
                                 productId = item.productId,
                                 productName = item.productName,
                                 type = StockMovementType.SALE.name,
-                                quantityChange = -item.quantity,
-                                remainingStockAfter = updated?.currentStock ?: 0.0,
+                                quantityChange = -deductQty,
+                                remainingStockAfter = com.example.util.UnitPolicy.roundQty(updated?.currentStock ?: 0.0),
                                 referenceId = sale.id,
                                 referenceNumber = "ORD-${order.orderNumber}",
                                 notes = "تسليم طلب #${order.orderNumber}",
@@ -989,10 +991,10 @@ internal class StoreOrdersDelegate(
                         val specified = materialsByOrderItemId[item.id] ?: emptyList()
                         var totalMaterialCost = 0.0
                         for (mat in specified) {
-                            val consumed = mat.quantity
+                            val consumed = com.example.util.UnitPolicy.roundQty(mat.quantity)
                             db.productDao().adjustStock(mat.materialId, -consumed)
                             val updatedMat = db.productDao().getProductById(mat.materialId)
-                            val remStock = updatedMat?.currentStock ?: 0.0
+                            val remStock = com.example.util.UnitPolicy.roundQty(updatedMat?.currentStock ?: 0.0)
                             db.stockMovementDao().insertMovement(
                                 StockMovementEntity(
                                     productId = mat.materialId,

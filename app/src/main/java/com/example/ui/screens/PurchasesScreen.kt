@@ -390,7 +390,7 @@ fun NewPurchaseForm(
             ) {
                 items(purchaseCart, key = { it.product.id }, contentType = { "purchase_cart_item" }) { item ->
                     val isMaterial = item.product.itemType == com.example.data.model.ItemType.MATERIAL.name
-                    val allowDecimals = item.product.unit in listOf("متر", "سم", "كجم", "جرام", "لتر", "مل", "رول")
+                    val allowDecimals = item.product.allowDecimalQty
 
                     Card(
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -430,6 +430,7 @@ fun NewPurchaseForm(
                                 unit = item.product.unit,
                                 title = "كمية الشراء: ${item.product.name}",
                                 allowDecimals = allowDecimals,
+                                minQuantity = if (allowDecimals) 0.001 else 1.0,
                                 canDeleteWhenMin = true,
                                 onDelete = { viewModel.updatePurchaseCartItem(item.product.id, 0.0, 0.0) }
                             )
@@ -774,6 +775,7 @@ fun PurchaseDetailsDialog(
                 }
 
                 val failedPrintState by PrintCoordinator.failedPrintState.collectAsStateWithLifecycle()
+                ThermalPrintingProgressBanner(modifier = Modifier.padding(bottom = 6.dp))
                 if (failedPrintState != null) {
                     FailedPrintRetryBanner(
                         failedState = failedPrintState!!,
@@ -1085,7 +1087,7 @@ fun ProductPickerForPurchaseDialog(
                                             )
                                         }
                                     }
-                                    Text("المخزون الحالي: ${p.currentStock} ${p.unit}", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text("المخزون الحالي: ${com.example.util.UnitPolicy.formatQty(p.currentStock)} ${p.unit}", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                                 Text("تكلفة الوحدة: ${p.buyPrice} / ${p.unit}", fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
                             }

@@ -17,7 +17,7 @@ import com.example.data.model.SyncStateEntity
  */
 object SyncTriggers {
 
-    const val TRIGGERS_VERSION = "6"
+    const val TRIGGERS_VERSION = "7"
 
     private const val NOW_MS_EXPR =
         "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)"
@@ -40,7 +40,7 @@ object SyncTriggers {
             trackedUpdateColumns = listOf(
                 "name", "sku", "barcode", "description", "categoryId", "brand",
                 "buyPrice", "sellPrice", "wholesalePrice", "specialPrice", "minAllowedPrice",
-                "minStock", "maxStock", "unit", "supplierId", "isActive",
+                "minStock", "maxStock", "unit", "allowDecimalQty", "supplierId", "isActive",
                 "hasExpiry", "expiryDate", "batchNumber", "itemType",
                 "recipeNotes", "createdAt"
             ),

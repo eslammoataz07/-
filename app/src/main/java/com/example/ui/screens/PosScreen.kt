@@ -281,6 +281,16 @@ fun PosScreen(
             )
         }
 
+        val failedPrintState by PrintCoordinator.failedPrintState.collectAsStateWithLifecycle()
+        ThermalPrintingProgressBanner(modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp))
+        if (failedPrintState != null) {
+            FailedPrintRetryBanner(
+                failedState = failedPrintState!!,
+                onDismiss = { PrintCoordinator.dismissFailedPrintState() },
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+            )
+        }
+
         val widthClass = rememberWidthClass()
         val isExpanded = widthClass == WidthClass.EXPANDED
 
@@ -759,7 +769,7 @@ fun PosScreen(
                 val currentCart = viewModel.cart.value
                 val itemInCart = currentCart.find { it.product.id == foundProduct.id }
                 val updatedQty = itemInCart?.quantity ?: 1.0
-                viewModel.showMessage("✓ تمت إضافة: ${foundProduct.name} (الكمية: ${updatedQty.toInt()})")
+                viewModel.showMessage("✓ تمت إضافة: ${foundProduct.name} (الكمية: ${com.example.util.UnitPolicy.formatQty(updatedQty)})")
             },
             onBarcodeScanned = { scannedCode ->
                 val match = products.find { it.barcode.equals(scannedCode, ignoreCase = true) || it.sku.equals(scannedCode, ignoreCase = true) }
@@ -768,7 +778,7 @@ fun PosScreen(
                     val currentCart = viewModel.cart.value
                     val itemInCart = currentCart.find { it.product.id == match.id }
                     val updatedQty = itemInCart?.quantity ?: 1.0
-                    viewModel.showMessage("✓ تمت إضافة: ${match.name} (الكمية: ${updatedQty.toInt()})")
+                    viewModel.showMessage("✓ تمت إضافة: ${match.name} (الكمية: ${com.example.util.UnitPolicy.formatQty(updatedQty)})")
                 } else {
                     viewModel.showMessage("لا يوجد منتج بهذا الباركود ($scannedCode)")
                 }
@@ -781,7 +791,7 @@ fun PosScreen(
     productForDirectQty?.let { prod ->
         val existing = cart.find { it.product.id == prod.id && it.itemType != "CUSTOM_JOB" }
         val currentQty = existing?.quantity ?: 1.0
-        val allowDec = prod.unit in listOf("متر", "سم", "كجم", "جرام", "لتر", "مل", "رول")
+        val allowDec = prod.allowDecimalQty
         val isService = prod.itemType == ItemType.SERVICE.name
         val maxStock = if (!isService) prod.currentStock else null
 
@@ -790,7 +800,7 @@ fun PosScreen(
             title = "كمية: ${prod.name}",
             unit = prod.unit,
             allowDecimals = allowDec,
-            minQuantity = 1.0,
+            minQuantity = if (allowDec) 0.001 else 1.0,
             maxStock = maxStock,
             allowExceedStock = true,
             onDismiss = { productForDirectQty = null },
@@ -824,10 +834,7 @@ fun PosProductCard(
     val isOut = !isService && availableStock <= 0
     val showStockPill = !cashierMode || (!isService && (isOut || isLow || hasReserved))
 
-    fun fmtStock(v: Double): String {
-        val asLong = v.toLong()
-        return if (kotlin.math.abs(v - asLong.toDouble()) < 0.005) asLong.toString() else String.format(Locale.US, "%.1f", v)
-    }
+    fun fmtStock(v: Double): String = com.example.util.UnitPolicy.formatQty(v)
 
     Card(
         modifier = Modifier
@@ -862,7 +869,7 @@ fun PosProductCard(
                                 isService -> "🛠️ خدمة"
                                 hasReserved -> "متاح ${fmtStock(availableStock)} (محجوز ${fmtStock(reservedQuantity)})"
                                 isOut -> "نفد"
-                                else -> "${product.currentStock.toInt()} ${product.unit}"
+                                else -> "${com.example.util.UnitPolicy.formatQty(product.currentStock)} ${product.unit}"
                             },
                             color = when {
                                 isService -> Color(0xFF673AB7)

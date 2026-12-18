@@ -44,6 +44,7 @@ object PosSavedStateCodec {
                 put("maxStock", item.product.maxStock)
                 put("currentStock", item.product.currentStock)
                 put("unit", item.product.unit)
+                put("allowDecimalQty", item.product.allowDecimalQty)
                 put("supplierId", item.product.supplierId ?: JSONObject.NULL)
                 put("isActive", item.product.isActive)
                 put("hasExpiry", item.product.hasExpiry)
@@ -79,6 +80,7 @@ object PosSavedStateCodec {
                 for (i in 0 until arr.length()) {
                     val obj = arr.optJSONObject(i) ?: continue
                     val p = obj.optJSONObject("product") ?: continue
+                    val resolvedUnit = p.optString("unit", "قطعة")
                     val prod = ProductEntity(
                         id = p.optString("id", ""),
                         name = p.optString("name", ""),
@@ -95,7 +97,12 @@ object PosSavedStateCodec {
                         minStock = p.optDouble("minStock", 5.0),
                         maxStock = p.optDouble("maxStock", 1000.0),
                         currentStock = p.optDouble("currentStock", 0.0),
-                        unit = p.optString("unit", "قطعة"),
+                        unit = resolvedUnit,
+                        allowDecimalQty = if (p.has("allowDecimalQty") && !p.isNull("allowDecimalQty")) {
+                            p.optBoolean("allowDecimalQty", com.example.util.UnitPolicy.allowsDecimal(resolvedUnit))
+                        } else {
+                            com.example.util.UnitPolicy.allowsDecimal(resolvedUnit)
+                        },
                         supplierId = if (p.isNull("supplierId")) null else p.optString("supplierId", ""),
                         isActive = p.optBoolean("isActive", true),
                         hasExpiry = p.optBoolean("hasExpiry", false),

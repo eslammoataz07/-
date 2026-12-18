@@ -15,13 +15,15 @@ data class PrintDiagnosticEntry(
     val connectionType: String,
     val bytesSent: Int,
     val durationMs: Long,
-    val error: String? = null
+    val error: String? = null,
+    val phase: String? = null
 ) {
     fun formatLine(): String {
         val sdf = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
         val ts = sdf.format(Date(timestampMillis))
         val errText = error?.takeIf { it.isNotBlank() } ?: "OK"
-        return "[$ts] route=$route | conn=$connectionType | bytes=$bytesSent | duration=${durationMs}ms | status=$errText"
+        val phasePart = phase?.takeIf { it.isNotBlank() }?.let { " | phase=$it" }.orEmpty()
+        return "[$ts] route=$route | conn=$connectionType | bytes=$bytesSent | duration=${durationMs}ms | status=$errText$phasePart"
     }
 }
 
@@ -44,12 +46,24 @@ object PrintDiagnosticLogger {
             is NoPrinterSelectedException -> "NO_PRINTER_SELECTED"
             is BluetoothDisabledException -> "BLUETOOTH_DISABLED"
             is PrinterPermissionDeniedException, is SecurityException -> "PERMISSION_DENIED"
+            is PrinterCancelledException -> "CANCELLED"
+            is ThermalInvoiceTooLongException -> "INVOICE_TOO_LONG"
             is PrinterConnectionTimeoutException -> "CONNECTION_TIMEOUT"
             is PrinterDisconnectedException -> "PRINTER_DISCONNECTED"
             is PrinterWriteException -> "WRITE_ERROR"
             else -> "PRINT_EXCEPTION"
         }
         return "$typeName($codeDesc)"
+    }
+
+    fun sanitizePhase(rawPhase: String?): String? {
+        if (rawPhase.isNullOrBlank()) return null
+        val cleaned = rawPhase
+            .trim()
+            .uppercase(Locale.US)
+            .filter { it in 'A'..'Z' || it in '0'..'9' || it == '_' }
+            .take(32)
+        return cleaned.ifBlank { null }
     }
 
     fun sanitizeErrorMessage(rawError: String?): String? {
@@ -72,7 +86,8 @@ object PrintDiagnosticLogger {
         durationMs: Long,
         error: Throwable? = null,
         errorCodeOrMessage: String? = null,
-        timestampMillis: Long = System.currentTimeMillis()
+        timestampMillis: Long = System.currentTimeMillis(),
+        phase: String? = null
     ): PrintDiagnosticEntry {
         val safeErr = sanitizeError(error) ?: sanitizeErrorMessage(errorCodeOrMessage)
         return recordRaw(
@@ -83,7 +98,8 @@ object PrintDiagnosticLogger {
                 connectionType = connectionType.code,
                 bytesSent = bytesSent.coerceAtLeast(0),
                 durationMs = durationMs.coerceAtLeast(0L),
-                error = safeErr
+                error = safeErr,
+                phase = sanitizePhase(phase)
             )
         )
     }
@@ -95,7 +111,8 @@ object PrintDiagnosticLogger {
         val safeEntry = entry.copy(
             bytesSent = entry.bytesSent.coerceAtLeast(0),
             durationMs = entry.durationMs.coerceAtLeast(0L),
-            error = sanitizeErrorMessage(entry.error)
+            error = sanitizeErrorMessage(entry.error),
+            phase = sanitizePhase(entry.phase)
         )
         val snapshot: List<PrintDiagnosticEntry>
         synchronized(lock) {

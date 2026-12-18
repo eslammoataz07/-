@@ -176,6 +176,7 @@ object EntityJsonCodec {
         putIfAllowed("maxStock", p.maxStock, excludedFields)
         putIfAllowed("currentStock", p.currentStock, excludedFields)
         putIfAllowed("unit", p.unit, excludedFields)
+        putIfAllowed("allowDecimalQty", p.allowDecimalQty, excludedFields)
         putIfAllowed("supplierId", p.supplierId, excludedFields)
         putIfAllowed("isActive", p.isActive, excludedFields)
         putIfAllowed("hasExpiry", p.hasExpiry, excludedFields)
@@ -196,6 +197,12 @@ object EntityJsonCodec {
     ): ProductEntity {
         val now = System.currentTimeMillis()
         val createdAt = obj.optLong("createdAt", existing?.createdAt ?: now)
+        val resolvedUnit = obj.optString("unit", existing?.unit ?: "قطعة")
+        val resolvedAllowDecimalQty = if (obj.has("allowDecimalQty") && !obj.isNull("allowDecimalQty")) {
+            obj.optBoolean("allowDecimalQty", existing?.allowDecimalQty ?: UnitPolicy.allowsDecimal(resolvedUnit))
+        } else {
+            existing?.allowDecimalQty ?: UnitPolicy.allowsDecimal(resolvedUnit)
+        }
         return ProductEntity(
             id = obj.getString("id"),
             name = obj.optString("name", existing?.name ?: ""),
@@ -216,7 +223,8 @@ object EntityJsonCodec {
             } else {
                 obj.optDoubleSafe("currentStock", existing?.currentStock ?: 0.0)
             },
-            unit = obj.optString("unit", existing?.unit ?: "قطعة"),
+            unit = resolvedUnit,
+            allowDecimalQty = resolvedAllowDecimalQty,
             supplierId = if ("supplierId" in excludedFields) existing?.supplierId else obj.optNullableString("supplierId"),
             isActive = obj.optBoolean("isActive", existing?.isActive ?: true),
             hasExpiry = obj.optBoolean("hasExpiry", existing?.hasExpiry ?: false),

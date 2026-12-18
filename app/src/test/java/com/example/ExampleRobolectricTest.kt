@@ -1490,11 +1490,12 @@ class ExampleRobolectricTest {
     }
     tablesCursor.close()
 
-    org.junit.Assert.assertEquals("AppDatabase must have 34 entity tables", 34, roomTables.size)
-    val syncInternalTables = setOf("sync_tombstones", "sync_state", "sync_outbox", "sync_events", "sync_conflicts")
+    org.junit.Assert.assertEquals("AppDatabase must have 36 entity tables", 36, roomTables.size)
+    val syncInternalTables = setOf("sync_tombstones", "sync_state", "sync_outbox", "sync_events", "sync_conflicts") +
+        com.example.cloud.SyncTableRegistry.DOCUMENTED_LOCAL_ONLY_TABLES
     for (syncTable in syncInternalTables) {
         org.junit.Assert.assertFalse(
-            "Internal sync table '$syncTable' must NOT be exported in BackupHelper JSON",
+            "Internal sync/local-only table '$syncTable' must NOT be exported in BackupHelper JSON",
             root.has(syncTable)
         )
     }
@@ -5161,8 +5162,9 @@ class ExampleRobolectricTest {
             entityTableNames.add(cursor.getString(0))
         }
     }
-    org.junit.Assert.assertEquals("AppDatabase must have 34 entity tables", 34, entityTableNames.size)
-    val syncInternalTables = setOf("sync_tombstones", "sync_state", "sync_outbox", "sync_events", "sync_conflicts")
+    org.junit.Assert.assertEquals("AppDatabase must have 36 entity tables", 36, entityTableNames.size)
+    val syncInternalTables = setOf("sync_tombstones", "sync_state", "sync_outbox", "sync_events", "sync_conflicts") +
+        com.example.cloud.SyncTableRegistry.DOCUMENTED_LOCAL_ONLY_TABLES
 
     // 2. Export full backup JSON and compare every table's row count in SQLite with its JSON key
     val backupJson = com.example.util.BackupHelper.createFullBackupJson(sourceDb)
@@ -5170,7 +5172,7 @@ class ExampleRobolectricTest {
 
     for (syncTable in syncInternalTables) {
         org.junit.Assert.assertFalse(
-            "Internal sync table '$syncTable' must NOT be included in backup JSON",
+            "Internal sync/local-only table '$syncTable' must NOT be included in backup JSON",
             rootObj.has(syncTable)
         )
     }
