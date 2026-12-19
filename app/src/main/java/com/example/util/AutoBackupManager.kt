@@ -184,6 +184,12 @@ data class BackupVerificationResult(
     val message: String
 )
 
+data class ResolvedBackupFile(
+    val meta: BackupFileMeta,
+    val file: File,
+    val deleteAfterUse: Boolean = false
+)
+
 /**
  * Abstraction over the backup target destination.
  * Implementations: [LocalDirDestination] and [SafTreeDestination].
@@ -201,12 +207,45 @@ interface BackupDestination {
         verifyPayload: (ByteArray) -> Boolean
     ): WrittenBackupDescriptor
 
+    /**
+     * Streaming file-based write + post-write verification (constant memory).
+     * Default implementation delegates to [writeAndVerify] for backward compatibility with custom/test destinations.
+     */
+    fun writeFileAndVerify(
+        fileName: String,
+        mimeType: String,
+        sourceFile: File,
+        verifyFile: (File) -> Boolean
+    ): WrittenBackupDescriptor {
+        val bytes = sourceFile.readBytes()
+        return writeAndVerify(fileName, mimeType, bytes) { written ->
+            val tmp = File.createTempFile("bkp_verify_", ".tmp", sourceFile.parentFile)
+            try {
+                tmp.writeBytes(written)
+                verifyFile(tmp)
+            } finally {
+                tmp.delete()
+            }
+        }
+    }
+
     fun pruneOldBackups(
         retentionCount: Int,
         hasValidHeader: (ByteArray) -> Boolean
     ): Int
 
     fun readLatestBackupFile(): Pair<BackupFileMeta, ByteArray>?
+
+    /**
+     * Resolves the latest backup file on disk (streaming into [tempDir] if backed by SAF) without loading it into RAM.
+     */
+    fun resolveLatestBackupFile(tempDir: File): ResolvedBackupFile? {
+        val pair = readLatestBackupFile() ?: return null
+        if (!tempDir.exists()) tempDir.mkdirs()
+        val tmp = File(tempDir, "latest_${System.nanoTime()}_${pair.first.name}")
+        tmp.writeBytes(pair.second)
+        return ResolvedBackupFile(meta = pair.first, file = tmp, deleteAfterUse = true)
+    }
 }
 
 class LocalDirDestination(
@@ -307,6 +346,73 @@ class LocalDirDestination(
         )
     }
 
+    override fun writeFileAndVerify(
+        fileName: String,
+        mimeType: String,
+        sourceFile: File,
+        verifyFile: (File) -> Boolean
+    ): WrittenBackupDescriptor {
+        ensureWritable()
+        val tempFile = File(dir, "$fileName.tmp")
+        val finalFile = File(dir, fileName)
+
+        try {
+            sourceFile.inputStream().buffered(64 * 1024).use { input ->
+                FileOutputStream(tempFile).use { fos ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        fos.write(buf, 0, n)
+                    }
+                    fos.flush()
+                    try {
+                        fos.fd.sync()
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            tempFile.delete()
+            val msg = e.message ?: ""
+            if (msg.contains("ENOSPC", ignoreCase = true) || msg.contains("No space", ignoreCase = true)) {
+                throw IOException("مساحة التخزين ممتلئة؛ تعذر كتابة ملف النسخة الاحتياطية", e)
+            }
+            throw IOException("حدث خطأ أثناء كتابة ملف النسخة الاحتياطية: ${e.message}", e)
+        }
+
+        val ok = try {
+            verifyFile(tempFile)
+        } catch (e: Exception) {
+            tempFile.delete()
+            throw IOException("تعذر التحقق من سلامة ملف النسخة الاحتياطية: ${e.message}", e)
+        }
+
+        if (!ok) {
+            tempFile.delete()
+            throw IllegalStateException("فشل التحقق من سلامة ملف النسخة الاحتياطية بعد كتابته")
+        }
+
+        if (finalFile.exists()) {
+            finalFile.delete()
+        }
+        if (!tempFile.renameTo(finalFile)) {
+            tempFile.copyTo(finalFile, overwrite = true)
+            tempFile.delete()
+        }
+
+        if (!finalFile.exists() || finalFile.length() == 0L) {
+            throw IOException("فشل تثبيت ملف النسخة الاحتياطية النهائي")
+        }
+
+        return WrittenBackupDescriptor(
+            idOrPath = finalFile.absolutePath,
+            fileName = finalFile.name,
+            locationDisplayName = getLocationDisplayName(),
+            sizeBytes = finalFile.length()
+        )
+    }
+
     override fun pruneOldBackups(
         retentionCount: Int,
         hasValidHeader: (ByteArray) -> Boolean
@@ -351,10 +457,26 @@ class LocalDirDestination(
         return meta to bytes
     }
 
+    override fun resolveLatestBackupFile(tempDir: File): ResolvedBackupFile? {
+        val latestFile = dir.listFiles()?.filter { file ->
+            file.isFile &&
+                file.name.startsWith(AutoBackupManager.AUTO_BACKUP_PREFIX) &&
+                !file.name.endsWith(".tmp")
+        }?.maxByOrNull { it.name } ?: return null
+
+        val meta = BackupFileMeta(
+            idOrPath = latestFile.absolutePath,
+            name = latestFile.name,
+            sizeBytes = latestFile.length(),
+            lastModified = latestFile.lastModified()
+        )
+        return ResolvedBackupFile(meta = meta, file = latestFile, deleteAfterUse = false)
+    }
+
     private fun hasFileValidHeader(file: File, hasValidHeader: (ByteArray) -> Boolean): Boolean {
         if (!file.exists() || file.length() < 4L) return false
         return try {
-            val header = ByteArray(6)
+            val header = ByteArray(16)
             val read = file.inputStream().use { it.read(header) }
             if (read < 2) return false
             hasValidHeader(header.copyOf(read))
@@ -597,6 +719,92 @@ class SafTreeDestination(
         return deleted
     }
 
+    override fun writeFileAndVerify(
+        fileName: String,
+        mimeType: String,
+        sourceFile: File,
+        verifyFile: (File) -> Boolean
+    ): WrittenBackupDescriptor {
+        ensureWritable()
+        val rootDocUri = getRootDocumentUri()
+        val createdDocUri = try {
+            DocumentsContract.createDocument(
+                context.contentResolver,
+                rootDocUri,
+                mimeType,
+                fileName
+            )
+        } catch (e: SecurityException) {
+            throw SecurityException("فُقدت صلاحية الكتابة في المجلد المختار؛ يرجى اختيار مجلد جديد", e)
+        } catch (e: Exception) {
+            throw IOException("تعذر إنشاء ملف النسخة الاحتياطية في المجلد المختار: ${e.message}", e)
+        } ?: throw IOException("تعذر إنشاء ملف النسخة الاحتياطية في المجلد المختار")
+
+        try {
+            val outStream = context.contentResolver.openOutputStream(createdDocUri)
+                ?: throw IOException("تعذر فتح مجرى الكتابة لملف النسخة الاحتياطية في المجلد المختار")
+            sourceFile.inputStream().buffered(64 * 1024).use { input ->
+                outStream.use { os ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        os.write(buf, 0, n)
+                    }
+                    os.flush()
+                }
+            }
+        } catch (e: Exception) {
+            safeDeleteDocument(createdDocUri)
+            val msg = e.message ?: ""
+            if (msg.contains("ENOSPC", ignoreCase = true) || msg.contains("No space", ignoreCase = true)) {
+                throw IOException("مساحة التخزين ممتلئة في الوجهة المختارة؛ تعذر حفظ النسخة الاحتياطية", e)
+            }
+            throw IOException("حدث خطأ أثناء كتابة النسخة الاحتياطية في المجلد المختار: ${e.message}", e)
+        }
+
+        val verifyTemp = File(sourceFile.parentFile ?: context.cacheDir, "saf_verify_${System.nanoTime()}.tmp")
+        val writtenSize: Long
+        val ok = try {
+            val inStream = context.contentResolver.openInputStream(createdDocUri)
+                ?: throw IOException("تعذر إعادة قراءة الملف المكتوب من المجلد المختار للتحقق منه")
+            inStream.use { input ->
+                FileOutputStream(verifyTemp).use { fos ->
+                    val buf = ByteArray(64 * 1024)
+                    var total = 0L
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        fos.write(buf, 0, n)
+                        total += n
+                    }
+                    fos.flush()
+                    writtenSize = total
+                }
+            }
+            verifyFile(verifyTemp)
+        } catch (e: Exception) {
+            safeDeleteDocument(createdDocUri)
+            throw IOException("تعذر إعادة قراءة النسخة الاحتياطية من المجلد المختار للتحقق من سلامتها: ${e.message}", e)
+        } finally {
+            verifyTemp.delete()
+        }
+
+        if (!ok) {
+            safeDeleteDocument(createdDocUri)
+            throw IllegalStateException("فشل التحقق من سلامة ملف النسخة الاحتياطية بعد كتابته؛ تم حذف الملف غير السليم والاحتفاظ بالنسخ القديمة")
+        }
+
+        val actualDisplayName = queryDocumentDisplayName(createdDocUri)?.takeIf { it.isNotBlank() } ?: fileName
+
+        return WrittenBackupDescriptor(
+            idOrPath = createdDocUri.toString(),
+            fileName = actualDisplayName,
+            locationDisplayName = getLocationDisplayName(),
+            sizeBytes = writtenSize
+        )
+    }
+
     override fun readLatestBackupFile(): Pair<BackupFileMeta, ByteArray>? {
         ensureWritable()
         val latestMeta = listFiles().filter { meta ->
@@ -611,9 +819,46 @@ class SafTreeDestination(
         return updatedMeta to bytes
     }
 
+    override fun resolveLatestBackupFile(tempDir: File): ResolvedBackupFile? {
+        ensureWritable()
+        val latestMeta = listFiles().filter { meta ->
+            meta.name.startsWith(AutoBackupManager.AUTO_BACKUP_PREFIX) &&
+                !meta.name.endsWith(".tmp")
+        }.maxByOrNull { it.name } ?: return null
+
+        if (!tempDir.exists()) tempDir.mkdirs()
+        val docUri = Uri.parse(latestMeta.idOrPath)
+        val tmpFile = File(tempDir, "saf_latest_${System.nanoTime()}_${latestMeta.name}")
+        try {
+            val inStream = context.contentResolver.openInputStream(docUri)
+                ?: throw IOException("تعذر قراءة ملف النسخة الاحتياطية الأخيرة (${latestMeta.name})")
+            var total = 0L
+            inStream.use { input ->
+                FileOutputStream(tmpFile).use { fos ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        fos.write(buf, 0, n)
+                        total += n
+                    }
+                    fos.flush()
+                }
+            }
+            return ResolvedBackupFile(
+                meta = latestMeta.copy(sizeBytes = total),
+                file = tmpFile,
+                deleteAfterUse = true
+            )
+        } catch (e: Exception) {
+            tmpFile.delete()
+            throw e
+        }
+    }
+
     private fun hasDocumentValidHeader(docUri: Uri, hasValidHeader: (ByteArray) -> Boolean): Boolean {
         return try {
-            val header = ByteArray(6)
+            val header = ByteArray(16)
             val read = context.contentResolver.openInputStream(docUri)?.use { it.read(header) } ?: -1
             if (read < 2) return false
             hasValidHeader(header.copyOf(read))
@@ -1262,20 +1507,15 @@ class AutoBackupManager(
                 )
             }
 
-            // 2. Acquire shared mutex with restore/wipe and export consistent DB snapshot inside transaction
-            val jsonString = BackupHelper.backupMutex.withLock {
-                BackupHelper.createFullBackupJson(db)
-            }
-            val recordSummary = BackupRecordSummary.fromJson(jsonString)
-            val expectedJsonSha256 = BackupHelper.sha256Hex(jsonString)
-            val gzippedBytes = BackupHelper.gzipCompress(jsonString.toByteArray(Charsets.UTF_8))
-
+            // 2. Prepare encryption key if enabled (Chunked AEAD v2)
             var derivedKeyForVerification: ByteArray? = null
-            val finalPayloadBytes = if (currentState.encryptionEnabled) {
+            var saltForEncryption: ByteArray? = null
+            var iterationsForEncryption = SecurityUtils.BACKUP_PBKDF2_ITERATIONS
+            if (currentState.encryptionEnabled) {
                 val wrappedB64 = prefs.getString(KEY_WRAPPED_DERIVED_KEY, null)
                 val ivB64 = prefs.getString(KEY_WRAPPED_KEY_IV, null)
                 val saltB64 = prefs.getString(KEY_DERIVED_KEY_SALT, null)
-                val iterations = prefs.getInt(KEY_DERIVED_KEY_ITERATIONS, SecurityUtils.BACKUP_PBKDF2_ITERATIONS)
+                iterationsForEncryption = prefs.getInt(KEY_DERIVED_KEY_ITERATIONS, SecurityUtils.BACKUP_PBKDF2_ITERATIONS)
                 if (wrappedB64.isNullOrBlank() || ivB64.isNullOrBlank() || saltB64.isNullOrBlank()) {
                     val reason = "مفتاح تشفير النسخ التلقائي غير متوفر؛ يرجى إعادة إدخال كلمة مرور التشفير"
                     recordFailure(reason, isFolderError = false)
@@ -1283,48 +1523,60 @@ class AutoBackupManager(
                 }
                 val wrapped = Base64.decode(wrappedB64, Base64.NO_WRAP)
                 val iv = Base64.decode(ivB64, Base64.NO_WRAP)
-                val salt = Base64.decode(saltB64, Base64.NO_WRAP)
-                val unwrappedKey = keyWrapper.unwrapKey(wrapped, iv)
-                derivedKeyForVerification = unwrappedKey.copyOf()
-                try {
-                    SecurityUtils.encryptBackupBytesWithDerivedKey(
-                        plainBytes = gzippedBytes,
-                        derivedKeyBytes = unwrappedKey,
-                        salt = salt,
-                        iterations = iterations
-                    )
-                } finally {
-                    unwrappedKey.fill(0)
-                }
-            } else {
-                gzippedBytes
+                saltForEncryption = Base64.decode(saltB64, Base64.NO_WRAP)
+                derivedKeyForVerification = keyWrapper.unwrapKey(wrapped, iv)
             }
 
+            val stagingDir = File(context.cacheDir, "autobackup_staging").apply { mkdirs() }
+            val nowMillis = clock()
+            val timestampStr = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date(nowMillis))
+            val extension = if (currentState.encryptionEnabled) "mtgbkp" else "json.gz"
+            val mimeType = if (currentState.encryptionEnabled) "application/octet-stream" else "application/gzip"
+            val finalFileName = "${AUTO_BACKUP_PREFIX}${timestampStr}.$extension"
+            val stagedFile = File(stagingDir, "stage_$finalFileName")
+
             try {
-                val requiredBytes = maxOf(MIN_FREE_SPACE_BYTES, finalPayloadBytes.size * 2L)
                 val availableBytes = minFreeSpaceOverrideForTest ?: destination.getAvailableFreeBytes()
-                if (availableBytes < requiredBytes) {
+                if (availableBytes < MIN_FREE_SPACE_BYTES) {
                     val reason = "مساحة التخزين المتاحة غير كافية لإنشاء النسخة الاحتياطية بأمان"
                     recordFailure(reason, isFolderError = true)
                     return@withContext AutoBackupRunResult(success = false, message = reason)
                 }
 
-                val nowMillis = clock()
-                val timestampStr = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date(nowMillis))
-                val extension = if (currentState.encryptionEnabled) "mtgbkp" else "json.gz"
-                val mimeType = if (currentState.encryptionEnabled) "application/octet-stream" else "application/gzip"
-                val finalFileName = "${AUTO_BACKUP_PREFIX}${timestampStr}.$extension"
+                // 3. Stream consistent DB snapshot directly to staged file (GZIP + optional Chunked AEAD v2) with SHA-256 verification
+                val writeResult = BackupHelper.backupMutex.withLock {
+                    BackupHelper.writeFullBackupToFile(
+                        db = db,
+                        outputFile = stagedFile,
+                        derivedKey = derivedKeyForVerification,
+                        salt = saltForEncryption,
+                        iterations = iterationsForEncryption,
+                        gzipOutput = true
+                    )
+                }
+                val recordSummary = writeResult.recordSummary
+                val expectedJsonSha256 = writeResult.jsonSha256
 
-                val writtenDescriptor = destination.writeAndVerify(
+                val requiredBytes = maxOf(MIN_FREE_SPACE_BYTES, writeResult.sizeBytes * 2L)
+                val availableAfterStage = minFreeSpaceOverrideForTest ?: destination.getAvailableFreeBytes()
+                if (availableAfterStage < requiredBytes) {
+                    val reason = "مساحة التخزين المتاحة غير كافية لإنشاء النسخة الاحتياطية بأمان"
+                    recordFailure(reason, isFolderError = true)
+                    return@withContext AutoBackupRunResult(success = false, message = reason)
+                }
+
+                // 4. Stream staged file to destination and verify on disk/SAF before promoting or pruning
+                val writtenDescriptor = destination.writeFileAndVerify(
                     fileName = finalFileName,
                     mimeType = mimeType,
-                    payloadBytes = finalPayloadBytes,
-                    verifyPayload = { writtenBytes ->
-                        verifyWrittenPayload(
-                            writtenBytes = writtenBytes,
+                    sourceFile = stagedFile,
+                    verifyFile = { writtenFile ->
+                        BackupHelper.verifyBackupFile(
+                            file = writtenFile,
                             derivedKey = derivedKeyForVerification,
-                            expectedJsonSha256 = expectedJsonSha256
-                        )
+                            expectedJsonSha256 = expectedJsonSha256,
+                            requireCoreTables = true
+                        ).valid
                     }
                 )
 
@@ -1375,6 +1627,8 @@ class AutoBackupManager(
                     recordSummary = recordSummary
                 )
             } finally {
+                stagedFile.delete()
+                File(stagedFile.parentFile, "${stagedFile.name}.tmp").delete()
                 derivedKeyForVerification?.fill(0)
             }
         } catch (e: SecurityException) {
@@ -1405,8 +1659,21 @@ class AutoBackupManager(
     }
 
     /**
+     * Resolves the latest backup file for streaming upload (e.g. [DriveUploadWorker]) without loading it into RAM.
+     */
+    suspend fun resolveLatestBackupFile(): ResolvedBackupFile? = withContext(Dispatchers.IO) {
+        try {
+            val dest = resolveDestination(loadStateFromPrefs())
+            val stagingDir = File(context.cacheDir, "autobackup_staging").apply { mkdirs() }
+            dest.resolveLatestBackupFile(stagingDir)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
      * Reads the latest backup file in the currently selected destination and verifies its integrity,
-     * decryption (if encrypted), JSON structure, and record counts.
+     * decryption (if encrypted), JSON structure, and record counts via constant-memory streaming.
      */
     suspend fun verifyLatestBackupInDestination(backupPassword: String? = null): BackupVerificationResult = withContext(Dispatchers.IO) {
         val currentState = loadStateFromPrefs()
@@ -1417,8 +1684,9 @@ class AutoBackupManager(
             currentState.safTreeUri ?: "مجلد التطبيق الداخلي"
         }
 
-        val latestPair = try {
-            destination.readLatestBackupFile()
+        val stagingDir = File(context.cacheDir, "autobackup_staging").apply { mkdirs() }
+        val resolved = try {
+            destination.resolveLatestBackupFile(stagingDir)
         } catch (e: Exception) {
             val msg = "تعذر الوصول للوجهة المختارة ($locationName): ${e.message}"
             return@withContext BackupVerificationResult(
@@ -1429,7 +1697,7 @@ class AutoBackupManager(
             )
         }
 
-        if (latestPair == null) {
+        if (resolved == null) {
             return@withContext BackupVerificationResult(
                 valid = false,
                 statusLabelAr = "غير موجود",
@@ -1438,10 +1706,11 @@ class AutoBackupManager(
             )
         }
 
-        val (meta, rawBytes) = latestPair
+        val meta = resolved.meta
+        val file = resolved.file
         var derivedKey: ByteArray? = null
         try {
-            if (SecurityUtils.isEncryptedBackupBytes(rawBytes) && backupPassword.isNullOrBlank()) {
+            if (SecurityUtils.isEncryptedBackupFile(file) && backupPassword.isNullOrBlank()) {
                 val wrappedB64 = prefs.getString(KEY_WRAPPED_DERIVED_KEY, null)
                 val ivB64 = prefs.getString(KEY_WRAPPED_KEY_IV, null)
                 if (!wrappedB64.isNullOrBlank() && !ivB64.isNullOrBlank()) {
@@ -1452,20 +1721,15 @@ class AutoBackupManager(
                 }
             }
 
-            val decodedJson = BackupHelper.decodeBackupPayloadToJson(
-                rawBytes = rawBytes,
+            val verification = BackupHelper.verifyBackupFile(
+                file = file,
                 backupPassword = backupPassword,
-                derivedKey = derivedKey
+                derivedKey = derivedKey,
+                expectedJsonSha256 = null,
+                requireCoreTables = true
             )
-            val root = JSONObject(decodedJson)
-            val version = root.optInt("version", -1)
-            val validStructure = version in 1..2 &&
-                root.has("products") &&
-                root.has("sales") &&
-                root.has("customers") &&
-                root.has("users")
 
-            if (!validStructure) {
+            if (!verification.valid || verification.recordSummary == null) {
                 return@withContext BackupVerificationResult(
                     valid = false,
                     statusLabelAr = "تالف",
@@ -1473,11 +1737,11 @@ class AutoBackupManager(
                     locationDisplayName = locationName,
                     sizeBytes = meta.sizeBytes,
                     lastModified = meta.lastModified,
-                    message = "بنية ملف النسخة الاحتياطية (${meta.name}) غير مكتملة أو تالفة"
+                    message = "النسخة الأخيرة تالفة أو تعذر فك تشفيرها (${meta.name}): ${verification.message.ifBlank { "بيانات غير صالحة" }}"
                 )
             }
 
-            val summary = BackupRecordSummary.fromJson(decodedJson)
+            val summary = verification.recordSummary
             BackupVerificationResult(
                 valid = true,
                 statusLabelAr = "سليم",
@@ -1500,6 +1764,9 @@ class AutoBackupManager(
             )
         } finally {
             derivedKey?.fill(0)
+            if (resolved.deleteAfterUse) {
+                runCatching { file.delete() }
+            }
         }
     }
 
@@ -1508,25 +1775,13 @@ class AutoBackupManager(
         derivedKey: ByteArray?,
         expectedJsonSha256: String
     ): Boolean {
-        return try {
-            val decodedJson = BackupHelper.decodeBackupPayloadToJson(
-                rawBytes = writtenBytes,
-                backupPassword = null,
-                derivedKey = derivedKey
-            )
-            val actualSha = BackupHelper.sha256Hex(decodedJson)
-            if (actualSha != expectedJsonSha256) return false
-
-            val root = JSONObject(decodedJson)
-            val version = root.optInt("version", -1)
-            version in 1..2 &&
-                root.has("products") &&
-                root.has("sales") &&
-                root.has("customers") &&
-                root.has("users")
-        } catch (_: Exception) {
-            false
-        }
+        return BackupHelper.verifyBackupStream(
+            input = java.io.ByteArrayInputStream(writtenBytes),
+            backupPassword = null,
+            derivedKey = derivedKey,
+            expectedJsonSha256 = expectedJsonSha256,
+            requireCoreTables = true
+        ).valid
     }
 
     /**
@@ -1540,7 +1795,7 @@ class AutoBackupManager(
     fun hasValidAutoBackupHeader(file: File): Boolean {
         if (!file.exists() || file.length() < 4L) return false
         return try {
-            val header = ByteArray(6)
+            val header = ByteArray(16)
             val read = file.inputStream().use { it.read(header) }
             if (read < 2) return false
             hasValidAutoBackupHeaderBytes(header.copyOf(read))
@@ -1551,7 +1806,7 @@ class AutoBackupManager(
 
     fun hasValidAutoBackupHeaderBytes(slice: ByteArray): Boolean {
         if (slice.size < 2) return false
-        return SecurityUtils.isEncryptedBackupBytes(slice) || BackupHelper.isGzipBytes(slice)
+        return SecurityUtils.hasEncryptedBackupHeaderPrefix(slice) || BackupHelper.isGzipBytes(slice)
     }
 
     fun isSafFolderWritable(treeUri: Uri): Boolean {

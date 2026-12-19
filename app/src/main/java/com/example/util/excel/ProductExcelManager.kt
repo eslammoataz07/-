@@ -1368,24 +1368,16 @@ object ProductExcelManager {
             return sqliteBackup
         }
 
-        // 2. بديل مُتحقق منه (مفيد أيضاً لقواعد البيانات في الذاكرة): نسخة JSON مضغوطة بـ GZIP مع تحقق قراءة فعلي
+        // 2. بديل مُتحقق منه (مفيد أيضاً لقواعد البيانات في الذاكرة): نسخة JSON مضغوطة بـ GZIP بالبث مع تحقق SHA-256 وبنية
         return runCatching {
             val backupDir = File(context.filesDir, "db_backups").apply { mkdirs() }
             val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
             val jsonGzFile = File(backupDir, "safety_pre_excel_import_$ts.json.gz")
-            val json = BackupHelper.createFullBackupJson(db)
-            val compressed = BackupHelper.gzipCompress(json.toByteArray(Charsets.UTF_8))
-            FileOutputStream(jsonGzFile).use { it.write(compressed) }
-            // تحقق من سلامة النسخة المكتوبة فعلياً
-            val verifyBytes = jsonGzFile.readBytes()
-            val verifyJson = String(BackupHelper.gzipDecompress(verifyBytes), Charsets.UTF_8)
-            val parsed = JSONObject(verifyJson)
-            if (!parsed.has("version")) {
-                jsonGzFile.delete()
-                null
-            } else {
-                jsonGzFile
-            }
+            BackupHelper.writeFullBackupToFile(
+                db = db,
+                outputFile = jsonGzFile,
+                gzipOutput = true
+            ).file.takeIf { it.exists() && it.length() > 0L }
         }.getOrNull()
     }
 

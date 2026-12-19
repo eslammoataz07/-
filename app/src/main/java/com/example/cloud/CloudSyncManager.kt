@@ -287,16 +287,17 @@ class CloudSyncManager(
         if (sqliteBackup != null && sqliteBackup.exists() && sqliteBackup.length() > 0L) {
             return sqliteBackup.absolutePath
         }
-        // Fallback for in-memory or non-standard DB files: verified JSON backup via BackupHelper
+        // Fallback for in-memory or non-standard DB files: verified streaming GZIP JSON backup via BackupHelper
         return try {
-            val payload = com.example.util.BackupHelper.createBackupPayload(db)
             val backupDir = java.io.File(appContext.filesDir, "db_backups").apply { mkdirs() }
             val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(clock()))
-            val outFile = java.io.File(backupDir, "safety_${tag}_${ts}.json")
-            outFile.writeText(payload, Charsets.UTF_8)
-            val verifyText = outFile.readText(Charsets.UTF_8)
-            com.example.util.BackupRecordSummary.fromJson(verifyText)
-            if (outFile.exists() && outFile.length() > 0L) outFile.absolutePath else null
+            val outFile = java.io.File(backupDir, "safety_${tag}_${ts}.json.gz")
+            val res = com.example.util.BackupHelper.writeFullBackupToFile(
+                db = db,
+                outputFile = outFile,
+                gzipOutput = true
+            )
+            if (res.file.exists() && res.file.length() > 0L) res.file.absolutePath else null
         } catch (_: Throwable) {
             null
         }

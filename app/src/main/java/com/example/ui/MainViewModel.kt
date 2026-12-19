@@ -2455,15 +2455,19 @@ class MainViewModel @JvmOverloads constructor(
     fun exportBackupFile(backupPassword: String? = null, onResult: (File) -> Unit) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val payload = BackupHelper.createBackupPayload(db, backupPassword)
                 val timeStamp = SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.US).format(Date())
                 val isEncrypted = !backupPassword.isNullOrBlank()
-                val fileName = if (isEncrypted) "matgari_backup_$timeStamp.enc.json" else "matgari_backup_$timeStamp.json"
+                val fileName = if (isEncrypted) "matgari_backup_$timeStamp.mtgbkp" else "matgari_backup_$timeStamp.json.gz"
                 val exportsDir = File(getApplication<Application>().cacheDir, "exports").apply { mkdirs() }
                 val cutoff = System.currentTimeMillis() - 24L * 60 * 60 * 1000
                 exportsDir.listFiles()?.forEach { if (it.isFile && it.lastModified() < cutoff) it.delete() }
                 val exportFile = File(exportsDir, fileName)
-                exportFile.writeText(payload, Charsets.UTF_8)
+                BackupHelper.writeFullBackupToFile(
+                    db = db,
+                    outputFile = exportFile,
+                    backupPassword = backupPassword,
+                    gzipOutput = true
+                )
                 onResult(exportFile)
             } catch (e: Exception) {
                 showMessage(e.message ?: "تعذر إنشاء ملف النسخة الاحتياطية")
@@ -2495,11 +2499,24 @@ class MainViewModel @JvmOverloads constructor(
         }
     }
 
+    fun restoreBackupFile(
+        file: File,
+        adminPin: String = "",
+        backupPassword: String? = null,
+        onResult: (Boolean) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val res = executeRestoreBackup("", adminPin, backupPassword, sourceFile = file)
+            onResult(res.isSuccess)
+        }
+    }
+
     suspend fun executeRestoreBackup(
         jsonString: String,
         adminPin: String,
         backupPassword: String? = null,
         rawBytes: ByteArray? = null,
+        sourceFile: File? = null,
         resetDriveOnSuccess: Boolean = true,
         forceAdminPin: Boolean = false
     ): Result<com.example.util.RestoreOutcome> {
@@ -2530,6 +2547,7 @@ class MainViewModel @JvmOverloads constructor(
                     context = getApplication(),
                     backupPassword = backupPassword,
                     rawBytes = rawBytes,
+                    sourceFile = sourceFile,
                     resetDriveOnSuccess = resetDriveOnSuccess
                 )
             } finally {
@@ -3434,34 +3452,39 @@ class MainViewModel @JvmOverloads constructor(
             onResult(com.example.util.RestoreOutcome(success = false, message = msg))
             return
         }
-        viewModelScope.launch {
-            val downloadRes = googleDriveManager.downloadBackupBytes(fileId)
-            if (downloadRes.isFailure) {
-                val msg = downloadRes.exceptionOrNull()?.localizedMessage ?: "فشل تنزيل ملف النسخة من Google Drive"
-                showMessage(msg)
-                onResult(com.example.util.RestoreOutcome(success = false, message = msg))
-                return@launch
-            }
-            val bytes = downloadRes.getOrThrow()
-            val restoreRes = executeRestoreBackup(
-                jsonString = "",
-                adminPin = adminPin,
-                backupPassword = password,
-                rawBytes = bytes,
-                resetDriveOnSuccess = false,
-                forceAdminPin = true
-            )
-            if (restoreRes.isSuccess) {
-                onResult(restoreRes.getOrThrow())
-            } else {
-                val e = restoreRes.exceptionOrNull()
-                onResult(
-                    com.example.util.RestoreOutcome(
-                        success = false,
-                        message = e?.message ?: "تعذر استعادة النسخة الاحتياطية",
-                        requiresBackupPassword = e is com.example.util.BackupPasswordRequiredException
-                    )
+        viewModelScope.launch(Dispatchers.IO) {
+            val stagingDir = File(getApplication<Application>().cacheDir, "drive_restore_staging").apply { mkdirs() }
+            val tempFile = File(stagingDir, "drive_${fileId.hashCode()}_${System.currentTimeMillis()}.tmp")
+            try {
+                val downloadRes = googleDriveManager.downloadBackupToFile(fileId, tempFile)
+                if (downloadRes.isFailure) {
+                    val msg = downloadRes.exceptionOrNull()?.localizedMessage ?: "فشل تنزيل ملف النسخة من Google Drive"
+                    showMessage(msg)
+                    onResult(com.example.util.RestoreOutcome(success = false, message = msg))
+                    return@launch
+                }
+                val restoreRes = executeRestoreBackup(
+                    jsonString = "",
+                    adminPin = adminPin,
+                    backupPassword = password,
+                    sourceFile = tempFile,
+                    resetDriveOnSuccess = false,
+                    forceAdminPin = true
                 )
+                if (restoreRes.isSuccess) {
+                    onResult(restoreRes.getOrThrow())
+                } else {
+                    val e = restoreRes.exceptionOrNull()
+                    onResult(
+                        com.example.util.RestoreOutcome(
+                            success = false,
+                            message = e?.message ?: "تعذر استعادة النسخة الاحتياطية",
+                            requiresBackupPassword = e is com.example.util.BackupPasswordRequiredException
+                        )
+                    )
+                }
+            } finally {
+                try { tempFile.delete() } catch (_: Exception) {}
             }
         }
     }

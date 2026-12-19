@@ -28,6 +28,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
@@ -69,6 +70,48 @@ interface DriveTransport {
     ): HttpResponse
     suspend fun delete(url: String, headers: Map<String, String>): HttpResponse
     suspend fun download(url: String, headers: Map<String, String>): HttpResponse
+
+    suspend fun postMultipartFile(
+        url: String,
+        metadataJson: String,
+        file: File,
+        mimeType: String,
+        headers: Map<String, String>
+    ): HttpResponse = postMultipart(
+        url = url,
+        metadataJson = metadataJson,
+        fileBytes = file.readBytes(),
+        mimeType = mimeType,
+        headers = headers
+    )
+
+    suspend fun putFile(
+        url: String,
+        file: File,
+        mimeType: String,
+        headers: Map<String, String>
+    ): HttpResponse = putBytes(
+        url = url,
+        fileBytes = file.readBytes(),
+        mimeType = mimeType,
+        headers = headers
+    )
+
+    suspend fun downloadToFile(
+        url: String,
+        headers: Map<String, String>,
+        destFile: File
+    ): HttpResponse {
+        val res = download(url, headers)
+        if (res.isSuccessful && res.rawBytes != null) {
+            destFile.parentFile?.mkdirs()
+            FileOutputStream(destFile).use { fos ->
+                fos.write(res.rawBytes)
+                fos.flush()
+            }
+        }
+        return res.copy(rawBytes = null)
+    }
 }
 
 class HttpUrlConnectionDriveTransport(
@@ -190,6 +233,119 @@ class HttpUrlConnectionDriveTransport(
             headers = headerMap,
             rawBytes = bytes
         )
+    }
+
+    override suspend fun postMultipartFile(
+        url: String,
+        metadataJson: String,
+        file: File,
+        mimeType: String,
+        headers: Map<String, String>
+    ): HttpResponse = withContext(Dispatchers.IO) {
+        val boundary = "-------MatgariDriveBoundary" + System.currentTimeMillis()
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = connectTimeoutMs
+            readTimeout = readTimeoutMs
+            doOutput = true
+            setChunkedStreamingMode(64 * 1024)
+            setRequestProperty("Content-Type", "multipart/related; boundary=$boundary")
+            headers.forEach { (k, v) -> setRequestProperty(k, v) }
+        }
+
+        conn.outputStream.use { os ->
+            val writer = PrintWriter(OutputStreamWriter(os, Charsets.UTF_8), true)
+            writer.append("--$boundary\r\n")
+            writer.append("Content-Type: application/json; charset=UTF-8\r\n\r\n")
+            writer.append(metadataJson).append("\r\n")
+            writer.flush()
+
+            writer.append("--$boundary\r\n")
+            writer.append("Content-Type: $mimeType\r\n\r\n")
+            writer.flush()
+
+            FileInputStream(file).use { fis ->
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val read = fis.read(buf)
+                    if (read <= 0) break
+                    os.write(buf, 0, read)
+                }
+            }
+            os.flush()
+
+            writer.append("\r\n")
+            writer.append("--$boundary--\r\n")
+            writer.flush()
+        }
+        readResponse(conn)
+    }
+
+    override suspend fun putFile(
+        url: String,
+        file: File,
+        mimeType: String,
+        headers: Map<String, String>
+    ): HttpResponse = withContext(Dispatchers.IO) {
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            requestMethod = "PUT"
+            connectTimeout = connectTimeoutMs
+            readTimeout = readTimeoutMs
+            doOutput = true
+            val len = file.length()
+            if (len in 0..Int.MAX_VALUE.toLong()) {
+                setFixedLengthStreamingMode(len)
+            } else {
+                setChunkedStreamingMode(64 * 1024)
+            }
+            setRequestProperty("Content-Type", mimeType)
+            headers.forEach { (k, v) -> setRequestProperty(k, v) }
+        }
+        conn.outputStream.use { os ->
+            FileInputStream(file).use { fis ->
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val read = fis.read(buf)
+                    if (read <= 0) break
+                    os.write(buf, 0, read)
+                }
+            }
+            os.flush()
+        }
+        readResponse(conn)
+    }
+
+    override suspend fun downloadToFile(
+        url: String,
+        headers: Map<String, String>,
+        destFile: File
+    ): HttpResponse = withContext(Dispatchers.IO) {
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = connectTimeoutMs
+            readTimeout = readTimeoutMs
+            headers.forEach { (k, v) -> setRequestProperty(k, v) }
+        }
+        val code = conn.responseCode
+        val headerMap = conn.headerFields ?: emptyMap()
+        if (code in 200..299) {
+            destFile.parentFile?.mkdirs()
+            conn.inputStream.use { input ->
+                FileOutputStream(destFile).use { fos ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        fos.write(buf, 0, read)
+                    }
+                    fos.flush()
+                }
+            }
+            HttpResponse(statusCode = code, body = "", headers = headerMap)
+        } else {
+            val body = conn.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+            HttpResponse(statusCode = code, body = body, headers = headerMap)
+        }
     }
 
     private fun readResponse(conn: HttpURLConnection): HttpResponse {
@@ -339,6 +495,23 @@ class GoogleDriveManager(
         fun md5Hex(bytes: ByteArray): String {
             val digest = MessageDigest.getInstance("MD5").digest(bytes)
             return digest.joinToString("") { "%02x".format(it) }
+        }
+
+        fun sha256Hex(file: File): String = digestHex(file, "SHA-256")
+
+        fun md5Hex(file: File): String = digestHex(file, "MD5")
+
+        private fun digestHex(file: File, algorithm: String): String {
+            val md = MessageDigest.getInstance(algorithm)
+            FileInputStream(file).use { fis ->
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val read = fis.read(buf)
+                    if (read <= 0) break
+                    md.update(buf, 0, read)
+                }
+            }
+            return md.digest().joinToString("") { "%02x".format(it) }
         }
 
         fun isMatgariBackupFile(name: String, appProperties: JSONObject? = null): Boolean {
@@ -900,6 +1073,183 @@ class GoogleDriveManager(
         }
     }
 
+    /**
+     * Streams an encrypted backup file from disk to Google Drive's hidden `appDataFolder`,
+     * computing SHA-256/MD5 incrementally with constant memory and verifying remote size & hash.
+     */
+    suspend fun uploadBackupFile(
+        file: File,
+        isEncrypted: Boolean,
+        customFileName: String? = null
+    ): Result<DriveBackupItem> = withContext(Dispatchers.IO) {
+        if (!file.exists() || file.length() == 0L) {
+            val msg = "ملف النسخة الاحتياطية غير موجود أو فارغ"
+            setLastError(msg)
+            return@withContext Result.failure(IllegalArgumentException(msg))
+        }
+        if (!isEncrypted || !BackupHelper.isBackupPayloadEncrypted(file)) {
+            setLastError(UNENCRYPTED_UPLOAD_REJECTED_MESSAGE)
+            return@withContext Result.failure(IllegalArgumentException(UNENCRYPTED_UPLOAD_REJECTED_MESSAGE))
+        }
+
+        updateState { it.copy(isUploading = true) }
+        try {
+            val now = System.currentTimeMillis()
+            val timeStr = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(now))
+            val fileName = customFileName?.takeIf { it.isNotBlank() } ?: "matgari_backup_$timeStr.db.crypt"
+
+            val expectedSize = file.length()
+            val expectedSha256 = sha256Hex(file)
+            val expectedMd5 = md5Hex(file)
+
+            val metadataJson = JSONObject().apply {
+                put("name", fileName)
+                put("parents", JSONArray().put(APP_DATA_FOLDER))
+                put("appProperties", JSONObject().apply {
+                    put(APP_PROPERTY_APP_KEY, APP_PROPERTY_APP_VALUE)
+                    put(APP_PROPERTY_ENCRYPTED_KEY, "true")
+                    put(APP_PROPERTY_SHA256_KEY, expectedSha256)
+                })
+            }.toString()
+
+            val uploadFields = "id,name,size,createdTime,md5Checksum,appProperties"
+            val uploadAttempt: Result<Pair<String, HttpResponse>> = if (expectedSize > RESUMABLE_THRESHOLD_BYTES) {
+                val initUrl = "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=$uploadFields"
+                val initAttempt = executeHttpWithAuthRetry { tkn ->
+                    transport.postJson(
+                        url = initUrl,
+                        jsonBody = metadataJson,
+                        headers = mapOf(
+                            "Authorization" to "Bearer $tkn",
+                            "X-Upload-Content-Type" to MIME_OCTET,
+                            "X-Upload-Content-Length" to expectedSize.toString()
+                        )
+                    )
+                }
+                if (initAttempt.isFailure) {
+                    return@withContext Result.failure(initAttempt.exceptionOrNull()!!)
+                }
+                val (tokenAfterInit, initRes) = initAttempt.getOrThrow()
+                if (!initRes.isSuccessful) {
+                    val err = classifyDriveError(initRes.statusCode, initRes.body)
+                    setLastError(err)
+                    return@withContext Result.failure(IllegalStateException(err))
+                }
+                val sessionUri = initRes.headers.entries
+                    .firstOrNull { it.key.equals("Location", ignoreCase = true) }
+                    ?.value
+                    ?.firstOrNull()
+                    ?: run {
+                        try {
+                            JSONObject(initRes.body).optString("location", "").takeIf { it.isNotBlank() }
+                        } catch (_: Exception) {
+                            null
+                        }
+                    }
+                    ?: "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=session"
+
+                executeHttpWithAuthRetry(tokenAfterInit) { tkn ->
+                    transport.putFile(
+                        url = sessionUri,
+                        file = file,
+                        mimeType = MIME_OCTET,
+                        headers = mapOf(
+                            "Authorization" to "Bearer $tkn",
+                            "Content-Length" to expectedSize.toString()
+                        )
+                    )
+                }
+            } else {
+                val uploadUrl = "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=$uploadFields"
+                executeHttpWithAuthRetry { tkn ->
+                    transport.postMultipartFile(
+                        url = uploadUrl,
+                        metadataJson = metadataJson,
+                        file = file,
+                        mimeType = MIME_OCTET,
+                        headers = mapOf("Authorization" to "Bearer $tkn")
+                    )
+                }
+            }
+
+            if (uploadAttempt.isFailure) {
+                return@withContext Result.failure(uploadAttempt.exceptionOrNull()!!)
+            }
+
+            val (finalToken, res) = uploadAttempt.getOrThrow()
+            if (!res.isSuccessful) {
+                val err = classifyDriveError(res.statusCode, res.body)
+                setLastError(err)
+                return@withContext Result.failure(IllegalStateException(err))
+            }
+
+            val resJson = JSONObject(res.body)
+            val fileId = resJson.getString("id")
+
+            val verificationJson = if (resJson.has("size") && (resJson.has("md5Checksum") || resJson.has("appProperties"))) {
+                resJson
+            } else {
+                val verifyUrl = "https://www.googleapis.com/drive/v3/files/$fileId?fields=$uploadFields"
+                val verifyAttempt = executeHttpWithAuthRetry(finalToken) { tkn ->
+                    transport.get(verifyUrl, mapOf("Authorization" to "Bearer $tkn"))
+                }
+                if (verifyAttempt.isFailure || !verifyAttempt.getOrThrow().second.isSuccessful) {
+                    safeCleanupRemoteFile(fileId, finalToken)
+                    setLastError(UPLOAD_VERIFICATION_FAILED_MESSAGE)
+                    return@withContext Result.failure(IllegalStateException(UPLOAD_VERIFICATION_FAILED_MESSAGE))
+                }
+                JSONObject(verifyAttempt.getOrThrow().second.body)
+            }
+
+            val remoteSize = verificationJson.optString("size", "-1").toLongOrNull() ?: -1L
+            val remoteMd5 = verificationJson.optString("md5Checksum", "").trim()
+            val remoteProps = verificationJson.optJSONObject("appProperties")
+            val remoteSha256 = remoteProps?.optString(APP_PROPERTY_SHA256_KEY, "")?.trim().orEmpty()
+
+            val sizeMatches = remoteSize == expectedSize
+            val hasAtLeastOneHash = remoteMd5.isNotEmpty() || remoteSha256.isNotEmpty()
+            val md5Matches = remoteMd5.isEmpty() || remoteMd5.equals(expectedMd5, ignoreCase = true)
+            val shaMatches = remoteSha256.isEmpty() || remoteSha256.equals(expectedSha256, ignoreCase = true)
+
+            if (!sizeMatches || !hasAtLeastOneHash || !md5Matches || !shaMatches) {
+                safeCleanupRemoteFile(fileId, finalToken)
+                setLastError(UPLOAD_VERIFICATION_FAILED_MESSAGE)
+                return@withContext Result.failure(IllegalStateException(UPLOAD_VERIFICATION_FAILED_MESSAGE))
+            }
+
+            val item = DriveBackupItem(
+                id = fileId,
+                name = fileName,
+                size = expectedSize,
+                createdTime = now,
+                isEncrypted = true,
+                sha256 = expectedSha256,
+                md5Checksum = remoteMd5.ifEmpty { expectedMd5 }
+            )
+
+            recordUploadSuccess(fileName, expectedSize, now)
+
+            db?.auditLogDao()?.insertLog(
+                AuditLogEntity(
+                    userId = "system",
+                    userName = "Google Drive",
+                    action = "نسخ احتياطي سحابي",
+                    details = "تم رفع نسخة احتياطية مشفّرة والتحقق من سلامتها ($fileName - ${formatBytes(expectedSize)})"
+                )
+            )
+
+            pruneOldBackups(getRetentionCount(), finalToken)
+
+            Result.success(item)
+        } catch (e: Exception) {
+            val msg = classifyDriveError(throwable = e)
+            setLastError(msg)
+            Result.failure(IllegalStateException(msg, e))
+        } finally {
+            updateState { it.copy(isUploading = false) }
+        }
+    }
+
     private suspend fun safeCleanupRemoteFile(fileId: String, token: String) {
         try {
             transport.delete(
@@ -926,40 +1276,27 @@ class GoogleDriveManager(
         }
 
         try {
-            val payloadString = BackupHelper.createBackupPayload(targetDb, backupPassword)
-            val bytes = BackupHelper.gzipCompress(payloadString.toByteArray(Charsets.UTF_8))
-            if (!BackupHelper.isBackupPayloadEncrypted(bytes)) {
-                setLastError(UNENCRYPTED_UPLOAD_REJECTED_MESSAGE)
-                return@withContext Result.failure(IllegalStateException(UNENCRYPTED_UPLOAD_REJECTED_MESSAGE))
-            }
-
             val now = System.currentTimeMillis()
             val timeStr = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(now))
             val fileName = "matgari_backup_$timeStr.db.crypt"
 
-            // Step 1: Write and verify local backup FIRST
+            // Step 1: Stream & verify local encrypted Chunked AEAD v2 backup FIRST
             val localDir = localDirOverride ?: getLocalCloudBackupDir()
             if (!localDir.exists()) localDir.mkdirs()
-            val tempFile = File(localDir, "$fileName.tmp")
             val finalLocalFile = File(localDir, fileName)
             try {
-                FileOutputStream(tempFile).use { fos ->
-                    fos.write(bytes)
-                    fos.flush()
-                    try { fos.fd.sync() } catch (_: Exception) {}
-                }
-                val readBack = tempFile.readBytes()
-                if (readBack.size != bytes.size || !BackupHelper.isBackupPayloadEncrypted(readBack)) {
-                    tempFile.delete()
-                    throw IOException("فشل التحقق من النسخة المحلية قبل الرفع السحابي")
-                }
-                if (finalLocalFile.exists()) finalLocalFile.delete()
-                if (!tempFile.renameTo(finalLocalFile)) {
-                    tempFile.copyTo(finalLocalFile, overwrite = true)
-                    tempFile.delete()
+                BackupHelper.writeFullBackupToFile(
+                    db = targetDb,
+                    outputFile = finalLocalFile,
+                    backupPassword = backupPassword,
+                    gzipOutput = true
+                )
+                if (!BackupHelper.isBackupPayloadEncrypted(finalLocalFile)) {
+                    finalLocalFile.delete()
+                    setLastError(UNENCRYPTED_UPLOAD_REJECTED_MESSAGE)
+                    return@withContext Result.failure(IllegalStateException(UNENCRYPTED_UPLOAD_REJECTED_MESSAGE))
                 }
             } catch (e: Exception) {
-                tempFile.delete()
                 val msg = "تعذر حفظ النسخة المحلية المشفّرة قبل الرفع: ${e.message}"
                 setLastError(msg)
                 return@withContext Result.failure(IOException(msg, e))
@@ -968,8 +1305,8 @@ class GoogleDriveManager(
             prefs.edit().putString(KEY_LAST_LOCAL_BACKUP_PATH, finalLocalFile.absolutePath).apply()
             updateState { it.copy(lastLocalBackupPath = finalLocalFile.absolutePath) }
 
-            // Step 2: Upload to Drive appDataFolder (failure never deletes finalLocalFile)
-            uploadBackupBytes(bytes = bytes, isEncrypted = true, customFileName = fileName)
+            // Step 2: Stream upload to Drive appDataFolder (failure never deletes finalLocalFile)
+            uploadBackupFile(file = finalLocalFile, isEncrypted = true, customFileName = fileName)
         } catch (e: Exception) {
             val msg = e.localizedMessage ?: "فشل إنشاء النسخة الاحتياطية للرفع"
             setLastError(msg)
@@ -1060,25 +1397,56 @@ class GoogleDriveManager(
         }
     }
 
+    suspend fun downloadBackupToFile(fileId: String, destFile: File): Result<File> = withContext(Dispatchers.IO) {
+        try {
+            val url = "https://www.googleapis.com/drive/v3/files/$fileId?alt=media"
+            val downloadAttempt = executeHttpWithAuthRetry { tkn ->
+                transport.downloadToFile(url, mapOf("Authorization" to "Bearer $tkn"), destFile)
+            }
+            if (downloadAttempt.isFailure) {
+                destFile.delete()
+                return@withContext Result.failure(downloadAttempt.exceptionOrNull()!!)
+            }
+            val (_, res) = downloadAttempt.getOrThrow()
+            if (!res.isSuccessful || !destFile.exists()) {
+                destFile.delete()
+                val err = classifyDriveError(res.statusCode, res.body)
+                setLastError(err)
+                return@withContext Result.failure(IllegalStateException(err))
+            }
+            Result.success(destFile)
+        } catch (e: Exception) {
+            destFile.delete()
+            val err = classifyDriveError(throwable = e)
+            setLastError(err)
+            Result.failure(IllegalStateException(err, e))
+        }
+    }
+
     suspend fun restoreFromDrive(
         fileId: String,
         targetDb: AppDatabase,
         backupPassword: String? = null
     ): RestoreOutcome = withContext(Dispatchers.IO) {
-        val bytesResult = downloadBackupBytes(fileId)
-        if (bytesResult.isFailure) {
-            return@withContext RestoreOutcome(
-                success = false,
-                message = bytesResult.exceptionOrNull()?.localizedMessage ?: "فشل تنزيل ملف النسخة من Google Drive"
+        val stagingDir = File(context.cacheDir, "drive_restore_staging").apply { mkdirs() }
+        val tempFile = File(stagingDir, "drive_${fileId.hashCode()}_${System.currentTimeMillis()}.tmp")
+        try {
+            val dlResult = downloadBackupToFile(fileId, tempFile)
+            if (dlResult.isFailure) {
+                return@withContext RestoreOutcome(
+                    success = false,
+                    message = dlResult.exceptionOrNull()?.localizedMessage ?: "فشل تنزيل ملف النسخة من Google Drive"
+                )
+            }
+            BackupHelper.restoreBackupFromFileWithDetails(
+                db = targetDb,
+                file = tempFile,
+                context = context,
+                backupPassword = backupPassword
             )
+        } finally {
+            try { tempFile.delete() } catch (_: Exception) {}
         }
-        val bytes = bytesResult.getOrThrow()
-        BackupHelper.restoreBackupBytesWithDetails(
-            db = targetDb,
-            rawBytes = bytes,
-            context = context,
-            backupPassword = backupPassword
-        )
     }
 
     suspend fun deleteBackup(fileId: String): Result<Unit> = withContext(Dispatchers.IO) {

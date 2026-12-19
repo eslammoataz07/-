@@ -90,36 +90,36 @@ class DriveUploadWorker(
             ?: (applicationContext as? MatgariApp)?.autoBackupManager
             ?: AutoBackupManager(applicationContext, db)
 
-        val latestPair = autoBackupManager.readLatestBackupFilePair()
-        if (latestPair == null) {
+        val resolved = autoBackupManager.resolveLatestBackupFile()
+        if (resolved == null) {
             val msg = "لا توجد نسخة تلقائية محلية لرفعها، شغّل نسخة تلقائية أولاً"
             driveManager.setLastError(msg)
             driveManager.sendDriveFailureNotificationIfPermitted("تعذر الرفع إلى Google Drive", msg)
             return@withContext Result.failure()
         }
 
-        // Encrypted-only enforcement: never upload unencrypted backups to Google Drive
-        if (!BackupHelper.isBackupPayloadEncrypted(latestPair.second)) {
-            val msg = "النسخة المحلية غير مشفرة؛ فعّل تشفير النسخ التلقائي بكلمة مرور قبل الرفع إلى Google Drive"
-            driveManager.setLastError(msg)
-            driveManager.sendDriveFailureNotificationIfPermitted("تشفير النسخة مطلوب للرفع السحابي", msg)
-            return@withContext Result.failure()
-        }
-
-        if (driveManager.getAccessToken() == null) {
-            driveManager.setLastError(GoogleDriveManager.REAUTH_REQUIRED_MESSAGE)
-            driveManager.sendDriveFailureNotificationIfPermitted(
-                "أعد ربط Google Drive",
-                GoogleDriveManager.REAUTH_REQUIRED_MESSAGE
-            )
-            return@withContext Result.failure()
-        }
-
         return@withContext try {
-            val uploadResult = driveManager.uploadBackupBytes(
-                bytes = latestPair.second,
+            // Encrypted-only enforcement: never upload unencrypted backups to Google Drive (header-only peek)
+            if (!BackupHelper.isBackupPayloadEncrypted(resolved.file)) {
+                val msg = "النسخة المحلية غير مشفرة؛ فعّل تشفير النسخ التلقائي بكلمة مرور قبل الرفع إلى Google Drive"
+                driveManager.setLastError(msg)
+                driveManager.sendDriveFailureNotificationIfPermitted("تشفير النسخة مطلوب للرفع السحابي", msg)
+                return@withContext Result.failure()
+            }
+
+            if (driveManager.getAccessToken() == null) {
+                driveManager.setLastError(GoogleDriveManager.REAUTH_REQUIRED_MESSAGE)
+                driveManager.sendDriveFailureNotificationIfPermitted(
+                    "أعد ربط Google Drive",
+                    GoogleDriveManager.REAUTH_REQUIRED_MESSAGE
+                )
+                return@withContext Result.failure()
+            }
+
+            val uploadResult = driveManager.uploadBackupFile(
+                file = resolved.file,
                 isEncrypted = true,
-                customFileName = latestPair.first
+                customFileName = resolved.meta.name
             )
 
             if (uploadResult.isSuccess) {
@@ -151,6 +151,10 @@ class DriveUploadWorker(
                 throwable = t
             )
             if (runAttemptCount >= 4) Result.failure() else Result.retry()
+        } finally {
+            if (resolved.deleteAfterUse) {
+                try { resolved.file.delete() } catch (_: Exception) {}
+            }
         }
     }
 }

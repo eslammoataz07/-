@@ -117,10 +117,55 @@ fun BackupScreen(
     var restoreBackupPassword by remember { mutableStateOf("") }
     var restorePinError by remember { mutableStateOf<String?>(null) }
 
-    var pendingFileRestoreBytes by remember { mutableStateOf<ByteArray?>(null) }
+    var pendingFileRestoreFile by remember { mutableStateOf<java.io.File?>(null) }
     var fileRestoreAdminPin by remember { mutableStateOf("") }
     var fileRestoreBackupPassword by remember { mutableStateOf("") }
     var fileRestorePinError by remember { mutableStateOf<String?>(null) }
+
+    fun stageUriToTempFile(uri: Uri, onErrorMessage: String) {
+        coroutineScope.launch(Dispatchers.IO) {
+            var stagedFile: java.io.File? = null
+            try {
+                val stagingDir = java.io.File(context.cacheDir, "restore_staging").apply { mkdirs() }
+                val target = java.io.File(stagingDir, "restore_${System.currentTimeMillis()}.tmp")
+                stagedFile = target
+                val input = context.contentResolver.openInputStream(uri)
+                if (input == null) {
+                    target.delete()
+                    viewModel.showMessage(onErrorMessage)
+                    return@launch
+                }
+                var totalBytes = 0L
+                input.use { stream ->
+                    java.io.FileOutputStream(target).use { fos ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val read = stream.read(buf)
+                            if (read <= 0) break
+                            fos.write(buf, 0, read)
+                            totalBytes += read
+                        }
+                        fos.flush()
+                    }
+                }
+                if (totalBytes <= 0L) {
+                    target.delete()
+                    viewModel.showMessage("الملف المختار فارغ!")
+                    return@launch
+                }
+                withContext(Dispatchers.Main) {
+                    pendingFileRestoreFile?.let { prev -> if (prev != target) try { prev.delete() } catch (_: Exception) {} }
+                    pendingFileRestoreFile = target
+                    fileRestoreAdminPin = ""
+                    fileRestoreBackupPassword = ""
+                    fileRestorePinError = null
+                }
+            } catch (e: Exception) {
+                stagedFile?.let { try { it.delete() } catch (_: Exception) {} }
+                viewModel.showMessage(onErrorMessage)
+            }
+        }
+    }
 
     // Google Drive state
     val driveState by viewModel.driveState.collectAsStateWithLifecycle()
@@ -169,21 +214,7 @@ fun BackupScreen(
 
     val filePickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
         uri?.let {
-            try {
-                val bytes = context.contentResolver.openInputStream(it)?.use { stream ->
-                    stream.readBytes()
-                }
-                if (bytes != null && bytes.isNotEmpty()) {
-                    pendingFileRestoreBytes = bytes
-                    fileRestoreAdminPin = ""
-                    fileRestoreBackupPassword = ""
-                    fileRestorePinError = null
-                } else {
-                    viewModel.showMessage("الملف المختار فارغ!")
-                }
-            } catch (e: Exception) {
-                viewModel.showMessage("تعذر قراءة ملف النسخة الاحتياطية")
-            }
+            stageUriToTempFile(it, "تعذر قراءة ملف النسخة الاحتياطية")
         }
     }
 
@@ -225,25 +256,7 @@ fun BackupScreen(
 
     val driveRestoreFilePickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
-        coroutineScope.launch(Dispatchers.IO) {
-            try {
-                val bytes = context.contentResolver.openInputStream(uri)?.use { stream ->
-                    stream.readBytes()
-                }
-                if (bytes != null && bytes.isNotEmpty()) {
-                    withContext(Dispatchers.Main) {
-                        pendingFileRestoreBytes = bytes
-                        fileRestoreAdminPin = ""
-                        fileRestoreBackupPassword = ""
-                        fileRestorePinError = null
-                    }
-                } else {
-                    viewModel.showMessage("الملف المختار فارغ!")
-                }
-            } catch (e: Exception) {
-                viewModel.showMessage("تعذر قراءة ملف النسخة الاحتياطية من Google Drive")
-            }
-        }
+        stageUriToTempFile(uri, "تعذر قراءة ملف النسخة الاحتياطية من Google Drive")
     }
 
     Scaffold(
@@ -1410,7 +1423,8 @@ fun BackupScreen(
                                     encryptionPassword
                                 } else null
                                 viewModel.exportBackupFile(pwdToUse) { file ->
-                                    ShareHelper.shareFile(context, file, "application/json", "نسخة احتياطية - متجري")
+                                    val mime = if (file.name.endsWith(".mtgbkp")) "application/octet-stream" else "application/gzip"
+                                    ShareHelper.shareFile(context, file, mime, "نسخة احتياطية - متجري")
                                     viewModel.showMessage("تم إنشاء النسخة الاحتياطية بنجاح")
                                 }
                             },
@@ -1731,14 +1745,15 @@ fun BackupScreen(
     }
 
     // File Picker Restore Dialog
-    if (pendingFileRestoreBytes != null) {
-        val isEncryptedFile = remember(pendingFileRestoreBytes) {
-            val bytes = pendingFileRestoreBytes
-            if (bytes != null) BackupHelper.isBackupPayloadEncrypted(bytes) else false
+    val activeRestoreFile = pendingFileRestoreFile
+    if (activeRestoreFile != null) {
+        val isEncryptedFile = remember(activeRestoreFile) {
+            BackupHelper.isBackupPayloadEncrypted(activeRestoreFile)
         }
         AlertDialog(
             onDismissRequest = {
-                pendingFileRestoreBytes = null
+                try { activeRestoreFile.delete() } catch (_: Exception) {}
+                pendingFileRestoreFile = null
                 fileRestoreAdminPin = ""
                 fileRestoreBackupPassword = ""
                 fileRestorePinError = null
@@ -1801,14 +1816,15 @@ fun BackupScreen(
                 val canConfirm = if (appLockEnabled) fileRestoreAdminPin.length >= 4 else fileRestoreAdminPin.trim() == "استعادة"
                 Button(
                     onClick = {
-                        val bytes = pendingFileRestoreBytes ?: return@Button
-                        viewModel.restoreBackupBytes(
-                            bytes = bytes,
+                        val file = pendingFileRestoreFile ?: return@Button
+                        viewModel.restoreBackupFile(
+                            file = file,
                             adminPin = fileRestoreAdminPin,
                             backupPassword = fileRestoreBackupPassword.ifBlank { null }
                         ) { success ->
                             if (success) {
-                                pendingFileRestoreBytes = null
+                                try { file.delete() } catch (_: Exception) {}
+                                pendingFileRestoreFile = null
                                 fileRestoreAdminPin = ""
                                 fileRestoreBackupPassword = ""
                                 fileRestorePinError = null
@@ -1826,7 +1842,8 @@ fun BackupScreen(
             dismissButton = {
                 OutlinedButton(
                     onClick = {
-                        pendingFileRestoreBytes = null
+                        try { activeRestoreFile.delete() } catch (_: Exception) {}
+                        pendingFileRestoreFile = null
                         fileRestoreAdminPin = ""
                         fileRestoreBackupPassword = ""
                         fileRestorePinError = null

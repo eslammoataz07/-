@@ -2461,18 +2461,24 @@ class StoreRepository(
         context: android.content.Context? = null,
         backupPassword: String? = null,
         rawBytes: ByteArray? = null,
+        sourceFile: java.io.File? = null,
         resetDriveOnSuccess: Boolean = true
     ): com.example.util.RestoreOutcome {
         requireAuthorizedActor(currentUser, Permissions.BACKUP_RESTORE, "استعادة نسخة احتياطية")
-        val outcome = if (rawBytes != null) {
-            com.example.util.BackupHelper.restoreBackupBytesWithDetails(
+        val outcome = when {
+            sourceFile != null -> com.example.util.BackupHelper.restoreBackupFromFileWithDetails(
+                db = db,
+                file = sourceFile,
+                context = context,
+                backupPassword = backupPassword
+            )
+            rawBytes != null -> com.example.util.BackupHelper.restoreBackupBytesWithDetails(
                 db = db,
                 rawBytes = rawBytes,
                 context = context,
                 backupPassword = backupPassword
             )
-        } else {
-            com.example.util.BackupHelper.restoreBackupJsonWithDetails(
+            else -> com.example.util.BackupHelper.restoreBackupJsonWithDetails(
                 db = db,
                 jsonString = jsonString,
                 context = context,
