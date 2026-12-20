@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -18,8 +19,13 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.model.Permissions
+import com.example.data.model.ReturnEntity
+import com.example.data.model.ReturnType
+import com.example.data.model.StoreSettingsEntity
 import com.example.ui.MainViewModel
 import com.example.ui.components.EmptyState
+import com.example.ui.components.StatusBadge
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.flatMapLatest
 import java.text.SimpleDateFormat
@@ -35,12 +41,22 @@ fun ReturnsScreen(
     BackHandler { onBack() }
 
     val settings by viewModel.storeSettings.collectAsStateWithLifecycle()
-    val currency = settings?.currencySymbol ?: "ج.م"
+    val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
+    val effectiveSettings = settings ?: StoreSettingsEntity()
+    val currency = effectiveSettings.currencySymbol.ifBlank { "ج.م" }
     val df = remember { SimpleDateFormat("yyyy/MM/dd hh:mm a", Locale.getDefault()) }
 
     var search by remember { mutableStateOf("") }
     var debouncedSearch by remember { mutableStateOf("") }
+    var typeFilter by remember { mutableStateOf("") } // "" = الكل, SALE_RETURN, PURCHASE_RETURN
     var limit by remember { mutableIntStateOf(200) }
+    var viewingPurchaseReturn by remember { mutableStateOf<ReturnEntity?>(null) }
+
+    val voidedPurchaseReturnIds by remember(viewModel) {
+        viewModel.getVoidedPurchaseReturnIdsFlow()
+    }.collectAsStateWithLifecycle(initialValue = emptyList())
+    val voidedSet = remember(voidedPurchaseReturnIds) { voidedPurchaseReturnIds.toSet() }
+    val canManagePurchases = currentUser?.hasPermission(Permissions.PURCHASES_MANAGE) == true
 
     LaunchedEffect(search) {
         val trimmed = search.trim()
@@ -54,16 +70,16 @@ fun ReturnsScreen(
         }
     }
 
-    val queryState by rememberUpdatedState(Pair(debouncedSearch, limit))
+    val queryState by rememberUpdatedState(Triple(debouncedSearch, limit, typeFilter))
     val returns by remember(viewModel) {
         snapshotFlow { queryState }
-            .flatMapLatest { (q, lim) -> viewModel.getReturnsHistoryPaged(q, lim) }
+            .flatMapLatest { (q, lim, tf) -> viewModel.getReturnsHistoryPaged(q, lim, tf) }
     }.collectAsStateWithLifecycle(initialValue = emptyList())
 
-    val searchState by rememberUpdatedState(debouncedSearch)
+    val countState by rememberUpdatedState(Pair(debouncedSearch, typeFilter))
     val matchingCount by remember(viewModel) {
-        snapshotFlow { searchState }
-            .flatMapLatest { q -> viewModel.getReturnsHistoryMatchingCount(q) }
+        snapshotFlow { countState }
+            .flatMapLatest { (q, tf) -> viewModel.getReturnsHistoryMatchingCount(q, tf) }
     }.collectAsStateWithLifecycle(initialValue = 0)
 
     Scaffold(
@@ -97,36 +113,83 @@ fun ReturnsScreen(
                 shape = RoundedCornerShape(12.dp)
             )
 
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                FilterChip(
+                    selected = typeFilter == "",
+                    onClick = { typeFilter = ""; limit = 200 },
+                    label = { Text("الكل") },
+                    modifier = Modifier.testTag("returns_filter_all")
+                )
+                FilterChip(
+                    selected = typeFilter == ReturnType.SALE_RETURN.name,
+                    onClick = { typeFilter = ReturnType.SALE_RETURN.name; limit = 200 },
+                    label = { Text("مبيعات") },
+                    modifier = Modifier.testTag("returns_filter_sales")
+                )
+                FilterChip(
+                    selected = typeFilter == ReturnType.PURCHASE_RETURN.name,
+                    onClick = { typeFilter = ReturnType.PURCHASE_RETURN.name; limit = 200 },
+                    label = { Text("مشتريات") },
+                    modifier = Modifier.testTag("returns_filter_purchases")
+                )
+            }
+
             Spacer(modifier = Modifier.height(10.dp))
 
             if (returns.isEmpty()) {
                 EmptyState(
                     icon = Icons.Default.AssignmentReturn,
                     title = "لا توجد عمليات إرجاع",
-                    message = "عند إرجاع أصناف من فاتورة مبيعات، ستسجل هنا ويتم استرجاعها للمخزون ورد قيمتها تلقائياً"
+                    message = "عند إرجاع أصناف من فاتورة مبيعات أو مشتريات، ستُسجل هنا تلقائياً"
                 )
             } else {
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     items(returns, key = { it.id }, contentType = { "return" }) { ret ->
+                        val isPurchaseReturn = ret.type == ReturnType.PURCHASE_RETURN.name
+                        val isVoided = isPurchaseReturn && ret.id in voidedSet
                         Card(
                             shape = RoundedCornerShape(12.dp),
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                            elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+                            elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .let { m ->
+                                    if (isPurchaseReturn) m.clickable { viewingPurchaseReturn = ret } else m
+                                }
                         ) {
                             Row(
                                 modifier = Modifier.padding(14.dp).fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Column {
-                                    Text("مرتجع #${com.example.util.InvoiceNumbering.format(ret.returnNumber)} (فاتورة #${com.example.util.InvoiceNumbering.format(ret.originalInvoiceNumber)})", fontWeight = FontWeight.Bold)
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            "مرتجع #${com.example.util.InvoiceNumbering.format(ret.returnNumber)} (فاتورة #${com.example.util.InvoiceNumbering.format(ret.originalInvoiceNumber)})",
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        StatusBadge(
+                                            text = if (isPurchaseReturn) "مشتريات" else "مبيعات",
+                                            color = if (isPurchaseReturn) Color(0xFF0277BD) else Color(0xFFE65100)
+                                        )
+                                        if (isVoided) {
+                                            StatusBadge(text = "ملغي", color = MaterialTheme.colorScheme.error)
+                                        }
+                                    }
                                     Text("الطرف: ${ret.entityName} • السبب: ${ret.reason}", style = MaterialTheme.typography.bodySmall)
                                     Text("بواسطة: ${ret.userName} • ${df.format(Date(ret.createdAt))}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                                 Text(
                                     text = String.format(Locale.US, "%.2f %s", ret.totalAmount, currency),
                                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                                    color = Color(0xFFE65100)
+                                    color = if (isVoided) Color.Gray else if (isPurchaseReturn) Color(0xFF0277BD) else Color(0xFFE65100)
                                 )
                             }
                         }
@@ -147,5 +210,16 @@ fun ReturnsScreen(
                 }
             }
         }
+    }
+
+    viewingPurchaseReturn?.let { ret ->
+        PurchaseReturnReceiptDialog(
+            returnEntity = ret,
+            viewModel = viewModel,
+            settings = effectiveSettings,
+            isVoided = ret.id in voidedSet,
+            canVoid = canManagePurchases,
+            onDismiss = { viewingPurchaseReturn = null }
+        )
     }
 }

@@ -164,7 +164,9 @@ object ReportDataLoader {
             }
 
             ReportExportType.RETURNS -> {
+                val voidedPurchaseReturnIds = db.returnDao().getVoidedPurchaseReturnIds().toSet()
                 val returns = db.returnDao().getReturnsBetweenSync(start, end)
+                    .filterNot { it.type == com.example.data.model.ReturnType.PURCHASE_RETURN.name && it.id in voidedPurchaseReturnIds }
                 LoadedReportData(
                     type = type,
                     bounds = bounds,

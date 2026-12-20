@@ -1264,30 +1264,36 @@ interface ReturnDao {
     @Query("""
         SELECT returns.* FROM returns
         LEFT JOIN customers ON returns.entityId = customers.id
-        WHERE (:query = ''
+        LEFT JOIN suppliers ON returns.entityId = suppliers.id
+        WHERE (:typeFilter = '' OR returns.type = :typeFilter)
+          AND (:query = ''
             OR CAST(returns.returnNumber AS TEXT) LIKE '%' || :query || '%'
             OR CAST(returns.originalInvoiceNumber AS TEXT) LIKE '%' || :query || '%'
             OR (:parsedNumber IS NOT NULL AND (returns.returnNumber = :parsedNumber OR returns.originalInvoiceNumber = :parsedNumber))
             OR returns.entityName LIKE '%' || :query || '%'
             OR returns.reason LIKE '%' || :query || '%'
-            OR COALESCE(customers.phone, '') LIKE '%' || :query || '%')
+            OR COALESCE(customers.phone, '') LIKE '%' || :query || '%'
+            OR COALESCE(suppliers.phone, '') LIKE '%' || :query || '%')
         ORDER BY returns.createdAt DESC
         LIMIT :limit
     """)
-    fun getReturnsHistoryPaged(query: String, limit: Int, parsedNumber: Long? = null): Flow<List<ReturnEntity>>
+    fun getReturnsHistoryPaged(query: String, limit: Int, parsedNumber: Long? = null, typeFilter: String = ""): Flow<List<ReturnEntity>>
 
     @Query("""
         SELECT COUNT(*) FROM returns
         LEFT JOIN customers ON returns.entityId = customers.id
-        WHERE (:query = ''
+        LEFT JOIN suppliers ON returns.entityId = suppliers.id
+        WHERE (:typeFilter = '' OR returns.type = :typeFilter)
+          AND (:query = ''
             OR CAST(returns.returnNumber AS TEXT) LIKE '%' || :query || '%'
             OR CAST(returns.originalInvoiceNumber AS TEXT) LIKE '%' || :query || '%'
             OR (:parsedNumber IS NOT NULL AND (returns.returnNumber = :parsedNumber OR returns.originalInvoiceNumber = :parsedNumber))
             OR returns.entityName LIKE '%' || :query || '%'
             OR returns.reason LIKE '%' || :query || '%'
-            OR COALESCE(customers.phone, '') LIKE '%' || :query || '%')
+            OR COALESCE(customers.phone, '') LIKE '%' || :query || '%'
+            OR COALESCE(suppliers.phone, '') LIKE '%' || :query || '%')
     """)
-    fun getReturnsHistoryMatchingCount(query: String, parsedNumber: Long? = null): Flow<Int>
+    fun getReturnsHistoryMatchingCount(query: String, parsedNumber: Long? = null, typeFilter: String = ""): Flow<Int>
 
     @Query("SELECT * FROM returns WHERE createdAt >= :startTime AND createdAt <= :endTime ORDER BY createdAt DESC")
     fun getReturnsBetween(startTime: Long, endTime: Long): Flow<List<ReturnEntity>>
@@ -1351,8 +1357,60 @@ interface ReturnDao {
     @Query("SELECT * FROM returns WHERE originalInvoiceId = :invoiceId ORDER BY createdAt DESC")
     suspend fun getReturnsForInvoice(invoiceId: String): List<ReturnEntity>
 
-    @Query("SELECT COALESCE(SUM(quantity), 0.0) FROM return_items WHERE saleItemId = :saleItemId")
+    @Query("SELECT * FROM return_items WHERE returnId = :returnId")
+    suspend fun getReturnItemsByReturnId(returnId: String): List<ReturnItemEntity>
+
+    @Query("""
+        SELECT * FROM returns
+        WHERE originalInvoiceId = :purchaseId
+          AND type = 'PURCHASE_RETURN'
+          AND NOT EXISTS (
+              SELECT 1 FROM sync_events e
+              WHERE e.eventType = 'PURCHASE_RETURN_VOID' AND e.targetId = returns.id
+          )
+        ORDER BY createdAt DESC
+    """)
+    suspend fun getActivePurchaseReturnsForInvoice(purchaseId: String): List<ReturnEntity>
+
+    @Query("""
+        SELECT ri.* FROM return_items ri
+        INNER JOIN returns r ON ri.returnId = r.id
+        WHERE r.originalInvoiceId = :purchaseId
+          AND r.type = 'PURCHASE_RETURN'
+          AND NOT EXISTS (
+              SELECT 1 FROM sync_events e
+              WHERE e.eventType = 'PURCHASE_RETURN_VOID' AND e.targetId = r.id
+          )
+    """)
+    suspend fun getActivePurchaseReturnItemsForInvoice(purchaseId: String): List<ReturnItemEntity>
+
+    @Query("""
+        SELECT COALESCE(SUM(ri.quantity), 0.0)
+        FROM return_items ri
+        INNER JOIN returns r ON ri.returnId = r.id
+        WHERE ri.saleItemId = :saleItemId
+          AND r.type = 'SALE_RETURN'
+    """)
     suspend fun getTotalReturnedQtyForSaleItem(saleItemId: String): Double
+
+    @Query("""
+        SELECT COALESCE(SUM(ri.quantity), 0.0)
+        FROM return_items ri
+        INNER JOIN returns r ON ri.returnId = r.id
+        WHERE ri.saleItemId = :purchaseItemId
+          AND r.type = 'PURCHASE_RETURN'
+          AND NOT EXISTS (
+              SELECT 1 FROM sync_events e
+              WHERE e.eventType = 'PURCHASE_RETURN_VOID' AND e.targetId = r.id
+          )
+    """)
+    suspend fun getTotalReturnedQtyForPurchaseItem(purchaseItemId: String): Double
+
+    @Query("SELECT DISTINCT targetId FROM sync_events WHERE eventType = 'PURCHASE_RETURN_VOID'")
+    suspend fun getVoidedPurchaseReturnIds(): List<String>
+
+    @Query("SELECT DISTINCT targetId FROM sync_events WHERE eventType = 'PURCHASE_RETURN_VOID'")
+    fun getVoidedPurchaseReturnIdsFlow(): Flow<List<String>>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertReturnItems(items: List<ReturnItemEntity>)
@@ -1367,6 +1425,7 @@ interface ReturnDao {
             COALESCE(SUM(CASE WHEN type = 'SALE_RETURN' THEN totalAmount ELSE 0.0 END), 0.0) AS saleReturnsTotal
         FROM returns
         WHERE createdAt >= :startTime AND createdAt <= :endTime
+          AND type = 'SALE_RETURN'
     """)
     fun getReturnsPeriodSummary(startTime: Long, endTime: Long): Flow<ReturnsPeriodSummary>
 
@@ -1377,6 +1436,7 @@ interface ReturnDao {
             COALESCE(SUM(CASE WHEN type = 'SALE_RETURN' THEN totalAmount ELSE 0.0 END), 0.0) AS saleReturnsTotal
         FROM returns
         WHERE createdAt >= :startTime AND createdAt <= :endTime
+          AND type = 'SALE_RETURN'
     """)
     suspend fun getReturnsPeriodSummarySync(startTime: Long, endTime: Long): ReturnsPeriodSummary
 
@@ -1394,6 +1454,7 @@ interface ReturnDao {
         INNER JOIN returns r ON ri.returnId = r.id
         LEFT JOIN products p ON ri.productId = p.id
         WHERE r.createdAt >= :startTime AND r.createdAt <= :endTime
+          AND r.type = 'SALE_RETURN'
     """)
     fun getReturnItemsPeriodAggregate(startTime: Long, endTime: Long): Flow<ReturnItemsPeriodAggregate>
 
@@ -1411,6 +1472,7 @@ interface ReturnDao {
         INNER JOIN returns r ON ri.returnId = r.id
         LEFT JOIN products p ON ri.productId = p.id
         WHERE r.createdAt >= :startTime AND r.createdAt <= :endTime
+          AND r.type = 'SALE_RETURN'
     """)
     suspend fun getReturnItemsPeriodAggregateSync(startTime: Long, endTime: Long): ReturnItemsPeriodAggregate
 
@@ -1423,8 +1485,11 @@ interface ReturnDao {
     @Query("SELECT * FROM returns WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
     suspend fun getReturnsPageAfterId(lastId: String, limit: Int): List<ReturnEntity>
 
-    @Query("SELECT * FROM returns WHERE entityId = :customerId ORDER BY createdAt DESC LIMIT :limit")
+    @Query("SELECT * FROM returns WHERE entityId = :customerId AND type = 'SALE_RETURN' ORDER BY createdAt DESC LIMIT :limit")
     fun getReturnsForCustomerPaged(customerId: String, limit: Int): Flow<List<ReturnEntity>>
+
+    @Query("SELECT * FROM returns WHERE entityId = :supplierId AND type = 'PURCHASE_RETURN' ORDER BY createdAt DESC LIMIT :limit")
+    fun getReturnsForSupplierPaged(supplierId: String, limit: Int): Flow<List<ReturnEntity>>
 
     @Query("SELECT * FROM return_items WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
     suspend fun getReturnItemsPageAfterId(lastId: String, limit: Int): List<ReturnItemEntity>

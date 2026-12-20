@@ -183,6 +183,12 @@ internal class StoreSalesReturnsDelegate(
         val purchase = db.purchaseDao().getPurchaseById(purchaseId) ?: return@withTransaction
         if (purchase.status == "VOIDED") return@withTransaction
 
+        // Reject voiding a purchase that already has non-voided purchase returns
+        val activeReturns = db.returnDao().getActivePurchaseReturnsForInvoice(purchaseId)
+        if (activeReturns.isNotEmpty()) {
+            throw IllegalStateException("لا يمكن إلغاء فاتورة شراء لها مرتجعات")
+        }
+
         val items = db.purchaseDao().getItemsForPurchaseSync(purchaseId)
 
         // Check stock availability before deducting if negative stock is not allowed
@@ -201,21 +207,17 @@ internal class StoreSalesReturnsDelegate(
             }
         }
 
-        // 1. Deduct stock that was brought in and reverse weighted average cost using BigDecimal HALF_UP
+        // 1. Deduct stock that was brought in and reverse weighted average cost using shared helper
         for (item in items) {
             val existingProd = db.productDao().getProductById(item.productId)
             val currentStock = existingProd?.currentStock ?: 0.0
             val currentCost = existingProd?.buyPrice ?: 0.0
-            val remainingStock = currentStock - item.quantity
-            val newCost = if (remainingStock > 0.0) {
-                val curValue = BigDecimal(currentStock.toString()).multiply(BigDecimal(currentCost.toString()))
-                val itemValue = BigDecimal(item.quantity.toString()).multiply(BigDecimal(item.unitBuyPrice.toString()))
-                val denom = BigDecimal(remainingStock.toString())
-                val computed = curValue.subtract(itemValue).divide(denom, 2, RoundingMode.HALF_UP).toDouble()
-                maxOf(0.0, computed)
-            } else {
-                round2(currentCost)
-            }
+            val newCost = com.example.util.PurchaseReturnCalculator.reverseAverageCost(
+                currentStock = currentStock,
+                currentCost = currentCost,
+                qtyToRemove = item.quantity,
+                unitBuyCost = item.unitBuyPrice
+            )
             val deductQty = com.example.util.UnitPolicy.roundQty(item.quantity)
             db.productDao().adjustStock(item.productId, -deductQty)
             val updated = db.productDao().getProductById(item.productId)
@@ -925,14 +927,12 @@ internal class StoreSalesReturnsDelegate(
             db.productDao().adjustStock(item.productId, item.quantity)
             val updatedProd = db.productDao().getProductById(item.productId)
             if (updatedProd != null) {
-                val newAvgCost = if (oldStock > 0.0 && (oldStock + item.quantity) > 0.0) {
-                    val numerator = BigDecimal(oldStock.toString()).multiply(BigDecimal(oldCost.toString()))
-                        .add(BigDecimal(item.quantity.toString()).multiply(BigDecimal(item.unitBuyPrice.toString())))
-                    val denominator = BigDecimal(oldStock.toString()).add(BigDecimal(item.quantity.toString()))
-                    numerator.divide(denominator, 2, RoundingMode.HALF_UP).toDouble()
-                } else {
-                    round2(item.unitBuyPrice)
-                }
+                val newAvgCost = com.example.util.PurchaseReturnCalculator.applyWeightedAverageCost(
+                    currentStock = oldStock,
+                    currentCost = oldCost,
+                    qtyToAdd = item.quantity,
+                    unitBuyCost = item.unitBuyPrice
+                )
                 db.productDao().updateProduct(updatedProd.copy(buyPrice = newAvgCost))
             }
             val remStock = com.example.util.UnitPolicy.roundQty(updatedProd?.currentStock ?: 0.0)
@@ -1430,6 +1430,503 @@ internal class StoreSalesReturnsDelegate(
                 userName = currentUser?.fullName ?: "النظام",
                 action = if (isFullyReturned) "مرتجع كلي لفاتورة" else "مرتجع جزئي لفاتورة",
                 details = "مرتجع فاتورة #${sale.invoiceNumber} بقيمة $totalRefund ج.م - طريقة الرد: $refundMethodArabic - الحالة: ${if (isFullyReturned) "مرتجع كلي" else "مرتجع جزئي"}"
+            )
+        )
+    }
+
+    // Purchase Return (مرتجع المشتريات وإرجاع البضاعة للمورد)
+    suspend fun getReturnedItemsForPurchase(purchaseId: String): List<ReturnItemEntity> =
+        db.returnDao().getActivePurchaseReturnItemsForInvoice(purchaseId)
+
+    suspend fun getReturnsForPurchase(purchaseId: String): List<ReturnEntity> =
+        db.returnDao().getReturnsForInvoice(purchaseId)
+            .filter { it.type == ReturnType.PURCHASE_RETURN.name }
+
+    suspend fun getActivePurchaseReturnsForInvoice(purchaseId: String): List<ReturnEntity> =
+        db.returnDao().getActivePurchaseReturnsForInvoice(purchaseId)
+
+    suspend fun createPurchaseReturn(
+        purchaseId: String,
+        itemsToReturn: List<ReturnItemEntity>,
+        reason: String,
+        refundAccountId: String?,
+        currentUser: UserEntity?,
+        refundMode: String = com.example.util.PurchaseReturnCalculator.MODE_AUTO,
+        shippingPolicy: com.example.util.ReturnShippingPolicy = com.example.util.PurchaseReturnCalculator.DEFAULT_SHIPPING_POLICY,
+        returnId: String = java.util.UUID.randomUUID().toString()
+    ): ReturnEntity = db.withTransaction {
+        val actor = repo.requireAuthorizedActor(currentUser, Permissions.PURCHASES_MANAGE, "إجراء مرتجع مشتريات")
+        if (itemsToReturn.isEmpty()) {
+            throw IllegalArgumentException("يجب تحديد صنف واحد على الأقل لعمل مرتجع المشتريات")
+        }
+        val cleanMode = refundMode.trim().uppercase()
+        if (cleanMode !in com.example.util.PurchaseReturnCalculator.VALID_REFUND_MODES) {
+            throw IllegalArgumentException("طريقة تسوية المرتجع غير صالحة: $refundMode")
+        }
+
+        // Idempotency: if caller retries the same return attempt ID, return existing record cleanly
+        val cleanReturnId = returnId.trim().ifBlank { java.util.UUID.randomUUID().toString() }
+        db.returnDao().getReturnById(cleanReturnId)?.let { existing ->
+            return@withTransaction existing
+        }
+
+        val purchase = db.purchaseDao().getPurchaseById(purchaseId)
+            ?: throw IllegalArgumentException("فاتورة الشراء غير موجودة")
+        if (purchase.status == "VOIDED") {
+            throw IllegalStateException("فاتورة الشراء ملغاة ولا يمكن عمل مرتجع لها")
+        }
+
+        val purchaseItems = db.purchaseDao().getItemsForPurchaseSync(purchaseId)
+        val activePriorReturns = db.returnDao().getActivePurchaseReturnsForInvoice(purchaseId)
+        val activePriorItems = db.returnDao().getActivePurchaseReturnItemsForInvoice(purchaseId)
+        val priorReturnedTotal = sumMoney(activePriorReturns.map { it.totalAmount })
+        val priorCashRefunded = sumMoney(activePriorReturns.map { it.cashRefunded })
+
+        // Resolve purchase items, reject foreign items & non-positive qty, aggregate duplicate lines
+        val resolvedPairs = mutableListOf<Pair<ReturnItemEntity, PurchaseItemEntity>>()
+        val requestedQtyByPurchaseItemId = linkedMapOf<String, Double>()
+        for (item in itemsToReturn) {
+            val purchaseItem = purchaseItems.find {
+                it.id == item.saleItemId
+            } ?: throw IllegalArgumentException("الصنف ${item.productName} غير موجود بفاتورة الشراء")
+            if (item.quantity.isNaN() || item.quantity.isInfinite() || item.quantity <= 0.0001) {
+                throw IllegalStateException("الكمية المرتجعة يجب أن تكون أكبر من الصفر للصنف ${purchaseItem.productName}")
+            }
+            val cleanQty = com.example.util.UnitPolicy.roundQty(item.quantity)
+            if (cleanQty <= 0.0001) {
+                throw IllegalStateException("الكمية المرتجعة يجب أن تكون أكبر من الصفر للصنف ${purchaseItem.productName}")
+            }
+            requestedQtyByPurchaseItemId[purchaseItem.id] =
+                com.example.util.UnitPolicy.roundQty((requestedQtyByPurchaseItemId[purchaseItem.id] ?: 0.0) + cleanQty)
+            resolvedPairs.add(item.copy(quantity = cleanQty) to purchaseItem)
+        }
+
+        // Validate aggregated quantities against (purchased - alreadyReturned)
+        for ((pItemId, totalRequestedQty) in requestedQtyByPurchaseItemId) {
+            val pItem = purchaseItems.first { it.id == pItemId }
+            val alreadyReturned = db.returnDao().getTotalReturnedQtyForPurchaseItem(pItemId)
+            val returnableQty = com.example.util.UnitPolicy.roundQty((pItem.quantity - alreadyReturned).coerceAtLeast(0.0))
+            if (totalRequestedQty > returnableQty + 0.0001) {
+                throw IllegalStateException(
+                    "الكمية المرتجعة (${com.example.util.UnitPolicy.formatQty(totalRequestedQty)}) تتجاوز المتاح للإرجاع (${com.example.util.UnitPolicy.formatQty(returnableQty)}) للصنف ${pItem.productName}"
+                )
+            }
+        }
+
+        // Validate products exist / are not deleted and check physical stock + reserved warnings
+        val requestedQtyByProductId = linkedMapOf<String, Double>()
+        for ((reqItem, pItem) in resolvedPairs) {
+            requestedQtyByProductId[pItem.productId] =
+                com.example.util.UnitPolicy.roundQty((requestedQtyByProductId[pItem.productId] ?: 0.0) + reqItem.quantity)
+        }
+
+        val deletedProducts = mutableListOf<String>()
+        val insufficientProducts = mutableListOf<String>()
+        val reservedWarnings = mutableListOf<String>()
+        val storeSettings = db.storeSettingsDao().getSettings()
+        val allowNegativeStock = storeSettings?.allowNegativeStock ?: false
+        val reservedByProductId = db.orderDao().getReservedStockByProductSync()
+            .associate { it.productId to it.reservedQty }
+
+        for ((prodId, totalDeductQty) in requestedQtyByProductId) {
+            val fallbackName = purchaseItems.firstOrNull { it.productId == prodId }?.productName ?: prodId
+            val prod = db.productDao().getProductById(prodId)
+            if (prod == null || !prod.isActive) {
+                deletedProducts.add(fallbackName)
+                continue
+            }
+            if (!allowNegativeStock && prod.currentStock + 1e-9 < totalDeductQty) {
+                insufficientProducts.add(
+                    "«${prod.name}» (المتاح: ${com.example.util.UnitPolicy.formatQty(prod.currentStock)}، المطلوب: ${com.example.util.UnitPolicy.formatQty(totalDeductQty)})"
+                )
+            }
+            val reserved = reservedByProductId[prodId] ?: 0.0
+            val availableAfter = prod.currentStock - totalDeductQty - reserved
+            if (reserved > 1e-9 && availableAfter < -1e-9) {
+                reservedWarnings.add(
+                    "«${prod.name}» (الفعلي بعد المرتجع: ${com.example.util.UnitPolicy.formatQty(prod.currentStock - totalDeductQty)}، المحجوز للأوردرات: ${com.example.util.UnitPolicy.formatQty(reserved)})"
+                )
+            }
+        }
+        if (deletedProducts.isNotEmpty()) {
+            throw IllegalStateException("لا يمكن إرجاع أصناف محذوفة أو غير نشطة: ${deletedProducts.joinToString("، ")}")
+        }
+        if (insufficientProducts.isNotEmpty()) {
+            throw IllegalStateException(
+                "الرصيد الفعلي في المخزن غير كافٍ لإرجاع الأصناف التالية:\n${insufficientProducts.joinToString("\n")}"
+            )
+        }
+
+        // Calculate exact refund value with BigDecimal HALF_UP, residual pennies, and invoice cap
+        val calculation = com.example.util.PurchaseReturnCalculator.calculate(
+            purchase = purchase,
+            purchaseItems = purchaseItems,
+            priorReturnedItems = activePriorItems,
+            priorReturnedTotal = priorReturnedTotal,
+            requestedLines = resolvedPairs.map { (reqItem, pItem) ->
+                com.example.util.PurchaseReturnLineInput(
+                    purchaseItemId = pItem.id,
+                    requestedQuantity = reqItem.quantity
+                )
+            },
+            shippingPolicy = shippingPolicy
+        )
+
+        val totalRefund = calculation.totalRefund
+        val supplier = if (!purchase.supplierId.isNullOrBlank()) {
+            db.supplierDao().getSupplierById(purchase.supplierId)
+        } else null
+        val hasSupplier = supplier != null && !purchase.supplierId.isNullOrBlank()
+
+        val purchaseRemainingUnpaid = round2(purchase.remainingAmount.coerceAtLeast(0.0))
+        val purchasePaidAvailable = round2((purchase.paidAmount - priorCashRefunded).coerceAtLeast(0.0))
+        val settlement = com.example.util.PurchaseReturnCalculator.computeSettlement(
+            totalRefund = totalRefund,
+            purchaseRemainingUnpaid = purchaseRemainingUnpaid,
+            purchasePaidTotal = purchasePaidAvailable,
+            refundMode = cleanMode,
+            hasRegisteredSupplier = hasSupplier
+        )
+
+        // Validate refund treasury account BEFORE any DB writes when cash is refunded
+        val refundAccount = if (settlement.cashRefunded > 0.0) {
+            val targetAccId = refundAccountId?.takeIf { it.isNotBlank() }
+                ?: purchase.accountId?.takeIf { it.isNotBlank() }
+                ?: throw IllegalStateException("يجب تحديد خزينة أو حساب صالح لاستلام الرد النقدي بقيمة ${settlement.cashRefunded} ج.م")
+            db.accountDao().getAccountById(targetAccId)
+                ?: throw IllegalStateException("حساب الخزينة المحدد غير موجود أو غير صالح")
+        } else null
+
+        val deviceIdx = repo.currentDeviceIndex()
+        val nextReturnNo = repo.allocateNextFreeReturnNumber(deviceIdx)
+        val returnRef = "RET-$nextReturnNo"
+
+        val refundMethodArabic = buildString {
+            val parts = mutableListOf<String>()
+            if (settlement.debtOffset > 0.0) parts.add("خصم من دين الفاتورة (${settlement.debtOffset} ج.م)")
+            if (settlement.cashRefunded > 0.0) parts.add("تحصيل نقدي (${settlement.cashRefunded} ج.م)")
+            if (settlement.creditIssued > 0.0) parts.add("رصيد دائن عند المورد (${settlement.creditIssued} ج.م)")
+            append(if (parts.isEmpty()) "بدون تسوية مالية" else parts.joinToString(" + "))
+        }
+
+        val cleanReason = reason.trim().ifBlank { "مرتجع للمورد" }
+        val returnEntity = ReturnEntity(
+            id = cleanReturnId,
+            returnNumber = nextReturnNo,
+            type = ReturnType.PURCHASE_RETURN.name,
+            originalInvoiceId = purchase.id,
+            originalInvoiceNumber = purchase.invoiceNumber,
+            entityId = purchase.supplierId,
+            entityName = supplier?.name ?: purchase.supplierName,
+            totalAmount = settlement.totalRefund,
+            cashRefunded = settlement.cashRefunded,
+            debtOffset = settlement.debtOffset,
+            creditIssued = settlement.creditIssued,
+            refundMethod = refundMethodArabic,
+            accountId = refundAccount?.id,
+            reason = cleanReason,
+            userId = actor.id,
+            userName = actor.fullName.ifBlank { actor.username }
+        )
+
+        val insertedRow = db.returnDao().insertReturnIgnore(returnEntity)
+        if (insertedRow == -1L) {
+            // Re-check if same id was committed concurrently; otherwise unique number collision
+            db.returnDao().getReturnById(cleanReturnId)?.let { return@withTransaction it }
+            throw IllegalStateException("تعذر حفظ مرتجع المشتريات بسبب تضارب رقم المرتجع، يرجى المحاولة مرة أخرى")
+        }
+
+        val itemsWithReturnId = resolvedPairs.mapIndexed { idx, (reqItem, pItem) ->
+            val calcLine = calculation.lines[idx]
+            val unitBuy = round2(pItem.unitBuyPrice)
+            ReturnItemEntity(
+                id = java.util.UUID.randomUUID().toString(),
+                returnId = returnEntity.id,
+                productId = pItem.productId,
+                productName = pItem.productName,
+                quantity = com.example.util.UnitPolicy.roundQty(reqItem.quantity),
+                unitPrice = unitBuy,
+                subtotal = calcLine.refundAmount,
+                saleItemId = pItem.id, // Stores PurchaseItemEntity.id (no schema migration)
+                itemType = ItemType.PRODUCT.name,
+                unitCost = unitBuy,
+                netUnitPrice = calcLine.netUnitPrice,
+                taxPortion = calcLine.taxPortion
+            )
+        }
+        db.returnDao().insertReturnItems(itemsWithReturnId)
+
+        // Deduct stock and reverse weighted average cost using the exact same formula as voidPurchase
+        for (item in itemsWithReturnId) {
+            val existingProd = db.productDao().getProductById(item.productId)
+            val currentStock = existingProd?.currentStock ?: 0.0
+            val currentCost = existingProd?.buyPrice ?: 0.0
+            val newCost = com.example.util.PurchaseReturnCalculator.reverseAverageCost(
+                currentStock = currentStock,
+                currentCost = currentCost,
+                qtyToRemove = item.quantity,
+                unitBuyCost = item.unitCost
+            )
+            val deductQty = com.example.util.UnitPolicy.roundQty(item.quantity)
+            db.productDao().adjustStock(item.productId, -deductQty)
+            val updated = db.productDao().getProductById(item.productId)
+            if (updated != null && updated.buyPrice != newCost) {
+                db.productDao().updateProduct(updated.copy(buyPrice = newCost))
+            }
+            db.stockMovementDao().insertMovement(
+                StockMovementEntity(
+                    productId = item.productId,
+                    productName = item.productName,
+                    type = StockMovementType.PURCHASE_RETURN.name,
+                    quantityChange = -deductQty,
+                    remainingStockAfter = com.example.util.UnitPolicy.roundQty(updated?.currentStock ?: 0.0),
+                    referenceId = returnEntity.id,
+                    referenceNumber = returnRef,
+                    notes = "مرتجع مشتريات فاتورة #${purchase.invoiceNumber} - $cleanReason",
+                    userId = actor.id
+                )
+            )
+        }
+
+        // Post supplier ledger entries (refId = returnEntity.id, refNumber = RET-X)
+        if (settlement.debtOffset > 0.0 && hasSupplier) {
+            repo.postSupplierEntry(
+                supplierId = supplier!!.id,
+                type = SupplierLedgerType.RETURN_DEBT_OFFSET.name,
+                debit = 0.0,
+                credit = settlement.debtOffset,
+                refId = returnEntity.id,
+                refNumber = returnRef,
+                userId = actor.id,
+                notes = "خصم من مديونية فاتورة شراء #${purchase.invoiceNumber} بسبب مرتجع - $cleanReason"
+            )
+        }
+        if (settlement.creditIssued > 0.0 && hasSupplier) {
+            repo.postSupplierEntry(
+                supplierId = supplier!!.id,
+                type = SupplierLedgerType.RETURN_CREDIT.name,
+                debit = 0.0,
+                credit = settlement.creditIssued,
+                refId = returnEntity.id,
+                refNumber = returnRef,
+                userId = actor.id,
+                notes = "رصيد دائن لنا عند المورد من مرتجع فاتورة شراء #${purchase.invoiceNumber} - $cleanReason"
+            )
+        }
+
+        // Record cash refund inflow into treasury account
+        if (settlement.cashRefunded > 0.0 && refundAccount != null) {
+            val poMethod = com.example.util.SplitPaymentCalculator.cleanSingleMethodLabel(
+                purchase.paymentMethod,
+                defaultIfBlank = "نقدي"
+            )
+            db.accountDao().adjustAccountBalance(refundAccount.id, settlement.cashRefunded)
+            db.accountDao().insertTransaction(
+                FinancialTransactionEntity(
+                    accountId = refundAccount.id,
+                    type = TransactionType.PURCHASE_RETURN_COLLECT.name,
+                    amount = settlement.cashRefunded,
+                    referenceId = returnEntity.id,
+                    referenceNumber = returnRef,
+                    category = "مرتجعات مشتريات",
+                    paymentMethod = poMethod,
+                    notes = "تحصيل رد نقدي لمرتجع شراء فاتورة #${purchase.invoiceNumber} من ${returnEntity.entityName} - $cleanReason",
+                    userId = actor.id
+                )
+            )
+        }
+
+        // Reduce purchase remainingAmount by debtOffset
+        if (settlement.debtOffset > 0.0) {
+            val newRemaining = round2(maxOf(0.0, purchase.remainingAmount - settlement.debtOffset))
+            db.purchaseDao().updatePurchase(purchase.copy(remainingAmount = newRemaining))
+        }
+
+        // Log warning if return pushed available (physical - reserved) stock below zero
+        if (reservedWarnings.isNotEmpty()) {
+            db.auditLogDao().insertLog(
+                AuditLogEntity(
+                    userId = actor.id,
+                    userName = actor.fullName.ifBlank { actor.username },
+                    action = "تحذير: مرتجع مشتريات أثّر على المخزون المحجوز",
+                    details = "مرتجع #$nextReturnNo لفاتورة شراء #${purchase.invoiceNumber}: ${reservedWarnings.joinToString(" | ")}"
+                )
+            )
+        }
+
+        // Audit summary
+        val itemsSummary = itemsWithReturnId.joinToString("، ") {
+            "${it.productName} (${com.example.util.UnitPolicy.formatQty(it.quantity)})"
+        }
+        db.auditLogDao().insertLog(
+            AuditLogEntity(
+                userId = actor.id,
+                userName = actor.fullName.ifBlank { actor.username },
+                action = if (calculation.willCompleteFullReturn) "مرتجع مشتريات كلي" else "مرتجع مشتريات جزئي",
+                details = "مرتجع #$nextReturnNo | فاتورة شراء #${purchase.invoiceNumber} | المورد: ${returnEntity.entityName} | القيمة: ${settlement.totalRefund} ج.م | التسوية: $refundMethodArabic | الوضع: $cleanMode | الأصناف: $itemsSummary"
+            )
+        )
+
+        return@withTransaction returnEntity
+    }
+
+    suspend fun voidPurchaseReturn(
+        returnId: String,
+        reason: String,
+        currentUser: UserEntity?
+    ) = db.withTransaction {
+        val actor = repo.requireAuthorizedActor(currentUser, Permissions.PURCHASES_MANAGE, "إلغاء مرتجع مشتريات")
+        val cleanReason = reason.trim()
+        require(cleanReason.isNotEmpty()) { "يجب كتابة سبب واضح لإلغاء مرتجع المشتريات" }
+
+        val ret = db.returnDao().getReturnById(returnId)
+            ?: throw IllegalArgumentException("مرتجع المشتريات غير موجود")
+        if (ret.type != ReturnType.PURCHASE_RETURN.name) {
+            throw IllegalArgumentException("السجل المحدد ليس مرتجع مشتريات")
+        }
+
+        // Idempotent: once only
+        val existingVoidEvents = db.syncDao().getEventsForTarget(ret.id, SyncEventEntity.TYPE_PURCHASE_RETURN_VOID)
+        if (existingVoidEvents.isNotEmpty()) return@withTransaction
+
+        val voidRef = "VOID-RET-${ret.returnNumber}"
+
+        // Check treasury balance before reversing cash collected
+        val collectTxs = db.accountDao().getTransactionsByReference(
+            type = TransactionType.PURCHASE_RETURN_COLLECT.name,
+            referenceId = ret.id
+        )
+        for (tx in collectTxs) {
+            val txAmt = round2(tx.amount)
+            if (txAmt > 0.0 && tx.accountId.isNotBlank()) {
+                val acc = db.accountDao().getAccountById(tx.accountId)
+                if (acc != null && round2(acc.balance - txAmt) < -0.005) {
+                    if (actor.role != UserRole.ADMIN.name) {
+                        throw IllegalStateException(
+                            "لا يمكن إلغاء المرتجع لأن رصيد الخزينة (${acc.name}: ${round2(acc.balance)} ج.م) سيصبح سالباً. يتطلب صلاحية المدير العام."
+                        )
+                    }
+                }
+            }
+        }
+
+        // Record immutable void event (synced across devices via trg_sync_events_ai)
+        val payloadJson = org.json.JSONObject()
+            .put("reason", cleanReason)
+            .put("voidRef", voidRef)
+            .put("returnNumber", ret.returnNumber)
+            .toString()
+        db.syncDao().insertEventIgnore(
+            SyncEventEntity(
+                id = "ev_prv_${ret.id}",
+                eventType = SyncEventEntity.TYPE_PURCHASE_RETURN_VOID,
+                targetId = ret.id,
+                payloadJson = payloadJson,
+                deviceId = db.syncDao().getStateValue("local_device_id"),
+                createdAt = System.currentTimeMillis()
+            )
+        )
+
+        // 1. Restore stock and weighted average cost
+        val returnItems = db.returnDao().getReturnItemsByReturnId(ret.id)
+        for (item in returnItems) {
+            val existingProd = db.productDao().getProductById(item.productId)
+            val currentStock = existingProd?.currentStock ?: 0.0
+            val currentCost = existingProd?.buyPrice ?: 0.0
+            val restoreQty = com.example.util.UnitPolicy.roundQty(item.quantity)
+            val newCost = com.example.util.PurchaseReturnCalculator.applyWeightedAverageCost(
+                currentStock = currentStock,
+                currentCost = currentCost,
+                qtyToAdd = restoreQty,
+                unitBuyCost = item.unitCost
+            )
+            db.productDao().adjustStock(item.productId, restoreQty)
+            val updated = db.productDao().getProductById(item.productId)
+            if (updated != null && updated.buyPrice != newCost) {
+                db.productDao().updateProduct(updated.copy(buyPrice = newCost))
+            }
+            db.stockMovementDao().insertMovement(
+                StockMovementEntity(
+                    productId = item.productId,
+                    productName = item.productName,
+                    type = StockMovementType.ADJUSTMENT_INCREASE.name,
+                    quantityChange = restoreQty,
+                    remainingStockAfter = com.example.util.UnitPolicy.roundQty(updated?.currentStock ?: 0.0),
+                    referenceId = ret.id,
+                    referenceNumber = voidRef,
+                    notes = "إلغاء مرتجع مشتريات #${ret.returnNumber} - $cleanReason",
+                    userId = actor.id
+                )
+            )
+        }
+
+        // 2. Reverse supplier ledger entries tied to this return
+        if (!ret.entityId.isNullOrBlank()) {
+            val originalEntries = db.supplierLedgerDao().getLedgerForSupplierSync(ret.entityId)
+                .filter {
+                    it.refId == ret.id &&
+                        (it.type == SupplierLedgerType.RETURN_DEBT_OFFSET.name ||
+                            it.type == SupplierLedgerType.RETURN_CREDIT.name)
+                }
+            for (entry in originalEntries) {
+                val creditToReverse = round2(entry.credit)
+                if (creditToReverse > 0.0) {
+                    repo.postSupplierEntry(
+                        supplierId = ret.entityId,
+                        type = SupplierLedgerType.VOID.name,
+                        debit = creditToReverse,
+                        credit = 0.0,
+                        refId = ret.id,
+                        refNumber = voidRef,
+                        userId = actor.id,
+                        notes = "عكس قيد إلغاء مرتجع مشتريات #${ret.returnNumber} - $cleanReason"
+                    )
+                }
+            }
+        }
+
+        // 3. Reverse treasury cash collection transactions
+        for (tx in collectTxs) {
+            val txAmt = round2(tx.amount)
+            if (txAmt > 0.0 && tx.accountId.isNotBlank()) {
+                db.accountDao().adjustAccountBalance(tx.accountId, -txAmt)
+                db.accountDao().insertTransaction(
+                    FinancialTransactionEntity(
+                        accountId = tx.accountId,
+                        type = TransactionType.ADJUSTMENT.name,
+                        amount = -txAmt,
+                        referenceId = ret.id,
+                        referenceNumber = voidRef,
+                        category = "إلغاء مرتجع مشتريات",
+                        paymentMethod = tx.paymentMethod.ifBlank { "نقدي" },
+                        notes = "عكس تحصيل إلغاء مرتجع مشتريات #${ret.returnNumber} - $cleanReason",
+                        userId = actor.id
+                    )
+                )
+            }
+        }
+
+        // 4. Restore purchase remainingAmount by debtOffset
+        if (ret.debtOffset > 0.0 && !ret.originalInvoiceId.isNullOrBlank()) {
+            val purchase = db.purchaseDao().getPurchaseById(ret.originalInvoiceId)
+            if (purchase != null) {
+                val maxPossibleRemaining = if (purchase.paidAtPurchase > 0.0 || purchase.creditAtPurchase > 0.0) {
+                    purchase.creditAtPurchase
+                } else {
+                    purchase.finalAmount
+                }
+                val restoredRemaining = round2(minOf(maxPossibleRemaining, purchase.remainingAmount + ret.debtOffset))
+                db.purchaseDao().updatePurchase(purchase.copy(remainingAmount = restoredRemaining))
+            }
+        }
+
+        // 5. Audit log
+        db.auditLogDao().insertLog(
+            AuditLogEntity(
+                userId = actor.id,
+                userName = actor.fullName.ifBlank { actor.username },
+                action = "إلغاء مرتجع مشتريات",
+                details = "تم إلغاء مرتجع مشتريات #${ret.returnNumber} (فاتورة شراء #${ret.originalInvoiceNumber}) بقيمة ${ret.totalAmount} ج.م - السبب: $cleanReason"
             )
         )
     }

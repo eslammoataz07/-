@@ -1024,6 +1024,16 @@ internal class StoreFinanceLedgerDelegate(
         }
 
         val supplierPurchases = db.purchaseDao().getPurchasesBySupplierAscSync(supplierId)
+        val activeReturnDebtByPurchaseId = mutableMapOf<String, Double>()
+        for (p in supplierPurchases) {
+            if (p.status == "VOIDED") continue
+            val retDebt = sumMoney(
+                db.returnDao().getActivePurchaseReturnsForInvoice(p.id).map { it.debtOffset }
+            )
+            if (retDebt > 0.0) {
+                activeReturnDebtByPurchaseId[p.id] = retDebt
+            }
+        }
         var remainingPool = unallocatedPool
         for (purchase in supplierPurchases) {
             if (purchase.status == "VOIDED") continue
@@ -1033,7 +1043,8 @@ internal class StoreFinanceLedgerDelegate(
             if (purchase.paidAtPurchase > 0.0 || purchase.creditAtPurchase > 0.0) {
                 val basePaid = round2(purchase.paidAtPurchase)
                 val baseCredit = round2(purchase.creditAtPurchase)
-                val allocatable = round2(maxOf(0.0, baseCredit))
+                val returnDebtOffset = round2(activeReturnDebtByPurchaseId[purchase.id] ?: 0.0)
+                val allocatable = round2(maxOf(0.0, baseCredit - returnDebtOffset))
                 val directForThis = round2((directPaidByPurchaseId[purchase.id] ?: 0.0).coerceIn(0.0, allocatable))
                 val remainingAllocatable = round2(maxOf(0.0, allocatable - directForThis))
                 val fifoForThis = if (remainingPool > 0.0001 && remainingAllocatable > 0.0001) {
@@ -1045,7 +1056,7 @@ internal class StoreFinanceLedgerDelegate(
                 }
                 val totalAppliedAfterPurchase = round2(directForThis + fifoForThis)
                 newPaid = round2(basePaid + totalAppliedAfterPurchase)
-                newRemaining = round2(maxOf(0.0, baseCredit - totalAppliedAfterPurchase))
+                newRemaining = round2(maxOf(0.0, baseCredit - returnDebtOffset - totalAppliedAfterPurchase))
             } else {
                 val amountToRestore = voidedDirectByPurchaseId[purchase.id] ?: 0.0
                 if (amountToRestore > 0.0) {

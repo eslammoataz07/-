@@ -207,6 +207,7 @@ class ModelBasedInvariantTest {
                 val activeSales = mutableListOf<String>()
                 val voidableReceipts = mutableListOf<String>()
                 val activePurchases = mutableListOf<String>()
+                val activePurchaseReturns = mutableListOf<String>()
                 val openOrders = mutableListOf<String>()
                 val activeExpenses = mutableListOf<ExpenseEntity>()
                 val activeIncomes = mutableListOf<IncomeEntity>()
@@ -214,7 +215,7 @@ class ModelBasedInvariantTest {
 
                 val totalSteps = 400
                 for (step in 1..totalSteps) {
-                    when (rng.nextInt(15)) {
+                    when (rng.nextInt(17)) {
                         0, 1 -> {
                             // Cash, Discounted, or Credit Sale
                             val prod = db.productDao().getProductById(stockIds[rng.nextInt(stockIds.size)])!!
@@ -422,7 +423,7 @@ class ModelBasedInvariantTest {
                             if (activePurchases.isNotEmpty()) {
                                 val pId = activePurchases.first()
                                 val items: List<PurchaseItemEntity> = db.purchaseDao().getItemsForPurchaseSync(pId)
-                                val canVoid = items.all { item ->
+                                val canVoid = repo.getActivePurchaseReturnsForInvoice(pId).isEmpty() && items.all { item ->
                                     val dbProd = db.productDao().getProductById(item.productId)
                                     dbProd != null && dbProd.currentStock >= item.quantity
                                 }
@@ -490,6 +491,48 @@ class ModelBasedInvariantTest {
                             val amt = round2(rng.nextDouble(10.0, 60.0))
                             if (rng.nextBoolean()) repo.recordPersonalDeposit(amt, accId, "إيداع", currentUser = admin)
                             else repo.recordPersonalWithdrawal(amt, accId, "سحب", currentUser = admin)
+                        }
+                        15 -> {
+                            // Partial Purchase Return across all modes
+                            if (activePurchases.isNotEmpty()) {
+                                val pId = activePurchases[rng.nextInt(activePurchases.size)]
+                                val pObj = db.purchaseDao().getPurchaseById(pId)
+                                val pItems = db.purchaseDao().getItemsForPurchaseSync(pId)
+                                val firstItem = pItems.firstOrNull()
+                                if (pObj != null && pObj.status != "VOIDED" && firstItem != null) {
+                                    val alreadyRet = db.returnDao().getTotalReturnedQtyForPurchaseItem(firstItem.id)
+                                    val prod = db.productDao().getProductById(firstItem.productId)
+                                    val availReturn = minOf(firstItem.quantity - alreadyRet, prod?.currentStock ?: 0.0)
+                                    if (availReturn >= 1.0 && prod != null && prod.isActive) {
+                                        val modes = listOf("AUTO", "DEBT_OFFSET", "CASH", "SUPPLIER_CREDIT")
+                                        val mode = modes[rng.nextInt(modes.size)]
+                                        val ret = repo.createPurchaseReturn(
+                                            purchaseId = pId,
+                                            itemsToReturn = listOf(
+                                                ReturnItemEntity(
+                                                    productId = firstItem.productId,
+                                                    productName = firstItem.productName,
+                                                    quantity = 1.0,
+                                                    unitPrice = firstItem.unitBuyPrice,
+                                                    saleItemId = firstItem.id
+                                                )
+                                            ),
+                                            reason = "مرتجع مشتريات عشوائي $step",
+                                            refundAccountId = accIds[rng.nextInt(accIds.size)],
+                                            currentUser = admin,
+                                            refundMode = mode
+                                        )
+                                        activePurchaseReturns.add(ret.id)
+                                    }
+                                }
+                            }
+                        }
+                        16 -> {
+                            // Void a Purchase Return
+                            if (activePurchaseReturns.isNotEmpty()) {
+                                val retId = activePurchaseReturns.removeAt(0)
+                                repo.voidPurchaseReturn(retId, "إلغاء مرتجع مشتريات $step", admin)
+                            }
                         }
                         13 -> {
                             // Stock adjustment or Inventory Count

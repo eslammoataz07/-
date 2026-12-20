@@ -98,6 +98,7 @@ fun PurchasesScreen(
     var showSupplierPicker by remember { mutableStateOf(false) }
     var showBarcodeScanner by remember { mutableStateOf(false) }
     var viewingPurchase by remember { mutableStateOf<PurchaseEntity?>(null) }
+    var returningPurchase by remember { mutableStateOf<PurchaseEntity?>(null) }
 
     Scaffold(
         topBar = {
@@ -172,6 +173,7 @@ fun PurchasesScreen(
                     } else {
                         val effectiveSettings = settings ?: StoreSettingsEntity()
                         val productsById = remember(products) { products.associateBy { it.id } }
+                        val canManagePurchases = currentUser?.hasPermission(com.example.data.model.Permissions.PURCHASES_MANAGE) == true
                         LazyColumn(
                             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -181,6 +183,9 @@ fun PurchasesScreen(
                                     purchase = purchase,
                                     currency = currency,
                                     onClick = { viewingPurchase = purchase },
+                                    onReturnClick = if (canManagePurchases && purchase.status != "VOIDED") {
+                                        { returningPurchase = purchase }
+                                    } else null,
                                     onPrintClick = {
                                         scope.launch {
                                             val details = viewModel.getPurchaseDetails(purchase.id)
@@ -227,7 +232,21 @@ fun PurchasesScreen(
             purchase = p,
             currency = currency,
             viewModel = viewModel,
+            onReturnRequested = { returningPurchase = p },
             onDismiss = { viewingPurchase = null }
+        )
+    }
+
+    returningPurchase?.let { p ->
+        CreatePurchaseReturnDialog(
+            purchase = p,
+            viewModel = viewModel,
+            currency = currency,
+            onDismiss = { returningPurchase = null },
+            onSuccess = {
+                returningPurchase = null
+                viewingPurchase = null
+            }
         )
     }
 
@@ -577,6 +596,7 @@ fun PurchaseHistoryCard(
     purchase: PurchaseEntity,
     currency: String,
     onClick: () -> Unit,
+    onReturnClick: (() -> Unit)? = null,
     onPrintClick: (() -> Unit)? = null
 ) {
     val df = remember { SimpleDateFormat("yyyy/MM/dd hh:mm a", Locale.getDefault()) }
@@ -614,8 +634,19 @@ fun PurchaseHistoryCard(
                     )
                     Text(purchase.paymentMethod, style = MaterialTheme.typography.labelSmall)
                 }
+                if (onReturnClick != null && !isVoided) {
+                    IconButton(
+                        onClick = onReturnClick,
+                        modifier = Modifier.testTag("history_return_purchase_${purchase.id}")
+                    ) {
+                        Icon(
+                            Icons.Default.AssignmentReturn,
+                            contentDescription = "مرتجع مشتريات",
+                            tint = androidx.compose.ui.graphics.Color(0xFFE65100)
+                        )
+                    }
+                }
                 if (onPrintClick != null) {
-                    Spacer(modifier = Modifier.width(6.dp))
                     IconButton(
                         onClick = onPrintClick,
                         modifier = Modifier.testTag("history_print_purchase_${purchase.id}")
@@ -638,9 +669,11 @@ fun PurchaseDetailsDialog(
     currency: String,
     viewModel: MainViewModel,
     isReprint: Boolean = true,
+    onReturnRequested: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     var items by remember { mutableStateOf<List<com.example.data.model.PurchaseItemEntity>>(emptyList()) }
+    var activeReturns by remember(purchase.id) { mutableStateOf<List<com.example.data.model.ReturnEntity>>(emptyList()) }
     var showVoidDialog by remember { mutableStateOf(false) }
     var voidReason by remember { mutableStateOf("طلب المستخدم") }
     val isVoided = purchase.status == "VOIDED"
@@ -648,7 +681,9 @@ fun PurchaseDetailsDialog(
     LaunchedEffect(purchase.id) {
         val details = viewModel.getPurchaseDetails(purchase.id)
         items = details.second
+        activeReturns = viewModel.getActivePurchaseReturnsForInvoice(purchase.id)
     }
+    val totalReturnedOnPurchase = remember(activeReturns) { com.example.util.sumMoney(activeReturns.map { it.totalAmount }) }
 
     androidx.compose.ui.window.Dialog(onDismissRequest = onDismiss) {
         Surface(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth().dialogMaxWidth().fillMaxHeight(0.85f)) {
@@ -746,6 +781,16 @@ fun PurchaseDetailsDialog(
                         }
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                             Text("المدفوع: %.2f | المتبقي: %.2f".format(purchase.paidAmount, purchase.remainingAmount), style = MaterialTheme.typography.bodySmall)
+                        }
+                        if (totalReturnedOnPurchase > 0.005) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text("إجمالي المرتجعات:", style = MaterialTheme.typography.bodySmall, color = androidx.compose.ui.graphics.Color(0xFFE65100))
+                                Text(
+                                    text = String.format(Locale.US, "%.2f %s", totalReturnedOnPurchase, currency),
+                                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
+                                    color = androidx.compose.ui.graphics.Color(0xFFE65100)
+                                )
+                            }
                         }
                     }
                 }
@@ -908,6 +953,20 @@ fun PurchaseDetailsDialog(
                         Icon(Icons.Default.Image, contentDescription = null, modifier = Modifier.size(14.dp))
                         Spacer(modifier = Modifier.width(3.dp))
                         Text("صورة واتساب", fontSize = 11.sp)
+                    }
+                }
+
+                val canManagePurchases = currentUser?.hasPermission(com.example.data.model.Permissions.PURCHASES_MANAGE) == true
+                if (!isVoided && canManagePurchases && onReturnRequested != null) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Button(
+                        onClick = onReturnRequested,
+                        colors = ButtonDefaults.buttonColors(containerColor = androidx.compose.ui.graphics.Color(0xFFE65100)),
+                        modifier = Modifier.fillMaxWidth().testTag("purchase_details_return_button")
+                    ) {
+                        Icon(Icons.Default.AssignmentReturn, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("مرتجع مشتريات", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     }
                 }
 

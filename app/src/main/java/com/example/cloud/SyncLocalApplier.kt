@@ -1000,6 +1000,14 @@ class SyncLocalApplier(
                 when (decoded.eventType) {
                     SyncEventEntity.TYPE_SALE_VOID -> affected.saleIds.add(decoded.targetId)
                     SyncEventEntity.TYPE_PURCHASE_VOID -> affected.purchaseIds.add(decoded.targetId)
+                    SyncEventEntity.TYPE_PURCHASE_RETURN_VOID -> {
+                        val ret = db.returnDao().getReturnById(decoded.targetId)
+                        if (ret != null) {
+                            trackReturnAffected(ret, affected)
+                        }
+                        val retItems = db.returnDao().getReturnItemsByReturnId(decoded.targetId)
+                        retItems.forEach { affected.productIds.add(it.productId) }
+                    }
                     SyncEventEntity.TYPE_ORDER_STATUS,
                     SyncEventEntity.TYPE_ORDER_EDIT -> affected.orderIds.add(decoded.targetId)
                     SyncEventEntity.TYPE_CUSTOMER_MERGE -> {
@@ -1256,12 +1264,19 @@ class SyncLocalApplier(
     ): SingleLineOutcome {
         if (db.returnDao().getReturnById(line.id) != null) return SingleLineOutcome(false)
         var decoded = FullSyncCodec.decodeReturn(payload)
-        // If the referenced sale was already renumbered on this device, keep originalInvoiceNumber in sync.
-        val linkedSaleId = decoded.originalInvoiceId
-        if (!linkedSaleId.isNullOrBlank()) {
-            val linkedSale = db.saleDao().getSaleById(linkedSaleId)
-            if (linkedSale != null && linkedSale.invoiceNumber != decoded.originalInvoiceNumber) {
-                decoded = decoded.copy(originalInvoiceNumber = linkedSale.invoiceNumber)
+        // If the referenced invoice was already renumbered on this device, keep originalInvoiceNumber in sync.
+        val linkedInvoiceId = decoded.originalInvoiceId
+        if (!linkedInvoiceId.isNullOrBlank()) {
+            if (decoded.type == ReturnType.PURCHASE_RETURN.name) {
+                val linkedPurchase = db.purchaseDao().getPurchaseById(linkedInvoiceId)
+                if (linkedPurchase != null && linkedPurchase.invoiceNumber != decoded.originalInvoiceNumber) {
+                    decoded = decoded.copy(originalInvoiceNumber = linkedPurchase.invoiceNumber)
+                }
+            } else {
+                val linkedSale = db.saleDao().getSaleById(linkedInvoiceId)
+                if (linkedSale != null && linkedSale.invoiceNumber != decoded.originalInvoiceNumber) {
+                    decoded = decoded.copy(originalInvoiceNumber = linkedSale.invoiceNumber)
+                }
             }
         }
 
@@ -1344,7 +1359,10 @@ class SyncLocalApplier(
     }
 
     private fun trackReturnAffected(ret: ReturnEntity, affected: AffectedEntities) {
-        ret.originalInvoiceId?.let { affected.saleIds.add(it) }
+        ret.originalInvoiceId?.let {
+            if (ret.type == ReturnType.PURCHASE_RETURN.name) affected.purchaseIds.add(it)
+            else affected.saleIds.add(it)
+        }
         ret.entityId?.let {
             if (ret.type == ReturnType.SALE_RETURN.name) affected.customerIds.add(it)
             else affected.supplierIds.add(it)

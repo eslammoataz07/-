@@ -165,6 +165,11 @@ class MainViewModel @JvmOverloads constructor(
     private val _isReturnInProgress = MutableStateFlow(false)
     val isReturnInProgress: StateFlow<Boolean> = _isReturnInProgress.asStateFlow()
 
+    // Purchase Return concurrency guard
+    private val purchaseReturnMutex = Mutex()
+    private val _isPurchaseReturnInProgress = MutableStateFlow(false)
+    val isPurchaseReturnInProgress: StateFlow<Boolean> = _isPurchaseReturnInProgress.asStateFlow()
+
     // Order Creation concurrency guard
     private val orderCreateMutex = Mutex()
     private val _isOrderSaving = MutableStateFlow(false)
@@ -2071,6 +2076,94 @@ class MainViewModel @JvmOverloads constructor(
     suspend fun getReturnedItemsForSale(saleId: String): List<ReturnItemEntity> =
         repository.getReturnedItemsForSale(saleId)
 
+    suspend fun getReturnedItemsForPurchase(purchaseId: String): List<ReturnItemEntity> =
+        withContext(Dispatchers.IO) { repository.getReturnedItemsForPurchase(purchaseId) }
+
+    suspend fun getReturnsForPurchase(purchaseId: String): List<ReturnEntity> =
+        withContext(Dispatchers.IO) { repository.getReturnsForPurchase(purchaseId) }
+
+    suspend fun getActivePurchaseReturnsForInvoice(purchaseId: String): List<ReturnEntity> =
+        withContext(Dispatchers.IO) { repository.getActivePurchaseReturnsForInvoice(purchaseId) }
+
+    suspend fun getReturnItemsByReturnId(returnId: String): List<ReturnItemEntity> =
+        withContext(Dispatchers.IO) { repository.getReturnItemsByReturnId(returnId) }
+
+    fun getReturnsForSupplierPaged(supplierId: String, limit: Int = 50): Flow<List<ReturnEntity>> =
+        repository.getReturnsForSupplierPaged(supplierId, limit)
+
+    fun getVoidedPurchaseReturnIdsFlow(): Flow<List<String>> =
+        repository.getVoidedPurchaseReturnIdsFlow()
+
+    fun createPurchaseReturn(
+        purchaseId: String,
+        itemsToReturn: List<ReturnItemEntity>,
+        reason: String,
+        refundAccountId: String?,
+        refundMode: String = com.example.util.PurchaseReturnCalculator.MODE_AUTO,
+        returnId: String = java.util.UUID.randomUUID().toString(),
+        onSuccess: (ReturnEntity) -> Unit = {}
+    ) {
+        if (!purchaseReturnMutex.tryLock()) {
+            return
+        }
+        _isPurchaseReturnInProgress.value = true
+        viewModelScope.launch {
+            try {
+                val created = withContext(Dispatchers.IO) {
+                    repository.createPurchaseReturn(
+                        purchaseId = purchaseId,
+                        itemsToReturn = itemsToReturn,
+                        reason = reason,
+                        refundAccountId = refundAccountId,
+                        currentUser = currentUser.value,
+                        refundMode = refundMode,
+                        returnId = returnId
+                    )
+                }
+                showMessage("تم إنشاء مرتجع المشتريات #${com.example.util.InvoiceNumbering.format(created.returnNumber)} بنجاح")
+                onSuccess(created)
+            } catch (e: Exception) {
+                showMessage("فشل إنشاء مرتجع المشتريات: ${e.message}")
+            } finally {
+                _isPurchaseReturnInProgress.value = false
+                if (purchaseReturnMutex.isLocked) {
+                    purchaseReturnMutex.unlock()
+                }
+            }
+        }
+    }
+
+    fun voidPurchaseReturn(
+        returnId: String,
+        reason: String,
+        onSuccess: () -> Unit = {}
+    ) {
+        if (!purchaseReturnMutex.tryLock()) {
+            return
+        }
+        _isPurchaseReturnInProgress.value = true
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    repository.voidPurchaseReturn(
+                        returnId = returnId,
+                        reason = reason,
+                        currentUser = currentUser.value
+                    )
+                }
+                showMessage("تم إلغاء مرتجع المشتريات وعكس المخزون والحسابات بنجاح")
+                onSuccess()
+            } catch (e: Exception) {
+                showMessage("فشل إلغاء مرتجع المشتريات: ${e.message}")
+            } finally {
+                _isPurchaseReturnInProgress.value = false
+                if (purchaseReturnMutex.isLocked) {
+                    purchaseReturnMutex.unlock()
+                }
+            }
+        }
+    }
+
     suspend fun getOrderBySaleId(saleId: String): OrderEntity? =
         repository.getOrderBySaleId(saleId)
 
@@ -2862,11 +2955,11 @@ class MainViewModel @JvmOverloads constructor(
     fun getSupplierPurchasesMatchingCount(supplierId: String): Flow<Int> =
         repository.getSupplierPurchasesMatchingCount(supplierId)
 
-    fun getReturnsHistoryPaged(query: String, limit: Int): Flow<List<ReturnEntity>> =
-        repository.getReturnsHistoryPaged(query, limit)
+    fun getReturnsHistoryPaged(query: String, limit: Int, typeFilter: String = ""): Flow<List<ReturnEntity>> =
+        repository.getReturnsHistoryPaged(query, limit, typeFilter)
 
-    fun getReturnsHistoryMatchingCount(query: String): Flow<Int> =
-        repository.getReturnsHistoryMatchingCount(query)
+    fun getReturnsHistoryMatchingCount(query: String, typeFilter: String = ""): Flow<Int> =
+        repository.getReturnsHistoryMatchingCount(query, typeFilter)
 
     fun getExpensesHistoryPaged(query: String, limit: Int): Flow<List<ExpenseEntity>> =
         repository.getExpensesHistoryPaged(query, limit)

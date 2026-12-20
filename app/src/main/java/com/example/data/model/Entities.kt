@@ -625,10 +625,17 @@ data class ReturnItemEntity(
     val subtotal: Double = 0.0,
     val saleItemId: String = "",
     val itemType: String = ItemType.PRODUCT.name,
-    val unitCost: Double = 0.0, // Snapshot of SaleItem buyCost
+    val unitCost: Double = 0.0, // Snapshot of SaleItem buyCost or PurchaseItem unitBuyPrice
     val netUnitPrice: Double = 0.0,
     val taxPortion: Double = 0.0
-)
+) {
+    /**
+     * Unified source line identifier: stores SaleItemEntity.id for SALE_RETURN
+     * and PurchaseItemEntity.id for PURCHASE_RETURN (no Room schema migration required).
+     */
+    val sourceItemId: String
+        get() = saleItemId
+}
 
 enum class AccountType {
     CASH_DRAWER, // خزينة
@@ -1084,6 +1091,7 @@ enum class SupplierLedgerType {
     PURCHASE,
     PAYMENT,
     RETURN_DEBT_OFFSET,
+    RETURN_CREDIT,
     ADJUSTMENT,
     VOID
 }

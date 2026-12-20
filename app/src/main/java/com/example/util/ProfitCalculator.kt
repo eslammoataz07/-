@@ -42,8 +42,15 @@ object ProfitCalculator {
     ): ProfitReportData {
         val productsById = precomputedProductsById ?: products.associateBy { it.id }
         val activeSales = periodSales.filter { it.status != SaleStatus.VOIDED.name }
+        val saleReturns = periodReturns.filter { it.type == ReturnType.SALE_RETURN.name }
+        val nonSaleReturnIds = periodReturns.filter { it.type != ReturnType.SALE_RETURN.name }.mapTo(HashSet()) { it.id }
+        val saleReturnItems = if (nonSaleReturnIds.isEmpty()) {
+            periodReturnItems
+        } else {
+            periodReturnItems.filter { it.returnId !in nonSaleReturnIds }
+        }
         val invoiceCount = activeSales.size
-        val returnCount = periodReturns.size
+        val returnCount = saleReturns.size
 
         // 1. Gross Sales (Net of Tax)
         // Revenue = finalAmount - taxAmount
@@ -61,12 +68,12 @@ object ProfitCalculator {
             totalCredit += if (useLegacyFallback) sale.remainingAmount else sale.creditAtSale
         }
 
-        // 2. Returns Calculations
+        // 2. Returns Calculations (SALE_RETURN only — purchase returns do not affect sales revenue/COGS directly)
         var returnsNetSum = 0.0
         var returnTaxSum = 0.0
         var priorPeriodReturnsNet = 0.0
 
-        for (retItem in periodReturnItems) {
+        for (retItem in saleReturnItems) {
             val itemNet = retItem.subtotal - retItem.taxPortion
             returnsNetSum += itemNet
             returnTaxSum += retItem.taxPortion
@@ -74,11 +81,11 @@ object ProfitCalculator {
 
         // Separate prior period returns: check if original invoice created before periodStartTime
         val originalInvoiceMap = activeSales.associateBy { it.id }
-        for (ret in periodReturns) {
+        for (ret in saleReturns) {
             val orig = originalInvoiceMap[ret.originalInvoiceId]
             if (orig == null && periodStartTime > 0L) {
                 // Return belongs to an invoice from a prior period
-                val retItemsForThis = periodReturnItems.filter { it.returnId == ret.id }
+                val retItemsForThis = saleReturnItems.filter { it.returnId == ret.id }
                 val netForRet = retItemsForThis.sumOf { it.subtotal - it.taxPortion }
                 priorPeriodReturnsNet += if (netForRet > 0.0) netForRet else ret.totalAmount
             }
@@ -113,9 +120,9 @@ object ProfitCalculator {
             }
         }
 
-        // 4. Returned COGS using snapshot unitCost from ReturnItem
+        // 4. Returned COGS using snapshot unitCost from ReturnItem (SALE_RETURN only)
         var returnedCostSum = 0.0
-        for (retItem in periodReturnItems) {
+        for (retItem in saleReturnItems) {
             val unitCost = if (retItem.unitCost > 0.0) {
                 retItem.unitCost
             } else {
@@ -170,7 +177,9 @@ object ProfitCalculator {
         val filteredSaleIds = filteredSales.map { it.id }.toSet()
         val filteredSaleItems = saleItems.filter { it.saleId in filteredSaleIds }
 
-        val filteredReturns = returns.filter { it.createdAt in startTime..endTime }
+        val filteredReturns = returns.filter {
+            it.createdAt in startTime..endTime && it.type == ReturnType.SALE_RETURN.name
+        }
         val filteredReturnIds = filteredReturns.map { it.id }.toSet()
         val filteredReturnItems = returnItems.filter { it.returnId in filteredReturnIds }
 

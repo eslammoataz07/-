@@ -635,7 +635,7 @@ class LedgerRecomputer(private val db: AppDatabase) {
             }
         }
 
-        // 6. Purchases derived mutable fields (PURCHASE_VOID events + FIFO supplier payments)
+        // 6. Purchases derived mutable fields (PURCHASE_VOID events + purchase returns + FIFO supplier payments)
         val allPurchasesToRecompute = LinkedHashSet<String>(affected.purchaseIds)
         for (supplierId in affected.supplierIds) {
             sqliteDb.query("SELECT id FROM purchases WHERE supplierId = ?", arrayOf(supplierId)).use { c ->
@@ -657,14 +657,56 @@ class LedgerRecomputer(private val db: AppDatabase) {
             }
         }
 
-        fun recomputeSinglePurchase(purchase: PurchaseEntity, fifoPaidExtra: Double) {
+        suspend fun recomputeSinglePurchase(
+            purchase: PurchaseEntity,
+            fifoPaidExtra: Double,
+            returnDebtOffset: Double
+        ) {
             val isVoided = purchase.id in voidedPurchaseIds
+            val activeReturns = db.returnDao().getActivePurchaseReturnsForInvoice(purchase.id)
+            if (isVoided && activeReturns.isNotEmpty()) {
+                db.syncDao().insertConflictIgnore(
+                    SyncConflictEntity(
+                        id = "${SyncConflictEntity.TYPE_PURCHASE_VOID_RETURN_CONFLICT}:${purchase.id}",
+                        type = SyncConflictEntity.TYPE_PURCHASE_VOID_RETURN_CONFLICT,
+                        entityType = SyncTableRegistry.TABLE_PURCHASES,
+                        entityId = purchase.id,
+                        titleAr = "تعارض: إلغاء فاتورة شراء #${purchase.invoiceNumber} مع وجود مرتجع",
+                        detailsAr = "تم إلغاء فاتورة الشراء #${purchase.invoiceNumber} على جهاز ومرتجع عليها (${activeReturns.size}) على جهاز آخر. تم حفظ جميع المرتجعات دون حذف — يرجى المراجعة.",
+                        createdAt = now,
+                        resolved = false
+                    )
+                )
+                conflictsDetected++
+            }
+            if (activeReturns.isNotEmpty()) {
+                val purchaseItems = db.purchaseDao().getItemsForPurchaseSync(purchase.id)
+                val activeReturnItems = db.returnDao().getActivePurchaseReturnItemsForInvoice(purchase.id)
+                for (pItem in purchaseItems) {
+                    val totalRetQty = activeReturnItems.filter { it.saleItemId == pItem.id }.sumOf { it.quantity }
+                    if (totalRetQty > pItem.quantity + 0.0001) {
+                        db.syncDao().insertConflictIgnore(
+                            SyncConflictEntity(
+                                id = "${SyncConflictEntity.TYPE_PURCHASE_OVER_RETURN_CONFLICT}:${pItem.id}",
+                                type = SyncConflictEntity.TYPE_PURCHASE_OVER_RETURN_CONFLICT,
+                                entityType = SyncTableRegistry.TABLE_PURCHASES,
+                                entityId = purchase.id,
+                                titleAr = "تعارض مرتجع زائد بفاتورة شراء #${purchase.invoiceNumber}",
+                                detailsAr = "مجموع الكميات المرتجعة للصنف «${pItem.productName}» ($totalRetQty) تجاوز الكمية المشتراة (${pItem.quantity}) بسبب مرتجعات متزامنة دون اتصال. تم الاحتفاظ بجميع المرتجعات دون حذف.",
+                                createdAt = now,
+                                resolved = false
+                            )
+                        )
+                        conflictsDetected++
+                    }
+                }
+            }
             val derivedStatus = if (isVoided) "VOIDED" else "COMPLETED"
             val hasSnapshot = purchase.paidAtPurchase > 0.0 || purchase.creditAtPurchase > 0.0
             val basePaid = if (hasSnapshot) purchase.paidAtPurchase else purchase.paidAmount
             val baseCredit = if (hasSnapshot) purchase.creditAtPurchase else purchase.remainingAmount
             val newPaid = round2(basePaid + fifoPaidExtra)
-            val newRemaining = round2(maxOf(0.0, baseCredit - fifoPaidExtra))
+            val newRemaining = round2(maxOf(0.0, baseCredit - returnDebtOffset - fifoPaidExtra))
             sqliteDb.execSQL(
                 "UPDATE purchases SET status = ?, paidAmount = ?, remainingAmount = ? WHERE id = ?",
                 arrayOf<Any>(derivedStatus, newPaid, newRemaining, purchase.id)
@@ -673,7 +715,10 @@ class LedgerRecomputer(private val db: AppDatabase) {
         }
 
         for (purchase in standalonePurchases) {
-            recomputeSinglePurchase(purchase, 0.0)
+            val activeRetDebt = round2(
+                db.returnDao().getActivePurchaseReturnsForInvoice(purchase.id).sumOf { it.debtOffset }
+            )
+            recomputeSinglePurchase(purchase, 0.0, activeRetDebt)
         }
 
         for ((supplierId, _) in purchasesBySupplier) {
@@ -717,9 +762,12 @@ class LedgerRecomputer(private val db: AppDatabase) {
             var remainingPool = unallocatedPool
             for (purchase in allSupplierPurchases) {
                 val isVoided = purchase.id in voidedPurchaseIds
+                val activeRetDebt = round2(
+                    db.returnDao().getActivePurchaseReturnsForInvoice(purchase.id).sumOf { it.debtOffset }
+                )
                 val hasSnapshot = purchase.paidAtPurchase > 0.0 || purchase.creditAtPurchase > 0.0
                 val baseCredit = if (hasSnapshot) purchase.creditAtPurchase else purchase.remainingAmount
-                val allocatable = if (!isVoided) round2(maxOf(0.0, baseCredit)) else 0.0
+                val allocatable = if (!isVoided) round2(maxOf(0.0, baseCredit - activeRetDebt)) else 0.0
                 val directForThis = if (!isVoided) round2((directPaidByPurchaseId[purchase.id] ?: 0.0).coerceIn(0.0, allocatable)) else 0.0
                 val remainingAllocatable = round2(maxOf(0.0, allocatable - directForThis))
                 val fifoForThis = if (remainingPool > 0.0001 && remainingAllocatable > 0.0001) {
@@ -729,7 +777,7 @@ class LedgerRecomputer(private val db: AppDatabase) {
                 } else {
                     0.0
                 }
-                recomputeSinglePurchase(purchase, round2(directForThis + fifoForThis))
+                recomputeSinglePurchase(purchase, round2(directForThis + fifoForThis), activeRetDebt)
             }
         }
 

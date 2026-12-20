@@ -182,10 +182,22 @@ class StoreRepository(
     fun getSupplierPurchasesMatchingCount(supplierId: String): Flow<Int> =
         db.purchaseDao().getSupplierPurchasesMatchingCount(supplierId)
 
-    fun getReturnsHistoryPaged(query: String, limit: Int): Flow<List<ReturnEntity>> =
-        db.returnDao().getReturnsHistoryPaged(query, limit, InvoiceNumbering.parse(query))
-    fun getReturnsHistoryMatchingCount(query: String): Flow<Int> =
-        db.returnDao().getReturnsHistoryMatchingCount(query, InvoiceNumbering.parse(query))
+    fun getReturnsHistoryPaged(query: String, limit: Int, typeFilter: String = ""): Flow<List<ReturnEntity>> =
+        db.returnDao().getReturnsHistoryPaged(query, limit, InvoiceNumbering.parse(query), typeFilter)
+    fun getReturnsHistoryMatchingCount(query: String, typeFilter: String = ""): Flow<Int> =
+        db.returnDao().getReturnsHistoryMatchingCount(query, InvoiceNumbering.parse(query), typeFilter)
+
+    fun getReturnsForSupplierPaged(supplierId: String, limit: Int = 50): Flow<List<ReturnEntity>> =
+        db.returnDao().getReturnsForSupplierPaged(supplierId, limit)
+
+    fun getVoidedPurchaseReturnIdsFlow(): Flow<List<String>> =
+        db.returnDao().getVoidedPurchaseReturnIdsFlow()
+
+    suspend fun getVoidedPurchaseReturnIds(): Set<String> =
+        db.returnDao().getVoidedPurchaseReturnIds().toSet()
+
+    suspend fun getReturnItemsByReturnId(returnId: String): List<ReturnItemEntity> =
+        db.returnDao().getReturnItemsByReturnId(returnId)
 
     fun getExpensesHistoryPaged(query: String, limit: Int): Flow<List<ExpenseEntity>> =
         db.expenseDao().getExpensesHistoryPaged(query, limit)
@@ -1706,6 +1718,41 @@ class StoreRepository(
         autoDistributeRefund = autoDistributeRefund,
         refundAllocations = refundAllocations
     )
+
+    suspend fun getReturnedItemsForPurchase(purchaseId: String): List<ReturnItemEntity> =
+        salesReturnsDelegate.getReturnedItemsForPurchase(purchaseId)
+
+    suspend fun getReturnsForPurchase(purchaseId: String): List<ReturnEntity> =
+        salesReturnsDelegate.getReturnsForPurchase(purchaseId)
+
+    suspend fun getActivePurchaseReturnsForInvoice(purchaseId: String): List<ReturnEntity> =
+        salesReturnsDelegate.getActivePurchaseReturnsForInvoice(purchaseId)
+
+    suspend fun createPurchaseReturn(
+        purchaseId: String,
+        itemsToReturn: List<ReturnItemEntity>,
+        reason: String,
+        refundAccountId: String?,
+        currentUser: UserEntity?,
+        refundMode: String = com.example.util.PurchaseReturnCalculator.MODE_AUTO,
+        shippingPolicy: com.example.util.ReturnShippingPolicy = com.example.util.PurchaseReturnCalculator.DEFAULT_SHIPPING_POLICY,
+        returnId: String = java.util.UUID.randomUUID().toString()
+    ): ReturnEntity = salesReturnsDelegate.createPurchaseReturn(
+        purchaseId = purchaseId,
+        itemsToReturn = itemsToReturn,
+        reason = reason,
+        refundAccountId = refundAccountId,
+        currentUser = currentUser,
+        refundMode = refundMode,
+        shippingPolicy = shippingPolicy,
+        returnId = returnId
+    )
+
+    suspend fun voidPurchaseReturn(
+        returnId: String,
+        reason: String,
+        currentUser: UserEntity?
+    ) = salesReturnsDelegate.voidPurchaseReturn(returnId, reason, currentUser)
 
     // Finance, Ledger, Transfers, Expenses & Incomes (delegated to StoreFinanceLedgerDelegate)
     suspend fun payoutCustomerCredit(

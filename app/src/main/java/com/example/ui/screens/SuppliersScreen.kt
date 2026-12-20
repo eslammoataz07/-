@@ -30,6 +30,7 @@ import androidx.compose.ui.window.Dialog
 import com.example.data.model.AccountEntity
 import com.example.data.model.Permissions
 import com.example.data.model.PurchaseEntity
+import com.example.data.model.ReturnEntity
 import com.example.data.model.StoreSettingsEntity
 import com.example.data.model.SupplierEntity
 import com.example.data.repository.SupplierPaymentReceipt
@@ -888,7 +889,7 @@ fun SupplierStatementDialog(
     onDismiss: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
-    var statementTab by remember { mutableIntStateOf(0) } // 0=فواتير التوريد، 1=سندات السداد
+    var statementTab by remember { mutableIntStateOf(0) } // 0=فواتير, 1=سندات, 2=مرتجعات, 3=كشف الحركات
     var limit by remember(supplier.id) { mutableIntStateOf(200) }
     val queryParams by rememberUpdatedState(Pair(supplier.id, limit))
     val purchases by remember(viewModel) {
@@ -906,10 +907,28 @@ fun SupplierStatementDialog(
         viewModel.getSupplierPaymentsPaged(supplier.id, 100)
     }.collectAsStateWithLifecycle(initialValue = emptyList())
 
+    val supplierReturns by remember(supplier.id) {
+        viewModel.getReturnsForSupplierPaged(supplier.id, 100)
+    }.collectAsStateWithLifecycle(initialValue = emptyList())
+
+    val ledgerEntries by remember(supplier.id) {
+        viewModel.getSupplierLedger(supplier.id)
+    }.collectAsStateWithLifecycle(initialValue = emptyList())
+
+    val voidedReturnIds by remember(viewModel) {
+        viewModel.getVoidedPurchaseReturnIdsFlow()
+    }.collectAsStateWithLifecycle(initialValue = emptyList())
+    val voidedReturnSet = remember(voidedReturnIds) { voidedReturnIds.toSet() }
+
+    val settings by viewModel.storeSettings.collectAsStateWithLifecycle()
+    val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
+    val canManagePurchases = currentUser?.hasPermission(Permissions.PURCHASES_MANAGE) == true
+    var viewingReturn by remember { mutableStateOf<ReturnEntity?>(null) }
+
     val df = remember { SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.US) }
 
     Dialog(onDismissRequest = onDismiss) {
-        Surface(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth().dialogMaxWidth().fillMaxHeight(0.8f)) {
+        Surface(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth().dialogMaxWidth().fillMaxHeight(0.85f)) {
             Column(modifier = Modifier.padding(18.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -932,105 +951,206 @@ fun SupplierStatementDialog(
                 )
 
                 Spacer(modifier = Modifier.height(8.dp))
-                TabRow(selectedTabIndex = statementTab) {
+                ScrollableTabRow(selectedTabIndex = statementTab, edgePadding = 0.dp) {
                     Tab(
                         selected = statementTab == 0,
                         onClick = { statementTab = 0 },
-                        text = { Text("فواتير التوريد ($matchingCount)", fontSize = 12.sp) }
+                        text = { Text("الفواتير ($matchingCount)", fontSize = 11.sp) }
                     )
                     Tab(
                         selected = statementTab == 1,
                         onClick = { statementTab = 1 },
-                        text = { Text("سندات السداد (${paymentVouchers.size})", fontSize = 12.sp) }
+                        text = { Text("السندات (${paymentVouchers.size})", fontSize = 11.sp) }
+                    )
+                    Tab(
+                        selected = statementTab == 2,
+                        onClick = { statementTab = 2 },
+                        text = { Text("المرتجعات (${supplierReturns.size})", fontSize = 11.sp) },
+                        modifier = Modifier.testTag("supplier_returns_tab")
+                    )
+                    Tab(
+                        selected = statementTab == 3,
+                        onClick = { statementTab = 3 },
+                        text = { Text("الحركات (${ledgerEntries.size})", fontSize = 11.sp) },
+                        modifier = Modifier.testTag("supplier_ledger_tab")
                     )
                 }
                 Spacer(modifier = Modifier.height(8.dp))
 
-                if (statementTab == 0) {
-                    if (purchases.isEmpty()) {
-                        Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                            Text("لا توجد فواتير توريد مسجلة لهذا المورد", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                    } else {
-                        LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            items(purchases, key = { it.id }, contentType = { "purchase" }) { p ->
-                                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))) {
-                                    Row(
-                                        modifier = Modifier.padding(10.dp).fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                                Text("فاتورة شراء #${InvoiceNumbering.format(p.invoiceNumber)}", fontWeight = FontWeight.Bold)
-                                                if (p.status == "VOIDED") {
-                                                    StatusBadge(text = "ملغاة", color = Color.Gray)
+                when (statementTab) {
+                    0 -> {
+                        if (purchases.isEmpty()) {
+                            Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                Text("لا توجد فواتير توريد مسجلة لهذا المورد", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        } else {
+                            LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                items(purchases, key = { it.id }, contentType = { "purchase" }) { p ->
+                                    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))) {
+                                        Row(
+                                            modifier = Modifier.padding(10.dp).fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                    Text("فاتورة شراء #${InvoiceNumbering.format(p.invoiceNumber)}", fontWeight = FontWeight.Bold)
+                                                    if (p.status == "VOIDED") {
+                                                        StatusBadge(text = "ملغاة", color = Color.Gray)
+                                                    }
                                                 }
+                                                Text("المدفوع: %.2f | المتبقي: %.2f".format(Locale.US, p.paidAmount, p.remainingAmount), style = MaterialTheme.typography.bodySmall)
                                             }
-                                            Text("المدفوع: %.2f | المتبقي: %.2f".format(Locale.US, p.paidAmount, p.remainingAmount), style = MaterialTheme.typography.bodySmall)
+                                            Text("%.2f %s".format(Locale.US, p.finalAmount, currency), fontWeight = FontWeight.Bold)
                                         }
-                                        Text("%.2f %s".format(Locale.US, p.finalAmount, currency), fontWeight = FontWeight.Bold)
                                     }
                                 }
-                            }
-                            if (purchases.size < matchingCount) {
-                                item(key = "load_more_supplier_purchases") {
-                                    OutlinedButton(
-                                        onClick = { limit += 200 },
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(vertical = 8.dp)
-                                            .testTag("load_more_supplier_purchases_button")
-                                    ) {
-                                        Text("عرض المزيد (${purchases.size} من $matchingCount)")
+                                if (purchases.size < matchingCount) {
+                                    item(key = "load_more_supplier_purchases") {
+                                        OutlinedButton(
+                                            onClick = { limit += 200 },
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(vertical = 8.dp)
+                                                .testTag("load_more_supplier_purchases_button")
+                                        ) {
+                                            Text("عرض المزيد (${purchases.size} من $matchingCount)")
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                } else {
-                    if (paymentVouchers.isEmpty()) {
-                        Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                            Text("لا توجد سندات سداد مسجلة لهذا المورد", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                    } else {
-                        LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            items(paymentVouchers, key = { it.refNumber }, contentType = { "supplier_voucher" }) { row ->
-                                val isVoided = row.isVoided == 1
-                                Card(
-                                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable {
-                                            scope.launch {
-                                                val voucher = viewModel.getSupplierPaymentByNumber(row.refNumber)
-                                                if (voucher != null) {
-                                                    onOpenVoucher(voucher)
-                                                } else {
-                                                    viewModel.showMessage("تعذر تحميل تفاصيل السند ${row.refNumber}")
+                    1 -> {
+                        if (paymentVouchers.isEmpty()) {
+                            Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                Text("لا توجد سندات سداد مسجلة لهذا المورد", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        } else {
+                            LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                items(paymentVouchers, key = { it.refNumber }, contentType = { "supplier_voucher" }) { row ->
+                                    val isVoided = row.isVoided == 1
+                                    Card(
+                                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable {
+                                                scope.launch {
+                                                    val voucher = viewModel.getSupplierPaymentByNumber(row.refNumber)
+                                                    if (voucher != null) {
+                                                        onOpenVoucher(voucher)
+                                                    } else {
+                                                        viewModel.showMessage("تعذر تحميل تفاصيل السند ${row.refNumber}")
+                                                    }
                                                 }
                                             }
-                                        }
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(10.dp).fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                                Text(row.refNumber, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
-                                                if (isVoided) {
-                                                    StatusBadge(text = "ملغي", color = MaterialTheme.colorScheme.error)
+                                        Row(
+                                            modifier = Modifier.padding(10.dp).fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                    Text(row.refNumber, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                                                    if (isVoided) {
+                                                        StatusBadge(text = "ملغي", color = MaterialTheme.colorScheme.error)
+                                                    }
+                                                }
+                                                Text(df.format(Date(row.date)), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                            }
+                                            Text(
+                                                text = "%.2f %s".format(Locale.US, row.totalAmount, currency),
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (isVoided) Color.Gray else Color(0xFF2E7D32)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    2 -> {
+                        if (supplierReturns.isEmpty()) {
+                            Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                Text("لا توجد مرتجعات مشتريات لهذا المورد", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        } else {
+                            LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                items(supplierReturns, key = { it.id }, contentType = { "supplier_return" }) { ret ->
+                                    val isVoided = ret.id in voidedReturnSet
+                                    Card(
+                                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { viewingReturn = ret }
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(10.dp).fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                    Text("مرتجع RET-${InvoiceNumbering.format(ret.returnNumber)}", fontWeight = FontWeight.Bold, color = Color(0xFF0277BD))
+                                                    if (isVoided) {
+                                                        StatusBadge(text = "ملغي", color = MaterialTheme.colorScheme.error)
+                                                    }
+                                                }
+                                                Text(
+                                                    "فاتورة #${InvoiceNumbering.format(ret.originalInvoiceNumber)} • ${df.format(Date(ret.createdAt))}",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                                if (ret.reason.isNotBlank()) {
+                                                    Text(ret.reason, style = MaterialTheme.typography.labelSmall)
                                                 }
                                             }
-                                            Text(df.format(Date(row.date)), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                            Text(
+                                                text = "%.2f %s".format(Locale.US, ret.totalAmount, currency),
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (isVoided) Color.Gray else Color(0xFF0277BD)
+                                            )
                                         }
-                                        Text(
-                                            text = "%.2f %s".format(Locale.US, row.totalAmount, currency),
-                                            fontWeight = FontWeight.Bold,
-                                            color = if (isVoided) Color.Gray else Color(0xFF2E7D32)
-                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    else -> {
+                        if (ledgerEntries.isEmpty()) {
+                            Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                Text("لا توجد حركات مالية مسجلة لهذا المورد", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        } else {
+                            LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                items(ledgerEntries, key = { it.id }, contentType = { "supplier_ledger" }) { entry ->
+                                    val label = SupplierReceiptGenerator.supplierLedgerTypeLabelAr(entry.type)
+                                    val isCredit = entry.credit > 0.005
+                                    val amt = if (isCredit) entry.credit else entry.debit
+                                    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f))) {
+                                        Row(
+                                            modifier = Modifier.padding(10.dp).fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text("$label ${if (entry.refNumber.isNotBlank()) "(${entry.refNumber})" else ""}", fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                                                Text(df.format(Date(entry.date)), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                                if (entry.notes.isNotBlank()) {
+                                                    Text(entry.notes, style = MaterialTheme.typography.labelSmall, maxLines = 2)
+                                                }
+                                            }
+                                            Column(horizontalAlignment = Alignment.End) {
+                                                Text(
+                                                    text = "${if (isCredit) "-" else "+"}%.2f %s".format(Locale.US, amt, currency),
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = if (isCredit) Color(0xFF2E7D32) else Color(0xFFC62828),
+                                                    fontSize = 12.sp
+                                                )
+                                                Text("رصيد: %.2f".format(Locale.US, entry.runningBalance), style = MaterialTheme.typography.labelSmall)
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1039,6 +1159,17 @@ fun SupplierStatementDialog(
                 }
             }
         }
+    }
+
+    viewingReturn?.let { ret ->
+        PurchaseReturnReceiptDialog(
+            returnEntity = ret,
+            viewModel = viewModel,
+            settings = settings ?: StoreSettingsEntity(),
+            isVoided = ret.id in voidedReturnSet,
+            canVoid = canManagePurchases,
+            onDismiss = { viewingReturn = null }
+        )
     }
 }
 
