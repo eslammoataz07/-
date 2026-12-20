@@ -46,7 +46,9 @@ import com.example.data.model.*
         SyncStateEntity::class,
         SyncOutboxEntity::class,
         SyncEventEntity::class,
-        SyncConflictEntity::class
+        SyncConflictEntity::class,
+        MediaAssetEntity::class,
+        MediaLocalStateEntity::class
     ],
     version = AppDatabase.CURRENT_DB_VERSION,
     exportSchema = true
@@ -77,9 +79,10 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun orderItemMaterialDao(): OrderItemMaterialDao
     abstract fun noteDao(): NoteDao
     abstract fun syncDao(): SyncDao
+    abstract fun mediaDao(): MediaDao
 
     companion object {
-        const val CURRENT_DB_VERSION = 24
+        const val CURRENT_DB_VERSION = 25
 
         @Volatile
         private var INSTANCE: AppDatabase? = null
@@ -908,6 +911,58 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_24_25 = object : Migration(24, 25) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // 1. Add synced store-wide mediaEnabled flag (default 0 / false)
+                db.execSQL("ALTER TABLE `store_settings` ADD COLUMN `mediaEnabled` INTEGER NOT NULL DEFAULT 0")
+
+                // 2. Synced MASTER table: media_assets (metadata only, NO blobs, NO local paths)
+                db.execSQL("""
+                    CREATE TABLE IF NOT EXISTS `media_assets` (
+                        `id` TEXT NOT NULL PRIMARY KEY,
+                        `ownerType` TEXT NOT NULL,
+                        `ownerId` TEXT NOT NULL,
+                        `kind` TEXT NOT NULL,
+                        `sortOrder` INTEGER NOT NULL,
+                        `isPrimary` INTEGER NOT NULL,
+                        `mime` TEXT NOT NULL,
+                        `sizeBytes` INTEGER NOT NULL,
+                        `width` INTEGER NOT NULL,
+                        `height` INTEGER NOT NULL,
+                        `pageCount` INTEGER NOT NULL,
+                        `contentHash` TEXT NOT NULL,
+                        `thumbHash` TEXT NOT NULL,
+                        `displayName` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `createdBy` TEXT NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        `deleted` INTEGER NOT NULL,
+                        `deviceId` TEXT
+                    )
+                """.trimIndent())
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_media_assets_ownerType_ownerId` ON `media_assets` (`ownerType`, `ownerId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_media_assets_contentHash` ON `media_assets` (`contentHash`)")
+
+                // 3. Local-only table: media_local_state (excluded from sync & backup)
+                db.execSQL("""
+                    CREATE TABLE IF NOT EXISTS `media_local_state` (
+                        `hash` TEXT NOT NULL PRIMARY KEY,
+                        `hasFull` INTEGER NOT NULL,
+                        `hasThumb` INTEGER NOT NULL,
+                        `uploadedFull` INTEGER NOT NULL,
+                        `uploadedThumb` INTEGER NOT NULL,
+                        `lastAccess` INTEGER NOT NULL,
+                        `error` TEXT,
+                        `sizeBytes` INTEGER NOT NULL,
+                        `retryCount` INTEGER NOT NULL,
+                        `lastAttemptAt` INTEGER NOT NULL
+                    )
+                """.trimIndent())
+
+                SyncTriggers.installAll(db, forceReinstall = true)
+            }
+        }
+
         val SYNC_TRIGGERS_CALLBACK = object : Callback() {
             override fun onOpen(db: SupportSQLiteDatabase) {
                 super.onOpen(db)
@@ -945,7 +1000,8 @@ abstract class AppDatabase : RoomDatabase() {
                     MIGRATION_20_21,
                     MIGRATION_21_22,
                     MIGRATION_22_23,
-                    MIGRATION_23_24
+                    MIGRATION_23_24,
+                    MIGRATION_24_25
                 )
                 .addCallback(SYNC_TRIGGERS_CALLBACK)
                 .build()

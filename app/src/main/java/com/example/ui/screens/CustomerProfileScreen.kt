@@ -101,6 +101,7 @@ fun CustomerProfileScreen(
     var receiptToView by remember { mutableStateOf<CustomerPaymentReceipt?>(null) }
     var receiptToVoid by remember { mutableStateOf<CustomerPaymentReceipt?>(null) }
     var isExporting by remember { mutableStateOf(false) }
+    var showCatalogDialog by remember { mutableStateOf(false) }
 
     val overdueDays = remember(aggregate.oldestOverdueDueDate) {
         CustomerAccountUtils.daysOverdueFromDueDate(aggregate.oldestOverdueDueDate)
@@ -286,6 +287,14 @@ fun CustomerProfileScreen(
                     OutlinedButton(onClick = { onRequestAdjustBalance(customer) }) {
                         Text("تسوية رصيد", fontSize = 12.sp)
                     }
+                }
+                OutlinedButton(
+                    onClick = { showCatalogDialog = true },
+                    modifier = Modifier.testTag("customer_send_catalog_btn")
+                ) {
+                    Icon(Icons.Default.PictureAsPdf, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("إرسال كتالوج", fontSize = 12.sp)
                 }
                 OutlinedButton(
                     enabled = !isExporting,
@@ -579,6 +588,16 @@ fun CustomerProfileScreen(
                     refreshTick++
                 }
             }
+        )
+    }
+
+    if (showCatalogDialog) {
+        val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
+        com.example.ui.components.CatalogBuilderDialog(
+            viewModel = viewModel,
+            currentUser = currentUser,
+            customerPhone = customer.phone.takeIf { it.isNotBlank() },
+            onDismiss = { showCatalogDialog = false }
         )
     }
 }

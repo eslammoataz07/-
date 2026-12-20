@@ -59,6 +59,8 @@ object DriveProtocolCodec {
     const val DEVICE_STATE_PREFIX = "device_"
     const val LOG_SEGMENT_PREFIX = "log_"
     const val SNAPSHOT_PREFIX = "snapshot_"
+    const val MEDIA_FILE_PREFIX = "media_"
+    const val THUMB_FILE_PREFIX = "thumb_"
 
     fun deviceStateFileName(deviceId: String): String = "$DEVICE_STATE_PREFIX$deviceId.json"
 
@@ -66,6 +68,25 @@ object DriveProtocolCodec {
         "${LOG_SEGMENT_PREFIX}${deviceId}_${seq.toString().padStart(8, '0')}.msync"
 
     fun snapshotFileName(timestampMs: Long): String = "${SNAPSHOT_PREFIX}${timestampMs}.msync"
+
+    fun mediaFileName(contentHash: String): String = "$MEDIA_FILE_PREFIX$contentHash"
+
+    fun thumbFileName(thumbHash: String): String = "$THUMB_FILE_PREFIX$thumbHash"
+
+    fun isMediaBlobFile(fileName: String): Boolean =
+        fileName.startsWith(MEDIA_FILE_PREFIX) || fileName.startsWith(THUMB_FILE_PREFIX)
+
+    fun parseMediaHash(fileName: String): String? {
+        if (!fileName.startsWith(MEDIA_FILE_PREFIX)) return null
+        val h = fileName.removePrefix(MEDIA_FILE_PREFIX)
+        return h.takeIf { it.length == 64 && it.all { ch -> ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F' } }?.lowercase()
+    }
+
+    fun parseThumbHash(fileName: String): String? {
+        if (!fileName.startsWith(THUMB_FILE_PREFIX)) return null
+        val h = fileName.removePrefix(THUMB_FILE_PREFIX)
+        return h.takeIf { it.length == 64 && it.all { ch -> ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F' } }?.lowercase()
+    }
 
     data class ParsedSegmentName(
         val deviceId: String,

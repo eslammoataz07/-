@@ -5,6 +5,9 @@ import com.example.data.model.AccountType
 import com.example.data.model.CategoryEntity
 import com.example.data.model.CustomerEntity
 import com.example.data.model.ItemType
+import com.example.data.model.MediaAssetEntity
+import com.example.data.model.MediaKind
+import com.example.data.model.MediaOwnerType
 import com.example.data.model.NoteColorKey
 import com.example.data.model.NoteEntity
 import com.example.data.model.ProductEntity
@@ -625,6 +628,7 @@ object EntityJsonCodec {
         putIfAllowed("waybillFooterNote", s.waybillFooterNote, excludedFields)
         putIfAllowed("whatsappShippingTemplate", s.whatsappShippingTemplate, excludedFields)
         putIfAllowed("whatsappPaymentReminderTemplate", s.whatsappPaymentReminderTemplate, excludedFields)
+        putIfAllowed("mediaEnabled", s.mediaEnabled, excludedFields)
         putIfAllowed("updatedAt", s.updatedAt, excludedFields)
         putIfAllowed("deviceId", s.deviceId, excludedFields)
     }
@@ -700,6 +704,7 @@ object EntityJsonCodec {
             waybillFooterNote = str("waybillFooterNote", defaults.waybillFooterNote, existing?.waybillFooterNote),
             whatsappShippingTemplate = str("whatsappShippingTemplate", defaults.whatsappShippingTemplate, existing?.whatsappShippingTemplate),
             whatsappPaymentReminderTemplate = str("whatsappPaymentReminderTemplate", defaults.whatsappPaymentReminderTemplate, existing?.whatsappPaymentReminderTemplate),
+            mediaEnabled = bool("mediaEnabled", defaults.mediaEnabled, existing?.mediaEnabled),
             updatedAt = if ("updatedAt" in excludedFields && existing != null) existing.updatedAt else obj.optLong("updatedAt", existing?.updatedAt ?: defaults.updatedAt),
             deviceId = if ("deviceId" in excludedFields) existing?.deviceId else if (obj.has("deviceId")) obj.optNullableString("deviceId") else existing?.deviceId
         )
@@ -754,6 +759,65 @@ object EntityJsonCodec {
             createdAt = createdAt,
             updatedAt = obj.optLong("updatedAt", existing?.updatedAt ?: createdAt),
             deletedAt = if (obj.has("deletedAt")) obj.optNullableLong("deletedAt") else existing?.deletedAt,
+            deviceId = if (obj.has("deviceId")) obj.optNullableString("deviceId") else existing?.deviceId
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // 10. Media Assets (metadata ONLY — zero bytes, zero local paths)
+    // -------------------------------------------------------------------------
+
+    fun encodeMediaAsset(
+        m: MediaAssetEntity,
+        excludedFields: Set<String> = emptySet()
+    ): JSONObject = JSONObject().apply {
+        putIfAllowed("id", m.id, excludedFields)
+        putIfAllowed("ownerType", m.ownerType, excludedFields)
+        putIfAllowed("ownerId", m.ownerId, excludedFields)
+        putIfAllowed("kind", m.kind, excludedFields)
+        putIfAllowed("sortOrder", m.sortOrder, excludedFields)
+        putIfAllowed("isPrimary", m.isPrimary, excludedFields)
+        putIfAllowed("mime", m.mime, excludedFields)
+        putIfAllowed("sizeBytes", m.sizeBytes, excludedFields)
+        putIfAllowed("width", m.width, excludedFields)
+        putIfAllowed("height", m.height, excludedFields)
+        putIfAllowed("pageCount", m.pageCount, excludedFields)
+        putIfAllowed("contentHash", m.contentHash, excludedFields)
+        putIfAllowed("thumbHash", m.thumbHash, excludedFields)
+        putIfAllowed("displayName", m.displayName, excludedFields)
+        putIfAllowed("createdAt", m.createdAt, excludedFields)
+        putIfAllowed("createdBy", m.createdBy, excludedFields)
+        putIfAllowed("updatedAt", m.updatedAt, excludedFields)
+        putIfAllowed("deleted", m.deleted, excludedFields)
+        putIfAllowed("deviceId", m.deviceId, excludedFields)
+    }
+
+    fun decodeMediaAsset(
+        obj: JSONObject,
+        existing: MediaAssetEntity? = null,
+        excludedFields: Set<String> = emptySet()
+    ): MediaAssetEntity {
+        val now = System.currentTimeMillis()
+        val createdAt = obj.optLong("createdAt", existing?.createdAt ?: now)
+        return MediaAssetEntity(
+            id = obj.getString("id"),
+            ownerType = obj.optString("ownerType", existing?.ownerType ?: MediaOwnerType.PRODUCT.name),
+            ownerId = obj.optString("ownerId", existing?.ownerId ?: ""),
+            kind = obj.optString("kind", existing?.kind ?: MediaKind.IMAGE.name),
+            sortOrder = obj.optInt("sortOrder", existing?.sortOrder ?: 0),
+            isPrimary = obj.optBoolean("isPrimary", existing?.isPrimary ?: false),
+            mime = obj.optString("mime", existing?.mime ?: "image/jpeg"),
+            sizeBytes = obj.optLong("sizeBytes", existing?.sizeBytes ?: 0L),
+            width = obj.optInt("width", existing?.width ?: 0),
+            height = obj.optInt("height", existing?.height ?: 0),
+            pageCount = obj.optInt("pageCount", existing?.pageCount ?: 1).coerceAtLeast(1),
+            contentHash = obj.optString("contentHash", existing?.contentHash ?: ""),
+            thumbHash = obj.optString("thumbHash", existing?.thumbHash ?: ""),
+            displayName = obj.optString("displayName", existing?.displayName ?: ""),
+            createdAt = createdAt,
+            createdBy = obj.optString("createdBy", existing?.createdBy ?: ""),
+            updatedAt = obj.optLong("updatedAt", existing?.updatedAt ?: createdAt),
+            deleted = obj.optBoolean("deleted", existing?.deleted ?: false),
             deviceId = if (obj.has("deviceId")) obj.optNullableString("deviceId") else existing?.deviceId
         )
     }

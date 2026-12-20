@@ -315,6 +315,19 @@ internal object BackupStreamingCodec {
         )
     )
 
+    // Metadata ONLY — image/PDF blobs are NEVER included in regular DB backups
+    private val MEDIA_ASSETS_DEF = TableDef(
+        jsonKey = "media_assets",
+        tableName = "media_assets",
+        columns = listOf(
+            s("id"), s("ownerType", "PRODUCT"), s("ownerId"), s("kind", "IMAGE"),
+            i("sortOrder"), b("isPrimary"), s("mime", "image/jpeg"),
+            l("sizeBytes"), i("width"), i("height"), i("pageCount", 1),
+            s("contentHash"), s("thumbHash"), s("displayName"),
+            l("createdAt"), s("createdBy"), l("updatedAt"), b("deleted"), ns("deviceId")
+        )
+    )
+
     // Export NEVER includes sensitive user credential fields
     private val USERS_EXPORT_COLS = listOf(
         s("id"), s("username"), s("fullName"), s("role"),
@@ -411,6 +424,7 @@ internal object BackupStreamingCodec {
         ORDER_SHIPMENTS_DEF,
         ORDER_ITEM_MATERIALS_DEF,
         NOTES_DEF,
+        MEDIA_ASSETS_DEF,
         AUDIT_LOGS_DEF,
         INVENTORY_COUNTS_DEF,
         INVENTORY_COUNT_ITEMS_DEF
@@ -477,6 +491,7 @@ internal object BackupStreamingCodec {
         counts["order_shipments"] = writeTableKeyset(sdb, writer, ORDER_SHIPMENTS_DEF.jsonKey, ORDER_SHIPMENTS_DEF.tableName, ORDER_SHIPMENTS_DEF.columns, pageSize, checkCancelled)
         counts["order_item_materials"] = writeTableKeyset(sdb, writer, ORDER_ITEM_MATERIALS_DEF.jsonKey, ORDER_ITEM_MATERIALS_DEF.tableName, ORDER_ITEM_MATERIALS_DEF.columns, pageSize, checkCancelled)
         counts["notes"] = writeTableKeyset(sdb, writer, NOTES_DEF.jsonKey, NOTES_DEF.tableName, NOTES_DEF.columns, pageSize, checkCancelled)
+        counts["media_assets"] = writeTableKeyset(sdb, writer, MEDIA_ASSETS_DEF.jsonKey, MEDIA_ASSETS_DEF.tableName, MEDIA_ASSETS_DEF.columns, pageSize, checkCancelled)
         counts["users"] = writeTableKeyset(sdb, writer, "users", "users", USERS_EXPORT_COLS, pageSize, checkCancelled)
         counts["service_recipe_items"] = writeTableKeyset(sdb, writer, SERVICE_RECIPE_ITEMS_DEF.jsonKey, SERVICE_RECIPE_ITEMS_DEF.tableName, SERVICE_RECIPE_ITEMS_DEF.columns, pageSize, checkCancelled)
         counts["sale_item_materials"] = writeTableKeyset(sdb, writer, SALE_ITEM_MATERIALS_DEF.jsonKey, SALE_ITEM_MATERIALS_DEF.tableName, SALE_ITEM_MATERIALS_DEF.columns, pageSize, checkCancelled)
@@ -779,6 +794,7 @@ internal object BackupStreamingCodec {
         db.shipmentDao().deleteAllShipments()
         db.orderItemMaterialDao().deleteAll()
         db.noteDao().deleteAll()
+        db.mediaDao().deleteAllAssets()
         db.orderDao().deleteAllOrderItems()
         db.orderDao().deleteAllOrders()
         db.stockMovementDao().deleteAllStockMovements()
@@ -1109,7 +1125,7 @@ internal object BackupStreamingCodec {
                 }
                 ensureCreatedUpdated(idxByName, values, present, now)
             }
-            "categories", "suppliers", "accounts", "notes" -> {
+            "categories", "suppliers", "accounts", "notes", "media_assets" -> {
                 ensureCreatedUpdated(idxByName, values, present, now)
             }
             "customers" -> {

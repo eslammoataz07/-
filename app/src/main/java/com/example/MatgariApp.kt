@@ -104,6 +104,24 @@ class MatgariApp : Application(), ImageLoaderFactory {
         SyncLogStore(this)
     }
 
+    val mediaPrefs: com.example.util.media.MediaPrefs by lazy {
+        com.example.util.media.MediaPrefs(this)
+    }
+
+    val mediaStorage: com.example.util.media.MediaStorage by lazy {
+        com.example.util.media.MediaStorage(this)
+    }
+
+    val mediaSyncCoordinator: com.example.cloud.MediaSyncCoordinator by lazy {
+        com.example.cloud.MediaSyncCoordinator(
+            db = database,
+            storage = mediaStorage,
+            prefs = mediaPrefs,
+            transport = driveSyncTransport,
+            keyStore = syncKeyStore
+        )
+    }
+
     lateinit var syncEngine: SyncEngine
         private set
 

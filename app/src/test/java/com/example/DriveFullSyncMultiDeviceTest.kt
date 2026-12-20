@@ -746,10 +746,10 @@ class DriveFullSyncMultiDeviceTest {
 
     @Test
     fun scenario10_securityPayloadAudit_all30Tables_neverEmitForbiddenColumns() {
-        assertEquals(9, SyncTableRegistry.MASTER_TABLES.size)
+        assertEquals(10, SyncTableRegistry.MASTER_TABLES.size)
         assertEquals(20, SyncTableRegistry.OPERATIONAL_TABLES.size)
         assertEquals(1, SyncTableRegistry.EVENT_TABLES.size)
-        assertEquals(30, SyncTableRegistry.ALL_TABLES.size)
+        assertEquals(31, SyncTableRegistry.ALL_TABLES.size)
 
         val userCredJson = org.json.JSONObject().apply {
             put("id", "u1")
@@ -962,7 +962,7 @@ class DriveFullSyncMultiDeviceTest {
 
         val upgradedDb = Room.databaseBuilder(app, AppDatabase::class.java, dbName)
             .allowMainThreadQueries()
-            .addMigrations(AppDatabase.MIGRATION_17_18, AppDatabase.MIGRATION_18_19, AppDatabase.MIGRATION_19_20, AppDatabase.MIGRATION_20_21, AppDatabase.MIGRATION_21_22, AppDatabase.MIGRATION_22_23, AppDatabase.MIGRATION_23_24)
+            .addMigrations(AppDatabase.MIGRATION_17_18, AppDatabase.MIGRATION_18_19, AppDatabase.MIGRATION_19_20, AppDatabase.MIGRATION_20_21, AppDatabase.MIGRATION_21_22, AppDatabase.MIGRATION_22_23, AppDatabase.MIGRATION_23_24, AppDatabase.MIGRATION_24_25)
             .addCallback(AppDatabase.SYNC_TRIGGERS_CALLBACK)
             .build()
 

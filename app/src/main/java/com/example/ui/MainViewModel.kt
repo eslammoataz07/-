@@ -78,6 +78,34 @@ class MainViewModel @JvmOverloads constructor(
         StoreSettingsEntity()
     )
 
+    // Media Subsystem (Phase A-E)
+    val mediaPrefs: com.example.util.media.MediaPrefs by lazy {
+        com.example.util.media.MediaPrefs(getApplication())
+    }
+    val mediaStorage: com.example.util.media.MediaStorage by lazy {
+        com.example.util.media.MediaStorage(getApplication())
+    }
+    val mediaRepository: com.example.util.media.MediaRepository by lazy {
+        com.example.util.media.MediaRepository(
+            db = db,
+            storage = mediaStorage,
+            prefs = mediaPrefs,
+            deviceIdProvider = { (getApplication<Application>() as MatgariApp).deviceIdentity.deviceId }
+        )
+    }
+    private val _showThumbsInLists = MutableStateFlow(mediaPrefs.showThumbsInLists)
+    val showThumbsInLists: StateFlow<Boolean> = _showThumbsInLists.asStateFlow()
+    fun setShowThumbsInLists(enabled: Boolean) {
+        mediaPrefs.showThumbsInLists = enabled
+        _showThumbsInLists.value = enabled
+    }
+    val productThumbMap: StateFlow<Map<String, String>> = mediaRepository
+        .observeProductPrimaryThumbMap()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+    val purchaseDocCounts: StateFlow<Map<String, Int>> = mediaRepository
+        .observePurchaseDocCounts()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
     // Master & Small Configuration Flows (growing transactional tables use SQL aggregates & paged queries)
     val products = repository.allProducts.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val activeProducts = repository.activeProducts.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())

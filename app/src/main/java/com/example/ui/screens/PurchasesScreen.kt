@@ -64,6 +64,7 @@ fun PurchasesScreen(
     val selectedSupplier by viewModel.selectedSupplier.collectAsStateWithLifecycle()
     val settings by viewModel.storeSettings.collectAsStateWithLifecycle()
     val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
+    val purchaseDocCounts by viewModel.purchaseDocCounts.collectAsStateWithLifecycle()
     val currency = settings?.currencySymbol ?: "ج.م"
 
     var search by remember { mutableStateOf("") }
@@ -182,6 +183,7 @@ fun PurchasesScreen(
                                 PurchaseHistoryCard(
                                     purchase = purchase,
                                     currency = currency,
+                                    docCount = purchaseDocCounts[purchase.id] ?: 0,
                                     onClick = { viewingPurchase = purchase },
                                     onReturnClick = if (canManagePurchases && purchase.status != "VOIDED") {
                                         { returningPurchase = purchase }
@@ -595,6 +597,7 @@ fun NewPurchaseForm(
 fun PurchaseHistoryCard(
     purchase: PurchaseEntity,
     currency: String,
+    docCount: Int = 0,
     onClick: () -> Unit,
     onReturnClick: (() -> Unit)? = null,
     onPrintClick: (() -> Unit)? = null
@@ -615,6 +618,10 @@ fun PurchaseHistoryCard(
             Column(modifier = Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("فاتورة توريد #${com.example.util.InvoiceNumbering.format(purchase.invoiceNumber)}", fontWeight = FontWeight.Bold)
+                    if (docCount > 0) {
+                        Spacer(modifier = Modifier.width(6.dp))
+                        com.example.ui.components.PurchaseDocCountBadge(count = docCount)
+                    }
                     Spacer(modifier = Modifier.width(8.dp))
                     if (isVoided) {
                         com.example.ui.components.StatusBadge(text = "ملغاة", color = androidx.compose.ui.graphics.Color.Gray)
@@ -957,6 +964,15 @@ fun PurchaseDetailsDialog(
                 }
 
                 val canManagePurchases = currentUser?.hasPermission(com.example.data.model.Permissions.PURCHASES_MANAGE) == true
+                if (canManagePurchases) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    com.example.ui.components.PurchaseDocsSection(
+                        purchaseId = purchase.id,
+                        viewModel = viewModel,
+                        currentUser = currentUser,
+                        mediaEnabled = effectiveSettings.mediaEnabled
+                    )
+                }
                 if (!isVoided && canManagePurchases && onReturnRequested != null) {
                     Spacer(modifier = Modifier.height(6.dp))
                     Button(

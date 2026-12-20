@@ -160,7 +160,7 @@ class Point1PaymentMethodColumnTest {
 
         val upgradedDb = Room.databaseBuilder(context, AppDatabase::class.java, dbName)
             .allowMainThreadQueries()
-            .addMigrations(AppDatabase.MIGRATION_21_22, AppDatabase.MIGRATION_22_23, AppDatabase.MIGRATION_23_24)
+            .addMigrations(AppDatabase.MIGRATION_21_22, AppDatabase.MIGRATION_22_23, AppDatabase.MIGRATION_23_24, AppDatabase.MIGRATION_24_25)
             .addCallback(AppDatabase.SYNC_TRIGGERS_CALLBACK)
             .build()
         try {

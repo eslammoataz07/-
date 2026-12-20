@@ -60,6 +60,9 @@ fun ProductsScreen(
     val excelUiState by viewModel.productExcelState.collectAsStateWithLifecycle()
     val pendingProductIds = cloudSyncState.pendingRowIdsByTable[com.example.cloud.SyncTableRegistry.TABLE_PRODUCTS].orEmpty()
     val currency = settings?.currencySymbol ?: "ج.م"
+    val mediaEnabled = settings?.mediaEnabled == true
+    val showThumbsInLists by viewModel.showThumbsInLists.collectAsStateWithLifecycle()
+    val productThumbMap by viewModel.productThumbMap.collectAsStateWithLifecycle()
 
     var selectedItemTypeTab by remember { mutableStateOf("ALL") } // ALL, PRODUCT, SERVICE, MATERIAL
     var searchQuery by remember { mutableStateOf("") }
@@ -550,6 +553,8 @@ fun ProductsScreen(
                                     canViewCost = canViewCost,
                                     canAdjustInventory = canAdjustInventory,
                                     isPendingSync = product.id in pendingProductIds,
+                                    thumbHash = if (mediaEnabled && showThumbsInLists) productThumbMap[product.id] else null,
+                                    mediaStorage = if (mediaEnabled && showThumbsInLists) viewModel.mediaStorage else null,
                                     onEdit = {
                                         productToEdit = product
                                         isNewProduct = false
@@ -739,6 +744,8 @@ fun ProductRowCard(
     canViewCost: Boolean = true,
     canAdjustInventory: Boolean = true,
     isPendingSync: Boolean = false,
+    thumbHash: String? = null,
+    mediaStorage: com.example.util.media.MediaStorage? = null,
     onEdit: () -> Unit,
     onViewDetails: () -> Unit,
     onToggleActive: () -> Unit,
@@ -775,26 +782,28 @@ fun ProductRowCard(
                             ),
                         contentAlignment = Alignment.Center
                     ) {
-                        if (!product.imageUri.isNullOrBlank()) {
-                            val context = androidx.compose.ui.platform.LocalContext.current
-                            val imageRequest = remember(context, product.imageUri) {
-                                coil.request.ImageRequest.Builder(context)
-                                    .data(product.imageUri)
-                                    .size(coil.size.Size(120, 120))
-                                    .precision(coil.size.Precision.INEXACT)
-                                    .memoryCachePolicy(coil.request.CachePolicy.ENABLED)
-                                    .diskCachePolicy(coil.request.CachePolicy.ENABLED)
-                                    .crossfade(false)
-                                    .build()
+                        if (mediaStorage != null && !thumbHash.isNullOrBlank()) {
+                            com.example.ui.components.MediaLocalThumbBox(
+                                thumbHash = thumbHash,
+                                storage = mediaStorage,
+                                contentDescriptionText = product.name,
+                                size = 44.dp,
+                                cornerRadius = 10.dp
+                            ) {
+                                Icon(
+                                    imageVector = when (itemType) {
+                                        ItemType.SERVICE -> Icons.Default.Build
+                                        ItemType.MATERIAL -> Icons.Default.Layers
+                                        ItemType.PRODUCT, ItemType.CUSTOM_JOB -> Icons.Default.Inventory2
+                                    },
+                                    contentDescription = null,
+                                    tint = when (itemType) {
+                                        ItemType.SERVICE -> Color(0xFF673AB7)
+                                        ItemType.MATERIAL -> Color(0xFFE65100)
+                                        ItemType.PRODUCT, ItemType.CUSTOM_JOB -> MaterialTheme.colorScheme.primary
+                                    }
+                                )
                             }
-                            coil.compose.AsyncImage(
-                                model = imageRequest,
-                                contentDescription = product.name,
-                                contentScale = androidx.compose.ui.layout.ContentScale.Crop,
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .clip(RoundedCornerShape(10.dp))
-                            )
                         } else {
                             Icon(
                                 imageVector = when (itemType) {
@@ -1080,7 +1089,10 @@ fun ProductDetailsDialog(
     onDelete: () -> Unit
 ) {
     val itemType = ItemType.fromString(product.itemType)
+    val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
     var recipeItems by remember { mutableStateOf<List<ServiceRecipeItemEntity>>(emptyList()) }
+    var showShareCardDialog by remember { mutableStateOf(false) }
+    var showCatalogDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(product.id) {
         if (itemType == ItemType.SERVICE) {
@@ -1117,7 +1129,17 @@ fun ProductDetailsDialog(
                 Divider()
                 Spacer(modifier = Modifier.height(10.dp))
 
+                val detailSettings by viewModel.storeSettings.collectAsStateWithLifecycle()
                 LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (detailSettings?.mediaEnabled == true) {
+                        item {
+                            com.example.ui.components.ProductImagesDetailsStrip(
+                                productId = product.id,
+                                productName = product.name,
+                                mediaRepository = viewModel.mediaRepository
+                            )
+                        }
+                    }
                     item {
                         Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))) {
                             Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1276,6 +1298,27 @@ fun ProductDetailsDialog(
                 Spacer(modifier = Modifier.height(10.dp))
 
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { showShareCardDialog = true },
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("product_share_card_btn")
+                    ) {
+                        Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("بطاقة منتج")
+                    }
+                    OutlinedButton(
+                        onClick = { showCatalogDialog = true },
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("product_share_catalog_btn")
+                    ) {
+                        Icon(Icons.Default.PictureAsPdf, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("كتالوج PDF")
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = onDismiss, modifier = Modifier.weight(1f)) {
                         Text("إغلاق")
                     }
@@ -1289,6 +1332,23 @@ fun ProductDetailsDialog(
                 }
             }
         }
+    }
+
+    if (showShareCardDialog) {
+        com.example.ui.components.ShareProductCardDialog(
+            product = product,
+            viewModel = viewModel,
+            currentUser = currentUser,
+            onDismiss = { showShareCardDialog = false }
+        )
+    }
+
+    if (showCatalogDialog) {
+        com.example.ui.components.CatalogBuilderDialog(
+            viewModel = viewModel,
+            currentUser = currentUser,
+            onDismiss = { showCatalogDialog = false }
+        )
     }
 }
 
@@ -1473,6 +1533,21 @@ fun ProductFormDialog(
                             modifier = Modifier.fillMaxWidth().testTag("product_name_input"),
                             singleLine = true
                         )
+                    }
+
+                    // Phase A: Product images editor (hidden when mediaEnabled == false)
+                    item {
+                        val formSettings by viewModel.storeSettings.collectAsStateWithLifecycle()
+                        val formUser by viewModel.currentUser.collectAsStateWithLifecycle()
+                        val canEditImages = formUser == null || formUser?.hasPermission(com.example.data.model.Permissions.PRODUCTS_EDIT) == true
+                        if (formSettings?.mediaEnabled == true) {
+                            com.example.ui.components.ProductImagesEditorSection(
+                                productId = product.id,
+                                mediaRepository = viewModel.mediaRepository,
+                                currentUser = formUser,
+                                canEditProducts = canEditImages
+                            )
+                        }
                     }
 
                     // ------------------ SERVICE SPECIFIC FIELDS ------------------

@@ -34,6 +34,9 @@ class StoreRepository(
         InvoiceNumbering.MAX_DEVICE_INDEX
     )
 
+    internal suspend fun currentDeviceIdOrNull(): String? =
+        db.syncDao().getStateValue(SyncStateEntity.KEY_DEVICE_ID)?.takeIf { it.isNotBlank() }
+
     internal suspend fun allocateNextFreeSaleNumber(deviceIdx: Int): Long {
         val maxInRange = db.saleDao().getMaxInvoiceNumberInRange(
             InvoiceNumbering.rangeStart(deviceIdx),
@@ -1005,6 +1008,14 @@ class StoreRepository(
         )
         DuplicateGuard.validateProductUniqueness(normalizedProduct, existingProducts, isDeactivatingOnly = isDeactivatingOnly)
         db.productDao().updateProduct(normalizedProduct)
+        if (existingSelf != null && existingSelf.isActive && !normalizedProduct.isActive) {
+            db.mediaDao().softDeleteAllForOwner(
+                com.example.data.model.MediaOwnerType.PRODUCT.name,
+                normalizedProduct.id,
+                System.currentTimeMillis(),
+                currentDeviceIdOrNull()
+            )
+        }
         if (existingSelf != null && normalizedProduct.itemType != ItemType.SERVICE.name) {
             val stockDelta = UnitPolicy.roundQty(normalizedProduct.currentStock - existingSelf.currentStock)
             if (abs(stockDelta) > UnitPolicy.QTY_EPSILON) {
@@ -1080,6 +1091,12 @@ class StoreRepository(
     suspend fun deleteProduct(product: ProductEntity, currentUser: UserEntity?) {
         val actor = requireAuthorizedActor(currentUser, Permissions.PRODUCTS_EDIT, "حذف صنف")
         db.productDao().deleteProduct(product)
+        db.mediaDao().softDeleteAllForOwner(
+            com.example.data.model.MediaOwnerType.PRODUCT.name,
+            product.id,
+            System.currentTimeMillis(),
+            currentDeviceIdOrNull()
+        )
         db.auditLogDao().insertLog(
             AuditLogEntity(userId = actor.id, userName = actor.fullName, action = "حذف منتج", details = product.name)
         )
@@ -2585,6 +2602,8 @@ class StoreRepository(
         db.shipmentDao().deleteAllShipments()
         db.orderItemMaterialDao().deleteAll()
         db.noteDao().deleteAll()
+        db.mediaDao().deleteAllAssets()
+        db.mediaDao().deleteAllLocalStates()
         db.orderDao().deleteAllOrderItems()
         db.orderDao().deleteAllOrders()
         db.stockMovementDao().deleteAllStockMovements()

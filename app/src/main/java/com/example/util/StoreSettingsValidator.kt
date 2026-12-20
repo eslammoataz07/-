@@ -613,7 +613,8 @@ object StoreSettingsValidator {
         FieldDescriptor("waybillShowLogo", "إظهار الشعار في البوليصة", false, { it.waybillShowLogo }, { s, v -> s.copy(waybillShowLogo = v as Boolean) }, { boolLabel(it as Boolean) }),
         FieldDescriptor("waybillFooterNote", "ملاحظة تذييل البوليصة", false, { it.waybillFooterNote }, { s, v -> s.copy(waybillFooterNote = v as String) }),
         FieldDescriptor("whatsappShippingTemplate", "قالب رسالة الشحن", false, { it.whatsappShippingTemplate }, { s, v -> s.copy(whatsappShippingTemplate = v as String) }),
-        FieldDescriptor("whatsappPaymentReminderTemplate", "قالب تذكير الدفع", false, { it.whatsappPaymentReminderTemplate }, { s, v -> s.copy(whatsappPaymentReminderTemplate = v as String) })
+        FieldDescriptor("whatsappPaymentReminderTemplate", "قالب تذكير الدفع", false, { it.whatsappPaymentReminderTemplate }, { s, v -> s.copy(whatsappPaymentReminderTemplate = v as String) }),
+        FieldDescriptor("mediaEnabled", "تفعيل الوسائط والصور", false, { it.mediaEnabled }, { s, v -> s.copy(mediaEnabled = v as Boolean) }, { boolLabel(it as Boolean) })
     )
 
     private fun valuesEqual(a: Any?, b: Any?): Boolean {

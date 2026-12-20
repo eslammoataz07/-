@@ -197,12 +197,15 @@ class Point3ReceiptNumberPerformanceTest {
             sq.execSQL("DROP TABLE IF EXISTS `inventory_count_draft_items`")
             sq.execSQL("DROP TABLE IF EXISTS `inventory_count_drafts`")
             sq.execSQL("ALTER TABLE `products` DROP COLUMN `allowDecimalQty`")
+            sq.execSQL("DROP TABLE IF EXISTS `media_local_state`")
+            sq.execSQL("DROP TABLE IF EXISTS `media_assets`")
+            sq.execSQL("ALTER TABLE `store_settings` DROP COLUMN `mediaEnabled`")
             sq.execSQL("PRAGMA user_version = 21")
         }
         initDb.close()
 
         val migratedDb = Room.databaseBuilder(context, AppDatabase::class.java, dbName)
-            .addMigrations(AppDatabase.MIGRATION_21_22, AppDatabase.MIGRATION_22_23, AppDatabase.MIGRATION_23_24)
+            .addMigrations(AppDatabase.MIGRATION_21_22, AppDatabase.MIGRATION_22_23, AppDatabase.MIGRATION_23_24, AppDatabase.MIGRATION_24_25)
             .allowMainThreadQueries()
             .build()
         try {

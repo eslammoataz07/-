@@ -307,4 +307,66 @@ class VersionAndProtocolCompatibilityTest {
         assertTrue(catsOnOlder.any { it.id == "cat_base" })
         assertEquals("تصنيف بعمود مستقبلي", catsOnOlder.firstOrNull { it.id == "cat_future_col" }?.name)
     }
+
+    @Test
+    fun olderDevice_ignoresMediaBlobsAndMediaAssetsWithoutErrorOrDeletion() = runBlocking {
+        // Verify protocol codec treats media_* and thumb_* separately from log_/snapshot_
+        val fakeHash = "a".repeat(64)
+        val mediaName = DriveProtocolCodec.mediaFileName(fakeHash)
+        val thumbName = DriveProtocolCodec.thumbFileName(fakeHash)
+        assertTrue(DriveProtocolCodec.isMediaBlobFile(mediaName))
+        assertTrue(DriveProtocolCodec.isMediaBlobFile(thumbName))
+        assertEquals(fakeHash, DriveProtocolCodec.parseMediaHash(mediaName))
+        assertEquals(fakeHash, DriveProtocolCodec.parseThumbHash(thumbName))
+        assertNull(DriveProtocolCodec.parseLogSegmentName(mediaName))
+        assertNull(DriveProtocolCodec.parseLogSegmentName(thumbName))
+        assertNull(DriveProtocolCodec.parseSnapshotTimestamp(mediaName))
+        assertNull(DriveProtocolCodec.parseSnapshotTimestamp(thumbName))
+
+        val engineNew = SyncEngine(
+            db = dbNewer,
+            transport = transport,
+            keyStore = ksNewer,
+            deviceIdProvider = { "dev_media_new" },
+            deviceNameProvider = { "جهاز أحدث مع وسائط" },
+            appVersionProvider = { "1.5.0" },
+            appVersionCodeProvider = { 5 },
+            dbVersionProvider = { AppDatabase.CURRENT_DB_VERSION },
+            maxSupportedProtocolVersion = CloudStoreMeta.CURRENT_PROTOCOL_VERSION
+        )
+        engineNew.createNewStore(token, "st_media_compat", "متجر توافق الوسائط", syncPassword).getOrThrow()
+
+        // Upload opaque encrypted media_* and thumb_* blobs to Drive
+        val mediaFile = transport.uploadFile(
+            accessToken = token,
+            name = mediaName,
+            mimeType = DriveProtocolCodec.MIME_MSYNC,
+            bytes = byteArrayOf(1, 2, 3, 4, 5)
+        )
+        val thumbFile = transport.uploadFile(
+            accessToken = token,
+            name = thumbName,
+            mimeType = DriveProtocolCodec.MIME_MSYNC,
+            bytes = byteArrayOf(9, 8, 7)
+        )
+
+        // Older device joins and syncs repeatedly: must succeed and leave media_* and thumb_* untouched
+        val engineOld = SyncEngine(
+            db = dbOlder,
+            transport = transport,
+            keyStore = ksOlder,
+            deviceIdProvider = { "dev_media_old" },
+            deviceNameProvider = { "جهاز أقدم" },
+            appVersionProvider = { "1.0.0" },
+            appVersionCodeProvider = { 1 },
+            dbVersionProvider = { 24 },
+            maxSupportedProtocolVersion = CloudStoreMeta.CURRENT_PROTOCOL_VERSION
+        )
+        assertTrue(engineOld.connectToExistingStore(token, syncPassword).isSuccess)
+        assertTrue(engineOld.syncNow(token).isSuccess)
+
+        val remainingFiles = transport.listFiles(token, null, null).files.associateBy { it.id }
+        assertTrue("media_* file must NOT be deleted by sync", remainingFiles.containsKey(mediaFile.id))
+        assertTrue("thumb_* file must NOT be deleted by sync", remainingFiles.containsKey(thumbFile.id))
+    }
 }

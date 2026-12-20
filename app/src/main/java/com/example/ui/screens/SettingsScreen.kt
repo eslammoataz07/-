@@ -53,7 +53,8 @@ enum class SettingsPage {
     PRINT,
     SECURITY,
     DATA,
-    CLOUD
+    CLOUD,
+    MEDIA
 }
 
 data class SettingsHubItem(
@@ -473,6 +474,16 @@ fun SettingsScreen(
                     )
                 )
             }
+            add(
+                SettingsHubItem(
+                    title = "الوسائط والصور",
+                    description = "صور المنتجات ومستندات المشتريات والنسخ المنفصل",
+                    icon = Icons.Default.PhotoLibrary,
+                    tint = Color(0xFF0F766E),
+                    testTag = "settings_card_media",
+                    onClick = { settingsPage = SettingsPage.MEDIA }
+                )
+            )
         }
     }
 
@@ -487,6 +498,7 @@ fun SettingsScreen(
                         SettingsPage.SECURITY -> "الأمان والخصوصية"
                         SettingsPage.DATA -> "إدارة البيانات والنسخ الاحتياطي"
                         SettingsPage.CLOUD -> "الحساب والمزامنة"
+                        SettingsPage.MEDIA -> "الوسائط والصور"
                     }
                     Text(titleText, fontWeight = FontWeight.Bold)
                 },
@@ -2497,6 +2509,13 @@ fun SettingsScreen(
                             onNavigateToSecurity = { settingsPage = SettingsPage.SECURITY },
                             onNavigateToUsers = onNavigateToUsers,
                             onNavigateToBackup = onNavigateToBackup
+                        )
+                    }
+
+                    SettingsPage.MEDIA -> {
+                        MediaSettingsPage(
+                            viewModel = viewModel,
+                            onBack = { settingsPage = SettingsPage.HUB }
                         )
                     }
                 }

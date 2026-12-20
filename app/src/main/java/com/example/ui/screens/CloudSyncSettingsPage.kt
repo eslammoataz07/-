@@ -1245,6 +1245,13 @@ fun CloudSyncSettingsPage(
                 }
             }
 
+            // Media sync status section (Phase B)
+            if (uiState.isLinkedActive) {
+                item {
+                    MediaSyncStatusSectionCard(viewModel = viewModel)
+                }
+            }
+
             // Security & 2FA notice (always visible at bottom)
             item {
                 Surface(

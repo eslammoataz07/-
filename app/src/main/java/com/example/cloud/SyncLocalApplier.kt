@@ -178,6 +178,8 @@ class SyncLocalApplier(
                 db.storeSettingsDao().getSettings()?.let { EntityJsonCodec.encodeStoreSettings(it, excluded) }
             SyncTableRegistry.TABLE_NOTES ->
                 db.noteDao().getNoteById(entityId)?.let { EntityJsonCodec.encodeNote(it, excluded) }
+            SyncTableRegistry.TABLE_MEDIA_ASSETS ->
+                db.mediaDao().getAssetById(entityId)?.let { EntityJsonCodec.encodeMediaAsset(it, excluded) }
 
             // Operational tables (20)
             SyncTableRegistry.TABLE_SALES ->
@@ -285,6 +287,10 @@ class SyncLocalApplier(
                 SyncTableRegistry.TABLE_NOTES ->
                     db.noteDao().getAllNotesIncludingDeletedSync().forEach {
                         lines.add(SyncLogLine(spec.tableName, it.id, "UPSERT", hlc, it.deviceId ?: deviceId, it.updatedAt, EntityJsonCodec.encodeNote(it, excluded)))
+                    }
+                SyncTableRegistry.TABLE_MEDIA_ASSETS ->
+                    db.mediaDao().getAllAssetsIncludingDeletedSync().forEach {
+                        lines.add(SyncLogLine(spec.tableName, it.id, "UPSERT", hlc, it.deviceId ?: deviceId, it.updatedAt, EntityJsonCodec.encodeMediaAsset(it, excluded)))
                     }
                 SyncTableRegistry.TABLE_SALES ->
                     db.saleDao().getAllSales().first().forEach {
@@ -805,6 +811,52 @@ class SyncLocalApplier(
                     .copy(updatedAt = maxOf(line.updatedAt, payload.optLong("updatedAt", 0L)), deviceId = line.deviceId)
                 db.noteDao().upsertNote(decoded)
                 db.syncDao().deleteTombstonesByIds(line.table, listOf(line.id))
+                SingleLineOutcome(true)
+            }
+
+            SyncTableRegistry.TABLE_MEDIA_ASSETS -> {
+                val existing = db.mediaDao().getAssetById(line.id)
+                if (!shouldApplyMaster(line.table, line.id, existing?.updatedAt, existing?.deviceId, line, isSnapshot)) {
+                    return SingleLineOutcome(false)
+                }
+                val decoded = EntityJsonCodec.decodeMediaAsset(payload, existing, excluded)
+                    .copy(updatedAt = maxOf(line.updatedAt, payload.optLong("updatedAt", 0L)), deviceId = line.deviceId)
+                db.mediaDao().upsertAsset(decoded)
+                db.syncDao().deleteTombstonesByIds(line.table, listOf(line.id))
+                // Deterministic product image limit reconciliation (max 3 live images per product)
+                if (decoded.ownerType == com.example.data.model.MediaOwnerType.PRODUCT.name && !decoded.deleted) {
+                    reconcileProductMediaLimit(decoded.ownerId)
+                }
+                // Record missing local state placeholders so MediaSyncWorker downloads thumbs lazily
+                if (!decoded.deleted) {
+                    val now = System.currentTimeMillis()
+                    if (decoded.contentHash.isNotBlank() && db.mediaDao().getLocalState(decoded.contentHash) == null) {
+                        db.mediaDao().upsertLocalState(
+                            com.example.data.model.MediaLocalStateEntity(
+                                hash = decoded.contentHash,
+                                hasFull = false,
+                                hasThumb = false,
+                                uploadedFull = true, // already exists remotely!
+                                uploadedThumb = false,
+                                lastAccess = now,
+                                sizeBytes = decoded.sizeBytes
+                            )
+                        )
+                    }
+                    if (decoded.thumbHash.isNotBlank() && db.mediaDao().getLocalState(decoded.thumbHash) == null) {
+                        db.mediaDao().upsertLocalState(
+                            com.example.data.model.MediaLocalStateEntity(
+                                hash = decoded.thumbHash,
+                                hasFull = false,
+                                hasThumb = false,
+                                uploadedFull = false,
+                                uploadedThumb = true, // already exists remotely!
+                                lastAccess = now,
+                                sizeBytes = 0L
+                            )
+                        )
+                    }
+                }
                 SingleLineOutcome(true)
             }
 
@@ -1958,6 +2010,50 @@ class SyncLocalApplier(
                 }
             }
             if (page.size < batchSize) break
+        }
+    }
+
+    /**
+     * يدمج صور المنتج القادمة من عدة أجهزة ثم يفرض حد 3 صور بترتيب حتمي:
+     * الأقدم إضافةً (createdAt ASC, id ASC) يبقى ضمن أول 3 خانات، وما يتجاوز الحد يُنقل إلى نهاية الترتيب
+     * ليُخفى من العرض الأساسي ويُسجَّل تعارض واضح في `sync_conflicts` دون حذف أي صف أو ملف.
+     */
+    internal suspend fun reconcileProductMediaLimit(productId: String) {
+        val maxAllowed = com.example.util.media.MediaPrefs.DEFAULT_MAX_PRODUCT_IMAGES
+        val live = db.mediaDao().getAssetsForOwner(
+            com.example.data.model.MediaOwnerType.PRODUCT.name,
+            productId
+        ).sortedWith(compareBy<MediaAssetEntity> { it.createdAt }.thenBy { it.id })
+        if (live.size <= maxAllowed) return
+
+        val excess = live.drop(maxAllowed)
+        val prodName = db.productDao().getProductById(productId)?.name ?: productId
+        val conflictId = "${SyncConflictEntity.TYPE_MEDIA_LIMIT_CONFLICT}:product:$productId"
+        db.syncDao().upsertConflict(
+            SyncConflictEntity(
+                id = conflictId,
+                type = SyncConflictEntity.TYPE_MEDIA_LIMIT_CONFLICT,
+                entityType = SyncTableRegistry.TABLE_MEDIA_ASSETS,
+                entityId = productId,
+                titleAr = "تجاوز حد صور المنتج ($prodName)",
+                detailsAr = "تم دمج ${live.size} صور للمنتج من أجهزة متعددة. الحد الأقصى $maxAllowed صور؛ تم إخفاء ${excess.size} صورة أحدث إضافةً دون حذفها.",
+                createdAt = System.currentTimeMillis(),
+                resolved = false
+            )
+        )
+        // Demote excess items deterministically beyond visible slots (NO delete, NO tombstone)
+        val keep = live.take(maxAllowed)
+        keep.forEachIndexed { idx, a ->
+            val targetPrimary = idx == 0 && keep.none { it.isPrimary }
+            if (a.sortOrder != idx || (targetPrimary && !a.isPrimary)) {
+                db.mediaDao().updateAsset(a.copy(sortOrder = idx, isPrimary = a.isPrimary || targetPrimary))
+            }
+        }
+        excess.forEachIndexed { idx, a ->
+            val hiddenOrder = 100 + idx
+            if (a.sortOrder != hiddenOrder || a.isPrimary) {
+                db.mediaDao().updateAsset(a.copy(sortOrder = hiddenOrder, isPrimary = false))
+            }
         }
     }
 

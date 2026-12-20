@@ -241,7 +241,7 @@ class PerformanceMigrationCrashAndHealthTest {
                 // 2,000 sales returns + return_items
                 val retStmt = sqlDb.compileStatement(
                     "INSERT INTO returns (id, returnNumber, type, originalInvoiceId, originalInvoiceNumber, entityId, entityName, totalAmount, cashRefunded, debtOffset, creditIssued, refundMethod, accountId, reason, userId, userName, createdAt) " +
-                        "VALUES (?, ?, 'SALES_RETURN', ?, ?, NULL, 'عميل', ?, ?, 0.0, 0.0, 'CASH', 'acc_0', 'مرتجع', 'u1', 'مدير', ?)"
+                        "VALUES (?, ?, 'SALE_RETURN', ?, ?, NULL, 'عميل', ?, ?, 0.0, 0.0, 'CASH', 'acc_0', 'مرتجع', 'u1', 'مدير', ?)"
                 )
                 val retItemStmt = sqlDb.compileStatement(
                     "INSERT INTO return_items (id, returnId, productId, productName, quantity, unitPrice, subtotal, saleItemId, itemType, unitCost, netUnitPrice, taxPortion) " +
@@ -697,7 +697,8 @@ class PerformanceMigrationCrashAndHealthTest {
                 AppDatabase.MIGRATION_20_21,
                 AppDatabase.MIGRATION_21_22,
                 AppDatabase.MIGRATION_22_23,
-                AppDatabase.MIGRATION_23_24
+                AppDatabase.MIGRATION_23_24,
+                AppDatabase.MIGRATION_24_25
             )
             .addCallback(AppDatabase.SYNC_TRIGGERS_CALLBACK)
             .build()

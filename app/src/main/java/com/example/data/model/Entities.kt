@@ -924,6 +924,7 @@ data class StoreSettingsEntity(
     val waybillFooterNote: String = "",
     val whatsappShippingTemplate: String = DEFAULT_WHATSAPP_SHIPPING_TEMPLATE,
     val whatsappPaymentReminderTemplate: String = DEFAULT_WHATSAPP_PAYMENT_REMINDER_TEMPLATE,
+    val mediaEnabled: Boolean = false,
     val updatedAt: Long = System.currentTimeMillis(),
     val deviceId: String? = null
 ) {

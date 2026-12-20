@@ -52,6 +52,7 @@ object SyncTableRegistry {
     const val TABLE_USERS = "users"
     const val TABLE_STORE_SETTINGS = "store_settings"
     const val TABLE_NOTES = "notes"
+    const val TABLE_MEDIA_ASSETS = "media_assets"
 
     // Operational tables (20)
     const val TABLE_SALES = "sales"
@@ -150,6 +151,11 @@ object SyncTableRegistry {
         SyncTableSpec(
             tableName = TABLE_NOTES,
             labelAr = "الملاحظات",
+            kind = SyncTableKind.MASTER
+        ),
+        SyncTableSpec(
+            tableName = TABLE_MEDIA_ASSETS,
+            labelAr = "الوسائط والصور والمستندات",
             kind = SyncTableKind.MASTER
         )
     )
@@ -292,7 +298,8 @@ object SyncTableRegistry {
         "sync_outbox",
         "sync_conflicts",
         "inventory_count_drafts",
-        "inventory_count_draft_items"
+        "inventory_count_draft_items",
+        "media_local_state"
     )
 
     fun pushCursorKey(tableName: String): String = "push_cursor_$tableName"

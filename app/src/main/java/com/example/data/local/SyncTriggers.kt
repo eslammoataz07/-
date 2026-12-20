@@ -17,7 +17,7 @@ import com.example.data.model.SyncStateEntity
  */
 object SyncTriggers {
 
-    const val TRIGGERS_VERSION = "7"
+    const val TRIGGERS_VERSION = "8"
 
     private const val NOW_MS_EXPR =
         "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)"
@@ -99,7 +99,7 @@ object SyncTriggers {
                 "printFontScale", "showStoreAddress", "showStorePhone", "showTaxNumber",
                 "showCommercialReg", "shippingCompaniesJson", "waybillPaperSize",
                 "waybillShowLogo", "waybillFooterNote", "whatsappShippingTemplate",
-                "whatsappPaymentReminderTemplate"
+                "whatsappPaymentReminderTemplate", "mediaEnabled"
             ),
             hasAggregatedColumns = true // excludes activeUserId, sampleDataLoaded
         ),
@@ -116,6 +116,16 @@ object SyncTriggers {
                 "title", "content", "colorKey", "isPinned", "isArchived",
                 "isChecklist", "checklistJson", "ownerUserId", "ownerName",
                 "isShared", "reminderAt", "createdAt", "deletedAt"
+            ),
+            hasAggregatedColumns = false
+        ),
+        TrackedTableSpec(
+            tableName = "media_assets",
+            trackedUpdateColumns = listOf(
+                "ownerType", "ownerId", "kind", "sortOrder", "isPrimary",
+                "mime", "sizeBytes", "width", "height", "pageCount",
+                "contentHash", "thumbHash", "displayName", "createdAt",
+                "createdBy", "deleted"
             ),
             hasAggregatedColumns = false
         )
