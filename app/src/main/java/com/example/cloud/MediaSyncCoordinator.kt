@@ -15,6 +15,7 @@ import java.io.IOException
 
 data class MediaSyncSummary(
     val skippedDisabled: Boolean = false,
+    val reconciledMissingCount: Int = 0,
     val uploadedThumbs: Int = 0,
     val uploadedFulls: Int = 0,
     val dedupedUploads: Int = 0,
@@ -42,6 +43,7 @@ data class MediaSyncStatusSnapshot(
  * منسّق مزامنة الوسائط المشفّرة مع Google Drive (`appDataFolder`) — منفصل عن مزامنة الأحداث:
  * - كل ملف يُخزَّن مشفراً بـ [MediaBlobCrypto] بالاسم `media_<hash>` أو `thumb_<hash>` (`application/octet-stream`).
  * - إزالة التكرار بالمحتوى (content-addressed dedupe): نفس البصمة تُرفع مرة واحدة فقط.
+ * - مطابقة دورية بين `media_local_state` (`uploadedFull`/`uploadedThumb`) والملفات الفعلية على Drive لإعادة رفع أي ملف حي مفقود عن بُعد.
  * - تنزيل كسول للمصغّرات، وتنزيل الصور الكاملة عند الطلب أو تلقائياً حسب `prefs.autoDownloadFullImages`.
  * - التحقق من SHA-256 بعد فك التشفير قبل الحفظ الذري على القرص.
  * - تنظيف الأيتام بعد 30 يوماً من حذف آخر مرجع (دون حذف أي ملف غير مسجّل قد يكون قيد الرفع من جهاز آخر).
@@ -54,7 +56,8 @@ class MediaSyncCoordinator(
     private val keyStore: SyncKeyStore,
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val maxRetryAttempts: Int = 3,
-    private val retryBaseDelayMs: Long = 150L
+    private val retryBaseDelayMs: Long = 150L,
+    private val logStore: SyncLogStore? = null
 ) {
     private val mutex = Mutex()
 
@@ -123,6 +126,7 @@ class MediaSyncCoordinator(
         keyVersion: Int,
         forceDownloadFull: Boolean
     ): MediaSyncSummary {
+        var reconciledMissingCount = 0
         var uploadedThumbs = 0
         var uploadedFulls = 0
         var dedupedUploads = 0
@@ -140,6 +144,107 @@ class MediaSyncCoordinator(
         val liveAssets = db.mediaDao().getAllLiveAssetsSync()
         val liveFullHashes = liveAssets.map { it.contentHash }.filter { MediaStorage.isValidHash(it) }.toSet()
         val liveThumbHashes = liveAssets.map { it.thumbHash }.filter { MediaStorage.isValidHash(it) }.toSet()
+
+        // 0. Reconcile media_local_state upload flags against what actually exists on Drive.
+        //    If a live asset (deleted = false) has a local file whose remote blob/thumb is missing
+        //    (e.g., cleaned up earlier by orphan retention after another device deleted its copy),
+        //    reset its uploaded flag once so steps 1 & 2 re-upload it idempotently with backoff.
+        val reconciledThumbHashes = mutableSetOf<String>()
+        val reconciledFullHashes = mutableSetOf<String>()
+        val existingStates = db.mediaDao().getAllLocalStates().associateBy { it.hash }.toMutableMap()
+        val reconcileNow = clock()
+
+        for (hash in liveThumbHashes) {
+            val remoteName = DriveProtocolCodec.thumbFileName(hash)
+            if (remoteThumbFiles.containsKey(remoteName)) continue
+            val localFile = storage.thumbFile(hash)
+            if (!localFile.exists() || localFile.length() <= 0L) continue
+            val state = existingStates[hash]
+            if (state == null) {
+                val created = MediaLocalStateEntity(
+                    hash = hash,
+                    hasThumb = true,
+                    uploadedThumb = false,
+                    lastAccess = reconcileNow
+                )
+                db.mediaDao().upsertLocalState(created)
+                existingStates[hash] = created
+                reconciledThumbHashes.add(hash)
+                reconciledMissingCount++
+                logStore?.append(
+                    SyncTableRegistry.TABLE_MEDIA_ASSETS,
+                    "reconcile_thumb",
+                    "إعادة جدولة رفع مصغّرة حية مفقودة على Drive (${hash.take(8)})"
+                )
+            } else if (state.uploadedThumb || !state.hasThumb) {
+                val wasUploaded = state.uploadedThumb
+                if (wasUploaded) {
+                    db.mediaDao().markUploadedThumb(hash, false)
+                }
+                if (!state.hasThumb) {
+                    db.mediaDao().updateHasThumb(hash, true, reconcileNow)
+                }
+                existingStates[hash] = state.copy(hasThumb = true, uploadedThumb = false, lastAccess = reconcileNow)
+                if (wasUploaded) {
+                    reconciledThumbHashes.add(hash)
+                    reconciledMissingCount++
+                    logStore?.append(
+                        SyncTableRegistry.TABLE_MEDIA_ASSETS,
+                        "reconcile_thumb",
+                        "إعادة ضبط علم الرفع وإعادة رفع مصغّرة مفقودة على Drive (${hash.take(8)})"
+                    )
+                }
+            }
+        }
+
+        for (hash in liveFullHashes) {
+            val remoteName = DriveProtocolCodec.mediaFileName(hash)
+            if (remoteMediaFiles.containsKey(remoteName)) continue
+            val localFile = storage.fullFile(hash)
+            if (!localFile.exists() || localFile.length() <= 0L) continue
+            val state = existingStates[hash]
+            if (state == null) {
+                val created = MediaLocalStateEntity(
+                    hash = hash,
+                    hasFull = true,
+                    uploadedFull = false,
+                    sizeBytes = localFile.length(),
+                    lastAccess = reconcileNow
+                )
+                db.mediaDao().upsertLocalState(created)
+                existingStates[hash] = created
+                reconciledFullHashes.add(hash)
+                reconciledMissingCount++
+                logStore?.append(
+                    SyncTableRegistry.TABLE_MEDIA_ASSETS,
+                    "reconcile_full",
+                    "إعادة جدولة رفع ملف وسائط حي مفقود على Drive (${hash.take(8)})"
+                )
+            } else if (state.uploadedFull || !state.hasFull) {
+                val wasUploaded = state.uploadedFull
+                if (wasUploaded) {
+                    db.mediaDao().markUploadedFull(hash, false)
+                }
+                if (!state.hasFull) {
+                    db.mediaDao().updateHasFull(hash, true, localFile.length(), reconcileNow)
+                }
+                existingStates[hash] = state.copy(
+                    hasFull = true,
+                    uploadedFull = false,
+                    sizeBytes = if (state.sizeBytes > 0L) state.sizeBytes else localFile.length(),
+                    lastAccess = reconcileNow
+                )
+                if (wasUploaded) {
+                    reconciledFullHashes.add(hash)
+                    reconciledMissingCount++
+                    logStore?.append(
+                        SyncTableRegistry.TABLE_MEDIA_ASSETS,
+                        "reconcile_full",
+                        "إعادة ضبط علم الرفع وإعادة رفع ملف وسائط مفقود على Drive (${hash.take(8)})"
+                    )
+                }
+            }
+        }
 
         // 1. Upload pending thumbs first (small, fast UI availability on peers)
         val pendingThumbs = db.mediaDao().getPendingUploadThumbStates()
@@ -181,11 +286,25 @@ class MediaSyncCoordinator(
                 remoteThumbFiles[remoteName] = uploaded
                 db.mediaDao().markUploadedThumb(state.hash, true)
                 uploadedThumbs++
+                if (state.hash in reconciledThumbHashes) {
+                    logStore?.append(
+                        SyncTableRegistry.TABLE_MEDIA_ASSETS,
+                        "reupload_thumb_ok",
+                        "نجح إعادة رفع المصغّرة المفقودة (${state.hash.take(8)})"
+                    )
+                }
             } catch (e: Exception) {
                 val msg = formatErrorAr("رفع مصغّرة", e)
                 db.mediaDao().markError(state.hash, msg, clock())
                 failedCount++
                 lastErrorAr = msg
+                if (state.hash in reconciledThumbHashes) {
+                    logStore?.append(
+                        SyncTableRegistry.TABLE_MEDIA_ASSETS,
+                        "reupload_thumb_failed",
+                        "فشل إعادة رفع المصغّرة (${state.hash.take(8)}): $msg"
+                    )
+                }
             }
         }
 
@@ -229,11 +348,25 @@ class MediaSyncCoordinator(
                 remoteMediaFiles[remoteName] = uploaded
                 db.mediaDao().markUploadedFull(state.hash, true)
                 uploadedFulls++
+                if (state.hash in reconciledFullHashes) {
+                    logStore?.append(
+                        SyncTableRegistry.TABLE_MEDIA_ASSETS,
+                        "reupload_full_ok",
+                        "نجح إعادة رفع ملف الوسائط المفقود (${state.hash.take(8)})"
+                    )
+                }
             } catch (e: Exception) {
                 val msg = formatErrorAr("رفع وسائط", e)
                 db.mediaDao().markError(state.hash, msg, clock())
                 failedCount++
                 lastErrorAr = msg
+                if (state.hash in reconciledFullHashes) {
+                    logStore?.append(
+                        SyncTableRegistry.TABLE_MEDIA_ASSETS,
+                        "reupload_full_failed",
+                        "فشل إعادة رفع ملف الوسائط (${state.hash.take(8)}): $msg"
+                    )
+                }
             }
         }
 
@@ -337,6 +470,7 @@ class MediaSyncCoordinator(
         prefs.driveMediaLastSyncAt = clock()
 
         return MediaSyncSummary(
+            reconciledMissingCount = reconciledMissingCount,
             uploadedThumbs = uploadedThumbs,
             uploadedFulls = uploadedFulls,
             dedupedUploads = dedupedUploads,

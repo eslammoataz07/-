@@ -41,7 +41,8 @@ class MediaSyncWorker(
             storage = app.mediaStorage,
             prefs = app.mediaPrefs,
             transport = app.driveSyncTransport,
-            keyStore = app.syncKeyStore
+            keyStore = app.syncKeyStore,
+            logStore = app.syncLogStore
         )
 
         return try {

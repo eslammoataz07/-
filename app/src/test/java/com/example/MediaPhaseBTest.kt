@@ -333,4 +333,152 @@ class MediaPhaseBTest {
         val remoteLeft = transport.listFiles(token, DriveProtocolCodec.mediaFileName(oldAsset.contentHash), null).files
         assertTrue(remoteLeft.isEmpty())
     }
+
+    @Test
+    fun `reconciles missing Drive blob after 30-day orphan cleanup when peer re-adds same image offline and peer C downloads it`() = runBlocking {
+        var fakeNow = System.currentTimeMillis()
+        val dirC = File(context.cacheDir, "media_b_c_${UUID.randomUUID()}").apply { mkdirs() }
+        val storageC = MediaStorage(dirC)
+        val prefsC = MediaPrefs(context, "media_prefs_b_c_${UUID.randomUUID()}")
+        val ksC = SyncKeyStore(context, "ks_media_b_c_${UUID.randomUUID()}")
+        val dbC = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
+            .allowMainThreadQueries()
+            .addCallback(AppDatabase.SYNC_TRIGGERS_CALLBACK)
+            .build()
+        val logStoreB = SyncLogStore(prefs = null, clock = { fakeNow })
+        val repoB = MediaRepository(dbB, storageB, prefsB, deviceIdProvider = { "dev_B" })
+
+        try {
+            val engineC = SyncEngine(dbC, transport, ksC, deviceIdProvider = { "dev_C" }, deviceNameProvider = { "جهاز C" })
+            engineC.connectToExistingStore(token, password).getOrThrow()
+
+            // 1. Device A adds image X, syncs metadata to B and C, and uploads encrypted blobs.
+            val imageBytes = makeJpeg(Color.CYAN)
+            val assetA = repoA.addProductImageBytes("prod_b_1", imageBytes, "shared.jpg", adminA)
+            assertTrue(engineA.syncNow(token).isSuccess)
+            assertTrue(engineB.syncNow(token).isSuccess)
+            assertTrue(engineC.syncNow(token).isSuccess)
+
+            val syncA = MediaSyncCoordinator(dbA, storageA, prefsA, transport, ksA, clock = { fakeNow })
+            val syncB = MediaSyncCoordinator(dbB, storageB, prefsB, transport, ksB, clock = { fakeNow }, logStore = logStoreB)
+            val syncC = MediaSyncCoordinator(dbC, storageC, prefsC, transport, ksC, clock = { fakeNow })
+
+            syncA.syncMedia(token).getOrThrow()
+            // B downloads both thumb and full -> B's media_local_state now has uploadedFull=true & uploadedThumb=true
+            prefsB.autoDownloadFullImages = true
+            val bInit = syncB.syncMedia(token).getOrThrow()
+            assertEquals(1, bInit.downloadedThumbs)
+            assertEquals(1, bInit.downloadedFulls)
+            assertTrue(storageB.hasFull(assetA.contentHash))
+            assertTrue(storageB.hasThumb(assetA.thumbHash))
+            val stateBBefore = dbB.mediaDao().getLocalState(assetA.contentHash)!!
+            assertTrue(stateBBefore.uploadedFull)
+
+            // 2. Device A soft-deletes image X and syncs metadata to Drive (B is offline!).
+            dbA.mediaDao().softDeleteAsset(assetA.id, updatedAt = fakeNow, deviceId = "dev_A")
+            assertTrue(engineA.syncNow(token).isSuccess)
+
+            // 3. Advance 35 days -> A cleans up orphaned blobs on Drive and A's disk.
+            fakeNow += 35L * 24L * 60L * 60L * 1000L
+            val cleanupRes = syncA.syncMedia(token).getOrThrow()
+            assertTrue(cleanupRes.deletedOrphans >= 1)
+            assertTrue(transport.listFiles(token, DriveProtocolCodec.mediaFileName(assetA.contentHash), null).files.isEmpty())
+            assertTrue(transport.listFiles(token, DriveProtocolCodec.thumbFileName(assetA.thumbHash), null).files.isEmpty())
+
+            // 4. Device B (still offline) adds the EXACT same image bytes again as a new live asset.
+            val assetB = repoB.addProductImageBytes("prod_b_1", imageBytes, "shared_readded.jpg", adminA)
+            assertEquals(assetA.contentHash, assetB.contentHash)
+            assertEquals(assetA.thumbHash, assetB.thumbHash)
+            // Note: B's local state STILL falsely says uploaded=true from step 1!
+            assertTrue(dbB.mediaDao().getLocalState(assetB.contentHash)!!.uploadedFull)
+
+            // 5. Device B comes back online and syncs metadata + media.
+            assertTrue(engineB.syncNow(token).isSuccess)
+            val bReconcile = syncB.syncMedia(token).getOrThrow()
+            assertEquals(2, bReconcile.reconciledMissingCount)
+            assertEquals(1, bReconcile.uploadedThumbs)
+            assertEquals(1, bReconcile.uploadedFulls)
+            assertEquals(0, bReconcile.failedCount)
+            assertTrue(logStoreB.getEntries().any { it.operation == "reconcile_full" })
+            assertTrue(logStoreB.getEntries().any { it.operation == "reconcile_thumb" })
+            assertTrue(logStoreB.getEntries().any { it.operation == "reupload_full_ok" })
+            assertTrue(logStoreB.getEntries().any { it.operation == "reupload_thumb_ok" })
+
+            // 6. Second cycle on B is strictly idempotent (no duplicate reset or re-upload).
+            val bSecond = syncB.syncMedia(token).getOrThrow()
+            assertEquals(0, bSecond.reconciledMissingCount)
+            assertEquals(0, bSecond.uploadedThumbs)
+            assertEquals(0, bSecond.uploadedFulls)
+
+            // 7. Device A syncs B's live asset metadata and runs cleanup -> MUST NOT delete live blob!
+            assertTrue(engineA.syncNow(token).isSuccess)
+            val aAfter = syncA.syncMedia(token).getOrThrow()
+            assertEquals(0, aAfter.deletedOrphans)
+            assertEquals(1, transport.listFiles(token, DriveProtocolCodec.mediaFileName(assetB.contentHash), null).files.size)
+
+            // 8. Device C syncs metadata and downloads BOTH thumb and full verified by SHA-256.
+            assertTrue(engineC.syncNow(token).isSuccess)
+            val cRes = syncC.syncMedia(token, forceDownloadFull = true).getOrThrow()
+            assertEquals(1, cRes.downloadedThumbs)
+            assertEquals(1, cRes.downloadedFulls)
+            assertTrue(storageC.hasThumb(assetB.thumbHash))
+            assertTrue(storageC.hasFull(assetB.contentHash))
+            assertEquals(assetB.contentHash, MediaStorage.sha256Hex(storageC.fullFile(assetB.contentHash).readBytes()))
+        } finally {
+            dbC.close()
+            dirC.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `reconcile retries missing remote blob once without duplicate reset logs on failure`() = runBlocking {
+        val logStore = SyncLogStore()
+        val asset = repoA.addProductImageBytes("prod_b_1", makeJpeg(Color.YELLOW), "retry.jpg", adminA)
+        val syncA = MediaSyncCoordinator(dbA, storageA, prefsA, transport, ksA, logStore = logStore)
+        syncA.syncMedia(token).getOrThrow()
+
+        // Simulate blob disappearing on Drive while local state still says uploaded=true
+        transport.listFiles(token, DriveProtocolCodec.mediaFileName(asset.contentHash), null).files.forEach {
+            transport.deleteFile(token, it.id)
+        }
+
+        var failUpload = true
+        var uploadAttempts = 0
+        val flaky = object : DriveSyncTransport by transport {
+            override suspend fun uploadFile(
+                accessToken: String,
+                name: String,
+                mimeType: String,
+                bytes: ByteArray,
+                existingFileId: String?,
+                appProperties: Map<String, String>
+            ): DriveSyncFile {
+                if (name.startsWith(DriveProtocolCodec.MEDIA_FILE_PREFIX)) {
+                    uploadAttempts++
+                    if (failUpload) throw IOException("Transient failure")
+                }
+                return transport.uploadFile(accessToken, name, mimeType, bytes, existingFileId, appProperties)
+            }
+        }
+        val flakySync = MediaSyncCoordinator(dbA, storageA, prefsA, flaky, ksA, maxRetryAttempts = 2, retryBaseDelayMs = 5L, logStore = logStore)
+
+        // First cycle: resets uploadedFull once, retries with backoff (2 attempts), logs failure
+        val r1 = flakySync.syncMedia(token).getOrThrow()
+        assertEquals(1, r1.reconciledMissingCount)
+        assertEquals(1, r1.failedCount)
+        assertEquals(2, uploadAttempts)
+        assertFalse(dbA.mediaDao().getLocalState(asset.contentHash)!!.uploadedFull)
+
+        // Second cycle while still failing: does NOT reset/log reconcile_full again
+        val r2 = flakySync.syncMedia(token).getOrThrow()
+        assertEquals(0, r2.reconciledMissingCount)
+        assertEquals(1, logStore.getEntries().count { it.operation == "reconcile_full" })
+
+        // Recovery uploads cleanly and marks uploaded=true
+        failUpload = false
+        val r3 = flakySync.syncMedia(token).getOrThrow()
+        assertEquals(0, r3.failedCount)
+        assertEquals(1, r3.uploadedFulls)
+        assertTrue(dbA.mediaDao().getLocalState(asset.contentHash)!!.uploadedFull)
+    }
 }

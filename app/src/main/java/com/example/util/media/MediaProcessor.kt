@@ -5,15 +5,19 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
+import android.os.Build
 import android.os.ParcelFileDescriptor
+import androidx.annotation.RequiresApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
+import java.nio.ByteBuffer
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -35,13 +39,18 @@ data class ProcessedMedia(
 /**
  * معالج وسائط واحد قابل للاختبار يعمل خارج الخيط الرئيسي:
  * - يتحقق من حدود الحجم والأبعاد قبل فك التشفير لمنع OOM.
- * - يقرأ اتجاه EXIF (1..8) بدون تبعية خارجية (Pure Kotlin JPEG APP1 parser).
+ * - يدعم JPEG وPNG وWebP وHEIC/HEIF:
+ *   - للـ JPEG: يقرأ اتجاه EXIF (1..8) بدون تبعية خارجية (Pure Kotlin APP1 parser) عبر `BitmapFactory` مع الحفاظ على المخرجات الحالية حرفياً.
+ *   - للـ PNG وWebP وHEIC/HEIF (على أندرويد 9+ / API 28+): يستخدم `ImageDecoder` مع تصحيح الاتجاه التلقائي (`OnHeaderListener` لفحص الحدود قبل التخصيص).
+ *   - على الإصدارات الأقدم من أندرويد 9: يستخدم `BitmapFactory` مع رسالة عربية واضحة إن تعذر فك HEIC/HEIF.
  * - يعيد الرسم والضغط في Bitmap جديدة → يحذف 100% من بيانات EXIF/GPS/XMP تلقائياً.
  * - يضغط صور المنتجات (1024px, JPEG 80%) والمستندات (1600px, JPEG 80%) والمصغّرات (256px, JPEG 75%).
  * - يحسب بصمة SHA-256 الحتمية.
  * - يتحقق من ملفات PDF ويحسب `pageCount` ويولّد مصغّرة من الصفحة الأولى عبر `PdfRenderer`.
  */
 object MediaProcessor {
+
+    enum class ImageFormat { JPEG, PNG, WEBP, HEIF, GIF, BMP, UNKNOWN }
 
     const val PRODUCT_MAX_DIMENSION_PX = 1024
     const val DOCUMENT_MAX_DIMENSION_PX = 1600
@@ -103,49 +112,59 @@ object MediaProcessor {
             throw IllegalArgumentException("حجم الصورة يتجاوز الحد الأقصى المسموح (${MAX_SOURCE_IMAGE_BYTES / (1024 * 1024)} ميجابايت)")
         }
 
-        if (!hasSupportedImageHeader(sourceBytes)) {
+        val format = detectImageFormat(sourceBytes)
+        if (format == ImageFormat.UNKNOWN) {
             throw IllegalArgumentException("تعذر قراءة الصورة؛ تأكد من أنها ملف صورة سليم")
         }
 
-        // 1. Read bounds ONLY first (zero pixel memory allocated)
-        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(sourceBytes, 0, sourceBytes.size, boundsOpts)
-        val rawW = boundsOpts.outWidth
-        val rawH = boundsOpts.outHeight
-        if (rawW <= 0 || rawH <= 0) {
-            throw IllegalArgumentException("تعذر قراءة الصورة؛ تأكد من أنها ملف صورة سليم")
-        }
-        if (rawW > MAX_SOURCE_DIMENSION_PX || rawH > MAX_SOURCE_DIMENSION_PX) {
-            throw IllegalArgumentException("أبعاد الصورة ضخمة جداً (${rawW}×${rawH})؛ الحد الأقصى $MAX_SOURCE_DIMENSION_PX بكسل")
-        }
-        if (rawW.toLong() * rawH.toLong() > MAX_SOURCE_PIXELS) {
-            throw IllegalArgumentException("دقة الصورة ضخمة جداً (${rawW}×${rawH})؛ اختر صورة أصغر لتفادي نفاد الذاكرة")
-        }
+        val useImageDecoder = format != ImageFormat.JPEG && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
 
-        // 2. Parse EXIF orientation before stripping
-        val orientation = parseExifOrientation(sourceBytes)
-
-        // 3. Decode with safe power-of-two inSampleSize
-        val sampleSize = calculateInSampleSize(rawW, rawH, maxDimensionPx)
-        val decodeOpts = BitmapFactory.Options().apply {
-            inSampleSize = sampleSize
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-            inMutable = false
-        }
-        val sampled = BitmapFactory.decodeByteArray(sourceBytes, 0, sourceBytes.size, decodeOpts)
-            ?: throw IllegalArgumentException("تعذر فك ترميز الصورة")
-
+        var sampled: Bitmap? = null
         var oriented: Bitmap? = null
         var fullBitmap: Bitmap? = null
         var thumbBitmap: Bitmap? = null
         try {
-            // 4. Apply EXIF rotation/flip
-            oriented = applyExifOrientation(sampled, orientation)
-            if (oriented !== sampled) sampled.recycle()
+            if (useImageDecoder) {
+                // On Android 9+ (API 28+), ImageDecoder natively decodes HEIC/HEIF, WebP, PNG
+                // and applies EXIF / HEIF rotation & mirroring automatically.
+                oriented = decodeWithImageDecoder(sourceBytes, format, maxDimensionPx)
+            } else {
+                // JPEG (preserves exact existing output & 1..8 orientation parser) and pre-Pie fallback.
+                // 1. Read bounds ONLY first (zero pixel memory allocated)
+                val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(sourceBytes, 0, sourceBytes.size, boundsOpts)
+                validateImageBounds(boundsOpts.outWidth, boundsOpts.outHeight, format)
+
+                // 2. Parse EXIF orientation before stripping (JPEG only; returns NORMAL for non-JPEG)
+                val orientation = parseExifOrientation(sourceBytes)
+
+                // 3. Decode with safe power-of-two inSampleSize
+                val sampleSize = calculateInSampleSize(boundsOpts.outWidth, boundsOpts.outHeight, maxDimensionPx)
+                val decodeOpts = BitmapFactory.Options().apply {
+                    inSampleSize = sampleSize
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                    inMutable = false
+                }
+                val decoded = BitmapFactory.decodeByteArray(sourceBytes, 0, sourceBytes.size, decodeOpts)
+                    ?: throw unsupportedOrCorruptImageException(format)
+                sampled = decoded
+
+                // 4. Apply EXIF rotation/flip
+                oriented = applyExifOrientation(decoded, orientation)
+                if (oriented !== decoded) {
+                    decoded.recycle()
+                    sampled = null
+                }
+            }
+
+            val orientedBmp = oriented ?: throw unsupportedOrCorruptImageException(format)
 
             // 5. Scale down longest edge strictly to maxDimensionPx (never upscale)
-            fullBitmap = scaleDownIfNeeded(oriented, maxDimensionPx)
-            if (fullBitmap !== oriented) oriented.recycle()
+            fullBitmap = scaleDownIfNeeded(orientedBmp, maxDimensionPx)
+            if (fullBitmap !== orientedBmp) {
+                orientedBmp.recycle()
+                oriented = null
+            }
 
             // Flatten transparency onto white background so JPEG never turns alpha black
             val flattenedFull = if (fullBitmap.hasAlpha()) {
@@ -177,7 +196,53 @@ object MediaProcessor {
             if (thumbBitmap != null && thumbBitmap !== fullBitmap && !thumbBitmap.isRecycled) thumbBitmap.recycle()
             if (fullBitmap != null && !fullBitmap.isRecycled) fullBitmap.recycle()
             if (oriented != null && oriented !== fullBitmap && oriented !== sampled && !oriented.isRecycled) oriented.recycle()
-            if (!sampled.isRecycled) sampled.recycle()
+            if (sampled != null && !sampled.isRecycled) sampled.recycle()
+        }
+    }
+
+    private fun validateImageBounds(rawW: Int, rawH: Int, format: ImageFormat) {
+        if (rawW <= 0 || rawH <= 0) {
+            throw unsupportedOrCorruptImageException(format)
+        }
+        if (rawW > MAX_SOURCE_DIMENSION_PX || rawH > MAX_SOURCE_DIMENSION_PX) {
+            throw IllegalArgumentException("أبعاد الصورة ضخمة جداً (${rawW}×${rawH})؛ الحد الأقصى $MAX_SOURCE_DIMENSION_PX بكسل")
+        }
+        if (rawW.toLong() * rawH.toLong() > MAX_SOURCE_PIXELS) {
+            throw IllegalArgumentException("دقة الصورة ضخمة جداً (${rawW}×${rawH})؛ اختر صورة أصغر لتفادي نفاد الذاكرة")
+        }
+    }
+
+    private fun unsupportedOrCorruptImageException(format: ImageFormat): IllegalArgumentException {
+        return if (format == ImageFormat.HEIF && Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+            IllegalArgumentException("صيغة HEIC/HEIF تتطلب أندرويد 9 أو أحدث")
+        } else {
+            IllegalArgumentException("تعذر قراءة الصورة؛ تأكد من أنها ملف صورة سليم")
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.P)
+    private fun decodeWithImageDecoder(
+        sourceBytes: ByteArray,
+        format: ImageFormat,
+        maxDimensionPx: Int
+    ): Bitmap {
+        val source = ImageDecoder.createSource(ByteBuffer.wrap(sourceBytes))
+        return try {
+            ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                val rawW = info.size.width
+                val rawH = info.size.height
+                validateImageBounds(rawW, rawH, format)
+                val sampleSize = calculateInSampleSize(rawW, rawH, maxDimensionPx)
+                if (sampleSize > 1) {
+                    decoder.setTargetSampleSize(sampleSize)
+                }
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                decoder.isMutableRequired = false
+            }
+        } catch (e: IllegalArgumentException) {
+            throw e
+        } catch (e: Exception) {
+            throw IllegalArgumentException("تعذر فك ترميز الصورة؛ تأكد من أنها ملف صورة سليم", e)
         }
     }
 
@@ -290,32 +355,55 @@ object MediaProcessor {
         }
     }
 
-    fun hasSupportedImageHeader(bytes: ByteArray): Boolean {
-        if (bytes.size < 12) return false
+    private val HEIF_BRANDS = setOf(
+        "heic", "heix", "hevc", "hevx", "heim", "heis", "hevm", "hevs",
+        "mif1", "msf1", "avif", "avis"
+    )
+
+    fun detectImageFormat(bytes: ByteArray): ImageFormat {
+        if (bytes.size < 12) return ImageFormat.UNKNOWN
         // JPEG: FF D8 FF
-        if (bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() && bytes[2] == 0xFF.toByte()) return true
+        if (bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() && bytes[2] == 0xFF.toByte()) {
+            return ImageFormat.JPEG
+        }
         // PNG: 89 50 4E 47 0D 0A 1A 0A
         if (bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte() &&
-            bytes[2] == 0x4E.toByte() && bytes[3] == 0x47.toByte()
-        ) return true
+            bytes[2] == 0x4E.toByte() && bytes[3] == 0x47.toByte() &&
+            bytes[4] == 0x0D.toByte() && bytes[5] == 0x0A.toByte() &&
+            bytes[6] == 0x1A.toByte() && bytes[7] == 0x0A.toByte()
+        ) {
+            return ImageFormat.PNG
+        }
         // WebP: RIFF....WEBP
         if (bytes[0] == 'R'.code.toByte() && bytes[1] == 'I'.code.toByte() &&
             bytes[2] == 'F'.code.toByte() && bytes[3] == 'F'.code.toByte() &&
             bytes[8] == 'W'.code.toByte() && bytes[9] == 'E'.code.toByte() &&
             bytes[10] == 'B'.code.toByte() && bytes[11] == 'P'.code.toByte()
-        ) return true
+        ) {
+            return ImageFormat.WEBP
+        }
         // GIF: GIF8
         if (bytes[0] == 'G'.code.toByte() && bytes[1] == 'I'.code.toByte() &&
             bytes[2] == 'F'.code.toByte() && bytes[3] == '8'.code.toByte()
-        ) return true
+        ) {
+            return ImageFormat.GIF
+        }
         // BMP: BM
-        if (bytes[0] == 'B'.code.toByte() && bytes[1] == 'M'.code.toByte()) return true
-        // HEIF/AVIF (ISO BMFF): ....ftyp
+        if (bytes[0] == 'B'.code.toByte() && bytes[1] == 'M'.code.toByte()) {
+            return ImageFormat.BMP
+        }
+        // HEIF/HEIC/AVIF (ISO BMFF): ....ftyp<brand>
         if (bytes[4] == 'f'.code.toByte() && bytes[5] == 't'.code.toByte() &&
             bytes[6] == 'y'.code.toByte() && bytes[7] == 'p'.code.toByte()
-        ) return true
-        return false
+        ) {
+            val brand = String(bytes, 8, 4, Charsets.US_ASCII).lowercase()
+            if (brand in HEIF_BRANDS) return ImageFormat.HEIF
+        }
+        return ImageFormat.UNKNOWN
     }
+
+    fun hasSupportedImageHeader(bytes: ByteArray): Boolean =
+        detectImageFormat(bytes) != ImageFormat.UNKNOWN
 
     fun hasPdfMagicHeader(bytes: ByteArray): Boolean {
         if (bytes.size < 5) return false
@@ -373,24 +461,39 @@ object MediaProcessor {
     }
 
     private fun applyExifOrientation(src: Bitmap, orientation: Int): Bitmap {
+        val w = src.width.toFloat()
+        val h = src.height.toFloat()
         val matrix = Matrix()
         when (orientation) {
-            ORIENTATION_FLIP_HORIZONTAL -> matrix.setScale(-1f, 1f)
-            ORIENTATION_ROTATE_180 -> matrix.setRotate(180f)
-            ORIENTATION_FLIP_VERTICAL -> {
+            ORIENTATION_FLIP_HORIZONTAL -> {
+                matrix.setScale(-1f, 1f)
+                matrix.postTranslate(w, 0f)
+            }
+            ORIENTATION_ROTATE_180 -> {
                 matrix.setRotate(180f)
-                matrix.postScale(-1f, 1f)
+                matrix.postTranslate(w, h)
+            }
+            ORIENTATION_FLIP_VERTICAL -> {
+                matrix.setScale(1f, -1f)
+                matrix.postTranslate(0f, h)
             }
             ORIENTATION_TRANSPOSE -> {
                 matrix.setRotate(90f)
                 matrix.postScale(-1f, 1f)
             }
-            ORIENTATION_ROTATE_90 -> matrix.setRotate(90f)
+            ORIENTATION_ROTATE_90 -> {
+                matrix.setRotate(90f)
+                matrix.postTranslate(h, 0f)
+            }
             ORIENTATION_TRANSVERSE -> {
                 matrix.setRotate(-90f)
                 matrix.postScale(-1f, 1f)
+                matrix.postTranslate(h, w)
             }
-            ORIENTATION_ROTATE_270 -> matrix.setRotate(-90f)
+            ORIENTATION_ROTATE_270 -> {
+                matrix.setRotate(-90f)
+                matrix.postTranslate(0f, w)
+            }
             else -> return src
         }
         return Bitmap.createBitmap(src, 0, 0, src.width, src.height, matrix, true)

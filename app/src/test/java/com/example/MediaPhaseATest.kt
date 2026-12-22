@@ -169,6 +169,148 @@ class MediaPhaseATest {
     }
 
     @Test
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    fun `all 8 JPEG EXIF orientations apply exact transform and strip EXIF`() {
+        // Asymmetric 60x40 image so rotation/flip changes are unambiguous:
+        // Top-Left = RED, Top-Right = GREEN, Bottom-Left = BLUE, Bottom-Right = YELLOW
+        val w = 60
+        val h = 40
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val c = when {
+                    y < h / 2 && x < w / 2 -> Color.RED
+                    y < h / 2 && x >= w / 2 -> Color.GREEN
+                    y >= h / 2 && x < w / 2 -> Color.BLUE
+                    else -> Color.YELLOW
+                }
+                bmp.setPixel(x, y, c)
+            }
+        }
+        val baseOut = ByteArrayOutputStream()
+        bmp.compress(Bitmap.CompressFormat.JPEG, 95, baseOut)
+        bmp.recycle()
+        val baseJpeg = baseOut.toByteArray()
+
+        // Expected dimensions for each EXIF orientation 1..8
+        val expectedDims = mapOf(
+            MediaProcessor.ORIENTATION_NORMAL to (w to h),
+            MediaProcessor.ORIENTATION_FLIP_HORIZONTAL to (w to h),
+            MediaProcessor.ORIENTATION_ROTATE_180 to (w to h),
+            MediaProcessor.ORIENTATION_FLIP_VERTICAL to (w to h),
+            MediaProcessor.ORIENTATION_TRANSPOSE to (h to w),
+            MediaProcessor.ORIENTATION_ROTATE_90 to (h to w),
+            MediaProcessor.ORIENTATION_TRANSVERSE to (h to w),
+            MediaProcessor.ORIENTATION_ROTATE_270 to (h to w)
+        )
+        // Expected Top-Left corner color name after applying orientation
+        val expectedTopLeft = mapOf(
+            MediaProcessor.ORIENTATION_NORMAL to "RED",
+            MediaProcessor.ORIENTATION_FLIP_HORIZONTAL to "GREEN",
+            MediaProcessor.ORIENTATION_ROTATE_180 to "YELLOW",
+            MediaProcessor.ORIENTATION_FLIP_VERTICAL to "BLUE",
+            MediaProcessor.ORIENTATION_TRANSPOSE to "RED",
+            MediaProcessor.ORIENTATION_ROTATE_90 to "BLUE",
+            MediaProcessor.ORIENTATION_TRANSVERSE to "YELLOW",
+            MediaProcessor.ORIENTATION_ROTATE_270 to "GREEN"
+        )
+
+        fun classifyColor(pixel: Int): String {
+            val r = Color.red(pixel)
+            val g = Color.green(pixel)
+            val b = Color.blue(pixel)
+            return when {
+                r > 150 && g < 100 && b < 100 -> "RED"
+                g > 150 && r < 100 && b < 100 -> "GREEN"
+                b > 150 && r < 100 && g < 100 -> "BLUE"
+                r > 150 && g > 150 && b < 100 -> "YELLOW"
+                else -> "OTHER($r,$g,$b)"
+            }
+        }
+
+        for (orientation in 1..8) {
+            val jpegLE = injectExifOrientation(baseJpeg, orientation, littleEndian = true)
+            val jpegBE = injectExifOrientation(baseJpeg, orientation, littleEndian = false)
+            assertEquals("LE parse mismatch for $orientation", orientation, MediaProcessor.parseExifOrientation(jpegLE))
+            assertEquals("BE parse mismatch for $orientation", orientation, MediaProcessor.parseExifOrientation(jpegBE))
+
+            val processed = MediaProcessor.processImageBytes(jpegLE, MediaProcessor.PRODUCT_MAX_DIMENSION_PX)
+            assertFalse("EXIF must be stripped for orientation=$orientation", MediaProcessor.containsExifSegment(processed.fullBytes))
+            assertFalse("Thumb EXIF must be stripped for orientation=$orientation", MediaProcessor.containsExifSegment(processed.thumbBytes))
+            assertEquals("image/jpeg", processed.mime)
+
+            val (expW, expH) = expectedDims.getValue(orientation)
+            assertEquals("Width mismatch for orientation=$orientation", expW, processed.width)
+            assertEquals("Height mismatch for orientation=$orientation", expH, processed.height)
+
+            val decoded = android.graphics.BitmapFactory.decodeByteArray(processed.fullBytes, 0, processed.fullBytes.size)
+            assertNotNull(decoded)
+            // Sample well inside the top-left quadrant away from JPEG block edges
+            val tlColor = classifyColor(decoded!!.getPixel(4, 4))
+            decoded.recycle()
+            assertEquals("Top-left color mismatch for orientation=$orientation", expectedTopLeft.getValue(orientation), tlColor)
+        }
+    }
+
+    @Test
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    fun `supports PNG WebP and detects HEIF brands while stripping metadata and rejecting MP4`() {
+        // Synthetic PNG with transparent top-left quadrant & blue bottom-right
+        val pngBmp = Bitmap.createBitmap(80, 60, Bitmap.Config.ARGB_8888)
+        pngBmp.eraseColor(Color.TRANSPARENT)
+        for (y in 30 until 60) {
+            for (x in 40 until 80) {
+                pngBmp.setPixel(x, y, Color.BLUE)
+            }
+        }
+        val pngOut = ByteArrayOutputStream()
+        pngBmp.compress(Bitmap.CompressFormat.PNG, 100, pngOut)
+        val pngBytes = pngOut.toByteArray()
+        assertEquals(MediaProcessor.ImageFormat.PNG, MediaProcessor.detectImageFormat(pngBytes))
+        val pngProcessed = MediaProcessor.processImageBytes(pngBytes, MediaProcessor.PRODUCT_MAX_DIMENSION_PX)
+        assertEquals("image/jpeg", pngProcessed.mime)
+        assertEquals(80, pngProcessed.width)
+        assertEquals(60, pngProcessed.height)
+        assertFalse(MediaProcessor.containsExifSegment(pngProcessed.fullBytes))
+        // Transparent top-left should be flattened onto white (not black)
+        val pngDecoded = android.graphics.BitmapFactory.decodeByteArray(pngProcessed.fullBytes, 0, pngProcessed.fullBytes.size)
+        val tl = pngDecoded.getPixel(5, 5)
+        pngDecoded.recycle()
+        assertTrue("Expected flattened white background, got r=${Color.red(tl)} g=${Color.green(tl)} b=${Color.blue(tl)}", Color.red(tl) > 220 && Color.green(tl) > 220 && Color.blue(tl) > 220)
+
+        // Synthetic WebP (WEBP_LOSSY on API 30+, fallback WEBP)
+        val webpOut = ByteArrayOutputStream()
+        val webpFormat = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            Bitmap.CompressFormat.WEBP_LOSSY
+        } else {
+            @Suppress("DEPRECATION")
+            Bitmap.CompressFormat.WEBP
+        }
+        pngBmp.eraseColor(Color.GREEN)
+        pngBmp.compress(webpFormat, 85, webpOut)
+        pngBmp.recycle()
+        val webpBytes = webpOut.toByteArray()
+        assertEquals(MediaProcessor.ImageFormat.WEBP, MediaProcessor.detectImageFormat(webpBytes))
+        val webpProcessed = MediaProcessor.processImageBytes(webpBytes, MediaProcessor.PRODUCT_MAX_DIMENSION_PX)
+        assertEquals("image/jpeg", webpProcessed.mime)
+        assertEquals(80, webpProcessed.width)
+        assertEquals(60, webpProcessed.height)
+        assertFalse(MediaProcessor.containsExifSegment(webpProcessed.fullBytes))
+        assertTrue(MediaStorage.isValidHash(webpProcessed.fullHash))
+
+        // Header checks: HEIF/HEIC/AVIF accepted; MP4 video rejected
+        val heicHeader = byteArrayOf(0, 0, 0, 24, 'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte(), 'h'.code.toByte(), 'e'.code.toByte(), 'i'.code.toByte(), 'c'.code.toByte())
+        val mif1Header = byteArrayOf(0, 0, 0, 24, 'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte(), 'm'.code.toByte(), 'i'.code.toByte(), 'f'.code.toByte(), '1'.code.toByte())
+        val avifHeader = byteArrayOf(0, 0, 0, 24, 'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte(), 'a'.code.toByte(), 'v'.code.toByte(), 'i'.code.toByte(), 'f'.code.toByte())
+        val mp4Header = byteArrayOf(0, 0, 0, 24, 'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte(), 'i'.code.toByte(), 's'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte())
+        assertEquals(MediaProcessor.ImageFormat.HEIF, MediaProcessor.detectImageFormat(heicHeader))
+        assertEquals(MediaProcessor.ImageFormat.HEIF, MediaProcessor.detectImageFormat(mif1Header))
+        assertEquals(MediaProcessor.ImageFormat.HEIF, MediaProcessor.detectImageFormat(avifHeader))
+        assertEquals(MediaProcessor.ImageFormat.UNKNOWN, MediaProcessor.detectImageFormat(mp4Header))
+        assertFalse(MediaProcessor.hasSupportedImageHeader(mp4Header))
+    }
+
+    @Test
     fun `rejects empty corrupt and oversized images safely without OOM`() {
         try {
             MediaProcessor.processImageBytes(ByteArray(0))

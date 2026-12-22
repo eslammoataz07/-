@@ -118,7 +118,8 @@ class MatgariApp : Application(), ImageLoaderFactory {
             storage = mediaStorage,
             prefs = mediaPrefs,
             transport = driveSyncTransport,
-            keyStore = syncKeyStore
+            keyStore = syncKeyStore,
+            logStore = syncLogStore
         )
     }
 
