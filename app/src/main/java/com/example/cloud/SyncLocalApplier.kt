@@ -222,6 +222,8 @@ class SyncLocalApplier(
                 queryInventoryCountItemById(entityId)?.let { FullSyncCodec.encodeInventoryCountItem(it) }
             SyncTableRegistry.TABLE_AUDIT_LOGS ->
                 queryAuditLogById(entityId)?.let { FullSyncCodec.encodeAuditLog(it) }
+            SyncTableRegistry.TABLE_DAMAGED_STOCK_ENTRIES ->
+                db.damagedStockDao().getEntryById(entityId)?.let { FullSyncCodec.encodeDamagedStockEntry(it) }
 
             // Events
             SyncTableRegistry.TABLE_SYNC_EVENTS ->
@@ -374,6 +376,10 @@ class SyncLocalApplier(
                 SyncTableRegistry.TABLE_AUDIT_LOGS ->
                     db.auditLogDao().getAllLogs().first().take(MAX_SNAPSHOT_AUDIT_LOGS).forEach {
                         lines.add(SyncLogLine(spec.tableName, it.id, "UPSERT", hlc, deviceId, it.timestamp, FullSyncCodec.encodeAuditLog(it)))
+                    }
+                SyncTableRegistry.TABLE_DAMAGED_STOCK_ENTRIES ->
+                    db.damagedStockDao().getAllEntriesSync().forEach {
+                        lines.add(SyncLogLine(spec.tableName, it.id, "UPSERT", hlc, it.deviceId.ifBlank { deviceId }, it.createdAt, FullSyncCodec.encodeDamagedStockEntry(it)))
                     }
                 SyncTableRegistry.TABLE_SYNC_EVENTS ->
                     db.syncDao().getAllEvents().forEach {
@@ -1041,6 +1047,14 @@ class SyncLocalApplier(
                 if (queryAuditLogById(line.id) != null) return SingleLineOutcome(false)
                 val decoded = FullSyncCodec.decodeAuditLog(payload)
                 db.auditLogDao().insertLog(decoded)
+                SingleLineOutcome(true)
+            }
+
+            SyncTableRegistry.TABLE_DAMAGED_STOCK_ENTRIES -> {
+                if (db.damagedStockDao().getEntryById(line.id) != null) return SingleLineOutcome(false)
+                val decoded = FullSyncCodec.decodeDamagedStockEntry(payload)
+                db.damagedStockDao().insertEntryIgnore(decoded)
+                if (decoded.productId.isNotBlank()) affected.productIds.add(decoded.productId)
                 SingleLineOutcome(true)
             }
 

@@ -149,6 +149,18 @@ fun CustomerProfileScreen(
                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
+                if (com.example.data.model.CustomerPricing.isMerchant(customer)) {
+                    StatusBadge(
+                        text = "تاجر • ${com.example.data.model.CustomerPricing.effectiveTierForCustomer(customer).labelAr}",
+                        color = Color(0xFF1565C0)
+                    )
+                }
+                if (customer.defaultDiscountPercent > 0.0) {
+                    StatusBadge(
+                        text = "خصم افتراضي ${customer.defaultDiscountPercent}%",
+                        color = Color(0xFF6A1B9A)
+                    )
+                }
                 if (customer.isUnreliable) {
                     StatusBadge(text = "⚠️ عميل غير ملتزم", color = Color(0xFFD97706))
                 }
@@ -593,10 +605,16 @@ fun CustomerProfileScreen(
 
     if (showCatalogDialog) {
         val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
+        val suggestedTier = when (com.example.data.model.CustomerPricing.effectiveTierForCustomer(customer)) {
+            com.example.data.model.PriceTier.WHOLESALE -> com.example.util.media.CardPriceTier.WHOLESALE
+            com.example.data.model.PriceTier.SPECIAL -> com.example.util.media.CardPriceTier.SPECIAL
+            com.example.data.model.PriceTier.RETAIL -> com.example.util.media.CardPriceTier.RETAIL
+        }
         com.example.ui.components.CatalogBuilderDialog(
             viewModel = viewModel,
             currentUser = currentUser,
             customerPhone = customer.phone.takeIf { it.isNotBlank() },
+            initialPriceTier = suggestedTier,
             onDismiss = { showCatalogDialog = false }
         )
     }

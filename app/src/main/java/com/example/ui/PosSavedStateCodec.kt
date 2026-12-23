@@ -66,6 +66,8 @@ object PosSavedStateCodec {
                     put("customJobDescription", item.customJobDescription)
                     put("customMaterials", matsArr)
                     put("notes", item.notes)
+                    put("priceTier", item.priceTier)
+                    put("priceTierHint", item.priceTierHint ?: JSONObject.NULL)
                 }
             )
         }
@@ -138,7 +140,13 @@ object PosSavedStateCodec {
                             customJobTitle = obj.optString("customJobTitle", ""),
                             customJobDescription = obj.optString("customJobDescription", ""),
                             customMaterials = mats,
-                            notes = obj.optString("notes", "")
+                            notes = obj.optString("notes", ""),
+                            priceTier = com.example.data.model.PriceTier.normalize(
+                                obj.optString("priceTier", com.example.data.model.PriceTier.RETAIL.name)
+                            ),
+                            priceTierHint = if (obj.has("priceTierHint") && !obj.isNull("priceTierHint")) {
+                                obj.optString("priceTierHint", "").ifBlank { null }
+                            } else null
                         )
                     )
                 }
@@ -162,6 +170,9 @@ object PosSavedStateCodec {
             put("creditDays", customer.creditDays)
             put("isUnreliable", customer.isUnreliable)
             put("unreliableReason", customer.unreliableReason)
+            put("customerType", customer.customerType)
+            put("defaultPriceTier", customer.defaultPriceTier)
+            put("defaultDiscountPercent", customer.defaultDiscountPercent)
             put("isActive", customer.isActive)
         }.toString()
     }
@@ -184,6 +195,9 @@ object PosSavedStateCodec {
                 creditDays = obj.optInt("creditDays", 0),
                 isUnreliable = obj.optBoolean("isUnreliable", false),
                 unreliableReason = obj.optString("unreliableReason", ""),
+                customerType = com.example.data.model.CustomerType.normalize(obj.optString("customerType", "RETAIL")),
+                defaultPriceTier = com.example.data.model.PriceTier.normalize(obj.optString("defaultPriceTier", "RETAIL")),
+                defaultDiscountPercent = obj.optDouble("defaultDiscountPercent", 0.0).coerceIn(0.0, 100.0),
                 isActive = obj.optBoolean("isActive", true)
             )
         }.getOrNull()

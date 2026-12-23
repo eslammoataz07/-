@@ -146,6 +146,10 @@ class LedgerRecomputer(private val db: AppDatabase) {
                         )
                         created++
                     }
+
+                    IntegrityEntityType.DAMAGED_PRODUCT -> {
+                        // Opening movements only apply to sellable stock/balances
+                    }
                 }
             }
             if (created > 0) {
@@ -330,6 +334,42 @@ class LedgerRecomputer(private val db: AppDatabase) {
                         entityId = productId,
                         titleAr = "مخزون سالب بعد دمج المزامنة: ${product.name}",
                         detailsAr = "أصبح رصيد الصنف «${product.name}» يساوي ${IntegrityChecker.formatNum(running, true)} بعد دمج عمليات الأجهزة. لم تُحذف أي فاتورة — يرجى مراجعة الجرد الفعلي وتسوية الفرق.",
+                        createdAt = now,
+                        resolved = false
+                    )
+                )
+                conflictsDetected++
+            }
+
+            // Detect damaged stock ledger overdraw conflict across devices (never delete any event!)
+            var damagedRunning = 0.0
+            var minDamagedRunning = 0.0
+            sqliteDb.query(
+                "SELECT kind, quantity FROM damaged_stock_entries WHERE productId = ? ORDER BY createdAt ASC, id ASC",
+                arrayOf(productId)
+            ).use { dc ->
+                while (dc.moveToNext()) {
+                    val dKind = dc.getString(0)
+                    val dQty = dc.getDouble(1)
+                    val delta = when (dKind) {
+                        DamagedStockKind.DAMAGE.name -> dQty
+                        DamagedStockKind.RESTORE.name, DamagedStockKind.WRITE_OFF.name -> -dQty
+                        else -> 0.0
+                    }
+                    damagedRunning = com.example.util.UnitPolicy.roundQty(damagedRunning + delta)
+                    if (damagedRunning < minDamagedRunning) minDamagedRunning = damagedRunning
+                }
+            }
+            if (minDamagedRunning < -0.0001 || damagedRunning < -0.0001) {
+                val damagedConflictId = "${SyncConflictEntity.TYPE_DAMAGED_STOCK_OVERDRAW}:$productId"
+                db.syncDao().upsertConflict(
+                    SyncConflictEntity(
+                        id = damagedConflictId,
+                        type = SyncConflictEntity.TYPE_DAMAGED_STOCK_OVERDRAW,
+                        entityType = SyncTableRegistry.TABLE_DAMAGED_STOCK_ENTRIES,
+                        entityId = productId,
+                        titleAr = "تجاوز رصيد التالف بعد المزامنة: ${product.name}",
+                        detailsAr = "تجاوزت عمليات الإعادة أو الإعدام رصيد التالف المتاح للصنف «${product.name}» (أدنى رصيد محسوب: ${IntegrityChecker.formatNum(minDamagedRunning, true)}). لم يُحذف أي سجل — يرجى المراجعة وتسوية الرصيد التالف.",
                         createdAt = now,
                         resolved = false
                     )

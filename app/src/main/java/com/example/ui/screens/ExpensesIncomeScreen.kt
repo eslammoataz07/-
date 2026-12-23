@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -27,7 +28,10 @@ import com.example.data.model.ExpenseEntity
 import com.example.data.model.IncomeEntity
 import com.example.ui.MainViewModel
 import com.example.ui.components.EmptyState
+import com.example.ui.components.FabSafeAnimatedVisibility
 import com.example.ui.components.dialogMaxWidth
+import com.example.ui.components.fabSafeBottomPadding
+import com.example.ui.components.rememberFabVisibility
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.flatMapLatest
 import java.text.SimpleDateFormat
@@ -95,6 +99,11 @@ fun ExpensesIncomeScreen(
     var showAddIncomeDialog by remember { mutableStateOf(false) }
     var expenseToDelete by remember { mutableStateOf<ExpenseEntity?>(null) }
     var incomeToDelete by remember { mutableStateOf<IncomeEntity?>(null) }
+    val expensesListState = rememberLazyListState()
+    val incomesListState = rememberLazyListState()
+    val expensesFabVisible = rememberFabVisibility(expensesListState)
+    val incomesFabVisible = rememberFabVisibility(incomesListState)
+    val fabVisible = if (selectedTab == 0) expensesFabVisible else incomesFabVisible
 
     Scaffold(
         topBar = {
@@ -108,16 +117,18 @@ fun ExpensesIncomeScreen(
             )
         },
         floatingActionButton = {
-            FloatingActionButton(
-                onClick = {
-                    if (selectedTab == 0) showAddExpenseDialog = true
-                    else showAddIncomeDialog = true
-                },
-                containerColor = if (selectedTab == 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
-                contentColor = Color.White,
-                modifier = Modifier.testTag("add_expense_income_fab")
-            ) {
-                Icon(Icons.Default.Add, contentDescription = null)
+            FabSafeAnimatedVisibility(visible = fabVisible) {
+                FloatingActionButton(
+                    onClick = {
+                        if (selectedTab == 0) showAddExpenseDialog = true
+                        else showAddIncomeDialog = true
+                    },
+                    containerColor = if (selectedTab == 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                    contentColor = Color.White,
+                    modifier = Modifier.testTag("add_expense_income_fab")
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = null)
+                }
             }
         }
     ) { padding ->
@@ -165,7 +176,13 @@ fun ExpensesIncomeScreen(
                     )
                 } else {
                     LazyColumn(
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                        state = expensesListState,
+                        contentPadding = PaddingValues(
+                            start = 16.dp,
+                            end = 16.dp,
+                            top = 8.dp,
+                            bottom = fabSafeBottomPadding()
+                        ),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         items(expenses, key = { it.id }, contentType = { "expense" }) { exp ->
@@ -200,7 +217,13 @@ fun ExpensesIncomeScreen(
                     )
                 } else {
                     LazyColumn(
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                        state = incomesListState,
+                        contentPadding = PaddingValues(
+                            start = 16.dp,
+                            end = 16.dp,
+                            top = 8.dp,
+                            bottom = fabSafeBottomPadding()
+                        ),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         items(incomes, key = { it.id }, contentType = { "income" }) { inc ->

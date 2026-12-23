@@ -180,6 +180,10 @@ class MainViewModel @JvmOverloads constructor(
     private val _posDiscount = MutableStateFlow(0.0)
     val posDiscount: StateFlow<Double> = _posDiscount.asStateFlow()
 
+    private val _posDefaultDiscountSuggestedPercent = MutableStateFlow<Double?>(null)
+    val posDefaultDiscountSuggestedPercent: StateFlow<Double?> = _posDefaultDiscountSuggestedPercent.asStateFlow()
+    private var posDiscountIsAutoMerchant: Boolean = false
+
     private val _posTaxEnabled = MutableStateFlow(false)
     val posTaxEnabled: StateFlow<Boolean> = _posTaxEnabled.asStateFlow()
 
@@ -821,16 +825,24 @@ class MainViewModel @JvmOverloads constructor(
             val existing = currentList[index]
             currentList[index] = existing.copy(quantity = existing.quantity + qtyToAdd)
         } else {
+            val requestedTier = com.example.data.model.CustomerPricing.effectiveTierForCustomer(_selectedCustomer.value)
+            val resolved = com.example.data.model.CustomerPricing.resolvePrice(product, requestedTier)
             currentList.add(
                 CartItem(
                     product = product,
                     quantity = qtyToAdd,
-                    unitPrice = product.sellPrice,
-                    itemType = product.itemType
+                    unitPrice = resolved.unitPrice,
+                    itemType = product.itemType,
+                    priceTier = resolved.appliedTier.name,
+                    priceTierHint = resolved.hint
                 )
             )
+            if (resolved.fellBackToRetail && !resolved.hint.isNullOrBlank()) {
+                showMessage("${resolved.hint} (${product.name})")
+            }
         }
         _cart.value = currentList
+        applyDefaultMerchantDiscountIfEligible(_selectedCustomer.value, currentList, onlyIfCartChanged = true)
         invalidateSaleAttemptId()
     }
 
@@ -896,12 +908,18 @@ class MainViewModel @JvmOverloads constructor(
                 item.copy(quantity = roundedQty, customMaterials = scaledMats)
             } else item
         }
+        if (posDiscountIsAutoMerchant) {
+            applyDefaultMerchantDiscountIfEligible(_selectedCustomer.value, _cart.value, onlyIfCartChanged = true)
+        }
         invalidateSaleAttemptId()
     }
 
     fun updateCartItemPrice(productId: String, newPrice: Double) {
         _cart.value = _cart.value.map {
             if (it.product.id == productId) it.copy(unitPrice = newPrice) else it
+        }
+        if (posDiscountIsAutoMerchant) {
+            applyDefaultMerchantDiscountIfEligible(_selectedCustomer.value, _cart.value, onlyIfCartChanged = true)
         }
         invalidateSaleAttemptId()
     }
@@ -922,6 +940,9 @@ class MainViewModel @JvmOverloads constructor(
 
     fun removeFromCart(productId: String) {
         _cart.value = _cart.value.filterNot { it.product.id == productId }
+        if (posDiscountIsAutoMerchant) {
+            applyDefaultMerchantDiscountIfEligible(_selectedCustomer.value, _cart.value, onlyIfCartChanged = true)
+        }
         invalidateSaleAttemptId()
     }
 
@@ -929,22 +950,119 @@ class MainViewModel @JvmOverloads constructor(
         _cart.value = emptyList()
         _selectedCustomer.value = null
         _posDiscount.value = 0.0
+        _posDefaultDiscountSuggestedPercent.value = null
+        posDiscountIsAutoMerchant = false
         invalidateSaleAttemptId()
     }
 
     fun selectCustomer(customer: CustomerEntity?) {
-        if (_selectedCustomer.value?.id != customer?.id) {
-            _selectedCustomer.value = customer
+        val prevId = _selectedCustomer.value?.id
+        val prevCust = _selectedCustomer.value
+        _selectedCustomer.value = customer
+        val requestedTier = com.example.data.model.CustomerPricing.effectiveTierForCustomer(customer)
+        val tierChanged = prevId != customer?.id ||
+            com.example.data.model.CustomerPricing.effectiveTierForCustomer(prevCust) != requestedTier
+        if (tierChanged && _cart.value.isNotEmpty()) {
+            val fallbackNames = mutableListOf<String>()
+            _cart.value = _cart.value.map { item ->
+                if (item.itemType == "CUSTOM_JOB") {
+                    item
+                } else {
+                    val resolved = com.example.data.model.CustomerPricing.resolvePrice(item.product, requestedTier)
+                    if (resolved.fellBackToRetail) fallbackNames.add(item.displayName)
+                    item.copy(
+                        unitPrice = resolved.unitPrice,
+                        priceTier = resolved.appliedTier.name,
+                        priceTierHint = resolved.hint
+                    )
+                }
+            }
+            if (fallbackNames.isNotEmpty()) {
+                val tierLabel = requestedTier.labelAr
+                showMessage("لا يوجد سعر $tierLabel لبعض الأصناف؛ تم استخدام سعر التجزئة: ${fallbackNames.take(3).joinToString("، ")}")
+            }
+        }
+        if (prevId != customer?.id) {
+            applyDefaultMerchantDiscountIfEligible(customer, _cart.value, onlyIfCartChanged = false)
             invalidateSaleAttemptId()
         } else {
-            _selectedCustomer.value = customer
             persistPosStateToSavedState()
+        }
+    }
+
+    fun setCartItemPriceTier(productId: String, tier: com.example.data.model.PriceTier) {
+        val user = currentUser.value
+        val canChangeTier = user == null || user.hasPermission(Permissions.POS_DISCOUNT)
+        if (!canChangeTier) {
+            showMessage("تغيير فئة السعر يتطلب صلاحية تطبيق الخصومات")
+            return
+        }
+        var fallbackHint: String? = null
+        _cart.value = _cart.value.map { item ->
+            if (item.product.id == productId && item.itemType != "CUSTOM_JOB") {
+                val resolved = com.example.data.model.CustomerPricing.resolvePrice(item.product, tier)
+                if (resolved.fellBackToRetail) fallbackHint = resolved.hint
+                item.copy(
+                    unitPrice = resolved.unitPrice,
+                    priceTier = resolved.appliedTier.name,
+                    priceTierHint = resolved.hint
+                )
+            } else {
+                item
+            }
+        }
+        if (!fallbackHint.isNullOrBlank()) showMessage(fallbackHint!!)
+        if (posDiscountIsAutoMerchant) {
+            applyDefaultMerchantDiscountIfEligible(_selectedCustomer.value, _cart.value, onlyIfCartChanged = true)
+        }
+        invalidateSaleAttemptId()
+    }
+
+    private fun applyDefaultMerchantDiscountIfEligible(
+        customer: CustomerEntity?,
+        items: List<CartItem>,
+        onlyIfCartChanged: Boolean
+    ) {
+        val pct = customer?.defaultDiscountPercent?.coerceIn(0.0, 100.0) ?: 0.0
+        if (pct <= 0.0) {
+            _posDefaultDiscountSuggestedPercent.value = null
+            if (!onlyIfCartChanged || posDiscountIsAutoMerchant) {
+                _posDiscount.value = 0.0
+                posDiscountIsAutoMerchant = false
+            }
+            return
+        }
+        val subtotal = com.example.util.sumMoney(items.map { it.subtotal })
+        val discountAmount = if (subtotal > 0.0) {
+            java.math.BigDecimal(subtotal.toString())
+                .multiply(java.math.BigDecimal(pct.toString()))
+                .divide(java.math.BigDecimal("100"), 2, java.math.RoundingMode.HALF_UP)
+                .toDouble()
+        } else {
+            0.0
+        }
+        val user = currentUser.value
+        val canApplyDiscount = user == null || user.hasPermission(Permissions.POS_DISCOUNT)
+        if (canApplyDiscount) {
+            _posDefaultDiscountSuggestedPercent.value = pct
+            if (!onlyIfCartChanged || posDiscountIsAutoMerchant) {
+                _posDiscount.value = discountAmount
+                posDiscountIsAutoMerchant = true
+            }
+        } else {
+            _posDefaultDiscountSuggestedPercent.value = pct
+            if (!onlyIfCartChanged) {
+                _posDiscount.value = 0.0
+                posDiscountIsAutoMerchant = false
+                showMessage("الخصم الافتراضي لهذا العميل ${pct}% — يتطلب صلاحية تطبيق الخصومات")
+            }
         }
     }
 
     fun setPosDiscount(discount: Double) {
         val normalized = com.example.util.round2(discount.coerceAtLeast(0.0))
         if (kotlin.math.abs(_posDiscount.value - normalized) > 0.0001) {
+            posDiscountIsAutoMerchant = false
             _posDiscount.value = normalized
             invalidateSaleAttemptId()
         }
@@ -1314,7 +1432,8 @@ class MainViewModel @JvmOverloads constructor(
                         discount = com.example.util.round2(item.discount),
                         subtotal = item.subtotal,
                         itemType = item.itemType,
-                        notes = if (item.itemType == "CUSTOM_JOB") item.customJobDescription else item.notes
+                        notes = if (item.itemType == "CUSTOM_JOB") item.customJobDescription else item.notes,
+                        priceTier = com.example.data.model.PriceTier.normalize(item.priceTier)
                     )
                 }
 
@@ -2100,6 +2219,18 @@ class MainViewModel @JvmOverloads constructor(
 
     suspend fun getSalesPaymentMethodBreakdown(startTime: Long, endTime: Long): List<com.example.util.PaymentMethodReportRow> =
         withContext(Dispatchers.IO) { repository.getSalesPaymentMethodBreakdown(startTime, endTime) }
+
+    suspend fun getSalesByCustomerTypeSummary(
+        startTime: Long,
+        endTime: Long
+    ): List<com.example.data.local.dao.CustomerTypeSalesSummaryRow> =
+        withContext(Dispatchers.IO) { repository.getSalesByCustomerTypeSummary(startTime, endTime) }
+
+    suspend fun getSalesByPriceTierSummary(
+        startTime: Long,
+        endTime: Long
+    ): List<com.example.data.local.dao.PriceTierSalesSummaryRow> =
+        withContext(Dispatchers.IO) { repository.getSalesByPriceTierSummary(startTime, endTime) }
 
     suspend fun getReturnedItemsForSale(saleId: String): List<ReturnItemEntity> =
         repository.getReturnedItemsForSale(saleId)
@@ -3263,14 +3394,135 @@ class MainViewModel @JvmOverloads constructor(
         val returnItemsAgg = db.returnDao().getReturnItemsPeriodAggregateSync(start, end)
         val expensesSummary = db.expenseDao().getExpensesPeriodSummarySync(start, end)
         val incomesSummary = db.incomeDao().getIncomesPeriodSummarySync(start, end)
+        val writeOffSummary = db.damagedStockDao().getWriteOffSummaryBetweenSync(start, end)
         com.example.util.ProfitCalculator.fromSqlAggregates(
             salesAgg = salesAgg,
             cogsAgg = cogsAgg,
             returnsSummary = returnsSummary,
             returnItemsAgg = returnItemsAgg,
             expensesSummary = expensesSummary,
-            incomesSummary = incomesSummary
+            incomesSummary = incomesSummary,
+            damagedWriteOffLoss = writeOffSummary.totalLoss,
+            damagedWriteOffCount = writeOffSummary.entryCount
         )
+    }
+
+    // -------------------------------------------------------------------------
+    // Damaged Stock Ledger («رصيد التالف»)
+    // -------------------------------------------------------------------------
+    val damagedBalancesMap: StateFlow<Map<String, com.example.data.repository.DamagedProductSummary>> =
+        combine(
+            repository.getDamagedBalancesFlow(),
+            products
+        ) { rows, prods ->
+            val byId = prods.associateBy { it.id }
+            rows.associate { row ->
+                val summary = com.example.data.repository.DamagedProductSummary.fromRaw(
+                    productId = row.productId,
+                    rawQty = row.rawBalance,
+                    rawValue = row.damagedValueRaw,
+                    fallbackUnitCost = byId[row.productId]?.buyPrice ?: 0.0
+                )
+                row.productId to summary
+            }.filterValues { it.damagedQty > 0.0 }
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
+    val allDamagedEntries: StateFlow<List<DamagedStockEntryEntity>> =
+        repository.getAllDamagedEntriesFlow()
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    suspend fun getDamagedWriteOffSummaryBetween(startTime: Long, endTime: Long) =
+        withContext(Dispatchers.IO) { repository.getDamagedWriteOffSummaryBetween(startTime, endTime) }
+
+    suspend fun getDamagedWriteOffByReason(startTime: Long, endTime: Long) =
+        withContext(Dispatchers.IO) { repository.getDamagedWriteOffByReason(startTime, endTime) }
+
+    suspend fun getDamagedWriteOffByProduct(startTime: Long, endTime: Long) =
+        withContext(Dispatchers.IO) { repository.getDamagedWriteOffByProduct(startTime, endTime) }
+
+    fun markStockDamaged(
+        productId: String,
+        quantity: Double,
+        reason: String,
+        notes: String = "",
+        writeOffNow: Boolean = false,
+        onComplete: (Boolean) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            try {
+                if (writeOffNow) {
+                    repository.writeOffDirectly(
+                        productId = productId,
+                        quantity = quantity,
+                        reason = reason,
+                        notes = notes,
+                        currentUser = currentUser.value
+                    )
+                    showMessage("تم إعدام الكمية وتسجيلها كخسارة هالك")
+                } else {
+                    repository.markStockDamaged(
+                        productId = productId,
+                        quantity = quantity,
+                        reason = reason,
+                        notes = notes,
+                        currentUser = currentUser.value
+                    )
+                    showMessage("تم تحويل الكمية إلى رصيد التالف")
+                }
+                onComplete(true)
+            } catch (e: Exception) {
+                showMessage(e.message ?: "تعذر تسجيل التالف")
+                onComplete(false)
+            }
+        }
+    }
+
+    fun restoreDamagedStock(
+        productId: String,
+        quantity: Double,
+        notes: String = "",
+        onComplete: (Boolean) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            try {
+                repository.restoreDamagedStock(
+                    productId = productId,
+                    quantity = quantity,
+                    notes = notes,
+                    currentUser = currentUser.value
+                )
+                showMessage("تمت إعادة الكمية إلى المخزون القابل للبيع")
+                onComplete(true)
+            } catch (e: Exception) {
+                showMessage(e.message ?: "تعذر إعادة الكمية للمخزون")
+                onComplete(false)
+            }
+        }
+    }
+
+    fun writeOffDamagedStock(
+        productId: String,
+        quantity: Double,
+        reason: String,
+        notes: String = "",
+        onComplete: (Boolean) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            try {
+                repository.writeOffDamagedStock(
+                    productId = productId,
+                    quantity = quantity,
+                    reason = reason,
+                    notes = notes,
+                    currentUser = currentUser.value
+                )
+                showMessage("تم إعدام التالف وتسجيله كخسارة هالك")
+                onComplete(true)
+            } catch (e: Exception) {
+                showMessage(e.message ?: "تعذر إعدام التالف")
+                onComplete(false)
+            }
+        }
     }
 
     suspend fun exportManualReport(

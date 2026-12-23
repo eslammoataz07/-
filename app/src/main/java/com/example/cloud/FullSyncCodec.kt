@@ -140,6 +140,7 @@ object FullSyncCodec {
         put("subtotal", i.subtotal)
         put("itemType", i.itemType)
         put("notes", i.notes)
+        put("priceTier", i.priceTier)
     }
 
     fun decodeSaleItem(obj: JSONObject): SaleItemEntity = SaleItemEntity(
@@ -154,7 +155,8 @@ object FullSyncCodec {
         discount = obj.optDoubleSafe("discount"),
         subtotal = obj.optDoubleSafe("subtotal"),
         itemType = obj.optString("itemType", ItemType.PRODUCT.name),
-        notes = obj.optString("notes", "")
+        notes = obj.optString("notes", ""),
+        priceTier = PriceTier.normalize(obj.optString("priceTier", PriceTier.RETAIL.name))
     )
 
     // -------------------------------------------------------------------------
@@ -576,6 +578,7 @@ object FullSyncCodec {
         put("subtotal", i.subtotal)
         put("itemType", i.itemType)
         put("notes", i.notes)
+        put("priceTier", i.priceTier)
     }
 
     fun decodeOrderItem(obj: JSONObject): OrderItemEntity = OrderItemEntity(
@@ -589,7 +592,8 @@ object FullSyncCodec {
         discount = obj.optDoubleSafe("discount"),
         subtotal = obj.optDoubleSafe("subtotal"),
         itemType = obj.optString("itemType", ItemType.PRODUCT.name),
-        notes = obj.optString("notes", "")
+        notes = obj.optString("notes", ""),
+        priceTier = PriceTier.normalize(obj.optString("priceTier", PriceTier.RETAIL.name))
     )
 
     fun encodeOrderItemMaterial(m: OrderItemMaterialEntity): JSONObject = JSONObject().apply {
@@ -734,6 +738,39 @@ object FullSyncCodec {
         return input
             .replace(Regex("(pinHash|pinSalt|pinCode|accessToken|refreshToken)\\s*[:=]\\s*\\S+", RegexOption.IGNORE_CASE), "$1=[REDACTED]")
     }
+
+    // -------------------------------------------------------------------------
+    // Damaged Stock Entries (Append-Only)
+    // -------------------------------------------------------------------------
+    fun encodeDamagedStockEntry(e: DamagedStockEntryEntity): JSONObject = JSONObject().apply {
+        put("id", e.id)
+        put("productId", e.productId)
+        put("productName", e.productName)
+        put("kind", e.kind)
+        put("quantity", e.quantity)
+        put("unitCost", e.unitCost)
+        put("reason", e.reason)
+        put("notes", e.notes)
+        put("sourceEntryId", e.sourceEntryId ?: JSONObject.NULL)
+        put("createdAt", e.createdAt)
+        put("createdBy", e.createdBy)
+        put("deviceId", e.deviceId)
+    }
+
+    fun decodeDamagedStockEntry(obj: JSONObject): DamagedStockEntryEntity = DamagedStockEntryEntity(
+        id = obj.getString("id"),
+        productId = obj.optString("productId", ""),
+        productName = obj.optString("productName", ""),
+        kind = DamagedStockKind.fromString(obj.optString("kind", DamagedStockKind.DAMAGE.name)).name,
+        quantity = obj.optDoubleSafe("quantity"),
+        unitCost = obj.optDoubleSafe("unitCost"),
+        reason = DamagedStockReason.fromString(obj.optString("reason", DamagedStockReason.OTHER.name)).name,
+        notes = obj.optString("notes", ""),
+        sourceEntryId = obj.optNullableString("sourceEntryId"),
+        createdAt = obj.optLong("createdAt", System.currentTimeMillis()),
+        createdBy = obj.optString("createdBy", ""),
+        deviceId = obj.optString("deviceId", "")
+    )
 
     // -------------------------------------------------------------------------
     // Sync Events (SALE_VOID, PURCHASE_VOID, ORDER_STATUS)

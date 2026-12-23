@@ -285,6 +285,11 @@ fun ActualStockCountSheet(
                         color = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.testTag("inventory_count_progress_text")
                     )
+                    Text(
+                        text = "الجرد الفعلي يشمل المخزون القابل للبيع فقط (التالف منفصل).",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
                 IconButton(
                     onClick = { handleCloseRequested() },

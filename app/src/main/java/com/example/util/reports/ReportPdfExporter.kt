@@ -289,6 +289,9 @@ object ReportPdfExporter {
                 if (showProfit) {
                     summaryRows.add(listOf("صافي تكلفة المبيعات (COGS)", fmtMoney(r.totalCost, cur)))
                     summaryRows.add(listOf("مجمل الربح", fmtMoney(r.grossProfit, cur)))
+                    if (r.damagedWriteOffLoss > 0.0) {
+                        summaryRows.add(listOf("خسائر الهالك (بدون أثر نقدي)", fmtMoney(r.damagedWriteOffLoss, cur)))
+                    }
                 }
                 tables.add(
                     TableSection(
@@ -689,6 +692,12 @@ object ReportPdfExporter {
                     val totCost = data.inventoryRows.sumOf { it.costValue ?: 0.0 }
                     kpis.add(KpiItem("قيمة التكلفة", fmtMoney(totCost, cur), highlight = true))
                 }
+                if (data.damagedPendingTotalQty > 0.0) {
+                    val dmgLabel = if (showProfit && data.damagedPendingTotalCostValue != null) {
+                        "${fmtNum(data.damagedPendingTotalQty)} (${fmtMoney(data.damagedPendingTotalCostValue, cur)})"
+                    } else fmtNum(data.damagedPendingTotalQty)
+                    kpis.add(KpiItem("تالف قيد المعالجة (مستقل)", dmgLabel))
+                }
 
                 val cols = if (showProfit) {
                     listOf(
@@ -871,6 +880,98 @@ object ReportPdfExporter {
                     )
                 )
                 rowCount += txRows.size
+            }
+
+            ReportExportType.DAMAGED_AND_WRITEOFF -> {
+                val wo = data.damagedWriteOffSummary
+                kpis.add(KpiItem("تالف قيد المعالجة (كمية)", fmtNum(data.damagedPendingTotalQty)))
+                if (showProfit && data.damagedPendingTotalCostValue != null) {
+                    kpis.add(KpiItem("تالف قيد المعالجة بالتكلفة", fmtMoney(data.damagedPendingTotalCostValue, cur)))
+                }
+                if (wo != null) {
+                    kpis.add(KpiItem("كمية الهالك (الفترة)", fmtNum(wo.totalQty)))
+                    if (showProfit) {
+                        kpis.add(KpiItem("خسائر الهالك (الفترة)", fmtMoney(wo.totalLoss, cur), highlight = true))
+                    }
+                }
+
+                if (data.damagedWriteOffByReason.isNotEmpty()) {
+                    val reasonRows = data.damagedWriteOffByReason.map { r ->
+                        val label = com.example.data.model.DamagedStockReason.fromString(r.reason).labelAr
+                        if (showProfit) listOf(label, r.entryCount.toString(), fmtNum(r.totalQty), fmtMoney(r.totalLoss, cur))
+                        else listOf(label, r.entryCount.toString(), fmtNum(r.totalQty))
+                    }
+                    val reasonCols = if (showProfit) listOf(
+                        TableColumn("السبب", 0.36f, Layout.Alignment.ALIGN_NORMAL),
+                        TableColumn("العدد", 0.14f),
+                        TableColumn("الكمية", 0.20f),
+                        TableColumn("خسارة الهالك", 0.30f)
+                    ) else listOf(
+                        TableColumn("السبب", 0.50f, Layout.Alignment.ALIGN_NORMAL),
+                        TableColumn("العدد", 0.20f),
+                        TableColumn("الكمية", 0.30f)
+                    )
+                    tables.add(TableSection("الهالك حسب السبب", reasonCols, reasonRows))
+                    rowCount += reasonRows.size
+                }
+
+                if (data.damagedWriteOffByProduct.isNotEmpty()) {
+                    val prodRows = data.damagedWriteOffByProduct.map { p ->
+                        if (showProfit) listOf(p.productName, p.entryCount.toString(), fmtNum(p.totalQty), fmtMoney(p.totalLoss, cur))
+                        else listOf(p.productName, p.entryCount.toString(), fmtNum(p.totalQty))
+                    }
+                    val prodCols = if (showProfit) listOf(
+                        TableColumn("الصنف", 0.38f, Layout.Alignment.ALIGN_NORMAL),
+                        TableColumn("العدد", 0.12f),
+                        TableColumn("الكمية", 0.20f),
+                        TableColumn("خسارة الهالك", 0.30f)
+                    ) else listOf(
+                        TableColumn("الصنف", 0.52f, Layout.Alignment.ALIGN_NORMAL),
+                        TableColumn("العدد", 0.18f),
+                        TableColumn("الكمية", 0.30f)
+                    )
+                    tables.add(TableSection("الهالك حسب الصنف", prodCols, prodRows))
+                    rowCount += prodRows.size
+                }
+
+                val entryRows = data.damagedEntries.take(maxDetailRows).map { e ->
+                    val kindLabel = com.example.data.model.DamagedStockKind.fromString(e.kind).labelAr
+                    val reasonLabel = com.example.data.model.DamagedStockReason.fromString(e.reason).labelAr
+                    if (showProfit) {
+                        listOf(
+                            ReportDataLoader.formatCairoDateTime(e.createdAt),
+                            e.productName,
+                            kindLabel,
+                            fmtNum(e.quantity),
+                            fmtMoney(e.quantity * e.unitCost, cur),
+                            reasonLabel
+                        )
+                    } else {
+                        listOf(
+                            ReportDataLoader.formatCairoDateTime(e.createdAt),
+                            e.productName,
+                            kindLabel,
+                            fmtNum(e.quantity),
+                            reasonLabel
+                        )
+                    }
+                }
+                val entryCols = if (showProfit) listOf(
+                    TableColumn("التاريخ", 0.18f),
+                    TableColumn("الصنف", 0.24f, Layout.Alignment.ALIGN_NORMAL),
+                    TableColumn("العملية", 0.15f),
+                    TableColumn("الكمية", 0.10f),
+                    TableColumn("القيمة", 0.15f),
+                    TableColumn("السبب", 0.18f)
+                ) else listOf(
+                    TableColumn("التاريخ", 0.20f),
+                    TableColumn("الصنف", 0.30f, Layout.Alignment.ALIGN_NORMAL),
+                    TableColumn("العملية", 0.18f),
+                    TableColumn("الكمية", 0.12f),
+                    TableColumn("السبب", 0.20f)
+                )
+                tables.add(TableSection("سجل حركات التالف والهالك", entryCols, entryRows))
+                rowCount += entryRows.size
             }
         }
 

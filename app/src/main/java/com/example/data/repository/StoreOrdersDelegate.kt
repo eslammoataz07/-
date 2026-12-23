@@ -1049,7 +1049,8 @@ internal class StoreOrdersDelegate(
                     discount = round2(item.discount),
                     subtotal = round2(item.subtotal),
                     itemType = type,
-                    notes = item.notes
+                    notes = item.notes,
+                    priceTier = com.example.data.model.PriceTier.normalize(item.priceTier)
                 )
             }
             db.saleDao().insertSaleItems(saleItems)

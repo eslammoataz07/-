@@ -775,6 +775,7 @@ fun ExactProfitBreakdownDialog(
     grossProfit: Double,
     expenses: Double,
     otherIncomes: Double,
+    damagedWriteOffLoss: Double = 0.0,
     netProfit: Double,
     hasMissingCost: Boolean,
     currency: String,
@@ -810,7 +811,7 @@ fun ExactProfitBreakdownDialog(
                         ) {
                             Column(modifier = Modifier.padding(12.dp)) {
                                 Text("معادلة الحساب الدقيق:", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
-                                Text("صافي الربح = (المبيعات - المرتجعات) - تكلفة البضاعة المباعة (بعد رد المرتجع) + الإيرادات الأخرى - المصروفات التشغيلية", fontSize = 11.sp)
+                                Text("صافي الربح = (المبيعات - المرتجعات) - تكلفة البضاعة المباعة (بعد رد المرتجع) + الإيرادات الأخرى - المصروفات التشغيلية - خسائر الهالك", fontSize = 11.sp)
                             }
                         }
                     }
@@ -836,6 +837,16 @@ fun ExactProfitBreakdownDialog(
                     if (otherIncomes > 0) {
                         item {
                             BreakdownRowItem(title = "7. إيرادات أخرى:", value = "+${formatCurrency(otherIncomes, currency)}", color = Color(0xFF0288D1), subtitle = "إيرادات خارج نشاط البيع المباشر")
+                        }
+                    }
+                    if (damagedWriteOffLoss > 0) {
+                        item {
+                            BreakdownRowItem(
+                                title = "8. خسائر الهالك (بدون أثر نقدي):",
+                                value = "-${formatCurrency(damagedWriteOffLoss, currency)}",
+                                color = Color(0xFFC62828),
+                                subtitle = "تكلفة الأصناف التي تم إعدامها فقط — لا تؤثر على الخزينة"
+                            )
                         }
                     }
                     item {

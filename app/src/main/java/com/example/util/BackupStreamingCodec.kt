@@ -11,10 +11,12 @@ import com.example.core.security.AuthManager
 import com.example.data.local.AppDatabase
 import com.example.data.model.AccountEntity
 import com.example.data.model.AccountType
+import com.example.data.model.CustomerType
 import com.example.data.model.ItemType
 import com.example.data.model.NoteColorKey
 import com.example.data.model.OrderStatus
 import com.example.data.model.Permissions
+import com.example.data.model.PriceTier
 import com.example.data.model.ReturnType
 import com.example.data.model.SaleStatus
 import com.example.data.model.StoreSettingsEntity
@@ -121,6 +123,9 @@ internal object BackupStreamingCodec {
             s("id"), s("name"), s("phone"), s("phoneNormalized"), s("whatsapp"),
             s("email"), s("address"), s("notes"), d("balance"), d("creditLimit"),
             i("creditDays"), b("isUnreliable"), s("unreliableReason"),
+            s("customerType", CustomerType.RETAIL.name),
+            s("defaultPriceTier", PriceTier.RETAIL.name),
+            d("defaultDiscountPercent"),
             b("isActive", true), l("createdAt"), l("updatedAt"), ns("deviceId")
         )
     )
@@ -169,7 +174,8 @@ internal object BackupStreamingCodec {
         columns = listOf(
             s("id"), s("saleId"), s("productId"), s("productName"), s("sku"),
             d("unitPrice"), d("buyCost"), d("quantity", 1.0), d("discount"),
-            d("subtotal"), s("itemType", ItemType.PRODUCT.name), s("notes")
+            d("subtotal"), s("itemType", ItemType.PRODUCT.name), s("notes"),
+            s("priceTier", PriceTier.RETAIL.name)
         )
     )
 
@@ -277,7 +283,8 @@ internal object BackupStreamingCodec {
         columns = listOf(
             s("id"), s("orderId"), s("productId"), s("productName"),
             d("unitPrice"), nd("buyCost"), d("quantity", 1.0), d("discount"),
-            d("subtotal"), s("itemType", ItemType.PRODUCT.name), s("notes")
+            d("subtotal"), s("itemType", ItemType.PRODUCT.name), s("notes"),
+            s("priceTier", PriceTier.RETAIL.name)
         )
     )
 
@@ -399,6 +406,17 @@ internal object BackupStreamingCodec {
         )
     )
 
+    private val DAMAGED_STOCK_ENTRIES_DEF = TableDef(
+        jsonKey = "damaged_stock_entries",
+        tableName = "damaged_stock_entries",
+        columns = listOf(
+            s("id"), s("productId"), s("productName"),
+            s("kind", "DAMAGE"), d("quantity"), d("unitCost"),
+            s("reason", "OTHER"), s("notes"), ns("sourceEntryId"),
+            l("createdAt"), s("createdBy"), s("deviceId")
+        )
+    )
+
     private val ALL_RESTORE_TABLES: Map<String, TableDef> = listOf(
         CATEGORIES_DEF,
         PRODUCTS_DEF,
@@ -427,7 +445,8 @@ internal object BackupStreamingCodec {
         MEDIA_ASSETS_DEF,
         AUDIT_LOGS_DEF,
         INVENTORY_COUNTS_DEF,
-        INVENTORY_COUNT_ITEMS_DEF
+        INVENTORY_COUNT_ITEMS_DEF,
+        DAMAGED_STOCK_ENTRIES_DEF
     ).associateBy { it.jsonKey }
 
     // Exposed strictly for schema-guard tests
@@ -500,6 +519,7 @@ internal object BackupStreamingCodec {
         counts["audit_logs"] = writeTableKeyset(sdb, writer, AUDIT_LOGS_DEF.jsonKey, AUDIT_LOGS_DEF.tableName, AUDIT_LOGS_DEF.columns, pageSize, checkCancelled)
         counts["inventory_counts"] = writeTableKeyset(sdb, writer, INVENTORY_COUNTS_DEF.jsonKey, INVENTORY_COUNTS_DEF.tableName, INVENTORY_COUNTS_DEF.columns, pageSize, checkCancelled)
         counts["inventory_count_items"] = writeTableKeyset(sdb, writer, INVENTORY_COUNT_ITEMS_DEF.jsonKey, INVENTORY_COUNT_ITEMS_DEF.tableName, INVENTORY_COUNT_ITEMS_DEF.columns, pageSize, checkCancelled)
+        counts["damaged_stock_entries"] = writeTableKeyset(sdb, writer, DAMAGED_STOCK_ENTRIES_DEF.jsonKey, DAMAGED_STOCK_ENTRIES_DEF.tableName, DAMAGED_STOCK_ENTRIES_DEF.columns, pageSize, checkCancelled)
 
         writer.endObject()
         writer.flush()
@@ -1145,6 +1165,20 @@ internal object BackupStreamingCodec {
                 if (present[cdIdx]) {
                     values[cdIdx] = ((values[cdIdx] as? Int) ?: 0).coerceAtLeast(0)
                 }
+                val typeIdx = idxByName.getValue("customerType")
+                val normType = CustomerType.normalize(values[typeIdx] as? String)
+                values[typeIdx] = normType
+                present[typeIdx] = true
+                val tierIdx = idxByName.getValue("defaultPriceTier")
+                values[tierIdx] = if (present[tierIdx]) {
+                    PriceTier.normalize(values[tierIdx] as? String)
+                } else {
+                    CustomerType.defaultPriceTierFor(normType).name
+                }
+                present[tierIdx] = true
+                val discIdx = idxByName.getValue("defaultDiscountPercent")
+                values[discIdx] = ((values[discIdx] as? Double) ?: 0.0).coerceIn(0.0, 100.0)
+                present[discIdx] = true
             }
             "sales" -> {
                 val paidIdx = idxByName.getValue("paidAmount")
@@ -1181,6 +1215,7 @@ internal object BackupStreamingCodec {
                 ensureTimestampField(idxByName, "date", values, present, now)
             }
             "audit_logs" -> ensureTimestampField(idxByName, "timestamp", values, present, now)
+            "damaged_stock_entries" -> ensureTimestampField(idxByName, "createdAt", values, present, now)
             "service_recipe_items" -> ensureTimestampField(idxByName, "updatedAt", values, present, now)
             "orders" -> ensureCreatedUpdated(idxByName, values, present, now)
             "order_shipments" -> {

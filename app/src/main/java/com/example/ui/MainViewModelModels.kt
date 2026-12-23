@@ -34,7 +34,9 @@ data class CartItem(
     val customJobTitle: String = "",
     val customJobDescription: String = "",
     val customMaterials: List<CustomJobMaterialInput> = emptyList(),
-    val notes: String = ""
+    val notes: String = "",
+    val priceTier: String = com.example.data.model.PriceTier.RETAIL.name,
+    val priceTierHint: String? = null
 ) {
     val subtotal: Double get() = com.example.util.calcLineSubtotal(unitPrice, quantity, discount)
     val displayName: String get() = if (itemType == "CUSTOM_JOB" && customJobTitle.isNotBlank()) customJobTitle else product.name

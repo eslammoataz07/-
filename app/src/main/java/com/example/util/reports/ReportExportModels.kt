@@ -1,11 +1,15 @@
 package com.example.util.reports
 
 import com.example.data.local.dao.CategorySalesAggregate
+import com.example.data.local.dao.DamagedWriteOffByProductRow
+import com.example.data.local.dao.DamagedWriteOffByReasonRow
+import com.example.data.local.dao.DamagedWriteOffSummary
 import com.example.data.local.dao.ExpenseCategoryTotal
 import com.example.data.local.dao.ProductSalesSummaryRow
 import com.example.data.local.dao.SalesGroupSummaryRow
 import com.example.data.model.AccountEntity
 import com.example.data.model.CustomerEntity
+import com.example.data.model.DamagedStockEntryEntity
 import com.example.data.model.ExpenseEntity
 import com.example.data.model.FinancialTransactionEntity
 import com.example.data.model.IncomeEntity
@@ -79,6 +83,12 @@ enum class ReportExportType(
         shortTitleAr = "الخزائن ومطابقة النقدية",
         fileSlug = "accounts_cash",
         descriptionAr = "أرصدة الخزائن والبنوك والمحافظ، مطابقة النقدية المتوقعة والفعلية، وحركات الفترة"
+    ),
+    DAMAGED_AND_WRITEOFF(
+        titleAr = "تقرير التالف والهالك",
+        shortTitleAr = "التالف والهالك",
+        fileSlug = "damaged_writeoff",
+        descriptionAr = "رصيد التالف قيد المعالجة بالتكلفة وخسائر الهالك حسب السبب والصنف خلال الفترة"
     )
 }
 
@@ -152,7 +162,9 @@ data class InventoryReportRow(
     val availableStock: Double,
     val isLowStock: Boolean,
     val costValue: Double?,
-    val retailValue: Double
+    val retailValue: Double,
+    val damagedPendingQty: Double = 0.0,
+    val damagedPendingCostValue: Double? = null
 )
 
 /**
@@ -206,7 +218,13 @@ data class LoadedReportData(
     val cumulativeCash: ProjectCashSummary? = null,
     val periodCash: PeriodCashSummary? = null,
     val cashReconciliation: CashReconciliationReport? = null,
-    val transactions: List<FinancialTransactionEntity> = emptyList()
+    val transactions: List<FinancialTransactionEntity> = emptyList(),
+    val damagedEntries: List<DamagedStockEntryEntity> = emptyList(),
+    val damagedWriteOffByReason: List<DamagedWriteOffByReasonRow> = emptyList(),
+    val damagedWriteOffByProduct: List<DamagedWriteOffByProductRow> = emptyList(),
+    val damagedWriteOffSummary: DamagedWriteOffSummary? = null,
+    val damagedPendingTotalQty: Double = 0.0,
+    val damagedPendingTotalCostValue: Double? = null
 ) {
     /** هل يُسمح بإظهار أرقام التكلفة والربح معاً في التقرير */
     val allowProfitAndCost: Boolean get() = canViewProfit && canViewCost

@@ -4,12 +4,14 @@ import com.example.data.model.AccountEntity
 import com.example.data.model.AccountType
 import com.example.data.model.CategoryEntity
 import com.example.data.model.CustomerEntity
+import com.example.data.model.CustomerType
 import com.example.data.model.ItemType
 import com.example.data.model.MediaAssetEntity
 import com.example.data.model.MediaKind
 import com.example.data.model.MediaOwnerType
 import com.example.data.model.NoteColorKey
 import com.example.data.model.NoteEntity
+import com.example.data.model.PriceTier
 import com.example.data.model.ProductEntity
 import com.example.data.model.ServiceRecipeItemEntity
 import com.example.data.model.StoreSettingsEntity
@@ -302,6 +304,9 @@ object EntityJsonCodec {
         putIfAllowed("creditDays", c.creditDays, excludedFields)
         putIfAllowed("isUnreliable", c.isUnreliable, excludedFields)
         putIfAllowed("unreliableReason", c.unreliableReason, excludedFields)
+        putIfAllowed("customerType", c.customerType, excludedFields)
+        putIfAllowed("defaultPriceTier", c.defaultPriceTier, excludedFields)
+        putIfAllowed("defaultDiscountPercent", c.defaultDiscountPercent, excludedFields)
         putIfAllowed("isActive", c.isActive, excludedFields)
         putIfAllowed("createdAt", c.createdAt, excludedFields)
         putIfAllowed("updatedAt", c.updatedAt, excludedFields)
@@ -315,6 +320,24 @@ object EntityJsonCodec {
     ): CustomerEntity {
         val now = System.currentTimeMillis()
         val createdAt = obj.optLong("createdAt", existing?.createdAt ?: now)
+        val rawCustomerType = if (obj.has("customerType")) {
+            obj.optString("customerType", CustomerType.RETAIL.name)
+        } else {
+            existing?.customerType ?: CustomerType.RETAIL.name
+        }
+        val customerType = CustomerType.normalize(rawCustomerType)
+        val rawTier = if (obj.has("defaultPriceTier")) {
+            obj.optString("defaultPriceTier", CustomerType.defaultPriceTierFor(customerType).name)
+        } else {
+            existing?.defaultPriceTier ?: CustomerType.defaultPriceTierFor(customerType).name
+        }
+        val defaultPriceTier = PriceTier.normalize(rawTier)
+        val defaultDiscountPercent = if (obj.has("defaultDiscountPercent")) {
+            obj.optDoubleSafe("defaultDiscountPercent", existing?.defaultDiscountPercent ?: 0.0)
+                .coerceIn(0.0, 100.0)
+        } else {
+            existing?.defaultDiscountPercent ?: 0.0
+        }
         return CustomerEntity(
             id = obj.getString("id"),
             name = obj.optString("name", existing?.name ?: ""),
@@ -332,6 +355,9 @@ object EntityJsonCodec {
             creditDays = obj.optInt("creditDays", existing?.creditDays ?: 0).coerceAtLeast(0),
             isUnreliable = obj.optBoolean("isUnreliable", existing?.isUnreliable ?: false),
             unreliableReason = obj.optString("unreliableReason", existing?.unreliableReason ?: ""),
+            customerType = customerType,
+            defaultPriceTier = defaultPriceTier,
+            defaultDiscountPercent = defaultDiscountPercent,
             isActive = obj.optBoolean("isActive", existing?.isActive ?: true),
             createdAt = createdAt,
             updatedAt = obj.optLong("updatedAt", existing?.updatedAt ?: createdAt),

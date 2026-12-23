@@ -1183,6 +1183,19 @@ class StoreRepository(
         if (customer.isUnreliable || customer.unreliableReason.isNotBlank()) {
             requirePermission(validActor, Permissions.CUSTOMERS_MANAGE, "تحديد العميل كغير ملتزم")
         }
+        val normType = CustomerType.normalize(customer.customerType)
+        val normTier = if (customer.defaultPriceTier.isBlank()) {
+            CustomerType.defaultPriceTierFor(normType).name
+        } else {
+            PriceTier.normalize(customer.defaultPriceTier)
+        }
+        val normDiscount = CustomerPricing.validateDefaultDiscountPercent(customer.defaultDiscountPercent)
+        val hasCustomPricing = normType != CustomerType.RETAIL.name ||
+            normTier != PriceTier.RETAIL.name ||
+            normDiscount > 0.0
+        if (hasCustomPricing) {
+            requirePermission(validActor, Permissions.CUSTOMERS_MANAGE, "تحديد نوع العميل أو فئة السعر/الخصم الافتراضي")
+        }
         val defaultCountryCode = db.storeSettingsDao().getSettings()?.defaultCountryCode
             ?: com.example.util.PhoneNumberFormatter.DEFAULT_COUNTRY_CODE
         val normPhone = com.example.util.PhoneNumberFormatter.normalizeForMatching(
@@ -1200,9 +1213,22 @@ class StoreRepository(
         val actor = validActor
         val normalizedCustomer = customer.copy(
             phoneNormalized = normPhone,
-            balance = round2(customer.balance)
+            balance = round2(customer.balance),
+            customerType = normType,
+            defaultPriceTier = normTier,
+            defaultDiscountPercent = normDiscount
         )
         db.customerDao().insertCustomer(normalizedCustomer)
+        if (hasCustomPricing) {
+            db.auditLogDao().insertLog(
+                AuditLogEntity(
+                    userId = actor.id,
+                    userName = actor.fullName,
+                    action = "تصنيف عميل",
+                    details = "تم إنشاء «${normalizedCustomer.name}» كـ ${CustomerType.fromString(normType).labelAr} (فئة السعر: ${PriceTier.fromString(normTier).labelAr}، خصم افتراضي: $normDiscount%)"
+                )
+            )
+        }
         if (normalizedCustomer.isUnreliable) {
             db.auditLogDao().insertLog(
                 AuditLogEntity(
@@ -1266,12 +1292,39 @@ class StoreRepository(
         if (unreliableChanged && (customer.isUnreliable || existing?.isUnreliable == true || customer.unreliableReason.isNotBlank())) {
             requirePermission(validActor, Permissions.CUSTOMERS_MANAGE, "تعديل حالة التزام العميل")
         }
+        val normType = CustomerType.normalize(customer.customerType)
+        val normTier = if (customer.defaultPriceTier.isBlank()) {
+            CustomerType.defaultPriceTierFor(normType).name
+        } else {
+            PriceTier.normalize(customer.defaultPriceTier)
+        }
+        val normDiscount = CustomerPricing.validateDefaultDiscountPercent(customer.defaultDiscountPercent)
+        val pricingChanged = existing == null ||
+                normType != CustomerType.normalize(existing.customerType) ||
+                normTier != PriceTier.normalize(existing.defaultPriceTier) ||
+                kotlin.math.abs(normDiscount - round2(existing.defaultDiscountPercent)) > 0.001
+        if (pricingChanged && !isDeactivatingOnly) {
+            requirePermission(validActor, Permissions.CUSTOMERS_MANAGE, "تعديل نوع العميل أو فئة السعر/الخصم الافتراضي")
+        }
         // Never allow profile edits to modify account balance!
         val safeCustomer = customer.copy(
             phoneNormalized = normPhone,
-            balance = existing?.balance ?: customer.balance
+            balance = existing?.balance ?: customer.balance,
+            customerType = if (isDeactivatingOnly && existing != null) existing.customerType else normType,
+            defaultPriceTier = if (isDeactivatingOnly && existing != null) existing.defaultPriceTier else normTier,
+            defaultDiscountPercent = if (isDeactivatingOnly && existing != null) existing.defaultDiscountPercent else normDiscount
         )
         db.customerDao().updateCustomer(safeCustomer)
+        if (pricingChanged && !isDeactivatingOnly) {
+            db.auditLogDao().insertLog(
+                AuditLogEntity(
+                    userId = validActor.id,
+                    userName = validActor.fullName,
+                    action = "تعديل تصنيف عميل",
+                    details = "العميل «${customer.name}» → ${CustomerType.fromString(normType).labelAr} (فئة السعر: ${PriceTier.fromString(normTier).labelAr}، خصم افتراضي: $normDiscount%)"
+                )
+            )
+        }
         if (unreliableChanged && (customer.isUnreliable || existing?.isUnreliable == true)) {
             db.auditLogDao().insertLog(
                 AuditLogEntity(
@@ -1409,6 +1462,18 @@ class StoreRepository(
                 address = target.address.ifBlank { source.address },
                 creditLimit = maxOf(target.creditLimit, source.creditLimit),
                 creditDays = maxOf(target.creditDays, source.creditDays),
+                customerType = if (CustomerPricing.isMerchant(target) || CustomerPricing.isMerchant(source)) {
+                    CustomerType.MERCHANT.name
+                } else {
+                    CustomerType.RETAIL.name
+                },
+                defaultPriceTier = when {
+                    PriceTier.fromString(target.defaultPriceTier) != PriceTier.RETAIL -> target.defaultPriceTier
+                    PriceTier.fromString(source.defaultPriceTier) != PriceTier.RETAIL -> source.defaultPriceTier
+                    CustomerPricing.isMerchant(target) || CustomerPricing.isMerchant(source) -> PriceTier.WHOLESALE.name
+                    else -> PriceTier.RETAIL.name
+                },
+                defaultDiscountPercent = maxOf(target.defaultDiscountPercent, source.defaultDiscountPercent).coerceIn(0.0, 100.0),
                 isUnreliable = target.isUnreliable || source.isUnreliable,
                 unreliableReason = listOf(target.unreliableReason, source.unreliableReason)
                     .map { it.trim() }.filter { it.isNotEmpty() }.distinct().joinToString(" | "),
@@ -1641,6 +1706,18 @@ class StoreRepository(
             )
         }
     }
+
+    suspend fun getSalesByCustomerTypeSummary(
+        startTime: Long,
+        endTime: Long
+    ): List<com.example.data.local.dao.CustomerTypeSalesSummaryRow> =
+        db.saleDao().getSalesByCustomerTypeSummarySync(startTime, endTime)
+
+    suspend fun getSalesByPriceTierSummary(
+        startTime: Long,
+        endTime: Long
+    ): List<com.example.data.local.dao.PriceTierSalesSummaryRow> =
+        db.saleDao().getSalesByPriceTierSummarySync(startTime, endTime)
 
     /**
      * Payment-method sales breakdown for a date range, counting every SALE_PAYMENT transaction
@@ -2607,6 +2684,7 @@ class StoreRepository(
         db.orderDao().deleteAllOrderItems()
         db.orderDao().deleteAllOrders()
         db.stockMovementDao().deleteAllStockMovements()
+        db.damagedStockDao().deleteAllEntries()
         db.inventoryCountDao().deleteAllInventoryCountItems()
         db.inventoryCountDao().deleteAllInventoryCounts()
         db.inventoryCountDao().deleteAllDraftItems()
@@ -2876,6 +2954,98 @@ class StoreRepository(
         }
         return updatedCount
     }
+
+    // -------------------------------------------------------------------------
+    // Damaged Stock Ledger («رصيد التالف»)
+    // -------------------------------------------------------------------------
+    private val damagedStockDelegate by lazy { StoreDamagedStockDelegate(db, this) }
+
+    suspend fun markStockDamaged(
+        productId: String,
+        quantity: Double,
+        reason: String,
+        notes: String = "",
+        currentUser: UserEntity?,
+        entryId: String = java.util.UUID.randomUUID().toString(),
+        deviceId: String = ""
+    ): DamagedStockEntryEntity = damagedStockDelegate.markStockDamaged(
+        productId = productId,
+        quantity = quantity,
+        reason = reason,
+        notes = notes,
+        currentUser = currentUser,
+        entryId = entryId,
+        deviceId = deviceId
+    )
+
+    suspend fun restoreDamagedStock(
+        productId: String,
+        quantity: Double,
+        notes: String = "",
+        sourceEntryId: String? = null,
+        currentUser: UserEntity?,
+        entryId: String = java.util.UUID.randomUUID().toString(),
+        deviceId: String = ""
+    ): DamagedStockEntryEntity = damagedStockDelegate.restoreDamagedStock(
+        productId = productId,
+        quantity = quantity,
+        notes = notes,
+        sourceEntryId = sourceEntryId,
+        currentUser = currentUser,
+        entryId = entryId,
+        deviceId = deviceId
+    )
+
+    suspend fun writeOffDamagedStock(
+        productId: String,
+        quantity: Double,
+        reason: String,
+        notes: String = "",
+        sourceEntryId: String? = null,
+        currentUser: UserEntity?,
+        entryId: String = java.util.UUID.randomUUID().toString(),
+        deviceId: String = ""
+    ): DamagedStockEntryEntity = damagedStockDelegate.writeOffDamagedStock(
+        productId = productId,
+        quantity = quantity,
+        reason = reason,
+        notes = notes,
+        sourceEntryId = sourceEntryId,
+        currentUser = currentUser,
+        entryId = entryId,
+        deviceId = deviceId
+    )
+
+    suspend fun writeOffDirectly(
+        productId: String,
+        quantity: Double,
+        reason: String,
+        notes: String = "",
+        currentUser: UserEntity?,
+        damageEntryId: String = java.util.UUID.randomUUID().toString(),
+        writeOffEntryId: String = java.util.UUID.randomUUID().toString(),
+        deviceId: String = ""
+    ): Pair<DamagedStockEntryEntity, DamagedStockEntryEntity> = damagedStockDelegate.writeOffDirectly(
+        productId = productId,
+        quantity = quantity,
+        reason = reason,
+        notes = notes,
+        currentUser = currentUser,
+        damageEntryId = damageEntryId,
+        writeOffEntryId = writeOffEntryId,
+        deviceId = deviceId
+    )
+
+    fun getDamagedBalancesFlow() = db.damagedStockDao().getDamagedBalancesFlow()
+    fun getAllDamagedEntriesFlow() = db.damagedStockDao().getAllEntriesFlow()
+    fun getDamagedEntriesForProductFlow(productId: String) = db.damagedStockDao().getEntriesForProductFlow(productId)
+    suspend fun getDamagedBalancesSync() = db.damagedStockDao().getDamagedBalancesSync()
+    suspend fun getDamagedWriteOffSummaryBetween(startTime: Long, endTime: Long) =
+        db.damagedStockDao().getWriteOffSummaryBetweenSync(startTime, endTime)
+    suspend fun getDamagedWriteOffByReason(startTime: Long, endTime: Long) =
+        db.damagedStockDao().getWriteOffSummaryByReasonSync(startTime, endTime)
+    suspend fun getDamagedWriteOffByProduct(startTime: Long, endTime: Long) =
+        db.damagedStockDao().getWriteOffSummaryByProductSync(startTime, endTime)
 }
 
 data class DuplicateBarcodeGroup(

@@ -37,8 +37,11 @@ import com.example.data.model.Permissions
 import com.example.data.model.SaleEntity
 import com.example.ui.MainViewModel
 import com.example.ui.components.EmptyState
+import com.example.ui.components.FabSafeAnimatedVisibility
 import com.example.ui.components.StatusBadge
 import com.example.ui.components.dialogMaxWidth
+import com.example.ui.components.fabSafeBottomPadding
+import com.example.ui.components.rememberFabVisibility
 import com.example.util.ShareHelper
 import com.example.util.filterCustomers
 import com.example.util.isDebtor
@@ -75,6 +78,7 @@ fun CustomersScreen(
     var selectedActiveFilter by rememberSaveable { mutableStateOf("ACTIVE") } // ACTIVE (default: نشط), ALL (الكل), INACTIVE (معطل)
     var onlyDebtors by rememberSaveable { mutableStateOf(false) }
     var onlyUnreliable by rememberSaveable { mutableStateOf(false) }
+    var selectedCustomerTypeFilter by rememberSaveable { mutableStateOf("ALL") } // ALL, RETAIL, MERCHANT
     var selectedProfileCustomerId by rememberSaveable { mutableStateOf<String?>(null) }
     var customerToEdit by remember { mutableStateOf<CustomerEntity?>(null) }
     var isNewCustomer by remember { mutableStateOf(false) }
@@ -101,8 +105,8 @@ fun CustomersScreen(
     }
     val activeSettings = settings ?: com.example.data.model.StoreSettingsEntity()
 
-    val filteredCustomers = remember(customers, search, selectedActiveFilter, onlyDebtors, onlyUnreliable) {
-        filterCustomers(customers, search, selectedActiveFilter, onlyDebtors, onlyUnreliable)
+    val filteredCustomers = remember(customers, search, selectedActiveFilter, onlyDebtors, onlyUnreliable, selectedCustomerTypeFilter) {
+        filterCustomers(customers, search, selectedActiveFilter, onlyDebtors, onlyUnreliable, selectedCustomerTypeFilter)
     }
 
     val statusMatchedCustomers = remember(customers, selectedActiveFilter) {
@@ -113,6 +117,12 @@ fun CustomersScreen(
                 else -> true
             }
         }
+    }
+    val retailCount = remember(statusMatchedCustomers) {
+        statusMatchedCustomers.count { !com.example.data.model.CustomerPricing.isMerchant(it) }
+    }
+    val merchantCount = remember(statusMatchedCustomers) {
+        statusMatchedCustomers.count { com.example.data.model.CustomerPricing.isMerchant(it) }
     }
     val debtorsCount = remember(statusMatchedCustomers) { statusMatchedCustomers.count { isDebtor(it) } }
     val unreliableCount = remember(statusMatchedCustomers) { statusMatchedCustomers.count { it.isUnreliable } }
@@ -149,6 +159,8 @@ fun CustomersScreen(
             onBack = { selectedProfileCustomerId = null }
         )
     } else {
+    val listState = rememberLazyListState()
+    val fabVisible = rememberFabVisibility(listState)
     Scaffold(
         topBar = {
             TopAppBar(
@@ -177,17 +189,19 @@ fun CustomersScreen(
             )
         },
         floatingActionButton = {
-            FloatingActionButton(
-                onClick = {
-                    customerToEdit = CustomerEntity(name = "")
-                    isNewCustomer = true
-                    showCustomerDialog = true
-                },
-                containerColor = MaterialTheme.colorScheme.primary,
-                contentColor = MaterialTheme.colorScheme.onPrimary,
-                modifier = Modifier.testTag("add_customer_fab")
-            ) {
-                Icon(Icons.Default.PersonAdd, contentDescription = "إضافة عميل")
+            FabSafeAnimatedVisibility(visible = fabVisible) {
+                FloatingActionButton(
+                    onClick = {
+                        customerToEdit = CustomerEntity(name = "")
+                        isNewCustomer = true
+                        showCustomerDialog = true
+                    },
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                    modifier = Modifier.testTag("add_customer_fab")
+                ) {
+                    Icon(Icons.Default.PersonAdd, contentDescription = "إضافة عميل")
+                }
             }
         }
     ) { padding ->
@@ -236,7 +250,7 @@ fun CustomersScreen(
                 )
             }
 
-            // Secondary Independent Filters (مديون / غير ملتزم)
+            // Secondary Independent Filters (الكل / عملاء / تجار / مديون / غير ملتزم)
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier
@@ -244,6 +258,24 @@ fun CustomersScreen(
                     .horizontalScroll(rememberScrollState())
                     .padding(bottom = 10.dp)
             ) {
+                FilterChip(
+                    selected = selectedCustomerTypeFilter == "ALL",
+                    onClick = { selectedCustomerTypeFilter = "ALL" },
+                    label = { Text("كل الأنواع (${statusMatchedCustomers.size})") },
+                    modifier = Modifier.testTag("customer_type_filter_all")
+                )
+                FilterChip(
+                    selected = selectedCustomerTypeFilter == "RETAIL",
+                    onClick = { selectedCustomerTypeFilter = "RETAIL" },
+                    label = { Text("عملاء ($retailCount)") },
+                    modifier = Modifier.testTag("customer_type_filter_retail")
+                )
+                FilterChip(
+                    selected = selectedCustomerTypeFilter == "MERCHANT",
+                    onClick = { selectedCustomerTypeFilter = "MERCHANT" },
+                    label = { Text("تجار ($merchantCount)") },
+                    modifier = Modifier.testTag("customer_type_filter_merchant")
+                )
                 FilterChip(
                     selected = onlyDebtors,
                     onClick = { onlyDebtors = !onlyDebtors },
@@ -350,14 +382,14 @@ fun CustomersScreen(
                     }
                 }
             } else {
-                val listState = rememberLazyListState()
                 LaunchedEffect(selectedActiveFilter, onlyDebtors, onlyUnreliable, search) {
                     listState.scrollToItem(0)
                 }
                 LazyColumn(
                     state = listState,
+                    contentPadding = PaddingValues(bottom = fabSafeBottomPadding()),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.weight(1f).testTag("customers_lazy_column")
                 ) {
                     items(filteredCustomers, key = { it.id }, contentType = { "customer" }) { customer ->
                         val overdueInfo = overdueByCustomerId[customer.id]
@@ -685,6 +717,12 @@ fun CustomerRowCard(
                             style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                             color = if (customer.isActive) MaterialTheme.colorScheme.onSurface else Color.Gray
                         )
+                        if (com.example.data.model.CustomerPricing.isMerchant(customer)) {
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Box(modifier = Modifier.testTag("customer_merchant_badge_${customer.id}")) {
+                                StatusBadge(text = "تاجر", color = Color(0xFF1565C0))
+                            }
+                        }
                         if (overdueDays > 0) {
                             Spacer(modifier = Modifier.width(6.dp))
                             StatusBadge(text = "متأخر $overdueDays يوم", color = MaterialTheme.colorScheme.error)
@@ -898,6 +936,18 @@ fun CustomerFormDialog(
     var creditDays by remember { mutableStateOf(if (customer.creditDays > 0) customer.creditDays.toString() else "0") }
     var isUnreliable by remember { mutableStateOf(customer.isUnreliable) }
     var unreliableReason by remember { mutableStateOf(customer.unreliableReason) }
+    var customerType by remember {
+        mutableStateOf(com.example.data.model.CustomerType.normalize(customer.customerType))
+    }
+    var defaultPriceTier by remember {
+        mutableStateOf(com.example.data.model.CustomerPricing.effectiveTierForCustomer(customer).name)
+    }
+    var defaultDiscountPercentText by remember {
+        mutableStateOf(
+            if (customer.defaultDiscountPercent > 0.0) customer.defaultDiscountPercent.toString() else ""
+        )
+    }
+    var discountError by remember { mutableStateOf<String?>(null) }
 
     Dialog(onDismissRequest = onDismiss) {
         Surface(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth().dialogMaxWidth()) {
@@ -984,6 +1034,72 @@ fun CustomerFormDialog(
 
                 Spacer(modifier = Modifier.height(8.dp))
 
+                // Customer Type (عميل / تاجر) + Default Price Tier + Default Discount %
+                Text(
+                    text = "نوع العميل",
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold)
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    val types = listOf(
+                        com.example.data.model.CustomerType.RETAIL,
+                        com.example.data.model.CustomerType.MERCHANT
+                    )
+                    types.forEachIndexed { idx, type ->
+                        val selected = customerType == type.name
+                        SegmentedButton(
+                            selected = selected,
+                            enabled = canManageCustomers,
+                            onClick = {
+                                customerType = type.name
+                                defaultPriceTier = com.example.data.model.CustomerType.defaultPriceTierFor(type.name).name
+                            },
+                            shape = SegmentedButtonDefaults.itemShape(index = idx, count = types.size),
+                            modifier = Modifier.testTag("customer_type_toggle_${type.name}")
+                        ) {
+                            Text(type.labelAr)
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = "فئة السعر الافتراضية",
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold)
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
+                ) {
+                    com.example.data.model.PriceTier.entries.forEach { tier ->
+                        FilterChip(
+                            selected = defaultPriceTier == tier.name,
+                            enabled = canManageCustomers,
+                            onClick = { defaultPriceTier = tier.name },
+                            label = { Text(tier.labelAr) },
+                            modifier = Modifier.testTag("customer_price_tier_${tier.name}")
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                OutlinedTextField(
+                    value = defaultDiscountPercentText,
+                    onValueChange = {
+                        defaultDiscountPercentText = it
+                        discountError = null
+                    },
+                    enabled = canManageCustomers,
+                    label = { Text("خصم افتراضي (%) اختياري") },
+                    placeholder = { Text("0") },
+                    isError = discountError != null,
+                    supportingText = discountError?.let { msg -> { Text(msg) } },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    modifier = Modifier.fillMaxWidth().testTag("customer_default_discount_input"),
+                    singleLine = true
+                )
+
+                Spacer(modifier = Modifier.height(8.dp))
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -1027,6 +1143,12 @@ fun CustomerFormDialog(
                             val parsedCreditLimit = com.example.util.PhoneNumberFormatter.normalizeArabicDigits(creditLimit).toDoubleOrNull() ?: 5000.0
                             val parsedCreditDays = (com.example.util.PhoneNumberFormatter.normalizeArabicDigits(creditDays).toIntOrNull() ?: 0).coerceAtLeast(0)
                             val parsedInitBal = com.example.util.PhoneNumberFormatter.normalizeArabicDigits(initialBalance).toDoubleOrNull() ?: customer.balance
+                            val rawDisc = com.example.util.PhoneNumberFormatter.normalizeArabicDigits(defaultDiscountPercentText).trim()
+                            val parsedDiscount = if (rawDisc.isEmpty()) 0.0 else rawDisc.toDoubleOrNull()
+                            if (parsedDiscount == null || parsedDiscount < 0.0 || parsedDiscount > 100.0) {
+                                discountError = "أدخل نسبة بين 0 و 100"
+                                return@Button
+                            }
                             val updated = customer.copy(
                                 name = name.trim(),
                                 phone = phone.trim(),
@@ -1034,6 +1156,9 @@ fun CustomerFormDialog(
                                 balance = parsedInitBal,
                                 creditLimit = parsedCreditLimit,
                                 creditDays = parsedCreditDays,
+                                customerType = customerType,
+                                defaultPriceTier = defaultPriceTier,
+                                defaultDiscountPercent = com.example.util.round2(parsedDiscount),
                                 isUnreliable = isUnreliable,
                                 unreliableReason = if (isUnreliable) unreliableReason.trim() else ""
                             )

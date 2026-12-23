@@ -6,6 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -27,8 +28,11 @@ import com.example.data.model.AccountEntity
 import com.example.data.model.AccountType
 import com.example.data.model.Permissions
 import com.example.ui.MainViewModel
+import com.example.ui.components.FabSafeAnimatedVisibility
 import com.example.ui.components.StatCard
 import com.example.ui.components.dialogMaxWidth
+import com.example.ui.components.fabSafeBottomPadding
+import com.example.ui.components.rememberFabVisibility
 import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -49,6 +53,8 @@ fun AccountsScreen(
 
     var showAddAccountDialog by remember { mutableStateOf(false) }
     var showTransferDialog by remember { mutableStateOf(false) }
+    val listState = rememberLazyListState()
+    val fabVisible = rememberFabVisibility(listState)
 
     Scaffold(
         topBar = {
@@ -63,20 +69,22 @@ fun AccountsScreen(
         },
         floatingActionButton = {
             if (canTransferOrAdd) {
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    ExtendedFloatingActionButton(
-                        onClick = { showTransferDialog = true },
-                        icon = { Icon(Icons.Default.SwapHoriz, contentDescription = null) },
-                        text = { Text("تحويل بين الحسابات") },
-                        containerColor = MaterialTheme.colorScheme.secondary,
-                        contentColor = MaterialTheme.colorScheme.onSecondary
-                    )
-                    FloatingActionButton(
-                        onClick = { showAddAccountDialog = true },
-                        containerColor = MaterialTheme.colorScheme.primary,
-                        contentColor = MaterialTheme.colorScheme.onPrimary
-                    ) {
-                        Icon(Icons.Default.Add, contentDescription = "إضافة حساب")
+                FabSafeAnimatedVisibility(visible = fabVisible) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        ExtendedFloatingActionButton(
+                            onClick = { showTransferDialog = true },
+                            icon = { Icon(Icons.Default.SwapHoriz, contentDescription = null) },
+                            text = { Text("تحويل بين الحسابات") },
+                            containerColor = MaterialTheme.colorScheme.secondary,
+                            contentColor = MaterialTheme.colorScheme.onSecondary
+                        )
+                        FloatingActionButton(
+                            onClick = { showAddAccountDialog = true },
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            contentColor = MaterialTheme.colorScheme.onPrimary
+                        ) {
+                            Icon(Icons.Default.Add, contentDescription = "إضافة حساب")
+                        }
                     }
                 }
             }
@@ -104,7 +112,12 @@ fun AccountsScreen(
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.weight(1f)) {
+            LazyColumn(
+                state = listState,
+                contentPadding = PaddingValues(bottom = fabSafeBottomPadding(isExtendedFab = true)),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.weight(1f)
+            ) {
                 items(accounts, key = { it.id }, contentType = { "account" }) { account ->
                     AccountCard(account = account, currency = currency)
                 }

@@ -109,6 +109,8 @@ fun PosCartPanel(
     val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
     val isCheckoutInProgress by viewModel.isCheckoutInProgress.collectAsStateWithLifecycle()
     val canViewCost = (currentUser?.hasPermission(Permissions.PRODUCTS_VIEW_COST) == true) && !cashierMode
+    val canChangePriceTier = currentUser == null || currentUser?.hasPermission(Permissions.POS_DISCOUNT) == true
+    val suggestedDiscountPct by viewModel.posDefaultDiscountSuggestedPercent.collectAsStateWithLifecycle()
 
     var showCustomerPicker by rememberSaveable { mutableStateOf(false) }
     var openPickerForDeferred by rememberSaveable { mutableStateOf(false) }
@@ -383,6 +385,22 @@ fun PosCartPanel(
                                         fontWeight = FontWeight.Bold,
                                         style = MaterialTheme.typography.bodyMedium
                                     )
+                                    if (com.example.data.model.CustomerPricing.isMerchant(currentCust)) {
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = Color(0xFFE3F2FD),
+                                            modifier = Modifier.testTag("pos_selected_merchant_badge")
+                                        ) {
+                                            Text(
+                                                text = "تاجر • ${com.example.data.model.CustomerPricing.effectiveTierForCustomer(currentCust).labelAr}",
+                                                color = Color(0xFF1565C0),
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
                                     if (currentCust?.isUnreliable == true) {
                                         Spacer(modifier = Modifier.width(6.dp))
                                         Surface(
@@ -405,6 +423,19 @@ fun PosCartPanel(
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
+                                val sugPct = suggestedDiscountPct
+                                if (sugPct != null && sugPct > 0.0) {
+                                    Text(
+                                        text = if (canChangePriceTier) {
+                                            "خصم افتراضي للتاجر: ${com.example.util.formatCurrencyAmount(sugPct)}% (قابل للتعديل)"
+                                        } else {
+                                            "خصم مقترح للتاجر: ${com.example.util.formatCurrencyAmount(sugPct)}% (يتطلب صلاحية الخصم)"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color(0xFF6A1B9A),
+                                        modifier = Modifier.testTag("pos_merchant_discount_hint")
+                                    )
+                                }
                             }
                         }
                         if (currentCust != null) {
@@ -439,6 +470,8 @@ fun PosCartPanel(
                                 dimens = dimens,
                                 cashierMode = cashierMode,
                                 showAdvancedItemOptions = showAdvancedOptions,
+                                canChangePriceTier = canChangePriceTier,
+                                onPriceTierChange = { tier -> viewModel.setCartItemPriceTier(item.product.id, tier) },
                                 onQuantityChange = { viewModel.updateCartItemQuantity(item.product.id, it) },
                                 onPriceChange = { viewModel.updateCartItemPrice(item.product.id, it) },
                                 onDiscountChange = { viewModel.updateCartItemDiscount(item.product.id, it) },
@@ -1254,6 +1287,7 @@ fun PosCartPanel(
         CustomerPickerDialog(
             customers = customers,
             forDeferredPayment = openPickerForDeferred,
+            canManageCustomers = currentUser == null || currentUser?.hasPermission(Permissions.CUSTOMERS_MANAGE) == true,
             onSelect = { cust ->
                 if (openPickerForDeferred) {
                     if (cust != null && !isCashCustomer(cust)) {
@@ -1359,6 +1393,8 @@ fun CartItemRow(
     dimens: PosDimens = PosDimens.Normal,
     cashierMode: Boolean = false,
     showAdvancedItemOptions: Boolean = true,
+    canChangePriceTier: Boolean = true,
+    onPriceTierChange: (com.example.data.model.PriceTier) -> Unit = {},
     onQuantityChange: (Double) -> Unit,
     onPriceChange: (Double) -> Unit,
     onDiscountChange: (Double) -> Unit = {},
@@ -1370,6 +1406,7 @@ fun CartItemRow(
     val isService = item.itemType == ItemType.SERVICE.name
     var showItemDiscountDialog by remember { mutableStateOf(false) }
     var showItemNoteDialog by remember { mutableStateOf(false) }
+    var showTierMenu by remember { mutableStateOf(false) }
     val effectiveCanViewCost = canViewCost && !cashierMode
 
     Card(
@@ -1424,6 +1461,49 @@ fun CartItemRow(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.primary
                         )
+                        if (!isCustomJob) {
+                            val appliedTier = com.example.data.model.PriceTier.fromString(item.priceTier)
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Box {
+                                Surface(
+                                    shape = RoundedCornerShape(4.dp),
+                                    color = when (appliedTier) {
+                                        com.example.data.model.PriceTier.WHOLESALE -> Color(0xFFE3F2FD)
+                                        com.example.data.model.PriceTier.SPECIAL -> Color(0xFFF3E5F5)
+                                        com.example.data.model.PriceTier.RETAIL -> MaterialTheme.colorScheme.surface
+                                    },
+                                    modifier = Modifier
+                                        .clickable(enabled = canChangePriceTier) { showTierMenu = true }
+                                        .testTag("cart_item_tier_badge_${item.product.id}")
+                                ) {
+                                    Text(
+                                        text = appliedTier.labelAr,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = when (appliedTier) {
+                                            com.example.data.model.PriceTier.WHOLESALE -> Color(0xFF1565C0)
+                                            com.example.data.model.PriceTier.SPECIAL -> Color(0xFF6A1B9A)
+                                            com.example.data.model.PriceTier.RETAIL -> MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                    )
+                                }
+                                DropdownMenu(
+                                    expanded = showTierMenu,
+                                    onDismissRequest = { showTierMenu = false }
+                                ) {
+                                    com.example.data.model.PriceTier.entries.forEach { tier ->
+                                        DropdownMenuItem(
+                                            text = { Text(tier.labelAr) },
+                                            onClick = {
+                                                showTierMenu = false
+                                                onPriceTierChange(tier)
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
                         if (showAdvancedItemOptions) {
                             Spacer(modifier = Modifier.width(6.dp))
                             if (item.discount > 0) {
@@ -1466,6 +1546,14 @@ fun CartItemRow(
                                 }
                             }
                         }
+                    }
+                    if (!item.priceTierHint.isNullOrBlank()) {
+                        Text(
+                            text = item.priceTierHint,
+                            fontSize = 10.sp,
+                            color = Color(0xFFB45309),
+                            modifier = Modifier.testTag("cart_item_tier_hint_${item.product.id}")
+                        )
                     }
                 }
 

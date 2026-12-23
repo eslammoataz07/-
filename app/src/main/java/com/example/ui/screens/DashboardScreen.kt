@@ -5,6 +5,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -22,10 +23,13 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.example.data.model.SaleEntity
 import com.example.ui.MainViewModel
+import com.example.ui.components.FabSafeAnimatedVisibility
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.StatusBadge
 import com.example.ui.components.WidthClass
 import com.example.ui.components.dialogMaxWidth
+import com.example.ui.components.fabSafeContentPadding
+import com.example.ui.components.rememberFabVisibility
 import com.example.ui.components.rememberWidthClass
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -94,26 +98,31 @@ fun DashboardScreen(
     val widthClass = rememberWidthClass()
     val isWide = widthClass != WidthClass.COMPACT
     val recentSalesPairs = remember(recentSales) { recentSales.chunked(2) }
+    val listState = rememberLazyListState()
+    val fabVisible = rememberFabVisibility(listState)
 
     Scaffold(
         floatingActionButton = {
-            FloatingActionButton(
-                onClick = { showQuickActionsSheet = true },
-                containerColor = MaterialTheme.colorScheme.primary,
-                contentColor = MaterialTheme.colorScheme.onPrimary,
-                shape = CircleShape,
-                modifier = Modifier.size(56.dp).testTag("quick_actions_fab")
-            ) {
-                Icon(Icons.Default.Add, contentDescription = "إجراءات سريعة", modifier = Modifier.size(28.dp))
+            FabSafeAnimatedVisibility(visible = fabVisible) {
+                FloatingActionButton(
+                    onClick = { showQuickActionsSheet = true },
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                    shape = CircleShape,
+                    modifier = Modifier.size(56.dp).testTag("quick_actions_fab")
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = "إجراءات سريعة", modifier = Modifier.size(28.dp))
+                }
             }
         }
     ) { padding ->
         LazyColumn(
+            state = listState,
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
                 .testTag("dashboard_screen"),
-            contentPadding = PaddingValues(16.dp),
+            contentPadding = fabSafeContentPadding(horizontal = 16.dp, top = 16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             // Store Title Banner with Gradient Hero Card

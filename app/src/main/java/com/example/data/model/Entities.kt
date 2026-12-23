@@ -430,6 +430,12 @@ data class CustomerEntity(
     val creditDays: Int = 0, // فترة السماح بالأيام (0 = بدون تاريخ استحقاق)
     val isUnreliable: Boolean = false,
     val unreliableReason: String = "",
+    @androidx.room.ColumnInfo(defaultValue = "'RETAIL'")
+    val customerType: String = CustomerType.RETAIL.name,
+    @androidx.room.ColumnInfo(defaultValue = "'RETAIL'")
+    val defaultPriceTier: String = PriceTier.RETAIL.name,
+    @androidx.room.ColumnInfo(defaultValue = "0.0")
+    val defaultDiscountPercent: Double = 0.0,
     val isActive: Boolean = true,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis(),
@@ -520,7 +526,9 @@ data class SaleItemEntity(
     val discount: Double = 0.0,
     val subtotal: Double,
     val itemType: String = ItemType.PRODUCT.name,
-    val notes: String = ""
+    val notes: String = "",
+    @androidx.room.ColumnInfo(defaultValue = "'RETAIL'")
+    val priceTier: String = PriceTier.RETAIL.name
 )
 
 @Entity(
@@ -750,6 +758,7 @@ enum class StockMovementType {
     INVENTORY_SURPLUS,
     INVENTORY_DEFICIT,
     DAMAGE,
+    DAMAGE_RESTORE,
     LOSS
 }
 
@@ -1000,7 +1009,9 @@ data class OrderItemEntity(
     val discount: Double = 0.0,
     val subtotal: Double = 0.0,
     val itemType: String = ItemType.PRODUCT.name,
-    val notes: String = ""
+    val notes: String = "",
+    @androidx.room.ColumnInfo(defaultValue = "'RETAIL'")
+    val priceTier: String = PriceTier.RETAIL.name
 )
 
 @Entity(
@@ -1173,4 +1184,56 @@ data class NoteEntity(
     val deletedAt: Long? = null,
     val deviceId: String? = null
 )
+
+enum class DamagedStockKind(val labelAr: String) {
+    DAMAGE("تحويل لتالف"),
+    RESTORE("إعادة للمخزون"),
+    WRITE_OFF("إعدام / هالك");
+
+    companion object {
+        fun fromString(raw: String?): DamagedStockKind = when (raw?.trim()?.uppercase()) {
+            RESTORE.name -> RESTORE
+            WRITE_OFF.name -> WRITE_OFF
+            else -> DAMAGE
+        }
+    }
+}
+
+enum class DamagedStockReason(val labelAr: String) {
+    BROKEN("كسر / تلف فيزيائي"),
+    EXPIRED("منتهي الصلاحية"),
+    DEFECTIVE("عيب تصنيع"),
+    WATER_DAMAGE("تلف مياه / رطوبة"),
+    LOST("فقدان"),
+    OTHER("سبب آخر");
+
+    companion object {
+        fun fromString(raw: String?): DamagedStockReason =
+            entries.find { it.name.equals(raw?.trim(), ignoreCase = true) } ?: OTHER
+    }
+}
+
+@Entity(
+    tableName = "damaged_stock_entries",
+    indices = [
+        androidx.room.Index(value = ["productId"]),
+        androidx.room.Index(value = ["createdAt"]),
+        androidx.room.Index(value = ["productId", "createdAt"])
+    ]
+)
+data class DamagedStockEntryEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val productId: String,
+    val productName: String = "",
+    val kind: String = DamagedStockKind.DAMAGE.name, // DAMAGE | RESTORE | WRITE_OFF
+    val quantity: Double = 0.0, // Always > 0
+    val unitCost: Double = 0.0,
+    val reason: String = DamagedStockReason.OTHER.name,
+    val notes: String = "",
+    val sourceEntryId: String? = null,
+    val createdAt: Long = System.currentTimeMillis(),
+    val createdBy: String = "",
+    val deviceId: String = ""
+)
+
 

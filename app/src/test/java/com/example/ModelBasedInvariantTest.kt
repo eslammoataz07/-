@@ -38,7 +38,8 @@ class ModelBasedInvariantTest {
         var expensesTotal: Double = 0.0,
         var incomesTotal: Double = 0.0,
         var totalCostSold: Double = 0.0,
-        var totalCostReturned: Double = 0.0
+        var totalCostReturned: Double = 0.0,
+        var damagedWriteOffLoss: Double = 0.0
     )
 
     private class SyncNode(
@@ -114,6 +115,12 @@ class ModelBasedInvariantTest {
             }
         }
 
+        // 4b. Damaged stock balances are never negative
+        val damagedBalances = db.damagedStockDao().getDamagedBalancesSync()
+        for (dbal in damagedBalances) {
+            assertTrue("$ctx: Negative damaged stock balance on '${dbal.productId}': ${dbal.rawBalance}", dbal.rawBalance >= -0.0001)
+        }
+
         // 5. Invoice math invariant on all non-voided sales (accounting for shipping when converted from online order)
         val allSales = db.saleDao().getAllSales().first()
         for (sale in allSales) {
@@ -133,22 +140,26 @@ class ModelBasedInvariantTest {
         )
 
         // 7. Report SQL Totals match ground-truth model AND active sales rows
+        val writeOffAgg = db.damagedStockDao().getWriteOffSummaryBetweenSync(0L, Long.MAX_VALUE)
         val report = ProfitCalculator.fromSqlAggregates(
             salesAgg = db.saleDao().getSalesPeriodAggregateSync(0L, Long.MAX_VALUE),
             cogsAgg = db.saleDao().getSaleItemsCogsAggregateSync(0L, Long.MAX_VALUE),
             returnsSummary = db.returnDao().getReturnsPeriodSummarySync(0L, Long.MAX_VALUE),
             returnItemsAgg = db.returnDao().getReturnItemsPeriodAggregateSync(0L, Long.MAX_VALUE),
             expensesSummary = db.expenseDao().getExpensesPeriodSummarySync(0L, Long.MAX_VALUE),
-            incomesSummary = db.incomeDao().getIncomesPeriodSummarySync(0L, Long.MAX_VALUE)
+            incomesSummary = db.incomeDao().getIncomesPeriodSummarySync(0L, Long.MAX_VALUE),
+            damagedWriteOffLoss = writeOffAgg.totalLoss,
+            damagedWriteOffCount = writeOffAgg.entryCount
         )
         val expectedNetSales = round2(model.grossSales - model.returnsTotal)
         val expectedGrossProfit = round2(expectedNetSales - round2(model.totalCostSold - model.totalCostReturned))
-        val expectedNetProfit = round2(expectedGrossProfit + model.incomesTotal - model.expensesTotal)
+        val expectedNetProfit = round2(expectedGrossProfit + model.incomesTotal - model.expensesTotal - model.damagedWriteOffLoss)
         assertEquals("$ctx: Report SQL grossSales mismatch", round2(model.grossSales), report.grossSales, 0.02)
         assertEquals("$ctx: Report SQL returnsTotal mismatch", round2(model.returnsTotal), report.returnsTotal, 0.02)
         assertEquals("$ctx: Report SQL netSales mismatch", expectedNetSales, report.netSales, 0.02)
         assertEquals("$ctx: Report SQL expensesTotal mismatch", round2(model.expensesTotal), report.expensesTotal, 0.02)
         assertEquals("$ctx: Report SQL otherIncomeTotal mismatch", round2(model.incomesTotal), report.otherIncomeTotal, 0.02)
+        assertEquals("$ctx: Report SQL damagedWriteOffLoss mismatch", round2(model.damagedWriteOffLoss), report.damagedWriteOffLoss, 0.02)
         assertEquals("$ctx: Report SQL netProfit mismatch", expectedNetProfit, report.netProfit, 0.03)
 
         // Payment breakdown SQL sum equals total active sales paid+credit
@@ -215,7 +226,7 @@ class ModelBasedInvariantTest {
 
                 val totalSteps = 400
                 for (step in 1..totalSteps) {
-                    when (rng.nextInt(17)) {
+                    when (rng.nextInt(19)) {
                         0, 1 -> {
                             // Cash, Discounted, or Credit Sale
                             val prod = db.productDao().getProductById(stockIds[rng.nextInt(stockIds.size)])!!
@@ -532,6 +543,45 @@ class ModelBasedInvariantTest {
                             if (activePurchaseReturns.isNotEmpty()) {
                                 val retId = activePurchaseReturns.removeAt(0)
                                 repo.voidPurchaseReturn(retId, "إلغاء مرتجع مشتريات $step", admin)
+                            }
+                        }
+                        17 -> {
+                            // Damaged Stock: mark damaged if available stock allows
+                            val prod = db.productDao().getProductById(stockIds[rng.nextInt(stockIds.size)])!!
+                            val avail = prod.currentStock - db.orderDao().getReservedStockForProductSync(prod.id)
+                            if (avail >= 2.0) {
+                                val qty = rng.nextInt(1, 3).toDouble()
+                                repo.markStockDamaged(
+                                    productId = prod.id,
+                                    quantity = qty,
+                                    reason = DamagedStockReason.BROKEN.name,
+                                    notes = "تالف عشوائي $step",
+                                    currentUser = admin
+                                )
+                            }
+                        }
+                        18 -> {
+                            // Damaged Stock: restore or write-off if damaged balance exists
+                            val open = repo.getDamagedBalancesSync().filter { it.rawBalance >= 1.0 }
+                            if (open.isNotEmpty()) {
+                                val target = open[rng.nextInt(open.size)]
+                                if (rng.nextBoolean()) {
+                                    repo.restoreDamagedStock(
+                                        productId = target.productId,
+                                        quantity = 1.0,
+                                        notes = "استعادة عشوائية $step",
+                                        currentUser = admin
+                                    )
+                                } else {
+                                    val wo = repo.writeOffDamagedStock(
+                                        productId = target.productId,
+                                        quantity = 1.0,
+                                        reason = DamagedStockReason.EXPIRED.name,
+                                        notes = "إعدام عشوائي $step",
+                                        currentUser = admin
+                                    )
+                                    model.damagedWriteOffLoss = round2(model.damagedWriteOffLoss + round2(wo.quantity * wo.unitCost))
+                                }
                             }
                         }
                         13 -> {

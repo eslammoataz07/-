@@ -57,6 +57,7 @@ object ReportExcelExporter {
                 ReportExportType.INVENTORY_AND_LOW_STOCK -> exportInventory(data, outputFile, isCancelled, onProgress)
                 ReportExportType.PARTIES_BALANCES_AND_AGING -> exportPartiesAndAging(data, outputFile, isCancelled, onProgress)
                 ReportExportType.ACCOUNTS_AND_CASH_RECONCILIATION -> exportAccountsAndCash(data, outputFile, isCancelled, onProgress)
+                ReportExportType.DAMAGED_AND_WRITEOFF -> exportDamagedAndWriteOff(data, outputFile, isCancelled, onProgress)
             }
         } catch (ce: CancellationException) {
             runCatching { if (outputFile.exists()) outputFile.delete() }
@@ -134,6 +135,9 @@ object ReportExcelExporter {
                 if (showProfit) {
                     s.writeRow(listOf("صافي تكلفة البضاعة المباعة (COGS)", report.totalCost, data.currency))
                     s.writeRow(listOf("مجمل الربح", report.grossProfit, data.currency))
+                    if (report.damagedWriteOffLoss > 0.0) {
+                        s.writeRow(listOf("خسائر الهالك (بدون أثر نقدي)", report.damagedWriteOffLoss, data.currency))
+                    }
                     val marginPct = if (report.netSales > 0.001) round2((report.netProfit / report.netSales) * 100.0) else 0.0
                     s.writeRow(listOf("هامش صافي الربح (%)", marginPct, "%"))
                     s.writeTotalRow(listOf("صافي الربح النهائي", report.netProfit, data.currency))
@@ -1125,5 +1129,102 @@ object ReportExcelExporter {
         TransactionType.PERSONAL_DEPOSIT.name -> "إيداع شخصي"
         TransactionType.CUSTOMER_CREDIT_PAYOUT.name -> "صرف رصيد عميل"
         else -> type
+    }
+
+    private suspend fun exportDamagedAndWriteOff(
+        data: LoadedReportData,
+        outputFile: File,
+        isCancelled: AtomicBoolean?,
+        onProgress: ((ReportExportProgress) -> Unit)?
+    ): Pair<Int, Int> {
+        val showProfit = data.allowProfitAndCost
+        val entryHeaders = if (showProfit) {
+            listOf("التاريخ (القاهرة)", "الصنف", "العملية", "الكمية", "تكلفة الوحدة", "القيمة (${data.currency})", "السبب", "ملاحظات")
+        } else {
+            listOf("التاريخ (القاهرة)", "الصنف", "العملية", "الكمية", "السبب", "ملاحظات")
+        }
+        val entryWidths = if (showProfit) {
+            listOf(22.0, 26.0, 16.0, 14.0, 16.0, 18.0, 18.0, 28.0)
+        } else {
+            listOf(22.0, 26.0, 16.0, 14.0, 18.0, 28.0)
+        }
+        val specs = listOf(
+            StreamingSheetSpec(
+                name = "ملخص التالف والهالك",
+                headers = listOf("البند", "القيمة", "ملاحظات"),
+                colWidths = listOf(34.0, 22.0, 28.0)
+            ),
+            StreamingSheetSpec(
+                name = "سجل التالف",
+                headers = entryHeaders,
+                colWidths = entryWidths,
+                currencyColumnIndices = if (showProfit) setOf(4, 5) else emptySet()
+            )
+        )
+        var totalRows = 0
+        StreamingXlsxWorkbook.open(outputFile, specs, useSharedStrings = false).use { wb ->
+            checkCancelled(isCancelled)
+            coroutineContext.ensureActive()
+            onProgress?.invoke(ReportExportProgress(35, "جاري كتابة تقرير التالف والهالك..."))
+
+            wb.beginSheet(0).use { s ->
+                writeMetadataRows(s, data)
+                s.writeSectionRow("المؤشرات الرئيسية", 3)
+                s.writeRow(listOf("تالف قيد المعالجة (كمية)", data.damagedPendingTotalQty, "وحدة"))
+                if (showProfit && data.damagedPendingTotalCostValue != null) {
+                    s.writeRow(listOf("تالف قيد المعالجة بالتكلفة", data.damagedPendingTotalCostValue, data.currency))
+                }
+                val wo = data.damagedWriteOffSummary
+                if (wo != null) {
+                    s.writeRow(listOf("كمية الهالك خلال الفترة", wo.totalQty, "وحدة"))
+                    s.writeRow(listOf("عدد عمليات الإعدام", wo.entryCount, "عملية"))
+                    if (showProfit) {
+                        s.writeTotalRow(listOf("خسائر الهالك (بدون أثر نقدي)", wo.totalLoss, data.currency))
+                    }
+                }
+                if (data.damagedWriteOffByReason.isNotEmpty()) {
+                    s.writeSectionRow("الهالك حسب السبب", 3)
+                    data.damagedWriteOffByReason.forEach { r ->
+                        val label = com.example.data.model.DamagedStockReason.fromString(r.reason).labelAr
+                        val detail = "${r.entryCount} حركة • ${com.example.util.UnitPolicy.formatQty(r.totalQty)} وحدة"
+                        s.writeRow(
+                            if (showProfit) listOf(label, round2(r.totalLoss), detail)
+                            else listOf(label, r.totalQty, "${r.entryCount} حركة")
+                        )
+                    }
+                }
+                if (data.damagedWriteOffByProduct.isNotEmpty()) {
+                    s.writeSectionRow("أعلى الأصناف هالكاً", 3)
+                    data.damagedWriteOffByProduct.forEach { p ->
+                        val detail = "${p.entryCount} حركة • ${com.example.util.UnitPolicy.formatQty(p.totalQty)} وحدة"
+                        s.writeRow(
+                            if (showProfit) listOf(p.productName.ifBlank { p.productId }, round2(p.totalLoss), detail)
+                            else listOf(p.productName.ifBlank { p.productId }, p.totalQty, "${p.entryCount} حركة")
+                        )
+                    }
+                }
+                totalRows += s.rowsWritten()
+            }
+
+            wb.beginSheet(1).use { s ->
+                data.damagedEntries.forEach { e ->
+                    checkCancelled(isCancelled)
+                    val kindLabel = com.example.data.model.DamagedStockKind.fromString(e.kind).labelAr
+                    val reasonLabel = com.example.data.model.DamagedStockReason.fromString(e.reason).labelAr
+                    s.writeRow(
+                        if (showProfit) listOf(
+                            ReportDataLoader.formatCairoDateTime(e.createdAt),
+                            e.productName, kindLabel, e.quantity, e.unitCost, round2(e.quantity * e.unitCost), reasonLabel, e.notes
+                        ) else listOf(
+                            ReportDataLoader.formatCairoDateTime(e.createdAt),
+                            e.productName, kindLabel, e.quantity, reasonLabel, e.notes
+                        )
+                    )
+                }
+                totalRows += s.rowsWritten()
+            }
+        }
+        onProgress?.invoke(ReportExportProgress(100, "اكتمل تصدير تقرير التالف والهالك", totalRows, totalRows))
+        return totalRows to specs.size
     }
 }

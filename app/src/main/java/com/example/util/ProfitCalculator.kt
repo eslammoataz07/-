@@ -232,7 +232,9 @@ object ProfitCalculator {
         returnsSummary: com.example.data.local.dao.ReturnsPeriodSummary,
         returnItemsAgg: com.example.data.local.dao.ReturnItemsPeriodAggregate,
         expensesSummary: com.example.data.local.dao.PeriodAmountCount,
-        incomesSummary: com.example.data.local.dao.PeriodAmountCount
+        incomesSummary: com.example.data.local.dao.PeriodAmountCount,
+        damagedWriteOffLoss: Double = 0.0,
+        damagedWriteOffCount: Int = 0
     ): com.example.domain.model.UnifiedFinancialReport {
         val grossSales = round2(salesAgg.grossSales)
         val returnsNet = round2(returnItemsAgg.returnsNetSum)
@@ -242,7 +244,8 @@ object ProfitCalculator {
         val grossProfit = round2(netRevenue - netCogs)
         val expensesSum = round2(expensesSummary.total)
         val incomesSum = round2(incomesSummary.total)
-        val netProfit = round2(grossProfit + incomesSum - expensesSum)
+        val writeOffLoss = round2(damagedWriteOffLoss.coerceAtLeast(0.0))
+        val netProfit = round2(grossProfit + incomesSum - expensesSum - writeOffLoss)
         val margin = if (netRevenue > 0.0) {
             round2((grossProfit / netRevenue) * 100.0)
         } else 0.0
@@ -262,7 +265,9 @@ object ProfitCalculator {
             creditSales = round2(salesAgg.totalCreditSales),
             invoiceCount = salesAgg.invoiceCount,
             returnCount = returnsSummary.returnCount,
-            hasMissingCost = cogsAgg.hasMissingCostFlag != 0
+            hasMissingCost = cogsAgg.hasMissingCostFlag != 0,
+            damagedWriteOffLoss = writeOffLoss,
+            damagedWriteOffCount = damagedWriteOffCount
         )
     }
 }

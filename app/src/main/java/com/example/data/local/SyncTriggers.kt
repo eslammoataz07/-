@@ -17,7 +17,7 @@ import com.example.data.model.SyncStateEntity
  */
 object SyncTriggers {
 
-    const val TRIGGERS_VERSION = "8"
+    const val TRIGGERS_VERSION = "9"
 
     private const val NOW_MS_EXPR =
         "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)"
@@ -57,7 +57,9 @@ object SyncTriggers {
             tableName = "customers",
             trackedUpdateColumns = listOf(
                 "name", "phone", "whatsapp", "email", "address", "notes",
-                "creditLimit", "creditDays", "isUnreliable", "unreliableReason", "isActive", "createdAt"
+                "creditLimit", "creditDays", "isUnreliable", "unreliableReason",
+                "customerType", "defaultPriceTier", "defaultDiscountPercent",
+                "isActive", "createdAt"
             ),
             hasAggregatedColumns = true // excludes balance
         ),
@@ -153,7 +155,8 @@ object SyncTriggers {
         "order_shipments",
         "inventory_counts",
         "inventory_count_items",
-        "audit_logs"
+        "audit_logs",
+        "damaged_stock_entries"
     )
 
     fun seedSyncStateDefaults(db: SupportSQLiteDatabase) {

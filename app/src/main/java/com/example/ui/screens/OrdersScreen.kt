@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -55,9 +56,12 @@ import com.example.data.model.ShipmentEntity
 import com.example.data.model.StoreSettingsEntity
 import com.example.ui.MainViewModel
 import com.example.ui.components.EmptyState
+import com.example.ui.components.FabSafeAnimatedVisibility
 import com.example.ui.components.StatusBadge
 import com.example.ui.components.UnifiedQuantityStepper
 import com.example.ui.components.dialogMaxWidth
+import com.example.ui.components.fabSafeBottomPadding
+import com.example.ui.components.rememberFabVisibility
 import com.example.util.OrderDiscountCalculator
 import com.example.util.OrderDiscountMode
 import com.example.util.ShareHelper
@@ -100,6 +104,7 @@ fun OrdersScreen(
     val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
     val isOrderSaving by viewModel.isOrderSaving.collectAsStateWithLifecycle()
     val canApplyDiscount = currentUser?.hasPermission(Permissions.POS_DISCOUNT) == true
+    val canManageCustomers = currentUser?.hasPermission(Permissions.CUSTOMERS_MANAGE) == true
     val canManageOrders = currentUser?.hasPermission(Permissions.ORDERS_MANAGE) == true
     val canOverrideReservedStock = currentUser?.hasPermission(Permissions.INVENTORY_ADJUST) == true
     val currency = settings?.currencySymbol ?: "ج.م"
@@ -142,6 +147,8 @@ fun OrdersScreen(
     val shipmentsByOrderId = remember(visibleShipments) {
         visibleShipments.associateBy { it.orderId }
     }
+    val listState = rememberLazyListState()
+    val fabVisible = rememberFabVisibility(listState)
 
     Scaffold(
         topBar = {
@@ -155,13 +162,15 @@ fun OrdersScreen(
             )
         },
         floatingActionButton = {
-            FloatingActionButton(
-                onClick = { showCreateOrderDialog = true },
-                containerColor = MaterialTheme.colorScheme.primary,
-                contentColor = MaterialTheme.colorScheme.onPrimary,
-                modifier = Modifier.testTag("add_order_fab")
-            ) {
-                Icon(Icons.Default.Add, contentDescription = "طلب جديد")
+            FabSafeAnimatedVisibility(visible = fabVisible) {
+                FloatingActionButton(
+                    onClick = { showCreateOrderDialog = true },
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                    modifier = Modifier.testTag("add_order_fab")
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = "طلب جديد")
+                }
             }
         }
     ) { padding ->
@@ -217,8 +226,10 @@ fun OrdersScreen(
                 )
             } else {
                 LazyColumn(
+                    state = listState,
+                    contentPadding = PaddingValues(bottom = fabSafeBottomPadding()),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.weight(1f).testTag("orders_lazy_column")
                 ) {
                     items(filteredOrders, key = { it.id }, contentType = { "order" }) { order ->
                         val matchedCustomer = customers.find {
@@ -310,6 +321,7 @@ fun OrdersScreen(
             currency = currency,
             isSaving = isOrderSaving,
             canApplyDiscount = canApplyDiscount,
+            canManageCustomers = canManageCustomers,
             onDismiss = { if (!isOrderSaving) showCreateOrderDialog = false },
             onAddNewCustomer = { newCust ->
                 viewModel.saveCustomer(newCust) {}
@@ -368,6 +380,7 @@ fun OrdersScreen(
             currency = currency,
             isSaving = isOrderSaving,
             canApplyDiscount = canApplyDiscount,
+            canManageCustomers = canManageCustomers,
             editingOrder = orderToEdit,
             initialItems = existingItems,
             initialMaterials = existingMats,
@@ -781,6 +794,7 @@ fun CreateOrderDialog(
     onConfirmWithMaterials: ((OrderEntity, List<OrderItemEntity>, Map<String, List<CustomJobMaterialInput>>) -> Unit)? = null,
     isSaving: Boolean = false,
     canApplyDiscount: Boolean = true,
+    canManageCustomers: Boolean = true,
     defaultCountryCode: String = com.example.util.PhoneNumberFormatter.DEFAULT_COUNTRY_CODE,
     editingOrder: OrderEntity? = null,
     initialItems: List<OrderItemEntity> = emptyList(),
@@ -830,10 +844,39 @@ fun CreateOrderDialog(
         mutableStateMapOf<String, List<CustomJobMaterialInput>>().apply { putAll(initialMaterials) }
     }
     val itemDiscountMeta = remember(editingOrder?.id) { mutableStateMapOf<String, Pair<OrderDiscountMode, Double?>>() }
+    val itemPriceTierHints = remember(editingOrder?.id) { mutableStateMapOf<String, String>() }
     var editingDiscountItem by remember { mutableStateOf<OrderItemEntity?>(null) }
     var showProductPicker by remember { mutableStateOf(false) }
     var showAddCustomJobDialog by remember { mutableStateOf(false) }
     var warningUnreliableCustomer by remember { mutableStateOf<CustomerEntity?>(null) }
+
+    fun applyCustomerPricingToOrderItems(customer: CustomerEntity?, alsoApplyDiscount: Boolean) {
+        val targetTier = com.example.data.model.CustomerPricing.effectiveTierForCustomer(customer)
+        itemPriceTierHints.clear()
+        for (idx in orderItems.indices) {
+            val item = orderItems[idx]
+            if (item.itemType == ItemType.CUSTOM_JOB.name) continue
+            val prod = products.find { it.id == item.productId } ?: continue
+            val resolved = com.example.data.model.CustomerPricing.resolvePrice(prod, targetTier)
+            if (resolved.fellBackToRetail && !resolved.hint.isNullOrBlank()) {
+                itemPriceTierHints[item.id] = resolved.hint
+            }
+            orderItems[idx] = item.copy(
+                unitPrice = resolved.unitPrice,
+                subtotal = com.example.util.calcLineSubtotal(resolved.unitPrice, item.quantity, item.discount),
+                priceTier = resolved.appliedTier.name
+            )
+        }
+        if (alsoApplyDiscount && !isEditMode) {
+            val pct = customer?.defaultDiscountPercent?.coerceIn(0.0, 100.0) ?: 0.0
+            if (pct > 0.0 && canApplyDiscount) {
+                orderDiscountMode = OrderDiscountMode.PERCENT
+                orderDiscountInput = formatCurrencyAmount(pct)
+            } else if (pct <= 0.0 && orderDiscountMode == OrderDiscountMode.PERCENT) {
+                orderDiscountInput = ""
+            }
+        }
+    }
 
     val effectiveRawOrderDiscount = if (canApplyDiscount) orderDiscountInput else ""
     val orderSummary = OrderDiscountCalculator.calculateOrderTotals(
@@ -949,6 +992,22 @@ fun CreateOrderDialog(
                                                 fontWeight = FontWeight.Bold,
                                                 style = MaterialTheme.typography.bodyMedium
                                             )
+                                            if (com.example.data.model.CustomerPricing.isMerchant(currentCust)) {
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                Surface(
+                                                    shape = RoundedCornerShape(6.dp),
+                                                    color = Color(0xFFE3F2FD),
+                                                    modifier = Modifier.testTag("order_selected_merchant_badge")
+                                                ) {
+                                                    Text(
+                                                        text = "تاجر • ${com.example.data.model.CustomerPricing.effectiveTierForCustomer(currentCust).labelAr}",
+                                                        color = Color(0xFF1565C0),
+                                                        fontSize = 10.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                    )
+                                                }
+                                            }
                                             if (currentCust?.isUnreliable == true) {
                                                 Spacer(modifier = Modifier.width(6.dp))
                                                 Surface(
@@ -973,11 +1032,24 @@ fun CreateOrderDialog(
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
+                                        if (currentCust != null && currentCust.defaultDiscountPercent > 0.0) {
+                                            Text(
+                                                text = if (canApplyDiscount) {
+                                                    "خصم افتراضي للتاجر: ${formatCurrencyAmount(currentCust.defaultDiscountPercent)}% (قابل للتعديل)"
+                                                } else {
+                                                    "خصم مقترح للتاجر: ${formatCurrencyAmount(currentCust.defaultDiscountPercent)}% (يتطلب صلاحية الخصم)"
+                                                },
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = Color(0xFF6A1B9A),
+                                                modifier = Modifier.testTag("order_merchant_discount_hint")
+                                            )
+                                        }
                                     }
                                 }
                                 if (currentCust != null) {
                                     TextButton(onClick = {
                                         selectedCustomer = null
+                                        applyCustomerPricingToOrderItems(null, alsoApplyDiscount = true)
                                     }) {
                                         Text("إلغاء", fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
                                     }
@@ -1206,20 +1278,88 @@ fun CreateOrderDialog(
                                         Spacer(modifier = Modifier.height(2.dp))
 
                                         val discMeta = itemDiscountMeta[item.id]
-                                        Text(
-                                            text = buildString {
-                                                append("%.2f %s".format(item.unitPrice, currency))
-                                                if (item.discount > 0.0) {
-                                                    append(" • خصم: %.2f %s".format(item.discount, currency))
-                                                    if (discMeta?.first == OrderDiscountMode.PERCENT && discMeta.second != null) {
-                                                        append(" (${formatCurrencyAmount(discMeta.second!!)}%)")
+                                        val appliedTier = com.example.data.model.PriceTier.fromString(item.priceTier)
+                                        var showOrderTierMenu by remember(item.id) { mutableStateOf(false) }
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            Text(
+                                                text = buildString {
+                                                    append("%.2f %s".format(item.unitPrice, currency))
+                                                    if (item.discount > 0.0) {
+                                                        append(" • خصم: %.2f %s".format(item.discount, currency))
+                                                        if (discMeta?.first == OrderDiscountMode.PERCENT && discMeta.second != null) {
+                                                            append(" (${formatCurrencyAmount(discMeta.second!!)}%)")
+                                                        }
+                                                    }
+                                                    append(" • الإجمالي: %.2f %s".format(item.subtotal, currency))
+                                                },
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                            if (!isCustom) {
+                                                Box {
+                                                    Surface(
+                                                        shape = RoundedCornerShape(4.dp),
+                                                        color = when (appliedTier) {
+                                                            com.example.data.model.PriceTier.WHOLESALE -> Color(0xFFE3F2FD)
+                                                            com.example.data.model.PriceTier.SPECIAL -> Color(0xFFF3E5F5)
+                                                            com.example.data.model.PriceTier.RETAIL -> MaterialTheme.colorScheme.surface
+                                                        },
+                                                        modifier = Modifier
+                                                            .clickable(enabled = canApplyDiscount) { showOrderTierMenu = true }
+                                                            .testTag("order_item_tier_badge_${item.id}")
+                                                    ) {
+                                                        Text(
+                                                            text = appliedTier.labelAr,
+                                                            fontSize = 10.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = when (appliedTier) {
+                                                                com.example.data.model.PriceTier.WHOLESALE -> Color(0xFF1565C0)
+                                                                com.example.data.model.PriceTier.SPECIAL -> Color(0xFF6A1B9A)
+                                                                com.example.data.model.PriceTier.RETAIL -> MaterialTheme.colorScheme.onSurfaceVariant
+                                                            },
+                                                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                                        )
+                                                    }
+                                                    DropdownMenu(
+                                                        expanded = showOrderTierMenu,
+                                                        onDismissRequest = { showOrderTierMenu = false }
+                                                    ) {
+                                                        com.example.data.model.PriceTier.entries.forEach { tier ->
+                                                            DropdownMenuItem(
+                                                                text = { Text(tier.labelAr) },
+                                                                onClick = {
+                                                                    showOrderTierMenu = false
+                                                                    val prod = products.find { it.id == item.productId } ?: return@DropdownMenuItem
+                                                                    val resolved = com.example.data.model.CustomerPricing.resolvePrice(prod, tier)
+                                                                    val idx = orderItems.indexOfFirst { it.id == item.id }
+                                                                    if (idx >= 0) {
+                                                                        orderItems[idx] = item.copy(
+                                                                            unitPrice = resolved.unitPrice,
+                                                                            subtotal = com.example.util.calcLineSubtotal(resolved.unitPrice, item.quantity, item.discount),
+                                                                            priceTier = resolved.appliedTier.name
+                                                                        )
+                                                                        if (resolved.fellBackToRetail && !resolved.hint.isNullOrBlank()) {
+                                                                            itemPriceTierHints[item.id] = resolved.hint
+                                                                        } else {
+                                                                            itemPriceTierHints.remove(item.id)
+                                                                        }
+                                                                    }
+                                                                }
+                                                            )
+                                                        }
                                                     }
                                                 }
-                                                append(" • الإجمالي: %.2f %s".format(item.subtotal, currency))
-                                            },
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.primary
-                                        )
+                                            }
+                                        }
+                                        val tierHint = itemPriceTierHints[item.id]
+                                        if (!tierHint.isNullOrBlank()) {
+                                            Text(
+                                                text = tierHint,
+                                                fontSize = 10.sp,
+                                                color = Color(0xFFB45309),
+                                                modifier = Modifier.testTag("order_item_tier_hint_${item.id}")
+                                            )
+                                        }
 
                                         if (canApplyDiscount) {
                                             Spacer(modifier = Modifier.height(4.dp))
@@ -1614,6 +1754,7 @@ fun CreateOrderDialog(
     if (showCustomerPicker) {
         CustomerPickerDialog(
             customers = customers,
+            canManageCustomers = canManageCustomers,
             onSelect = { cust ->
                 selectedCustomer = cust
                 if (cust != null) {
@@ -1623,6 +1764,7 @@ fun CreateOrderDialog(
                         address = cust.address
                     }
                 }
+                applyCustomerPricingToOrderItems(cust, alsoApplyDiscount = true)
                 showCustomerPicker = false
             },
             onAddNewCustomer = { newCust ->
@@ -1633,6 +1775,7 @@ fun CreateOrderDialog(
                 if (newCust.address.isNotBlank()) {
                     address = newCust.address
                 }
+                applyCustomerPricingToOrderItems(newCust, alsoApplyDiscount = true)
                 showCustomerPicker = false
             },
             onDismiss = { showCustomerPicker = false }
@@ -1644,19 +1787,24 @@ fun CreateOrderDialog(
         ProductPickerForPurchaseDialog(
             products = products,
             onSelect = { prod ->
-                orderItems.add(
-                    OrderItemEntity(
-                        orderId = "",
-                        productId = prod.id,
-                        productName = prod.name,
-                        unitPrice = prod.sellPrice,
-                        buyCost = prod.buyPrice,
-                        quantity = 1.0,
-                        discount = 0.0,
-                        subtotal = com.example.util.calcLineSubtotal(prod.sellPrice, 1.0, 0.0),
-                        itemType = prod.itemType.ifBlank { ItemType.PRODUCT.name }
-                    )
+                val targetTier = com.example.data.model.CustomerPricing.effectiveTierForCustomer(selectedCustomer)
+                val resolved = com.example.data.model.CustomerPricing.resolvePrice(prod, targetTier)
+                val newItem = OrderItemEntity(
+                    orderId = "",
+                    productId = prod.id,
+                    productName = prod.name,
+                    unitPrice = resolved.unitPrice,
+                    buyCost = prod.buyPrice,
+                    quantity = 1.0,
+                    discount = 0.0,
+                    subtotal = com.example.util.calcLineSubtotal(resolved.unitPrice, 1.0, 0.0),
+                    itemType = prod.itemType.ifBlank { ItemType.PRODUCT.name },
+                    priceTier = resolved.appliedTier.name
                 )
+                orderItems.add(newItem)
+                if (resolved.fellBackToRetail && !resolved.hint.isNullOrBlank()) {
+                    itemPriceTierHints[newItem.id] = resolved.hint
+                }
                 showProductPicker = false
             },
             onDismiss = { showProductPicker = false }

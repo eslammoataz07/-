@@ -6,6 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -27,8 +28,11 @@ import com.example.data.model.UserEntity
 import com.example.data.model.UserRole
 import com.example.ui.MainViewModel
 import com.example.ui.components.EmptyState
+import com.example.ui.components.FabSafeAnimatedVisibility
 import com.example.ui.components.StatusBadge
 import com.example.ui.components.dialogMaxWidth
+import com.example.ui.components.fabSafeContentPadding
+import com.example.ui.components.rememberFabVisibility
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -66,6 +70,8 @@ fun UsersScreen(
     var userFormServerError by remember { mutableStateOf<String?>(null) }
     val enabledBiometricUserIds by viewModel.biometricSettings.enabledUserIds.collectAsStateWithLifecycle()
     val globalBiometricEnabled by viewModel.biometricSettings.globalBiometricEnabled.collectAsStateWithLifecycle()
+    val usersListState = rememberLazyListState()
+    val fabVisible = rememberFabVisibility(usersListState)
 
     Scaffold(
         topBar = {
@@ -80,22 +86,24 @@ fun UsersScreen(
         },
         floatingActionButton = {
             if (selectedTab == 0 && (currentUser?.role == UserRole.ADMIN.name || currentUser?.hasPermission(Permissions.USERS_MANAGE) == true)) {
-                FloatingActionButton(
-                    onClick = {
-                        userToEdit = UserEntity(
-                            username = "",
-                            fullName = "",
-                            role = UserRole.SALES.name,
-                            permissions = Permissions.getDefaultPermissionsForRole(UserRole.SALES).joinToString(",")
-                        )
-                        isNewUser = true
-                        showUserDialog = true
-                    },
-                    containerColor = MaterialTheme.colorScheme.primary,
-                    contentColor = MaterialTheme.colorScheme.onPrimary,
-                    modifier = Modifier.testTag("add_user_fab")
-                ) {
-                    Icon(Icons.Default.PersonAdd, contentDescription = "إضافة موظف")
+                FabSafeAnimatedVisibility(visible = fabVisible) {
+                    FloatingActionButton(
+                        onClick = {
+                            userToEdit = UserEntity(
+                                username = "",
+                                fullName = "",
+                                role = UserRole.SALES.name,
+                                permissions = Permissions.getDefaultPermissionsForRole(UserRole.SALES).joinToString(",")
+                            )
+                            isNewUser = true
+                            showUserDialog = true
+                        },
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier.testTag("add_user_fab")
+                    ) {
+                        Icon(Icons.Default.PersonAdd, contentDescription = "إضافة موظف")
+                    }
                 }
             }
         }
@@ -123,7 +131,8 @@ fun UsersScreen(
 
             if (selectedTab == 0) {
                 LazyColumn(
-                    contentPadding = PaddingValues(16.dp),
+                    state = usersListState,
+                    contentPadding = fabSafeContentPadding(horizontal = 16.dp, top = 16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
@@ -258,7 +267,7 @@ fun UsersScreen(
                     )
                 } else {
                     LazyColumn(
-                        contentPadding = PaddingValues(16.dp),
+                        contentPadding = fabSafeContentPadding(horizontal = 16.dp, top = 16.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.fillMaxSize()
                     ) {

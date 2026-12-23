@@ -75,6 +75,7 @@ object SyncTableRegistry {
     const val TABLE_INVENTORY_COUNTS = "inventory_counts"
     const val TABLE_INVENTORY_COUNT_ITEMS = "inventory_count_items"
     const val TABLE_AUDIT_LOGS = "audit_logs"
+    const val TABLE_DAMAGED_STOCK_ENTRIES = "damaged_stock_entries"
 
     // Append-only state events (1)
     const val TABLE_SYNC_EVENTS = "sync_events"
@@ -266,6 +267,11 @@ object SyncTableRegistry {
         SyncTableSpec(
             tableName = TABLE_AUDIT_LOGS,
             labelAr = "سجل التدقيق",
+            kind = SyncTableKind.OPERATIONAL
+        ),
+        SyncTableSpec(
+            tableName = TABLE_DAMAGED_STOCK_ENTRIES,
+            labelAr = "حركات رصيد التالف",
             kind = SyncTableKind.OPERATIONAL
         )
     )

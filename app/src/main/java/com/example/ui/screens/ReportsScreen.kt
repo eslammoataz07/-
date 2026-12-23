@@ -335,8 +335,20 @@ fun ReportsScreen(
     }
 
     var paymentMethodBreakdown by remember { mutableStateOf<List<com.example.util.PaymentMethodReportRow>>(emptyList()) }
-    LaunchedEffect(bounds.startMillis, bounds.endMillis, invoiceCount, netSalesTotal) {
+    var salesByCustomerType by remember { mutableStateOf<List<com.example.data.local.dao.CustomerTypeSalesSummaryRow>>(emptyList()) }
+    var salesByPriceTier by remember { mutableStateOf<List<com.example.data.local.dao.PriceTierSalesSummaryRow>>(emptyList()) }
+    var selectedSalesCustomerTypeFilter by remember { mutableStateOf("ALL") }
+    var damagedWriteOffSummary by remember { mutableStateOf(com.example.data.local.dao.DamagedWriteOffSummary(0.0, 0, 0.0)) }
+    var damagedWriteOffByReason by remember { mutableStateOf<List<com.example.data.local.dao.DamagedWriteOffByReasonRow>>(emptyList()) }
+    var damagedWriteOffByProduct by remember { mutableStateOf<List<com.example.data.local.dao.DamagedWriteOffByProductRow>>(emptyList()) }
+    val damagedBalancesMap by viewModel.damagedBalancesMap.collectAsStateWithLifecycle()
+    LaunchedEffect(bounds.startMillis, bounds.endMillis, invoiceCount, netSalesTotal, unifiedReport.damagedWriteOffLoss) {
         paymentMethodBreakdown = viewModel.getSalesPaymentMethodBreakdown(bounds.startMillis, bounds.endMillis)
+        salesByCustomerType = viewModel.getSalesByCustomerTypeSummary(bounds.startMillis, bounds.endMillis)
+        salesByPriceTier = viewModel.getSalesByPriceTierSummary(bounds.startMillis, bounds.endMillis)
+        damagedWriteOffSummary = viewModel.getDamagedWriteOffSummaryBetween(bounds.startMillis, bounds.endMillis)
+        damagedWriteOffByReason = viewModel.getDamagedWriteOffByReason(bounds.startMillis, bounds.endMillis)
+        damagedWriteOffByProduct = viewModel.getDamagedWriteOffByProduct(bounds.startMillis, bounds.endMillis)
     }
 
     val reservedStockMap by viewModel.reservedStockMap.collectAsStateWithLifecycle()
@@ -1240,6 +1252,104 @@ fun ReportsScreen(
                             }
                         }
 
+                        if (salesByCustomerType.isNotEmpty()) {
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Divider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = "توزيع المبيعات حسب نوع العميل:",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            val retailSummary = salesByCustomerType.firstOrNull { it.customerType == "RETAIL" }
+                            val merchantSummary = salesByCustomerType.firstOrNull { it.customerType == "MERCHANT" }
+                            Row(
+                                modifier = Modifier.fillMaxWidth().testTag("reports_customer_type_filter_row"),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                listOf(
+                                    Triple("ALL", "الكل", invoiceCount),
+                                    Triple("RETAIL", "عملاء تجزئة", retailSummary?.invoiceCount ?: 0),
+                                    Triple("MERCHANT", "تجار", merchantSummary?.invoiceCount ?: 0)
+                                ).forEach { (key, label, count) ->
+                                    FilterChip(
+                                        selected = selectedSalesCustomerTypeFilter == key,
+                                        onClick = { selectedSalesCustomerTypeFilter = key },
+                                        label = { Text("$label ($count)", fontSize = 11.sp, maxLines = 1) },
+                                        modifier = Modifier.testTag("reports_customer_type_chip_$key")
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(6.dp))
+                            val rowsToShow = when (selectedSalesCustomerTypeFilter) {
+                                "RETAIL" -> listOfNotNull(retailSummary)
+                                "MERCHANT" -> listOfNotNull(merchantSummary)
+                                else -> listOfNotNull(retailSummary, merchantSummary)
+                            }
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.testTag("reports_customer_type_breakdown")
+                            ) {
+                                if (rowsToShow.isEmpty()) {
+                                    Text(
+                                        text = "لا توجد فواتير لهذا التصنيف خلال الفترة",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                } else {
+                                    rowsToShow.forEach { row ->
+                                        val isMerchantRow = row.customerType == "MERCHANT"
+                                        val rowLabel = if (isMerchantRow) "تجار (جملة/خاص)" else "عملاء تجزئة / نقدي"
+                                        Surface(
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = if (isMerchantRow) {
+                                                MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)
+                                            } else {
+                                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
+                                            },
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Column {
+                                                    Text(rowLabel, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold)
+                                                    Text(
+                                                        text = "${row.invoiceCount} فاتورة • مدفوع: ${formatCurrency(row.paidAmount, currency)}" +
+                                                            if (row.remainingAmount > 0.0) " • آجل: ${formatCurrency(row.remainingAmount, currency)}" else "",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                }
+                                                Text(
+                                                    text = formatCurrency(row.totalAmount, currency),
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = if (isMerchantRow) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                if (salesByPriceTier.any { it.priceTier != "RETAIL" }) {
+                                    Spacer(modifier = Modifier.height(2.dp))
+                                    Text(
+                                        text = "حسب فئة السعر: " + salesByPriceTier.joinToString(" • ") { tierRow ->
+                                            val label = com.example.data.model.PriceTier.fromString(tierRow.priceTier).labelAr
+                                            "$label ${formatCurrency(tierRow.totalAmount, currency)}"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+
                         if (topSellingItems.isNotEmpty()) {
                             Spacer(modifier = Modifier.height(14.dp))
                             Divider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
@@ -1411,6 +1521,133 @@ fun ReportsScreen(
                                 }
                             }
                         }
+                    }
+                }
+            }
+
+            // ==========================================
+            // 5.5 قسم التالف والهالك (Damaged & Write-off Section)
+            // ==========================================
+            item {
+                val pendingDamagedQty = remember(damagedBalancesMap) {
+                    com.example.util.UnitPolicy.roundQty(damagedBalancesMap.values.sumOf { it.damagedQty })
+                }
+                val pendingDamagedCost = remember(damagedBalancesMap) {
+                    com.example.util.round2(damagedBalancesMap.values.sumOf { it.valueAtCost })
+                }
+                Card(
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                    modifier = Modifier.fillMaxWidth().testTag("reports_damaged_section_card")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Icon(Icons.Default.BrokenImage, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(20.dp))
+                                Text("التالف والهالك", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
+                            }
+                            Text(
+                                text = "${damagedBalancesMap.size} صنف",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp)) {
+                                    Text("تالف قيد المعالجة", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text(
+                                        text = "${com.example.util.UnitPolicy.formatQty(pendingDamagedQty)} وحدة",
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 14.sp
+                                    )
+                                    Text(
+                                        text = "بالتكلفة: ${formatCurrency(pendingDamagedCost, currency)}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp)) {
+                                    Text("خسائر الهالك (الفترة)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onErrorContainer)
+                                    Text(
+                                        text = formatCurrency(damagedWriteOffSummary.totalLoss, currency),
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 14.sp,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                    Text(
+                                        text = "${com.example.util.UnitPolicy.formatQty(damagedWriteOffSummary.totalQty)} وحدة • ${damagedWriteOffSummary.entryCount} حركة",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                        if (damagedWriteOffByReason.isNotEmpty()) {
+                            Text("حسب السبب:", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                            damagedWriteOffByReason.forEach { row ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = "${com.example.data.model.DamagedStockReason.fromString(row.reason).labelAr} (${com.example.util.UnitPolicy.formatQty(row.totalQty)})",
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                    Text(
+                                        text = formatCurrency(row.totalLoss, currency),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                }
+                            }
+                        }
+                        if (damagedWriteOffByProduct.isNotEmpty()) {
+                            Text("أعلى الأصناف هالكاً:", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                            damagedWriteOffByProduct.take(5).forEach { row ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = "${row.productName.ifBlank { row.productId }} (${com.example.util.UnitPolicy.formatQty(row.totalQty)})",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        modifier = Modifier.weight(1f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = formatCurrency(row.totalLoss, currency),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                        }
+                        Text(
+                            text = "تحويل المخزون لتالف لا يخفض الربح حتى يتم إعدامه (WRITE_OFF)، وخسارة الهالك ليس لها أثر نقدي. تقييم المخزون يستبعد التالف.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
             }
@@ -1922,6 +2159,7 @@ fun ReportsScreen(
             grossProfit = grossTradingProfit,
             expenses = periodExpensesTotal,
             otherIncomes = periodIncomesTotal,
+            damagedWriteOffLoss = unifiedReport.damagedWriteOffLoss,
             netProfit = exactNetProfit,
             hasMissingCost = hasMissingCost,
             currency = currency,

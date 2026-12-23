@@ -8,6 +8,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -39,8 +40,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.model.NoteEntity
 import com.example.data.model.NoteFilter
 import com.example.ui.MainViewModel
+import com.example.ui.components.FabSafeAnimatedVisibility
 import com.example.ui.components.WidthClass
 import com.example.ui.components.dialogMaxWidth
+import com.example.ui.components.fabSafeBottomPadding
+import com.example.ui.components.rememberFabVisibility
 import com.example.ui.components.rememberWidthClass
 import com.example.util.NoteChecklistHelper
 import java.text.SimpleDateFormat
@@ -102,6 +106,9 @@ fun NotesDialog(
         }
     }
 
+    val notesGridState = rememberLazyGridState()
+    val notesFabVisible = rememberFabVisibility(notesGridState)
+
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = !isCompact)
@@ -127,19 +134,21 @@ fun NotesDialog(
                     containerColor = MaterialTheme.colorScheme.surface,
                     floatingActionButton = {
                         if (selectedFilter != NoteFilter.TRASH) {
-                            FloatingActionButton(
-                                onClick = {
-                                    editingNote = null
-                                    isCreatingNewNote = true
-                                },
-                                containerColor = MaterialTheme.colorScheme.primary,
-                                contentColor = MaterialTheme.colorScheme.onPrimary,
-                                modifier = Modifier.testTag("notes_fab")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Add,
-                                    contentDescription = "إضافة ملاحظة جديدة"
-                                )
+                            FabSafeAnimatedVisibility(visible = notesFabVisible) {
+                                FloatingActionButton(
+                                    onClick = {
+                                        editingNote = null
+                                        isCreatingNewNote = true
+                                    },
+                                    containerColor = MaterialTheme.colorScheme.primary,
+                                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                                    modifier = Modifier.testTag("notes_fab")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Add,
+                                        contentDescription = "إضافة ملاحظة جديدة"
+                                    )
+                                }
                             }
                         }
                     }
@@ -352,13 +361,16 @@ fun NotesDialog(
                         } else {
                             val now = System.currentTimeMillis()
                             LazyVerticalGrid(
+                                state = notesGridState,
                                 columns = GridCells.Fixed(gridColumns),
                                 modifier = Modifier
                                     .weight(1f)
                                     .fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 verticalArrangement = Arrangement.spacedBy(10.dp),
-                                contentPadding = PaddingValues(bottom = 84.dp)
+                                contentPadding = PaddingValues(
+                                    bottom = if (selectedFilter != NoteFilter.TRASH) fabSafeBottomPadding() else 16.dp
+                                )
                             ) {
                                 items(notes, key = { it.id }) { note ->
                                     NoteGridCard(

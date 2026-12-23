@@ -48,7 +48,8 @@ import com.example.data.model.*
         SyncEventEntity::class,
         SyncConflictEntity::class,
         MediaAssetEntity::class,
-        MediaLocalStateEntity::class
+        MediaLocalStateEntity::class,
+        DamagedStockEntryEntity::class
     ],
     version = AppDatabase.CURRENT_DB_VERSION,
     exportSchema = true
@@ -80,9 +81,10 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun noteDao(): NoteDao
     abstract fun syncDao(): SyncDao
     abstract fun mediaDao(): MediaDao
+    abstract fun damagedStockDao(): DamagedStockDao
 
     companion object {
-        const val CURRENT_DB_VERSION = 25
+        const val CURRENT_DB_VERSION = 27
 
         @Volatile
         private var INSTANCE: AppDatabase? = null
@@ -963,6 +965,46 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_25_26 = object : Migration(25, 26) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `customers` ADD COLUMN `customerType` TEXT NOT NULL DEFAULT 'RETAIL'")
+                db.execSQL("ALTER TABLE `customers` ADD COLUMN `defaultPriceTier` TEXT NOT NULL DEFAULT 'RETAIL'")
+                db.execSQL("ALTER TABLE `customers` ADD COLUMN `defaultDiscountPercent` REAL NOT NULL DEFAULT 0.0")
+                db.execSQL("ALTER TABLE `sale_items` ADD COLUMN `priceTier` TEXT NOT NULL DEFAULT 'RETAIL'")
+                db.execSQL("ALTER TABLE `order_items` ADD COLUMN `priceTier` TEXT NOT NULL DEFAULT 'RETAIL'")
+
+                SyncTriggers.installAll(db, forceReinstall = true)
+            }
+        }
+
+        val MIGRATION_26_27 = object : Migration(26, 27) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `damaged_stock_entries` (
+                        `id` TEXT NOT NULL PRIMARY KEY,
+                        `productId` TEXT NOT NULL,
+                        `productName` TEXT NOT NULL DEFAULT '',
+                        `kind` TEXT NOT NULL DEFAULT 'DAMAGE',
+                        `quantity` REAL NOT NULL DEFAULT 0.0,
+                        `unitCost` REAL NOT NULL DEFAULT 0.0,
+                        `reason` TEXT NOT NULL DEFAULT 'OTHER',
+                        `notes` TEXT NOT NULL DEFAULT '',
+                        `sourceEntryId` TEXT,
+                        `createdAt` INTEGER NOT NULL DEFAULT 0,
+                        `createdBy` TEXT NOT NULL DEFAULT '',
+                        `deviceId` TEXT NOT NULL DEFAULT ''
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_damaged_stock_entries_productId` ON `damaged_stock_entries` (`productId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_damaged_stock_entries_createdAt` ON `damaged_stock_entries` (`createdAt`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_damaged_stock_entries_productId_createdAt` ON `damaged_stock_entries` (`productId`, `createdAt`)")
+
+                SyncTriggers.installAll(db, forceReinstall = true)
+            }
+        }
+
         val SYNC_TRIGGERS_CALLBACK = object : Callback() {
             override fun onOpen(db: SupportSQLiteDatabase) {
                 super.onOpen(db)
@@ -1001,7 +1043,9 @@ abstract class AppDatabase : RoomDatabase() {
                     MIGRATION_21_22,
                     MIGRATION_22_23,
                     MIGRATION_23_24,
-                    MIGRATION_24_25
+                    MIGRATION_24_25,
+                    MIGRATION_25_26,
+                    MIGRATION_26_27
                 )
                 .addCallback(SYNC_TRIGGERS_CALLBACK)
                 .build()

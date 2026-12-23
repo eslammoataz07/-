@@ -20,7 +20,8 @@ fun filterCustomers(
     search: String,
     activeFilter: String,
     onlyDebtors: Boolean,
-    onlyUnreliable: Boolean
+    onlyUnreliable: Boolean,
+    customerTypeFilter: String = "ALL"
 ): List<CustomerEntity> {
     val filtered = customers.filter { c ->
         val matchActive = when (activeFilter) {
@@ -28,10 +29,15 @@ fun filterCustomers(
             "INACTIVE" -> !c.isActive
             else -> true
         }
+        val matchType = when (customerTypeFilter) {
+            "MERCHANT" -> com.example.data.model.CustomerPricing.isMerchant(c)
+            "RETAIL" -> !com.example.data.model.CustomerPricing.isMerchant(c)
+            else -> true
+        }
         val matchQuery = search.isBlank() || c.name.contains(search, ignoreCase = true) || c.phone.contains(search)
         val matchDebtor = !onlyDebtors || isDebtor(c)
         val matchUnreliable = !onlyUnreliable || c.isUnreliable
-        matchActive && matchQuery && matchDebtor && matchUnreliable
+        matchActive && matchType && matchQuery && matchDebtor && matchUnreliable
     }
     return if (onlyDebtors) {
         filtered.sortedByDescending { it.balance }

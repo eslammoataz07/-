@@ -225,6 +225,7 @@ fun HeldSalesDialog(
 fun CustomerPickerDialog(
     customers: List<CustomerEntity>,
     forDeferredPayment: Boolean = false,
+    canManageCustomers: Boolean = true,
     onSelect: (CustomerEntity?) -> Unit,
     onAddNewCustomer: ((CustomerEntity) -> Unit)? = null,
     onDismiss: () -> Unit
@@ -342,6 +343,22 @@ fun CustomerPickerDialog(
                                     Column(modifier = Modifier.weight(1f)) {
                                         Row(verticalAlignment = Alignment.CenterVertically) {
                                             Text(c.name, fontWeight = FontWeight.Bold)
+                                            if (com.example.data.model.CustomerPricing.isMerchant(c)) {
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                Surface(
+                                                    shape = RoundedCornerShape(6.dp),
+                                                    color = Color(0xFFE3F2FD),
+                                                    modifier = Modifier.testTag("picker_merchant_badge_${c.id}")
+                                                ) {
+                                                    Text(
+                                                        text = "تاجر",
+                                                        color = Color(0xFF1565C0),
+                                                        fontSize = 10.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                    )
+                                                }
+                                            }
                                             if (c.isUnreliable) {
                                                 Spacer(modifier = Modifier.width(6.dp))
                                                 Surface(
@@ -387,6 +404,7 @@ fun CustomerPickerDialog(
     if (showAddDialog && onAddNewCustomer != null) {
         QuickAddCustomerDialog(
             existingCustomers = customers,
+            canManageCustomers = canManageCustomers,
             onDismiss = { showAddDialog = false },
             onSaveAndSelect = { newCust ->
                 showAddDialog = false
@@ -399,6 +417,7 @@ fun CustomerPickerDialog(
 @Composable
 fun QuickAddCustomerDialog(
     existingCustomers: List<CustomerEntity>,
+    canManageCustomers: Boolean = true,
     onDismiss: () -> Unit,
     onSaveAndSelect: (CustomerEntity) -> Unit
 ) {
@@ -408,6 +427,7 @@ fun QuickAddCustomerDialog(
     var notes by remember { mutableStateOf("") }
     var initialBalance by remember { mutableStateOf("0") }
     var creditLimit by remember { mutableStateOf("5000") }
+    var customerType by remember { mutableStateOf(com.example.data.model.CustomerType.RETAIL.name) }
 
     var duplicateCustomer by remember { mutableStateOf<CustomerEntity?>(null) }
     var showDuplicateAlert by remember { mutableStateOf(false) }
@@ -428,6 +448,7 @@ fun QuickAddCustomerDialog(
                 return
             }
         }
+        val effectiveType = if (canManageCustomers) customerType else com.example.data.model.CustomerType.RETAIL.name
         val newCustomer = CustomerEntity(
             name = name.trim(),
             phone = trimmedPhone,
@@ -436,6 +457,8 @@ fun QuickAddCustomerDialog(
             notes = notes.trim(),
             balance = initialBalance.toDoubleOrNull() ?: 0.0,
             creditLimit = creditLimit.toDoubleOrNull() ?: 5000.0,
+            customerType = effectiveType,
+            defaultPriceTier = com.example.data.model.CustomerType.defaultPriceTierFor(effectiveType).name,
             isActive = true
         )
         onSaveAndSelect(newCustomer)
@@ -506,6 +529,22 @@ fun QuickAddCustomerDialog(
                             modifier = Modifier.fillMaxWidth(),
                             singleLine = true
                         )
+                    }
+
+                    item {
+                        Text("نوع العميل", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            com.example.data.model.CustomerType.entries.forEach { type ->
+                                FilterChip(
+                                    selected = customerType == type.name,
+                                    enabled = canManageCustomers,
+                                    onClick = { customerType = type.name },
+                                    label = { Text(type.labelAr) },
+                                    modifier = Modifier.testTag("quick_customer_type_${type.name}")
+                                )
+                            }
+                        }
                     }
 
                     item {

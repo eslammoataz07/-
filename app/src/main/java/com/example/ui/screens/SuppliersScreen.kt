@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -36,8 +37,11 @@ import com.example.data.model.SupplierEntity
 import com.example.data.repository.SupplierPaymentReceipt
 import com.example.ui.MainViewModel
 import com.example.ui.components.EmptyState
+import com.example.ui.components.FabSafeAnimatedVisibility
 import com.example.ui.components.StatusBadge
 import com.example.ui.components.dialogMaxWidth
+import com.example.ui.components.fabSafeBottomPadding
+import com.example.ui.components.rememberFabVisibility
 import com.example.util.InvoiceNumbering
 import com.example.util.PhoneNumberFormatter
 import com.example.util.ShareHelper
@@ -97,6 +101,9 @@ fun SuppliersScreen(
         }
     }
 
+    val listState = rememberLazyListState()
+    val fabVisible = rememberFabVisibility(listState)
+
     Scaffold(
         topBar = {
             TopAppBar(
@@ -109,17 +116,19 @@ fun SuppliersScreen(
             )
         },
         floatingActionButton = {
-            FloatingActionButton(
-                onClick = {
-                    supplierToEdit = SupplierEntity(name = "")
-                    isNewSupplier = true
-                    showSupplierDialog = true
-                },
-                containerColor = MaterialTheme.colorScheme.primary,
-                contentColor = MaterialTheme.colorScheme.onPrimary,
-                modifier = Modifier.testTag("add_supplier_fab")
-            ) {
-                Icon(Icons.Default.Add, contentDescription = "إضافة مورد")
+            FabSafeAnimatedVisibility(visible = fabVisible) {
+                FloatingActionButton(
+                    onClick = {
+                        supplierToEdit = SupplierEntity(name = "")
+                        isNewSupplier = true
+                        showSupplierDialog = true
+                    },
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                    modifier = Modifier.testTag("add_supplier_fab")
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = "إضافة مورد")
+                }
             }
         }
     ) { padding ->
@@ -180,6 +189,8 @@ fun SuppliersScreen(
                 )
             } else {
                 LazyColumn(
+                    state = listState,
+                    contentPadding = PaddingValues(bottom = fabSafeBottomPadding()),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.weight(1f)
                 ) {

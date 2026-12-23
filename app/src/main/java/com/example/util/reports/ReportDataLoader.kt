@@ -186,8 +186,12 @@ object ReportDataLoader {
                 val categories = db.categoryDao().getAllCategoriesList().associate { it.id to it.name }
                 val reservedMap = db.orderDao().getReservedStockByProductSync()
                     .associate { it.productId to it.reservedQty }
+                val damagedMap = db.damagedStockDao().getDamagedBalancesSync()
+                    .associateBy { it.productId }
 
                 val showCost = canViewCost && canViewProfit
+                var damagedTotalQty = 0.0
+                var damagedTotalCost = 0.0
                 val inventoryRows = products
                     .filter { it.isActive && it.itemType != ItemType.SERVICE.name }
                     .sortedBy { it.name.lowercase(Locale.getDefault()) }
@@ -196,6 +200,17 @@ object ReportDataLoader {
                         val reserved = round2(reservedMap[p.id] ?: 0.0)
                         val available = round2(physical - reserved)
                         val isLow = available <= p.minStock
+                        val dmgRow = damagedMap[p.id]
+                        val dmgSummary = com.example.data.repository.DamagedProductSummary.fromRaw(
+                            productId = p.id,
+                            rawQty = dmgRow?.rawBalance ?: 0.0,
+                            rawValue = dmgRow?.damagedValueRaw ?: 0.0,
+                            fallbackUnitCost = p.buyPrice
+                        )
+                        if (dmgSummary.damagedQty > 0.0) {
+                            damagedTotalQty += dmgSummary.damagedQty
+                            damagedTotalCost += dmgSummary.valueAtCost
+                        }
                         val costVal = if (showCost) {
                             round2(maxOf(0.0, physical) * p.buyPrice)
                         } else {
@@ -210,7 +225,9 @@ object ReportDataLoader {
                             availableStock = available,
                             isLowStock = isLow,
                             costValue = costVal,
-                            retailValue = retailVal
+                            retailValue = retailVal,
+                            damagedPendingQty = dmgSummary.damagedQty,
+                            damagedPendingCostValue = if (showCost) dmgSummary.valueAtCost else null
                         )
                     }
                 val lowRows = inventoryRows.filter { it.isLowStock }
@@ -226,7 +243,9 @@ object ReportDataLoader {
                     canViewProfit = canViewProfit,
                     canViewCost = canViewCost,
                     inventoryRows = inventoryRows,
-                    lowStockRows = lowRows
+                    lowStockRows = lowRows,
+                    damagedPendingTotalQty = round2(damagedTotalQty),
+                    damagedPendingTotalCostValue = if (showCost) round2(damagedTotalCost) else null
                 )
             }
 
@@ -293,6 +312,44 @@ object ReportDataLoader {
                     transactions = txs
                 )
             }
+
+            ReportExportType.DAMAGED_AND_WRITEOFF -> {
+                val showCost = canViewCost && canViewProfit
+                val entries = db.damagedStockDao().getEntriesBetweenSync(start, end)
+                val byReason = db.damagedStockDao().getWriteOffSummaryByReasonSync(start, end)
+                val byProduct = db.damagedStockDao().getWriteOffSummaryByProductSync(start, end)
+                val writeOffSummary = db.damagedStockDao().getWriteOffSummaryBetweenSync(start, end)
+                val productsById = db.productDao().getAllProductsList().associateBy { it.id }
+                val balances = db.damagedStockDao().getDamagedBalancesSync()
+                var pendingQty = 0.0
+                var pendingCost = 0.0
+                balances.forEach { row ->
+                    val s = com.example.data.repository.DamagedProductSummary.fromRaw(
+                        row.productId, row.rawBalance, row.damagedValueRaw, productsById[row.productId]?.buyPrice ?: 0.0
+                    )
+                    if (s.damagedQty > 0.0) {
+                        pendingQty += s.damagedQty
+                        pendingCost += s.valueAtCost
+                    }
+                }
+                LoadedReportData(
+                    type = type,
+                    bounds = bounds,
+                    periodDisplayRange = periodDisplay,
+                    generatedAtMillis = nowMillis,
+                    exportedByName = authorizedActor.fullName.ifBlank { authorizedActor.username },
+                    settings = settings,
+                    currency = currency,
+                    canViewProfit = canViewProfit,
+                    canViewCost = canViewCost,
+                    damagedEntries = entries,
+                    damagedWriteOffByReason = byReason,
+                    damagedWriteOffByProduct = byProduct,
+                    damagedWriteOffSummary = writeOffSummary,
+                    damagedPendingTotalQty = round2(pendingQty),
+                    damagedPendingTotalCostValue = if (showCost) round2(pendingCost) else null
+                )
+            }
         }
     }
 
@@ -300,14 +357,19 @@ object ReportDataLoader {
         db: AppDatabase,
         start: Long,
         end: Long
-    ) = ProfitCalculator.fromSqlAggregates(
-        salesAgg = db.saleDao().getSalesPeriodAggregateSync(start, end),
-        cogsAgg = db.saleDao().getSaleItemsCogsAggregateSync(start, end),
-        returnsSummary = db.returnDao().getReturnsPeriodSummarySync(start, end),
-        returnItemsAgg = db.returnDao().getReturnItemsPeriodAggregateSync(start, end),
-        expensesSummary = db.expenseDao().getExpensesPeriodSummarySync(start, end),
-        incomesSummary = db.incomeDao().getIncomesPeriodSummarySync(start, end)
-    )
+    ): com.example.domain.model.UnifiedFinancialReport {
+        val writeOff = db.damagedStockDao().getWriteOffSummaryBetweenSync(start, end)
+        return ProfitCalculator.fromSqlAggregates(
+            salesAgg = db.saleDao().getSalesPeriodAggregateSync(start, end),
+            cogsAgg = db.saleDao().getSaleItemsCogsAggregateSync(start, end),
+            returnsSummary = db.returnDao().getReturnsPeriodSummarySync(start, end),
+            returnItemsAgg = db.returnDao().getReturnItemsPeriodAggregateSync(start, end),
+            expensesSummary = db.expenseDao().getExpensesPeriodSummarySync(start, end),
+            incomesSummary = db.incomeDao().getIncomesPeriodSummarySync(start, end),
+            damagedWriteOffLoss = writeOff.totalLoss,
+            damagedWriteOffCount = writeOff.entryCount
+        )
+    }
 
     /**
      * يحسب مبيعات كل يوم وفق تقويم القاهرة (Africa/Cairo) بما يراعي التوقيت الصيفي/الشتوي بدقة.

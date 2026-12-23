@@ -93,6 +93,7 @@ fun ShareProductCardDialog(
     viewModel: MainViewModel,
     currentUser: UserEntity?,
     customerPhone: String? = null,
+    initialPriceTier: CardPriceTier = CardPriceTier.RETAIL,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
@@ -103,8 +104,9 @@ fun ShareProductCardDialog(
     val reservedStock = reservedMap[product.id] ?: 0.0
     val canSeeRestrictedPrices = ProductCardGenerator.canUseRestrictedPriceTier(currentUser)
     val canViewProducts = currentUser?.hasPermission(Permissions.PRODUCTS_VIEW) == true
+    val safeInitialTier = if (canSeeRestrictedPrices) initialPriceTier else CardPriceTier.RETAIL
 
-    var options by remember { mutableStateOf(ProductCardOptions()) }
+    var options by remember(safeInitialTier) { mutableStateOf(ProductCardOptions(priceTier = safeInitialTier)) }
     var imageFiles by remember { mutableStateOf<List<File>>(emptyList()) }
     var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var isSharing by remember { mutableStateOf(false) }
@@ -308,6 +310,7 @@ fun CatalogBuilderDialog(
     viewModel: MainViewModel,
     currentUser: UserEntity?,
     customerPhone: String? = null,
+    initialPriceTier: CardPriceTier = CardPriceTier.RETAIL,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
@@ -319,13 +322,14 @@ fun CatalogBuilderDialog(
     val settings by viewModel.storeSettings.collectAsStateWithLifecycle()
     val effectiveSettings = settings ?: StoreSettingsEntity()
     val canSeeRestrictedPrices = ProductCardGenerator.canUseRestrictedPriceTier(currentUser)
+    val safeInitialTier = if (canSeeRestrictedPrices) initialPriceTier else CardPriceTier.RETAIL
 
     var searchQuery by remember { mutableStateOf("") }
     var selectedCategoryId by remember { mutableStateOf<String?>(null) }
     var onlyWithImages by remember { mutableStateOf(false) }
     var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var columns by remember { mutableIntStateOf(2) }
-    var priceTier by remember { mutableStateOf(CardPriceTier.RETAIL) }
+    var priceTier by remember(safeInitialTier) { mutableStateOf(safeInitialTier) }
     var showPrices by remember { mutableStateOf(true) }
     var isGenerating by remember { mutableStateOf(false) }
     var progressDone by remember { mutableIntStateOf(0) }

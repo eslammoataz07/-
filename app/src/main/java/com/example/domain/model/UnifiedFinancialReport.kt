@@ -15,5 +15,7 @@ data class UnifiedFinancialReport(
     val creditSales: Double = 0.0,         // المبيعات الآجلة
     val invoiceCount: Int = 0,
     val returnCount: Int = 0,
-    val hasMissingCost: Boolean = false
+    val hasMissingCost: Boolean = false,
+    val damagedWriteOffLoss: Double = 0.0,  // خسائر الهالك (WRITE_OFF فقط، بدون أثر نقدي)
+    val damagedWriteOffCount: Int = 0
 )

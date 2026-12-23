@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -32,9 +33,12 @@ import com.example.data.model.StockMovementType
 import com.example.ui.MainViewModel
 import com.example.ui.components.BarcodeScannerDialog
 import com.example.ui.components.EmptyState
+import com.example.ui.components.FabSafeAnimatedVisibility
 import com.example.ui.components.StatusBadge
 import com.example.ui.components.UnifiedQuantityStepper
 import com.example.ui.components.dialogMaxWidth
+import com.example.ui.components.fabSafeBottomPadding
+import com.example.ui.components.rememberFabVisibility
 import kotlinx.coroutines.launch
 import java.util.Locale
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -63,6 +67,8 @@ fun ProductsScreen(
     val mediaEnabled = settings?.mediaEnabled == true
     val showThumbsInLists by viewModel.showThumbsInLists.collectAsStateWithLifecycle()
     val productThumbMap by viewModel.productThumbMap.collectAsStateWithLifecycle()
+    val damagedBalancesMap by viewModel.damagedBalancesMap.collectAsStateWithLifecycle()
+    val damagedProductIds = remember(damagedBalancesMap) { damagedBalancesMap.keys }
 
     var selectedItemTypeTab by remember { mutableStateOf("ALL") } // ALL, PRODUCT, SERVICE, MATERIAL
     var searchQuery by remember { mutableStateOf("") }
@@ -84,6 +90,16 @@ fun ProductsScreen(
     var productToDeleteSafely by remember { mutableStateOf<ProductEntity?>(null) }
     var productBlockedFromDelete by remember { mutableStateOf<ProductEntity?>(null) }
     var viewingProductDetails by remember { mutableStateOf<ProductEntity?>(null) }
+    var showDamagedStockScreen by remember { mutableStateOf(false) }
+    var productToMarkDamaged by remember { mutableStateOf<ProductEntity?>(null) }
+
+    if (showDamagedStockScreen) {
+        DamagedStockScreen(
+            viewModel = viewModel,
+            onBack = { showDamagedStockScreen = false }
+        )
+        return
+    }
 
     val cachedFilteredProducts = remember {
         mutableStateOf(
@@ -93,14 +109,15 @@ fun ProductsScreen(
                 selectedCategoryId = selectedCategoryId,
                 selectedStockStatus = selectedStockStatus,
                 selectedActiveFilter = selectedActiveFilter,
-                selectedItemTypeTab = selectedItemTypeTab
+                selectedItemTypeTab = selectedItemTypeTab,
+                damagedProductIds = damagedProductIds
             )
         )
     }
     var hasLoadedInitialCatalog by remember { mutableStateOf(products.isNotEmpty()) }
     val filteredProducts by produceState(
         initialValue = cachedFilteredProducts.value,
-        products, searchQuery, selectedCategoryId, selectedStockStatus, selectedActiveFilter, selectedItemTypeTab
+        products, searchQuery, selectedCategoryId, selectedStockStatus, selectedActiveFilter, selectedItemTypeTab, damagedProductIds
     ) {
         if (hasLoadedInitialCatalog) {
             kotlinx.coroutines.delay(150)
@@ -112,7 +129,8 @@ fun ProductsScreen(
                 selectedCategoryId = selectedCategoryId,
                 selectedStockStatus = selectedStockStatus,
                 selectedActiveFilter = selectedActiveFilter,
-                selectedItemTypeTab = selectedItemTypeTab
+                selectedItemTypeTab = selectedItemTypeTab,
+                damagedProductIds = damagedProductIds
             )
         }
         if (products.isNotEmpty()) {
@@ -129,30 +147,35 @@ fun ProductsScreen(
         products.groupingBy { it.categoryId ?: "" }.eachCount()
     }
 
+    val listState = rememberLazyListState()
+    val fabVisible = rememberFabVisibility(listState)
+
     Scaffold(
         floatingActionButton = {
             if (canEditProducts) {
-                FloatingActionButton(
-                    onClick = {
-                        val defaultType = when (selectedItemTypeTab) {
-                            "SERVICE" -> ItemType.SERVICE.name
-                            "MATERIAL" -> ItemType.MATERIAL.name
-                            else -> ItemType.PRODUCT.name
-                        }
-                        productToEdit = ProductEntity(
-                            sku = "SKU-${(100..999).random()}",
-                            barcode = System.currentTimeMillis().toString().takeLast(10),
-                            itemType = defaultType,
-                            unit = if (defaultType == ItemType.MATERIAL.name) "ورقة" else "قطعة"
-                        )
-                        isNewProduct = true
-                        showProductDialog = true
-                    },
-                    containerColor = MaterialTheme.colorScheme.primary,
-                    contentColor = MaterialTheme.colorScheme.onPrimary,
-                    modifier = Modifier.testTag("add_product_fab")
-                ) {
-                    Icon(Icons.Default.Add, contentDescription = "إضافة صنف")
+                FabSafeAnimatedVisibility(visible = fabVisible) {
+                    FloatingActionButton(
+                        onClick = {
+                            val defaultType = when (selectedItemTypeTab) {
+                                "SERVICE" -> ItemType.SERVICE.name
+                                "MATERIAL" -> ItemType.MATERIAL.name
+                                else -> ItemType.PRODUCT.name
+                            }
+                            productToEdit = ProductEntity(
+                                sku = "SKU-${(100..999).random()}",
+                                barcode = System.currentTimeMillis().toString().takeLast(10),
+                                itemType = defaultType,
+                                unit = if (defaultType == ItemType.MATERIAL.name) "ورقة" else "قطعة"
+                            )
+                            isNewProduct = true
+                            showProductDialog = true
+                        },
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier.testTag("add_product_fab")
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = "إضافة صنف")
+                    }
                 }
             }
         }
@@ -268,6 +291,15 @@ fun ProductsScreen(
                                     showDuplicateBarcodesDialog = true
                                 },
                                 modifier = Modifier.testTag("products_menu_duplicate_barcodes")
+                            )
+                            DropdownMenuItem(
+                                text = { Text("رصيد التالف والهالك (${damagedProductIds.size})") },
+                                leadingIcon = { Icon(Icons.Default.BrokenImage, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    showDamagedStockScreen = true
+                                },
+                                modifier = Modifier.testTag("products_menu_damaged_stock")
                             )
                             if (onOpenBarcodePrinting != null) {
                                 HorizontalDivider()
@@ -470,6 +502,17 @@ fun ProductsScreen(
                         label = { Text("نفد 🔴 ($outCount)") }
                     )
                 }
+                item {
+                    val damagedCount = remember(products, damagedProductIds) {
+                        products.count { it.itemType != ItemType.SERVICE.name && it.id in damagedProductIds }
+                    }
+                    FilterChip(
+                        selected = selectedStockStatus == "DAMAGED",
+                        onClick = { selectedStockStatus = if (selectedStockStatus == "DAMAGED") "ALL" else "DAMAGED" },
+                        label = { Text("تالف ($damagedCount)") },
+                        modifier = Modifier.testTag("products_filter_damaged")
+                    )
+                }
                 items(categories, key = { it.id }, contentType = { "category" }) { cat ->
                     val count = productCountByCategoryId[cat.id] ?: 0
                     FilterChip(
@@ -512,8 +555,10 @@ fun ProductsScreen(
                 )
             } else {
                 LazyColumn(
+                    state = listState,
+                    contentPadding = PaddingValues(bottom = fabSafeBottomPadding()),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.weight(1f).testTag("products_lazy_column")
                 ) {
                     items(filteredProducts, key = { it.id }, contentType = { "product" }) { product ->
                         val categoryName = categoryNameById[product.categoryId] ?: "عام"
@@ -553,6 +598,7 @@ fun ProductsScreen(
                                     canViewCost = canViewCost,
                                     canAdjustInventory = canAdjustInventory,
                                     isPendingSync = product.id in pendingProductIds,
+                                    damagedQty = damagedBalancesMap[product.id]?.damagedQty ?: 0.0,
                                     thumbHash = if (mediaEnabled && showThumbsInLists) productThumbMap[product.id] else null,
                                     mediaStorage = if (mediaEnabled && showThumbsInLists) viewModel.mediaStorage else null,
                                     onEdit = {
@@ -572,7 +618,8 @@ fun ProductsScreen(
                                             }
                                         }
                                     },
-                                    onAdjustStock = { productForStockAdjust = product }
+                                    onAdjustStock = { productForStockAdjust = product },
+                                    onMarkDamaged = { productToMarkDamaged = product }
                                 )
                             }
                         }
@@ -636,6 +683,28 @@ fun ProductsScreen(
                 val type = if (newStock >= prod.currentStock) StockMovementType.ADJUSTMENT_INCREASE else StockMovementType.ADJUSTMENT_DECREASE
                 viewModel.adjustStock(prod.id, newStock, reason, type)
                 productForStockAdjust = null
+            }
+        )
+    }
+
+    // Mark Damaged Dialog
+    productToMarkDamaged?.let { prod ->
+        com.example.ui.components.MarkDamagedDialog(
+            product = prod,
+            currency = currency,
+            canViewCost = canViewCost,
+            allowNegativeStock = settings?.allowNegativeStock == true,
+            onDismiss = { productToMarkDamaged = null },
+            onConfirm = { qty, reason, notes, writeOffNow ->
+                viewModel.markStockDamaged(
+                    productId = prod.id,
+                    quantity = qty,
+                    reason = reason,
+                    notes = notes,
+                    writeOffNow = writeOffNow
+                ) { ok ->
+                    if (ok) productToMarkDamaged = null
+                }
             }
         )
     }
@@ -744,13 +813,15 @@ fun ProductRowCard(
     canViewCost: Boolean = true,
     canAdjustInventory: Boolean = true,
     isPendingSync: Boolean = false,
+    damagedQty: Double = 0.0,
     thumbHash: String? = null,
     mediaStorage: com.example.util.media.MediaStorage? = null,
     onEdit: () -> Unit,
     onViewDetails: () -> Unit,
     onToggleActive: () -> Unit,
     onDelete: () -> Unit,
-    onAdjustStock: () -> Unit
+    onAdjustStock: () -> Unit,
+    onMarkDamaged: () -> Unit = {}
 ) {
     val itemType = ItemType.fromString(product.itemType)
 
@@ -858,6 +929,15 @@ fun ProductRowCard(
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Box(modifier = Modifier.testTag("pending_sync_badge_${product.id}")) {
                                     StatusBadge(text = "مزامنة معلّقة", color = Color(0xFFD97706))
+                                }
+                            }
+                            if (damagedQty > 0.0) {
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Box(modifier = Modifier.testTag("damaged_badge_${product.id}")) {
+                                    StatusBadge(
+                                        text = "تالف ${com.example.util.UnitPolicy.formatQty(damagedQty)}",
+                                        color = MaterialTheme.colorScheme.error
+                                    )
                                 }
                             }
                         }
@@ -1041,6 +1121,17 @@ fun ProductRowCard(
                                     },
                                     leadingIcon = { Icon(Icons.Default.Tune, contentDescription = null) }
                                 )
+                                if (itemType != ItemType.CUSTOM_JOB) {
+                                    DropdownMenuItem(
+                                        text = { Text("تحويل لتالف", color = MaterialTheme.colorScheme.error) },
+                                        onClick = {
+                                            menuExpanded = false
+                                            onMarkDamaged()
+                                        },
+                                        leadingIcon = { Icon(Icons.Default.BrokenImage, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
+                                        modifier = Modifier.testTag("product_mark_damaged_${product.id}")
+                                    )
+                                }
                             }
                             if (canEditProducts) {
                                 DropdownMenuItem(
@@ -1162,6 +1253,14 @@ fun ProductDetailsDialog(
                                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                             Text("حد أدنى المخزون:")
                                             Text("${product.minStock} ${product.unit}")
+                                        }
+                                        val detailsDamagedBalances by viewModel.damagedBalancesMap.collectAsStateWithLifecycle()
+                                        val detailsDamagedQty = detailsDamagedBalances[product.id]?.damagedQty ?: 0.0
+                                        if (detailsDamagedQty > 0.0) {
+                                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                                Text("رصيد التالف (منفصل):", color = MaterialTheme.colorScheme.error)
+                                                Text("${com.example.util.UnitPolicy.formatQty(detailsDamagedQty)} ${product.unit}", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Bold)
+                                            }
                                         }
                                     }
                                     ItemType.SERVICE -> {
@@ -2267,7 +2366,8 @@ fun filterCatalogProducts(
     selectedCategoryId: String?,
     selectedStockStatus: String,
     selectedActiveFilter: String,
-    selectedItemTypeTab: String
+    selectedItemTypeTab: String,
+    damagedProductIds: Set<String> = emptySet()
 ): List<ProductEntity> {
     val hasQuery = searchQuery.isNotBlank()
     return products.filter { p ->
@@ -2281,6 +2381,7 @@ fun filterCatalogProducts(
         val matchStock = when (selectedStockStatus) {
             "LOW" -> p.itemType != ItemType.SERVICE.name && p.currentStock > 0 && p.currentStock <= p.minStock
             "OUT" -> p.itemType != ItemType.SERVICE.name && p.currentStock <= 0
+            "DAMAGED" -> p.itemType != ItemType.SERVICE.name && p.id in damagedProductIds
             else -> true
         }
         val matchActive = when (selectedActiveFilter) {

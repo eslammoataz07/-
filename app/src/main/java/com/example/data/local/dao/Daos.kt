@@ -1097,6 +1097,42 @@ interface SaleDao {
         ORDER BY totalRevenue DESC, productName ASC
     """)
     suspend fun getProductSalesSummarySync(startTime: Long, endTime: Long): List<ProductSalesSummaryRow>
+
+    @Query("""
+        SELECT
+            CASE WHEN UPPER(TRIM(COALESCE(c.customerType, ''))) = 'MERCHANT' THEN 'MERCHANT' ELSE 'RETAIL' END AS customerType,
+            COUNT(*) AS invoiceCount,
+            COALESCE(SUM(s.finalAmount), 0.0) AS totalAmount,
+            COALESCE(SUM(s.paidAmount), 0.0) AS paidAmount,
+            COALESCE(SUM(s.remainingAmount), 0.0) AS remainingAmount,
+            COALESCE(SUM(s.discountAmount), 0.0) AS discountAmount
+        FROM sales s
+        LEFT JOIN customers c ON s.customerId = c.id
+        WHERE s.createdAt >= :startTime AND s.createdAt <= :endTime AND s.status != 'VOIDED'
+        GROUP BY CASE WHEN UPPER(TRIM(COALESCE(c.customerType, ''))) = 'MERCHANT' THEN 'MERCHANT' ELSE 'RETAIL' END
+    """)
+    suspend fun getSalesByCustomerTypeSummarySync(startTime: Long, endTime: Long): List<CustomerTypeSalesSummaryRow>
+
+    @Query("""
+        SELECT
+            CASE
+                WHEN UPPER(TRIM(COALESCE(si.priceTier, ''))) = 'WHOLESALE' THEN 'WHOLESALE'
+                WHEN UPPER(TRIM(COALESCE(si.priceTier, ''))) = 'SPECIAL' THEN 'SPECIAL'
+                ELSE 'RETAIL'
+            END AS priceTier,
+            COUNT(*) AS lineCount,
+            COALESCE(SUM(si.quantity), 0.0) AS quantity,
+            COALESCE(SUM(si.subtotal), 0.0) AS totalAmount
+        FROM sale_items si
+        INNER JOIN sales s ON si.saleId = s.id
+        WHERE s.createdAt >= :startTime AND s.createdAt <= :endTime AND s.status != 'VOIDED'
+        GROUP BY CASE
+            WHEN UPPER(TRIM(COALESCE(si.priceTier, ''))) = 'WHOLESALE' THEN 'WHOLESALE'
+            WHEN UPPER(TRIM(COALESCE(si.priceTier, ''))) = 'SPECIAL' THEN 'SPECIAL'
+            ELSE 'RETAIL'
+        END
+    """)
+    suspend fun getSalesByPriceTierSummarySync(startTime: Long, endTime: Long): List<PriceTierSalesSummaryRow>
 }
 
 data class SalesGroupSummaryRow(
@@ -1106,6 +1142,22 @@ data class SalesGroupSummaryRow(
     val paidAmount: Double,
     val remainingAmount: Double,
     val discountAmount: Double
+)
+
+data class CustomerTypeSalesSummaryRow(
+    val customerType: String,
+    val invoiceCount: Int,
+    val totalAmount: Double,
+    val paidAmount: Double,
+    val remainingAmount: Double,
+    val discountAmount: Double
+)
+
+data class PriceTierSalesSummaryRow(
+    val priceTier: String,
+    val lineCount: Int,
+    val quantity: Double,
+    val totalAmount: Double
 )
 
 data class ProductSalesSummaryRow(
@@ -2836,6 +2888,179 @@ interface SyncDao {
     @Query("DELETE FROM sync_conflicts")
     suspend fun deleteAllConflicts()
 }
+
+data class DamagedBalanceRow(
+    val productId: String,
+    val rawBalance: Double,
+    val damagedValueRaw: Double
+)
+
+data class DamagedWriteOffSummary(
+    val totalLoss: Double,
+    val entryCount: Int,
+    val totalQty: Double
+)
+
+data class DamagedWriteOffByReasonRow(
+    val reason: String,
+    val entryCount: Int,
+    val totalQty: Double,
+    val totalLoss: Double
+)
+
+data class DamagedWriteOffByProductRow(
+    val productId: String,
+    val productName: String,
+    val entryCount: Int,
+    val totalQty: Double,
+    val totalLoss: Double
+)
+
+@Dao
+interface DamagedStockDao {
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertEntryIgnore(entry: DamagedStockEntryEntity): Long
+
+    @Query("SELECT * FROM damaged_stock_entries WHERE id = :id LIMIT 1")
+    suspend fun getEntryById(id: String): DamagedStockEntryEntity?
+
+    @Query("SELECT * FROM damaged_stock_entries ORDER BY createdAt DESC, id DESC")
+    fun getAllEntriesFlow(): Flow<List<DamagedStockEntryEntity>>
+
+    @Query("SELECT * FROM damaged_stock_entries ORDER BY createdAt ASC, id ASC")
+    suspend fun getAllEntriesSync(): List<DamagedStockEntryEntity>
+
+    @Query("SELECT * FROM damaged_stock_entries WHERE productId = :productId ORDER BY createdAt DESC, id DESC")
+    fun getEntriesForProductFlow(productId: String): Flow<List<DamagedStockEntryEntity>>
+
+    @Query("SELECT * FROM damaged_stock_entries WHERE productId = :productId ORDER BY createdAt ASC, id ASC")
+    suspend fun getEntriesForProductSync(productId: String): List<DamagedStockEntryEntity>
+
+    @Query("""
+        SELECT COALESCE(SUM(
+            CASE kind
+                WHEN 'DAMAGE' THEN quantity
+                WHEN 'RESTORE' THEN -quantity
+                WHEN 'WRITE_OFF' THEN -quantity
+                ELSE 0.0
+            END
+        ), 0.0)
+        FROM damaged_stock_entries
+        WHERE productId = :productId
+    """)
+    suspend fun getRawDamagedBalanceForProductSync(productId: String): Double
+
+    @Query("""
+        SELECT COALESCE(SUM(
+            CASE kind
+                WHEN 'DAMAGE' THEN quantity * unitCost
+                WHEN 'RESTORE' THEN -quantity * unitCost
+                WHEN 'WRITE_OFF' THEN -quantity * unitCost
+                ELSE 0.0
+            END
+        ), 0.0)
+        FROM damaged_stock_entries
+        WHERE productId = :productId
+    """)
+    suspend fun getRawDamagedValueForProductSync(productId: String): Double
+
+    @Query("""
+        SELECT
+            productId,
+            COALESCE(SUM(
+                CASE kind
+                    WHEN 'DAMAGE' THEN quantity
+                    WHEN 'RESTORE' THEN -quantity
+                    WHEN 'WRITE_OFF' THEN -quantity
+                    ELSE 0.0
+                END
+            ), 0.0) AS rawBalance,
+            COALESCE(SUM(
+                CASE kind
+                    WHEN 'DAMAGE' THEN quantity * unitCost
+                    WHEN 'RESTORE' THEN -quantity * unitCost
+                    WHEN 'WRITE_OFF' THEN -quantity * unitCost
+                    ELSE 0.0
+                END
+            ), 0.0) AS damagedValueRaw
+        FROM damaged_stock_entries
+        GROUP BY productId
+    """)
+    suspend fun getDamagedBalancesSync(): List<DamagedBalanceRow>
+
+    @Query("""
+        SELECT
+            productId,
+            COALESCE(SUM(
+                CASE kind
+                    WHEN 'DAMAGE' THEN quantity
+                    WHEN 'RESTORE' THEN -quantity
+                    WHEN 'WRITE_OFF' THEN -quantity
+                    ELSE 0.0
+                END
+            ), 0.0) AS rawBalance,
+            COALESCE(SUM(
+                CASE kind
+                    WHEN 'DAMAGE' THEN quantity * unitCost
+                    WHEN 'RESTORE' THEN -quantity * unitCost
+                    WHEN 'WRITE_OFF' THEN -quantity * unitCost
+                    ELSE 0.0
+                END
+            ), 0.0) AS damagedValueRaw
+        FROM damaged_stock_entries
+        GROUP BY productId
+    """)
+    fun getDamagedBalancesFlow(): Flow<List<DamagedBalanceRow>>
+
+    @Query("""
+        SELECT
+            COALESCE(SUM(quantity * unitCost), 0.0) AS totalLoss,
+            COUNT(*) AS entryCount,
+            COALESCE(SUM(quantity), 0.0) AS totalQty
+        FROM damaged_stock_entries
+        WHERE kind = 'WRITE_OFF' AND createdAt >= :startTime AND createdAt <= :endTime
+    """)
+    suspend fun getWriteOffSummaryBetweenSync(startTime: Long, endTime: Long): DamagedWriteOffSummary
+
+    @Query("""
+        SELECT
+            COALESCE(NULLIF(TRIM(reason), ''), 'OTHER') AS reason,
+            COUNT(*) AS entryCount,
+            COALESCE(SUM(quantity), 0.0) AS totalQty,
+            COALESCE(SUM(quantity * unitCost), 0.0) AS totalLoss
+        FROM damaged_stock_entries
+        WHERE kind = 'WRITE_OFF' AND createdAt >= :startTime AND createdAt <= :endTime
+        GROUP BY COALESCE(NULLIF(TRIM(reason), ''), 'OTHER')
+        ORDER BY totalLoss DESC
+    """)
+    suspend fun getWriteOffSummaryByReasonSync(startTime: Long, endTime: Long): List<DamagedWriteOffByReasonRow>
+
+    @Query("""
+        SELECT
+            productId,
+            MIN(productName) AS productName,
+            COUNT(*) AS entryCount,
+            COALESCE(SUM(quantity), 0.0) AS totalQty,
+            COALESCE(SUM(quantity * unitCost), 0.0) AS totalLoss
+        FROM damaged_stock_entries
+        WHERE kind = 'WRITE_OFF' AND createdAt >= :startTime AND createdAt <= :endTime
+        GROUP BY productId
+        ORDER BY totalLoss DESC
+    """)
+    suspend fun getWriteOffSummaryByProductSync(startTime: Long, endTime: Long): List<DamagedWriteOffByProductRow>
+
+    @Query("""
+        SELECT * FROM damaged_stock_entries
+        WHERE createdAt >= :startTime AND createdAt <= :endTime
+        ORDER BY createdAt DESC, id DESC
+    """)
+    suspend fun getEntriesBetweenSync(startTime: Long, endTime: Long): List<DamagedStockEntryEntity>
+
+    @Query("DELETE FROM damaged_stock_entries")
+    suspend fun deleteAllEntries()
+}
+
 
 
 

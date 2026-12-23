@@ -23,7 +23,8 @@ enum class IntegrityEntityType(val labelAr: String) {
     CUSTOMER("عميل"),
     SUPPLIER("مورد"),
     ACCOUNT("حساب خزينة"),
-    PRODUCT("صنف مخزون")
+    PRODUCT("صنف مخزون"),
+    DAMAGED_PRODUCT("رصيد تالف")
 }
 
 data class IntegrityDiscrepancy(
@@ -194,6 +195,39 @@ class IntegrityChecker(private val db: AppDatabase) {
             }
         }
 
+        // 5. Damaged stock ledger: raw balance must not be negative (SUM(DAMAGE) - SUM(RESTORE) - SUM(WRITE_OFF) >= 0)
+        sqliteDb.query(
+            """
+            SELECT p.id, p.name, COALESCE(SUM(
+                CASE d.kind
+                    WHEN 'DAMAGE' THEN d.quantity
+                    WHEN 'RESTORE' THEN -d.quantity
+                    WHEN 'WRITE_OFF' THEN -d.quantity
+                    ELSE 0.0
+                END
+            ), 0.0) AS rawDamaged
+            FROM damaged_stock_entries d
+            LEFT JOIN products p ON p.id = d.productId
+            GROUP BY d.productId
+            HAVING rawDamaged < -$STOCK_TOLERANCE
+            ORDER BY p.name ASC
+            """.trimIndent()
+        ).use { c ->
+            while (c.moveToNext()) {
+                val raw = c.getDouble(2)
+                discrepancies.add(
+                    IntegrityDiscrepancy(
+                        type = IntegrityEntityType.DAMAGED_PRODUCT,
+                        entityId = c.getString(0) ?: "",
+                        entityName = c.getString(1) ?: "صنف غير معروف",
+                        storedValue = 0.0,
+                        movementsSum = raw,
+                        difference = -raw
+                    )
+                )
+            }
+        }
+
         discrepancies
     }
 
@@ -293,12 +327,16 @@ class IntegrityChecker(private val db: AppDatabase) {
                         )
                         appliedCount++
                     }
+
+                    IntegrityEntityType.DAMAGED_PRODUCT -> {
+                        // Damaged stock overdraw requires manual manager review; never auto-fabricate entries.
+                    }
                 }
             }
 
             if (appliedCount > 0) {
                 val summary = discrepancies.joinToString("؛ ") { d ->
-                    "${d.type.labelAr} (${d.entityName}): فرق ${formatNum(d.difference, d.type == IntegrityEntityType.PRODUCT)}"
+                    "${d.type.labelAr} (${d.entityName}): فرق ${formatNum(d.difference, d.type == IntegrityEntityType.PRODUCT || d.type == IntegrityEntityType.DAMAGED_PRODUCT)}"
                 }
                 db.auditLogDao().insertLog(
                     AuditLogEntity(
@@ -333,7 +371,7 @@ class IntegrityChecker(private val db: AppDatabase) {
                 sb.appendLine("ملاحظة: $OLD_DATA_EXPLANATION_AR")
                 sb.appendLine("---")
                 discrepancies.forEachIndexed { idx, d ->
-                    val isStock = d.type == IntegrityEntityType.PRODUCT
+                    val isStock = d.type == IntegrityEntityType.PRODUCT || d.type == IntegrityEntityType.DAMAGED_PRODUCT
                     sb.appendLine(
                         "${idx + 1}. [${d.type.labelAr}] ${d.entityName} | المخزّن: ${formatNum(d.storedValue, isStock)} | مجموع الحركات: ${formatNum(d.movementsSum, isStock)} | الفرق: ${formatNum(d.difference, isStock)}"
                     )
