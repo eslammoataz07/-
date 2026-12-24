@@ -518,13 +518,13 @@ class LedgerRecomputer(private val db: AppDatabase) {
             }
         }
 
-        suspend fun recomputeSingleSale(sale: SaleEntity, fifoPaidExtra: Double) {
+        suspend fun recomputeSingleSale(sale: SaleEntity, fifoPaidExtra: Double, derivedDebtOffset: Double? = null) {
             val saleReturns = db.returnDao().getReturnsForInvoice(sale.id)
             val isVoided = sale.id in voidedSaleIds
 
             val totalReturned = round2(saleReturns.sumOf { it.totalAmount })
             val totalRefundedCash = round2(saleReturns.sumOf { it.cashRefunded })
-            val totalDebtOffset = round2(saleReturns.sumOf { it.debtOffset })
+            val totalDebtOffset = round2(derivedDebtOffset ?: saleReturns.sumOf { it.debtOffset })
             val totalCreditIssued = round2(saleReturns.sumOf { it.creditIssued })
 
             // Detect deterministic conflict: VOID on Device A + Return on Device B for the same sale!
@@ -657,11 +657,67 @@ class LedgerRecomputer(private val db: AppDatabase) {
                 }
             }
 
+            // Collect per-invoice debt offsets from RETURN_DEBT_OFFSET ledger entries (supports cross-invoice distribution)
+            val returnsBySaleId = linkedMapOf<String, List<ReturnEntity>>()
+            val allCustomerReturnIds = mutableListOf<String>()
+            for (s in allCustomerSales) {
+                val rets = db.returnDao().getReturnsForInvoice(s.id)
+                returnsBySaleId[s.id] = rets
+                for (r in rets) allCustomerReturnIds.add(r.id)
+            }
+            val ledgerDebtOffsetBySaleId = mutableMapOf<String, Double>()
+            val allocatedReturnIds = mutableSetOf<String>()
+            val legacyOffsetKeys = mutableSetOf<Pair<String, String>>()
+            sqliteDb.query(
+                """
+                SELECT id, refId, refNumber, credit
+                FROM customer_ledger
+                WHERE customerId = ? AND type = ?
+                ORDER BY date ASC, id ASC
+                """.trimIndent(),
+                arrayOf(customerId, CustomerLedgerType.RETURN_DEBT_OFFSET.name)
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val entryId = c.getString(0) ?: ""
+                    val refId = if (c.isNull(1)) null else c.getString(1)?.takeIf { it.isNotBlank() }
+                    val refNum = if (c.isNull(2)) "" else c.getString(2).orEmpty()
+                    val credit = round2(c.getDouble(3))
+                    if (refId != null) {
+                        ledgerDebtOffsetBySaleId[refId] = round2((ledgerDebtOffsetBySaleId[refId] ?: 0.0) + credit)
+                    }
+                    if (entryId.startsWith("ret_offset_")) {
+                        val matchedReturnId = allCustomerReturnIds.firstOrNull { retId ->
+                            entryId.startsWith("ret_offset_${retId}_")
+                        }
+                        if (matchedReturnId != null) {
+                            allocatedReturnIds.add(matchedReturnId)
+                        }
+                    } else if (refId != null && refNum.isNotBlank()) {
+                        legacyOffsetKeys.add(refId to refNum)
+                    }
+                }
+            }
+            // Fallback for legacy/orphan ReturnEntity rows that have no matching RETURN_DEBT_OFFSET ledger entry
+            val derivedDebtOffsetBySaleId = mutableMapOf<String, Double>()
+            for ((k, v) in ledgerDebtOffsetBySaleId) {
+                derivedDebtOffsetBySaleId[k] = v
+            }
+            for (sale in allCustomerSales) {
+                val saleReturns = returnsBySaleId[sale.id].orEmpty()
+                for (ret in saleReturns) {
+                    if (ret.debtOffset > 0.0001 &&
+                        ret.id !in allocatedReturnIds &&
+                        (ret.originalInvoiceId to "RET-${ret.returnNumber}") !in legacyOffsetKeys
+                    ) {
+                        derivedDebtOffsetBySaleId[sale.id] = round2((derivedDebtOffsetBySaleId[sale.id] ?: 0.0) + ret.debtOffset)
+                    }
+                }
+            }
+
             var remainingPool = unallocatedPool
             for (sale in allCustomerSales) {
                 val isVoided = sale.id in voidedSaleIds
-                val saleReturns = db.returnDao().getReturnsForInvoice(sale.id)
-                val debtOffset = round2(saleReturns.sumOf { it.debtOffset })
+                val debtOffset = round2(derivedDebtOffsetBySaleId[sale.id] ?: 0.0)
                 val baseCredit = if (sale.paidAtSale > 0.0 || sale.creditAtSale > 0.0) sale.creditAtSale else sale.remainingAmount
                 val allocatable = if (!isVoided) round2(maxOf(0.0, baseCredit - debtOffset)) else 0.0
                 val directForThis = if (!isVoided) round2((directPaidBySaleId[sale.id] ?: 0.0).coerceIn(0.0, allocatable)) else 0.0
@@ -671,7 +727,7 @@ class LedgerRecomputer(private val db: AppDatabase) {
                 } else {
                     0.0
                 }
-                recomputeSingleSale(sale, round2(directForThis + fifoForThis))
+                recomputeSingleSale(sale, round2(directForThis + fifoForThis), debtOffset)
             }
         }
 

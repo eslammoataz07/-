@@ -57,10 +57,16 @@ class AuthManager private constructor(
     )
     val passwordResetNotice: StateFlow<String?> = _passwordResetNotice.asStateFlow()
 
+    private val _skipScreenReauthAfterUnlock = MutableStateFlow(
+        if (deferInitialPrefsLoad) false else securityPrefs.getBoolean(KEY_SKIP_SCREEN_REAUTH, false)
+    )
+    val skipScreenReauthAfterUnlock: StateFlow<Boolean> = _skipScreenReauthAfterUnlock.asStateFlow()
+
     fun reloadFromPrefs() {
         biometricSettings.reloadFromPrefs()
         _appLockEnabled.value = securityPrefs.getBoolean(KEY_APP_LOCK_ENABLED, false)
         _passwordResetNotice.value = securityPrefs.getString(KEY_PASSWORD_RESET_NOTICE, null)
+        _skipScreenReauthAfterUnlock.value = securityPrefs.getBoolean(KEY_SKIP_SCREEN_REAUTH, false)
     }
 
     private val _currentUser = MutableStateFlow<UserEntity?>(null)
@@ -657,9 +663,11 @@ class AuthManager private constructor(
             .putBoolean(KEY_APP_LOCK_ENABLED, false)
             .putBoolean(KEY_APP_LOCK_INITIALIZED, true)
             .putBoolean(KEY_EXPLICITLY_DISABLED_BY_ADMIN, true)
+            .putBoolean(KEY_SKIP_SCREEN_REAUTH, false)
             .remove(KEY_PASSWORD_RESET_NOTICE)
             .apply()
         _appLockEnabled.value = false
+        _skipScreenReauthAfterUnlock.value = false
         _passwordResetNotice.value = null
 
         _pendingPinChangeUser.value = null
@@ -1433,13 +1441,128 @@ class AuthManager private constructor(
         reauthenticatedUserId = null
     }
 
+    fun isSkipScreenReauthEnabled(): Boolean = _skipScreenReauthAfterUnlock.value
+
+    suspend fun enableSkipScreenReauthWithPin(pin: String): Result<Unit> {
+        if (!_appLockEnabled.value) {
+            return Result.failure(IllegalStateException("يجب تفعيل قفل التطبيق أولاً"))
+        }
+        val sessionUser = _currentUser.value
+        if (sessionUser == null || _isLocked.value || _pendingPinChangeUser.value != null) {
+            return Result.failure(IllegalStateException("لا توجد جلسة مستخدم نشطة"))
+        }
+        val dbUser = db.userDao().getUserById(sessionUser.id)
+            ?: return Result.failure(IllegalArgumentException("المستخدم غير موجود"))
+        if (!dbUser.isActive || dbUser.role != UserRole.ADMIN.name) {
+            return Result.failure(SecurityException("المدير فقط يمكنه تغيير هذا الإعداد"))
+        }
+        if (dbUser.mustChangePin) {
+            return Result.failure(SecurityException("يجب تغيير رمز PIN الإجباري أولاً"))
+        }
+        val verifyRes = reauthenticateWithPin(pin, "تفعيل الدخول المباشر للشاشات الحساسة")
+        if (verifyRes.isFailure) {
+            return Result.failure(verifyRes.exceptionOrNull() ?: SecurityException("رمز PIN غير صحيح"))
+        }
+        val verifiedAdmin = verifyRes.getOrThrow()
+        if (!verifiedAdmin.isActive || verifiedAdmin.role != UserRole.ADMIN.name) {
+            return Result.failure(SecurityException("المدير فقط يمكنه تغيير هذا الإعداد"))
+        }
+        synchronized(securityStateLock) {
+            securityPrefs.edit().putBoolean(KEY_SKIP_SCREEN_REAUTH, true).apply()
+            _skipScreenReauthAfterUnlock.value = true
+        }
+        db.auditLogDao().insertLog(
+            AuditLogEntity(
+                userId = verifiedAdmin.id,
+                userName = verifiedAdmin.fullName,
+                action = "تفعيل الدخول المباشر للشاشات الحساسة",
+                details = "قام المدير ${verifiedAdmin.fullName} بتفعيل عدم طلب كلمة المرور أو البصمة مرة أخرى بعد فتح التطبيق"
+            )
+        )
+        return Result.success(Unit)
+    }
+
+    suspend fun enableSkipScreenReauthWithBiometric(
+        authResult: BiometricAuthResult,
+        capability: BiometricCapability = BiometricCapability.STRONG_AVAILABLE
+    ): Result<Unit> {
+        if (!_appLockEnabled.value) {
+            return Result.failure(IllegalStateException("يجب تفعيل قفل التطبيق أولاً"))
+        }
+        val sessionUser = _currentUser.value
+        if (sessionUser == null || _isLocked.value || _pendingPinChangeUser.value != null) {
+            return Result.failure(IllegalStateException("لا توجد جلسة مستخدم نشطة"))
+        }
+        val dbUser = db.userDao().getUserById(sessionUser.id)
+            ?: return Result.failure(IllegalArgumentException("المستخدم غير موجود"))
+        if (!dbUser.isActive || dbUser.role != UserRole.ADMIN.name) {
+            return Result.failure(SecurityException("المدير فقط يمكنه تغيير هذا الإعداد"))
+        }
+        if (dbUser.mustChangePin) {
+            return Result.failure(SecurityException("يجب تغيير رمز PIN الإجباري أولاً"))
+        }
+        val verifyRes = reauthenticateWithBiometric(
+            screenName = "تفعيل الدخول المباشر للشاشات الحساسة",
+            authResult = authResult,
+            capability = capability
+        )
+        if (verifyRes.isFailure) {
+            return Result.failure(verifyRes.exceptionOrNull() ?: SecurityException("فشل التحقق بالبصمة"))
+        }
+        val verifiedAdmin = verifyRes.getOrThrow()
+        if (!verifiedAdmin.isActive || verifiedAdmin.role != UserRole.ADMIN.name) {
+            return Result.failure(SecurityException("المدير فقط يمكنه تغيير هذا الإعداد"))
+        }
+        synchronized(securityStateLock) {
+            securityPrefs.edit().putBoolean(KEY_SKIP_SCREEN_REAUTH, true).apply()
+            _skipScreenReauthAfterUnlock.value = true
+        }
+        db.auditLogDao().insertLog(
+            AuditLogEntity(
+                userId = verifiedAdmin.id,
+                userName = verifiedAdmin.fullName,
+                action = "تفعيل الدخول المباشر للشاشات الحساسة",
+                details = "قام المدير ${verifiedAdmin.fullName} بتفعيل عدم طلب كلمة المرور أو البصمة مرة أخرى بعد فتح التطبيق بالبصمة"
+            )
+        )
+        return Result.success(Unit)
+    }
+
+    suspend fun disableSkipScreenReauth(): Result<Unit> {
+        val sessionUser = _currentUser.value
+        if (sessionUser == null || _isLocked.value || _pendingPinChangeUser.value != null) {
+            return Result.failure(IllegalStateException("لا توجد جلسة مستخدم نشطة"))
+        }
+        val dbUser = db.userDao().getUserById(sessionUser.id)
+            ?: return Result.failure(IllegalArgumentException("المستخدم غير موجود"))
+        if (!dbUser.isActive || dbUser.role != UserRole.ADMIN.name) {
+            return Result.failure(SecurityException("المدير فقط يمكنه تغيير هذا الإعداد"))
+        }
+        synchronized(securityStateLock) {
+            securityPrefs.edit().putBoolean(KEY_SKIP_SCREEN_REAUTH, false).apply()
+            _skipScreenReauthAfterUnlock.value = false
+        }
+        db.auditLogDao().insertLog(
+            AuditLogEntity(
+                userId = dbUser.id,
+                userName = dbUser.fullName,
+                action = "إعادة تفعيل إعادة التحقق للشاشات الحساسة",
+                details = "قام المدير ${dbUser.fullName} بإيقاف الدخول المباشر وإعادة تفعيل التحقق للشاشات الحساسة"
+            )
+        )
+        return Result.success(Unit)
+    }
+
     fun isScreenReauthenticated(nowMs: Long = currentTimeProvider()): Boolean {
         if (!_appLockEnabled.value) {
             return true
         }
         val current = _currentUser.value ?: return false
-        if (_isLocked.value || _pendingPinChangeUser.value != null || current.mustChangePin) {
+        if (!current.isActive || _isLocked.value || _pendingPinChangeUser.value != null || current.mustChangePin) {
             return false
+        }
+        if (_skipScreenReauthAfterUnlock.value) {
+            return true
         }
         if (!_reauthSessionActive.value || reauthenticatedUserId != current.id) {
             return false
@@ -1784,6 +1907,7 @@ class AuthManager private constructor(
         const val KEY_APP_LOCK_INITIALIZED = "app_lock_initialized"
         const val KEY_EXPLICITLY_DISABLED_BY_ADMIN = "app_lock_explicitly_disabled"
         const val KEY_PASSWORD_RESET_NOTICE = "password_reset_notice"
+        const val KEY_SKIP_SCREEN_REAUTH = "skip_screen_reauth_after_unlock"
 
         @Volatile
         private var instance: AuthManager? = null

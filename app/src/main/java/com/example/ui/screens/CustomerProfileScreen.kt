@@ -320,8 +320,8 @@ fun CustomerProfileScreen(
                                     settings = settings,
                                     pageFetcher = { lim, off -> viewModel.getCustomerLedgerAscPaged(customer.id, lim, off) }
                                 )
-                                if (file != null) ShareHelper.shareFile(context, file, "application/pdf", "كشف حساب ${customer.name}")
-                                else viewModel.showMessage("تعذر إنشاء كشف الحساب PDF")
+                                if (file != null && file.exists() && file.length() > 0L) ShareHelper.shareFile(context, file, "application/pdf", "كشف حساب ${customer.name}")
+                                else viewModel.showMessage("تعذر حفظ كشف الحساب PDF — تم تسجيل الخطأ في سجل الأعطال")
                             } finally {
                                 isExporting = false
                             }

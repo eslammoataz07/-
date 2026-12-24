@@ -1120,6 +1120,11 @@ class AutoBackupManager(
         return "تنبيه: آخر نسخة ناجحة منذ $days أيام (تجاوزت ضعف الفترة المختارة)"
     }
 
+    fun getAutoBackupDisabledWarningText(currentState: AutoBackupState = _state.value): String? {
+        if (currentState.enabled) return null
+        return "تنبيه للمدير: النسخ الاحتياطي التلقائي مقفول حالياً. يُنصح بتفعيله لحماية بيانات المتجر."
+    }
+
     /**
      * Returns true when Cloud Sync is active and no verified local backup has succeeded within
      * max(7 days, 2 * selected auto-backup interval), unless the user dismissed the banner within

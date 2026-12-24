@@ -58,6 +58,7 @@ class MainViewModel @JvmOverloads constructor(
     val selectedLoginUserId: StateFlow<String?> = authManager.selectedLoginUserId
     val reauthSessionActive: StateFlow<Boolean> = authManager.reauthSessionActive
     val lastReauthTimestamp: StateFlow<Long> = authManager.lastReauthTimestamp
+    val skipScreenReauthAfterUnlock: StateFlow<Boolean> = authManager.skipScreenReauthAfterUnlock
     val autoBackupState: StateFlow<com.example.util.AutoBackupState> = autoBackupManager.state
 
     private val _biometricSuggestionUser = MutableStateFlow<UserEntity?>(null)
@@ -437,6 +438,55 @@ class MainViewModel @JvmOverloads constructor(
 
     fun isScreenReauthenticated(): Boolean {
         return authManager.isScreenReauthenticated()
+    }
+
+    fun enableSkipScreenReauthWithPin(
+        pin: String,
+        onResult: (Boolean, String?) -> Unit = { _, _ -> }
+    ) {
+        viewModelScope.launch {
+            val res = authManager.enableSkipScreenReauthWithPin(pin)
+            if (res.isSuccess) {
+                showMessage("تم تفعيل الدخول المباشر للشاشات الحساسة")
+                onResult(true, null)
+            } else {
+                val err = res.exceptionOrNull()?.message ?: "تعذر تفعيل هذا الخيار"
+                onResult(false, err)
+            }
+        }
+    }
+
+    fun enableSkipScreenReauthWithBiometric(
+        authResult: com.example.core.security.BiometricAuthResult = com.example.core.security.BiometricAuthResult.Success,
+        capability: com.example.core.security.BiometricCapability = biometricAuthenticator.checkCapability(getApplication()),
+        onResult: (Boolean, String?) -> Unit = { _, _ -> }
+    ) {
+        viewModelScope.launch {
+            val res = authManager.enableSkipScreenReauthWithBiometric(authResult, capability)
+            if (res.isSuccess) {
+                showMessage("تم تفعيل الدخول المباشر للشاشات الحساسة")
+                onResult(true, null)
+            } else {
+                val err = res.exceptionOrNull()?.message ?: "فشل التحقق بالبصمة"
+                onResult(false, err)
+            }
+        }
+    }
+
+    fun disableSkipScreenReauth(
+        onResult: (Boolean, String?) -> Unit = { _, _ -> }
+    ) {
+        viewModelScope.launch {
+            val res = authManager.disableSkipScreenReauth()
+            if (res.isSuccess) {
+                showMessage("تمت إعادة تفعيل التحقق للشاشات الحساسة")
+                onResult(true, null)
+            } else {
+                val err = res.exceptionOrNull()?.message ?: "تعذر تغيير هذا الإعداد"
+                showMessage(err)
+                onResult(false, err)
+            }
+        }
     }
 
     fun invalidateScreenReauth() {

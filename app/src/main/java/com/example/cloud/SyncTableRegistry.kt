@@ -305,7 +305,10 @@ object SyncTableRegistry {
         "sync_conflicts",
         "inventory_count_drafts",
         "inventory_count_draft_items",
-        "media_local_state"
+        "media_local_state",
+        "lan_sync_log",
+        "lan_peers",
+        "lan_rejected_operations"
     )
 
     fun pushCursorKey(tableName: String): String = "push_cursor_$tableName"

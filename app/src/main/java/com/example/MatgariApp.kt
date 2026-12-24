@@ -123,6 +123,42 @@ class MatgariApp : Application(), ImageLoaderFactory {
         )
     }
 
+    val lanSyncPrefs: com.example.cloud.lan.LanSyncPrefs by lazy {
+        com.example.cloud.lan.LanSyncPrefs(this)
+    }
+
+    val lanTlsIdentity: com.example.cloud.lan.LanTlsIdentity by lazy {
+        com.example.cloud.lan.LanTlsIdentity.loadOrCreate(
+            context = this,
+            commonName = "Matgari ${deviceIdentity.deviceName}"
+        )
+    }
+
+    val lanPairingManager: com.example.cloud.lan.LanPairingManager by lazy {
+        com.example.cloud.lan.LanPairingManager()
+    }
+
+    val lanSyncCoordinator: com.example.cloud.lan.LanSyncCoordinator by lazy {
+        com.example.cloud.lan.LanSyncCoordinator(
+            db = database,
+            prefs = lanSyncPrefs,
+            deviceIdProvider = { deviceIdentity.deviceId },
+            deviceNameProvider = { deviceIdentity.deviceName },
+            deviceIndexProvider = { deviceIdentity.deviceIndex },
+            onDeviceIndexAssigned = { assignedIdx ->
+                deviceIdentity.deviceIndex = assignedIdx
+            },
+            storeIdProvider = { cloudSyncPrefs.linkedStoreId },
+            pairingManager = lanPairingManager,
+            currentUserIdProvider = {
+                authManager.currentUser.value?.id ?: authManager.pendingPinChangeUser.value?.id
+            },
+            onCurrentUserInvalidated = {
+                authManager.onCurrentUserRemovedFromSync()
+            }
+        )
+    }
+
     lateinit var syncEngine: SyncEngine
         private set
 
@@ -247,6 +283,24 @@ class MatgariApp : Application(), ImageLoaderFactory {
             },
             defaultSafetyBackupCreator = { reasonTag ->
                 cloudSyncManager.createVerifiedSafetyBackup(reasonTag)
+            },
+            lanBridge = object : com.example.cloud.lan.LanDriveSyncBridge {
+                override suspend fun onLocalOutboxPushedToDrive(
+                    itemsWithLines: List<Pair<Long, com.example.cloud.SyncLogLine>>,
+                    maxOutboxSeq: Long
+                ) = lanSyncCoordinator.onLocalOutboxPushedToDrive(itemsWithLines, maxOutboxSeq)
+
+                override suspend fun onRemoteLinesPulledFromDrive(
+                    remoteDeviceId: String,
+                    segmentSeq: Long,
+                    lines: List<com.example.cloud.SyncLogLine>
+                ) = lanSyncCoordinator.onRemoteLinesPulledFromDrive(remoteDeviceId, segmentSeq, lines)
+
+                override suspend fun getPendingLanRelayLines(limit: Int): com.example.cloud.lan.LanRelayBatch =
+                    lanSyncCoordinator.getPendingLanRelayLines(limit)
+
+                override suspend fun markLanRelayLinesUploaded(maxLanSeq: Long) =
+                    lanSyncCoordinator.markLanRelayLinesUploaded(maxLanSeq)
             }
         )
         cloudSyncManager.syncEngine = syncEngine

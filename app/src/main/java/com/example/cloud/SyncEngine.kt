@@ -82,7 +82,8 @@ class SyncEngine(
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val retryBaseDelayMs: Long = DEFAULT_RETRY_BASE_DELAY_MS,
     private val snapshotIntervalSegments: Int = DEFAULT_SNAPSHOT_INTERVAL_SEGMENTS,
-    private val defaultSafetyBackupCreator: (suspend (reasonTag: String) -> String?)? = null
+    private val defaultSafetyBackupCreator: (suspend (reasonTag: String) -> String?)? = null,
+    private val lanBridge: com.example.cloud.lan.LanDriveSyncBridge? = null
 ) {
     val applier = SyncLocalApplier(
         db = db,
@@ -303,6 +304,7 @@ class SyncEngine(
         )
         uploadDeviceState(accessToken, keyBytes, 1, devState, existingFileId = null)
 
+        lanBridge?.onRemoteLinesPulledFromDrive(myDeviceId, now, snapshotLines)
         db.syncDao().deleteAllOutbox()
         db.syncDao().putStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ, 0L)
         db.syncDao().putStateLong(KEY_SEGMENTS_SINCE_SNAPSHOT, 0L)
@@ -527,6 +529,7 @@ class SyncEngine(
                         )
                     }
 
+                    lanBridge?.onRemoteLinesPulledFromDrive(myDeviceId, now, snapshotLines)
                     db.syncDao().deleteAllOutbox()
                     db.syncDao().putStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ, 0L)
                     db.syncDao().putStateLong(KEY_SEGMENTS_SINCE_SNAPSHOT, 0L)
@@ -905,6 +908,9 @@ class SyncEngine(
                 val keyBytes = keyStore.loadKey() ?: throw SecurityException("SYNC_PASSWORD_INVALID")
                 recomputer.ensureOpeningMovementsForPrimary(actor)
                 val outcome = createSnapshotAndSafeGc(accessToken, metaFile.id, meta, keyBytes)
+                val myDevId = deviceIdProvider()
+                val snapLines = applier.exportFullSnapshotLines(myDevId, hlc.tick().encode())
+                lanBridge?.onRemoteLinesPulledFromDrive(myDevId, clock(), snapLines)
                 db.syncDao().deleteAllOutbox()
                 outcome.updatedMeta
             }
@@ -1267,6 +1273,7 @@ class SyncEngine(
             totalAffected.orderIds.addAll(applyRes.affected.orderIds)
 
             setAppliedSeqForDevice(seg.remoteDevId, seg.seq)
+            lanBridge?.onRemoteLinesPulledFromDrive(seg.remoteDevId, seg.seq, seg.lines)
             downloadedCount++
         }
 
@@ -1309,23 +1316,24 @@ class SyncEngine(
             }
 
             val lines = ArrayList<SyncLogLine>(dedup.size)
+            val pushedWithOutboxSeq = ArrayList<Pair<Long, SyncLogLine>>(dedup.size)
             for (item in dedup.values) {
                 if (SyncTableRegistry.BY_TABLE_NAME[item.tableName] == null) continue
 
                 val tickHlc = hlc.tick().encode()
                 if (item.opType == "DELETE") {
                     val deleteTs = db.syncDao().getTombstone(item.tableName, item.entityId)?.deletedAt ?: item.createdAt
-                    lines.add(
-                        SyncLogLine(
-                            table = item.tableName,
-                            id = item.entityId,
-                            op = "DELETE",
-                            hlc = tickHlc,
-                            deviceId = myDeviceId,
-                            updatedAt = deleteTs,
-                            payload = null
-                        )
+                    val line = SyncLogLine(
+                        table = item.tableName,
+                        id = item.entityId,
+                        op = "DELETE",
+                        hlc = tickHlc,
+                        deviceId = myDeviceId,
+                        updatedAt = deleteTs,
+                        payload = null
                     )
+                    lines.add(line)
+                    pushedWithOutboxSeq.add(item.seq to line)
                 } else {
                     val payload = applier.readRowForUpload(item.tableName, item.entityId) ?: continue
                     val ts = payload.optLong("updatedAt", item.createdAt).takeIf { it > 0L } ?: item.createdAt
@@ -1341,18 +1349,18 @@ class SyncEngine(
                         }
                         else -> null
                     }
-                    lines.add(
-                        SyncLogLine(
-                            table = item.tableName,
-                            id = item.entityId,
-                            op = item.opType,
-                            hlc = tickHlc,
-                            deviceId = myDeviceId,
-                            updatedAt = ts,
-                            payload = payload,
-                            originHlc = originHlc
-                        )
+                    val line = SyncLogLine(
+                        table = item.tableName,
+                        id = item.entityId,
+                        op = item.opType,
+                        hlc = tickHlc,
+                        deviceId = myDeviceId,
+                        updatedAt = ts,
+                        payload = payload,
+                        originHlc = originHlc
                     )
+                    lines.add(line)
+                    pushedWithOutboxSeq.add(item.seq to line)
                 }
             }
 
@@ -1381,8 +1389,43 @@ class SyncEngine(
                 totalSegments++
             }
 
+            // Preserve local changes in lan_sync_log BEFORE Drive prunes sync_outbox
+            lanBridge?.onLocalOutboxPushedToDrive(pushedWithOutboxSeq, maxSeq)
+
             db.syncDao().markOutboxUploadedUpTo(maxSeq)
             db.syncDao().pruneUploadedOutboxUpTo(maxSeq)
+        }
+
+        // Hub-only relay: upload LAN peer changes that have not reached Drive yet
+        if (lanBridge != null) {
+            while (true) {
+                val relayBatch = lanBridge.getPendingLanRelayLines(MAX_OUTBOX_BATCH_SIZE)
+                if (relayBatch.lines.isEmpty()) break
+
+                val nextSegSeq = db.syncDao().getStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ, 0L) + 1L
+                val plainBytes = relayBatch.lines.joinToString("\n") { it.toJsonLine() }.toByteArray(Charsets.UTF_8)
+                val encBytes = SyncCrypto.encryptEnvelope(
+                    keyBytes = keyBytes,
+                    plaintext = plainBytes,
+                    keyVersion = keyVersion,
+                    deviceId = myDeviceId,
+                    seq = nextSegSeq,
+                    payloadType = "SEGMENT"
+                )
+                val fileName = DriveProtocolCodec.logSegmentFileName(myDeviceId, nextSegSeq)
+                retryWithBackoff {
+                    transport.uploadFile(
+                        accessToken = accessToken,
+                        name = fileName,
+                        mimeType = DriveProtocolCodec.MIME_MSYNC,
+                        bytes = encBytes
+                    )
+                }
+                db.syncDao().putStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ, nextSegSeq)
+                lanBridge.markLanRelayLinesUploaded(relayBatch.maxLanSeq)
+                totalPushed += relayBatch.lines.size
+                totalSegments++
+            }
         }
 
         return PushOutcome(pushedRecords = totalPushed, segmentsUploaded = totalSegments)

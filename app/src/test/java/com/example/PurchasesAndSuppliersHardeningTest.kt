@@ -272,12 +272,15 @@ class PurchasesAndSuppliersHardeningTest {
             sq.execSQL("DROP TABLE IF EXISTS `media_local_state`")
             sq.execSQL("DROP TABLE IF EXISTS `media_assets`")
             sq.execSQL("ALTER TABLE `store_settings` DROP COLUMN `mediaEnabled`")
+            sq.execSQL("DROP TABLE IF EXISTS `lan_rejected_operations`")
+            sq.execSQL("DROP TABLE IF EXISTS `lan_peers`")
+            sq.execSQL("DROP TABLE IF EXISTS `lan_sync_log`")
             sq.execSQL("PRAGMA user_version = 22")
         }
         initDb.close()
 
         val upgradedDb = Room.databaseBuilder(context, AppDatabase::class.java, dbName)
-            .addMigrations(AppDatabase.MIGRATION_22_23, AppDatabase.MIGRATION_23_24, AppDatabase.MIGRATION_24_25, AppDatabase.MIGRATION_25_26, AppDatabase.MIGRATION_26_27)
+            .addMigrations(AppDatabase.MIGRATION_22_23, AppDatabase.MIGRATION_23_24, AppDatabase.MIGRATION_24_25, AppDatabase.MIGRATION_25_26, AppDatabase.MIGRATION_26_27, AppDatabase.MIGRATION_27_28, AppDatabase.MIGRATION_28_29)
             .addCallback(AppDatabase.SYNC_TRIGGERS_CALLBACK)
             .allowMainThreadQueries()
             .build()

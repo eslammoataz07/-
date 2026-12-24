@@ -10,6 +10,7 @@ import com.example.util.sumMoney
 import kotlinx.coroutines.flow.first
 import java.math.BigDecimal
 import java.math.RoundingMode
+import java.util.UUID
 
 /**
  * Internal domain delegate for Sales, Purchases, Returns, and Void operations
@@ -308,54 +309,66 @@ internal class StoreSalesReturnsDelegate(
 
     suspend fun deleteExpenseSafe(expense: ExpenseEntity, currentUser: UserEntity?) = db.withTransaction {
         repo.requireAuthorizedActor(currentUser, Permissions.EXPENSES_MANAGE, "حذف مصروف")
-        val roundedAmount = round2(expense.amount)
-        db.expenseDao().deleteExpense(expense)
-        // Reverse account deduction
-        db.accountDao().adjustAccountBalance(expense.accountId, roundedAmount)
-        db.accountDao().insertTransaction(
-            FinancialTransactionEntity(
-                accountId = expense.accountId,
-                type = TransactionType.ADJUSTMENT.name,
-                amount = roundedAmount,
-                category = "حذف مصروف",
-                notes = "عكس مصروف محذوف: ${expense.category} - $roundedAmount ج.م",
-                userId = currentUser?.id ?: ""
+        val stored = db.expenseDao().getExpenseById(expense.id) ?: return@withTransaction
+        val roundedAmount = round2(stored.amount)
+        db.expenseDao().deleteExpense(stored)
+        val reversalTxId = "rev_exp_${stored.id}"
+        // Reverse account deduction deterministically so sync/retries never duplicate the reversal
+        if (db.accountDao().getTransactionById(reversalTxId) == null) {
+            db.accountDao().adjustAccountBalance(stored.accountId, roundedAmount)
+            db.accountDao().insertTransaction(
+                FinancialTransactionEntity(
+                    id = reversalTxId,
+                    accountId = stored.accountId,
+                    type = TransactionType.ADJUSTMENT.name,
+                    amount = roundedAmount,
+                    referenceId = stored.id,
+                    category = "حذف مصروف",
+                    notes = "عكس مصروف محذوف: ${stored.category} - $roundedAmount ج.م",
+                    userId = currentUser?.id ?: ""
+                )
             )
-        )
-        db.auditLogDao().insertLog(
-            AuditLogEntity(
-                userId = currentUser?.id ?: "",
-                userName = currentUser?.fullName ?: "النظام",
-                action = "حذف مصروف",
-                details = "${expense.category}: $roundedAmount ج.م"
+            db.auditLogDao().insertLog(
+                AuditLogEntity(
+                    userId = currentUser?.id ?: "",
+                    userName = currentUser?.fullName ?: "النظام",
+                    action = "حذف مصروف",
+                    details = "${stored.category}: $roundedAmount ج.م"
+                )
             )
-        )
+        }
     }
 
     suspend fun deleteIncomeSafe(income: IncomeEntity, currentUser: UserEntity?) = db.withTransaction {
         repo.requireAuthorizedActor(currentUser, Permissions.EXPENSES_MANAGE, "حذف إيراد")
-        val roundedAmount = round2(income.amount)
-        db.incomeDao().deleteIncome(income)
-        // Reverse account addition
-        db.accountDao().adjustAccountBalance(income.accountId, -roundedAmount)
-        db.accountDao().insertTransaction(
-            FinancialTransactionEntity(
-                accountId = income.accountId,
-                type = TransactionType.ADJUSTMENT.name,
-                amount = -roundedAmount,
-                category = "حذف إيراد",
-                notes = "عكس إيراد محذوف: ${income.source} - $roundedAmount ج.م",
-                userId = currentUser?.id ?: ""
+        val stored = db.incomeDao().getIncomeById(income.id) ?: return@withTransaction
+        val roundedAmount = round2(stored.amount)
+        db.incomeDao().deleteIncome(stored)
+        val reversalTxId = "rev_inc_${stored.id}"
+        // Reverse account addition deterministically so sync/retries never duplicate the reversal
+        if (db.accountDao().getTransactionById(reversalTxId) == null) {
+            db.accountDao().adjustAccountBalance(stored.accountId, -roundedAmount)
+            db.accountDao().insertTransaction(
+                FinancialTransactionEntity(
+                    id = reversalTxId,
+                    accountId = stored.accountId,
+                    type = TransactionType.ADJUSTMENT.name,
+                    amount = -roundedAmount,
+                    referenceId = stored.id,
+                    category = "حذف إيراد",
+                    notes = "عكس إيراد محذوف: ${stored.source} - $roundedAmount ج.م",
+                    userId = currentUser?.id ?: ""
+                )
             )
-        )
-        db.auditLogDao().insertLog(
-            AuditLogEntity(
-                userId = currentUser?.id ?: "",
-                userName = currentUser?.fullName ?: "النظام",
-                action = "حذف إيراد",
-                details = "${income.source}: $roundedAmount ج.م"
+            db.auditLogDao().insertLog(
+                AuditLogEntity(
+                    userId = currentUser?.id ?: "",
+                    userName = currentUser?.fullName ?: "النظام",
+                    action = "حذف إيراد",
+                    details = "${stored.source}: $roundedAmount ج.م"
+                )
             )
-        )
+        }
     }
 
     // Transactional Sales (POS Checkout)
@@ -1143,6 +1156,7 @@ internal class StoreSalesReturnsDelegate(
         var cashToCustomer = 0.0
         var creditAdded = 0.0
         var priorDebtDeducted = 0.0
+        val priorDebtAllocations = mutableListOf<Pair<SaleEntity, Double>>()
 
         if (remainingRefund > 0) {
             when (refundMode) {
@@ -1156,7 +1170,25 @@ internal class StoreSalesReturnsDelegate(
                     if (customer == null || sale.customerId.isNullOrBlank()) {
                         throw IllegalStateException("لا يمكن خصم مديونية لعميل نقدي")
                     }
-                    priorDebtDeducted = remainingRefund
+                    // Distribute excess across open invoices oldest-first (createdAt ASC, id ASC)
+                    val openInvoices = db.saleDao().getOpenInvoicesForCustomer(customer.id)
+                        .filter { it.id != sale.id && it.effectiveRemaining > 0.0001 }
+                        .sortedWith(compareBy<SaleEntity>({ it.createdAt }, { it.id }))
+                    var leftover = remainingRefund
+                    for (openSale in openInvoices) {
+                        if (leftover <= 0.0001) break
+                        val openRemaining = openSale.effectiveRemaining
+                        if (openRemaining <= 0.0001) continue
+                        val take = round2(minOf(openRemaining, leftover))
+                        if (take > 0.0) {
+                            priorDebtAllocations.add(openSale to take)
+                            priorDebtDeducted = round2(priorDebtDeducted + take)
+                            leftover = round2(maxOf(0.0, leftover - take))
+                        }
+                    }
+                    if (leftover > 0.0001) {
+                        creditAdded = round2(creditAdded + leftover)
+                    }
                 }
                 else -> { // CASH or AUTO
                     cashToCustomer = remainingRefund
@@ -1250,10 +1282,12 @@ internal class StoreSalesReturnsDelegate(
         val deviceIdx = repo.currentDeviceIndex()
         val nextReturnNo = repo.allocateNextFreeReturnNumber(deviceIdx)
         val totalDebtDeducted = round2(thisDebtDeducted + priorDebtDeducted)
+        val returnId = UUID.randomUUID().toString()
 
-        // Post ledger entries
+        // Post ledger entries with deterministic ret_offset_ IDs so LedgerRecomputer maps offsets per invoice
         if (thisDebtDeducted > 0 && customer != null) {
             repo.postCustomerEntry(
+                id = "ret_offset_${returnId}_${sale.id}",
                 customerId = customer.id,
                 type = CustomerLedgerType.RETURN_DEBT_OFFSET.name,
                 debit = 0.0,
@@ -1265,17 +1299,25 @@ internal class StoreSalesReturnsDelegate(
             )
         }
 
-        if (priorDebtDeducted > 0 && customer != null) {
-            repo.postCustomerEntry(
-                customerId = customer.id,
-                type = CustomerLedgerType.RETURN_DEBT_OFFSET.name,
-                debit = 0.0,
-                credit = priorDebtDeducted,
-                refId = sale.id,
-                refNumber = "RET-$nextReturnNo",
-                userId = currentUser?.id ?: "",
-                notes = "خصم من مديونية سابقة لمرتجع فاتورة #${sale.invoiceNumber}"
-            )
+        if (priorDebtAllocations.isNotEmpty() && customer != null) {
+            for ((targetSale, allocatedAmount) in priorDebtAllocations) {
+                repo.postCustomerEntry(
+                    id = "ret_offset_${returnId}_${targetSale.id}",
+                    customerId = customer.id,
+                    type = CustomerLedgerType.RETURN_DEBT_OFFSET.name,
+                    debit = 0.0,
+                    credit = allocatedAmount,
+                    refId = targetSale.id,
+                    refNumber = "RET-$nextReturnNo",
+                    userId = currentUser?.id ?: "",
+                    notes = "خصم من مديونية فاتورة #${targetSale.invoiceNumber} لمرتجع فاتورة #${sale.invoiceNumber}"
+                )
+                db.saleDao().updateSale(
+                    targetSale.copy(
+                        debtOffsetAmount = round2(targetSale.debtOffsetAmount + allocatedAmount)
+                    )
+                )
+            }
         }
 
         if (creditAdded > 0 && customer != null) {
@@ -1319,6 +1361,8 @@ internal class StoreSalesReturnsDelegate(
         } else ""
         val refundMethodArabic = when {
             cashToCustomer > 0 && totalDebtDeducted > 0 -> "خصم من المديونية (${totalDebtDeducted} ج.م) + رد نقدي (${cashToCustomer} ج.م)$splitRefundDetail"
+            totalDebtDeducted > 0 && creditAdded > 0 -> "خصم من المديونية (${totalDebtDeducted} ج.م) + رصيد دائن (${creditAdded} ج.م)"
+            totalDebtDeducted > 0 && priorDebtDeducted > 0 && thisDebtDeducted <= 0.0001 -> "خصم من مديونية فواتير سابقة"
             totalDebtDeducted > 0 -> "خصم من مديونية الفاتورة"
             creditAdded > 0 -> "إضافة رصيد دائن للعميل"
             resolvedRefundLines.size > 1 -> "رد نقدي مقسّم للعميل$splitRefundDetail"
@@ -1326,6 +1370,7 @@ internal class StoreSalesReturnsDelegate(
         }
 
         val returnEntity = ReturnEntity(
+            id = returnId,
             returnNumber = nextReturnNo,
             type = ReturnType.SALE_RETURN.name,
             originalInvoiceId = saleId,
@@ -1419,7 +1464,7 @@ internal class StoreSalesReturnsDelegate(
         // Update sale tracking fields while preserving original finalAmount, paidAmount, remainingAmount
         val updatedReturnedAmount = round2(sale.returnedAmount + totalRefund)
         val updatedRefundedCash = round2(sale.refundedCash + cashToCustomer)
-        val updatedDebtOffset = round2(sale.debtOffsetAmount + totalDebtDeducted)
+        val updatedDebtOffset = round2(sale.debtOffsetAmount + thisDebtDeducted)
         val updatedCreditIssued = round2(sale.creditIssued + creditAdded)
 
         // Check if fully returned across all items

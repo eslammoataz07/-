@@ -1112,7 +1112,8 @@ class StoreRepository(
         refNumber: String = "",
         userId: String = "",
         notes: String = "",
-        date: Long = System.currentTimeMillis()
+        date: Long = System.currentTimeMillis(),
+        id: String = UUID.randomUUID().toString()
     ): CustomerLedgerEntryEntity {
         val customer = db.customerDao().getCustomerById(customerId)
             ?: throw IllegalArgumentException("العميل غير موجود")
@@ -1120,6 +1121,7 @@ class StoreRepository(
         val roundedCredit = round2(credit)
         val newBalance = round2(customer.balance + roundedDebit - roundedCredit)
         val entry = CustomerLedgerEntryEntity(
+            id = id,
             customerId = customerId,
             date = date,
             type = type,
@@ -2595,17 +2597,9 @@ class StoreRepository(
     suspend fun initializeCleanDatabase(
         seedLegacyDefaultPin: Boolean = false
     ) = db.withTransaction {
-        val currentSettings = db.storeSettingsDao().getSettings()
-        val isSampleFlagged = currentSettings?.sampleDataLoaded == true
-        val hasDemoProduct = db.productDao().getProductById("prod_1") != null
-        val hasDemoSale = db.saleDao().getSaleById("sample_sale_1") != null
-        val hasDemoCustomer = db.customerDao().getCustomerById("cust_1") != null
-        val hasDemoSupplier = db.supplierDao().getSupplierById("supp_1") != null
-
-        // Safe detection and removal of old development demo/seed records first
-        if (isSampleFlagged || hasDemoProduct || hasDemoSale || hasDemoCustomer || hasDemoSupplier) {
-            clearOperationalDataInternal()
-        }
+        // Never automatically wipe operational data on startup (even if IDs like prod_1 or
+        // sampleDataLoaded exist). Any cleanup/reset must be initiated manually from Settings
+        // with DATA_WIPE permission, confirmation, and a pre-clear safety backup.
 
         // 1. Ensure essential Admin User exists if no users are registered
         if (db.userDao().getUserCount() == 0) {

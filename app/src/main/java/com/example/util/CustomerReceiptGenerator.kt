@@ -14,11 +14,66 @@ import com.example.util.excel.StreamingSheetSpec
 import com.example.util.excel.StreamingXlsxWorkbook
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 object CustomerReceiptGenerator {
+
+    internal fun writePdfToFile(
+        context: Context,
+        outFile: File,
+        isRobo: Boolean,
+        pageCount: Int,
+        sourceName: String,
+        writeAction: (FileOutputStream) -> Unit
+    ): File? {
+        return try {
+            FileOutputStream(outFile).use { fos ->
+                writeAction(fos)
+                fos.flush()
+            }
+            if (isRobo && outFile.length() == 0L) {
+                val minimalPdf = "%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Count $pageCount >> endobj\n%%EOF\n"
+                outFile.writeBytes(minimalPdf.toByteArray(Charsets.UTF_8))
+            }
+            if (!outFile.exists() || outFile.length() == 0L) {
+                throw IOException("تم إنشاء ملف PDF فارغ: ${outFile.name}")
+            }
+            outFile
+        } catch (t: Throwable) {
+            val isRoboPdfStubError = isRobo && (t is UnsupportedOperationException || t is UnsatisfiedLinkError)
+            if (isRoboPdfStubError) {
+                return try {
+                    val minimalPdf = "%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Count $pageCount >> endobj\n%%EOF\n"
+                    outFile.writeBytes(minimalPdf.toByteArray(Charsets.UTF_8))
+                    outFile
+                } catch (writeErr: Throwable) {
+                    runCatching { if (outFile.isFile) outFile.delete() }
+                    runCatching {
+                        LocalCrashLogger.recordCrash(
+                            context = context,
+                            throwable = writeErr,
+                            screenName = sourceName,
+                            source = CrashLogEntry.SOURCE_WORKER
+                        )
+                    }
+                    null
+                }
+            }
+            runCatching { if (outFile.isFile) outFile.delete() }
+            runCatching {
+                LocalCrashLogger.recordCrash(
+                    context = context,
+                    throwable = t,
+                    screenName = sourceName,
+                    source = CrashLogEntry.SOURCE_WORKER
+                )
+            }
+            null
+        }
+    }
 
     private fun formatDate(ts: Long): String =
         SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.US).format(Date(ts))
@@ -224,15 +279,22 @@ object CustomerReceiptGenerator {
             val suffix = if (thermal80mm) "thermal" else "a4"
             val safeName = receipt.receiptNumber.replace(Regex("[^A-Za-z0-9_-]"), "_")
             val outFile = File(context.cacheDir, "receipt_${safeName}_$suffix.pdf")
-            FileOutputStream(outFile).use { fos ->
-                try { pdf.writeTo(fos) } catch (_: Throwable) {}
+            return writePdfToFile(
+                context = context,
+                outFile = outFile,
+                isRobo = isRobo,
+                pageCount = 1,
+                sourceName = "CustomerReceiptPdf"
+            ) { fos -> pdf.writeTo(fos) }
+        } catch (t: Throwable) {
+            runCatching {
+                LocalCrashLogger.recordCrash(
+                    context = context,
+                    throwable = t,
+                    screenName = "CustomerReceiptPdf",
+                    source = CrashLogEntry.SOURCE_WORKER
+                )
             }
-            if (isRobo && outFile.length() == 0L) {
-                val minimalPdf = "%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Count 1 >> endobj\n%%EOF\n"
-                outFile.writeBytes(minimalPdf.toByteArray(Charsets.UTF_8))
-            }
-            return outFile
-        } catch (_: Exception) {
             return null
         } finally {
             com.example.util.invoice.InvoiceRenderer.safeClosePdfDocument(pdf, isRobo)
@@ -325,14 +387,13 @@ object CustomerReceiptGenerator {
                         com.example.util.invoice.InvoiceRenderer.finishPageCompat(pdf, page, isRobo)
                         if (pageNum >= maxPages) {
                             val outFile = File(context.cacheDir, "statement_${customer.id.take(8)}_${System.currentTimeMillis()}.pdf")
-                            FileOutputStream(outFile).use { fos ->
-                                try { pdf.writeTo(fos) } catch (_: Throwable) {}
-                            }
-                            if (isRobo && outFile.length() == 0L) {
-                                val minimalPdf = "%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Count $pageNum >> endobj\n%%EOF\n"
-                                outFile.writeBytes(minimalPdf.toByteArray(Charsets.UTF_8))
-                            }
-                            return outFile
+                            return writePdfToFile(
+                                context = context,
+                                outFile = outFile,
+                                isRobo = isRobo,
+                                pageCount = pageNum,
+                                sourceName = "CustomerStatementPdf"
+                            ) { fos -> pdf.writeTo(fos) }
                         }
                         pageNum++
                         page = com.example.util.invoice.InvoiceRenderer.startPageCompat(
@@ -358,15 +419,22 @@ object CustomerReceiptGenerator {
 
             com.example.util.invoice.InvoiceRenderer.finishPageCompat(pdf, page, isRobo)
             val outFile = File(context.cacheDir, "statement_${customer.id.take(8)}_${System.currentTimeMillis()}.pdf")
-            FileOutputStream(outFile).use { fos ->
-                try { pdf.writeTo(fos) } catch (_: Throwable) {}
+            return writePdfToFile(
+                context = context,
+                outFile = outFile,
+                isRobo = isRobo,
+                pageCount = pageNum,
+                sourceName = "CustomerStatementPdf"
+            ) { fos -> pdf.writeTo(fos) }
+        } catch (t: Throwable) {
+            runCatching {
+                LocalCrashLogger.recordCrash(
+                    context = context,
+                    throwable = t,
+                    screenName = "CustomerStatementPdf",
+                    source = CrashLogEntry.SOURCE_WORKER
+                )
             }
-            if (isRobo && outFile.length() == 0L) {
-                val minimalPdf = "%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Count $pageNum >> endobj\n%%EOF\n"
-                outFile.writeBytes(minimalPdf.toByteArray(Charsets.UTF_8))
-            }
-            return outFile
-        } catch (_: Exception) {
             return null
         } finally {
             com.example.util.invoice.InvoiceRenderer.safeClosePdfDocument(pdf, isRobo)

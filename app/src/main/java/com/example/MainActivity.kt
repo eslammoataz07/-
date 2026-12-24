@@ -318,6 +318,7 @@ fun MatgariRootApp(
                     val isLocked by viewModel.isLocked.collectAsStateWithLifecycle()
                     val isAuthReady by viewModel.isAuthReady.collectAsStateWithLifecycle()
                     val appLockEnabled by viewModel.appLockEnabled.collectAsStateWithLifecycle()
+                    val skipScreenReauth by viewModel.skipScreenReauthAfterUnlock.collectAsStateWithLifecycle()
                     val passwordResetNotice by viewModel.passwordResetNotice.collectAsStateWithLifecycle()
                     val pendingPinChangeUser by viewModel.pendingPinChangeUser.collectAsStateWithLifecycle()
                     val settings by viewModel.storeSettings.collectAsStateWithLifecycle()
@@ -670,7 +671,7 @@ fun MatgariRootApp(
                                     }
                                 ) {
                                     val isProtectedScreen = appLockEnabled && (currentScreen is AppScreen.Settings || currentScreen is AppScreen.Backup)
-                                    val isReauthValid = !isProtectedScreen || (reauthTicker >= 0L && viewModel.isScreenReauthenticated())
+                                    val isReauthValid = !isProtectedScreen || ((reauthTicker >= 0L || skipScreenReauth) && viewModel.isScreenReauthenticated())
 
                                     if (currentUser != null && !AppScreen.canAccess(currentUser, currentScreen)) {
                                         AccessDeniedScreen(

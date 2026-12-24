@@ -61,6 +61,12 @@ fun DashboardScreen(
         currentState = autoBackupState,
         dismissedAtMillis = cloudSyncState.staleBackupBannerDismissedAtMillis
     )
+    val isAdminUser = currentUser?.role == com.example.data.model.UserRole.ADMIN.name
+    val autoBackupDisabledWarningAr = if (isAdminUser) {
+        viewModel.autoBackupManager.getAutoBackupDisabledWarningText(autoBackupState)
+    } else {
+        null
+    }
     val canViewProfit = currentUser?.hasPermission(com.example.data.model.Permissions.REPORTS_PROFIT) == true
     val canPos = com.example.ui.navigation.AppScreen.canAccess(currentUser, com.example.ui.navigation.AppScreen.Pos)
     val canProducts = com.example.ui.navigation.AppScreen.canAccess(currentUser, com.example.ui.navigation.AppScreen.Products)
@@ -238,6 +244,52 @@ fun DashboardScreen(
                                     .testTag("dashboard_reauth_btn")
                             ) {
                                 Text("إعادة الربط", fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!autoBackupDisabledWarningAr.isNullOrBlank()) {
+                item {
+                    Card(
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = Color(0xFFFFF3E0)
+                        ),
+                        border = androidx.compose.foundation.BorderStroke(
+                            1.dp,
+                            Color(0xFFF57C00).copy(alpha = 0.45f)
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("dashboard_auto_backup_disabled_banner")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.WarningAmber,
+                                contentDescription = "النسخ الاحتياطي التلقائي متوقف",
+                                tint = Color(0xFFE65100)
+                            )
+                            Text(
+                                text = autoBackupDisabledWarningAr,
+                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = Color(0xFFBF360C),
+                                modifier = Modifier.weight(1f)
+                            )
+                            FilledTonalButton(
+                                onClick = onNavigateToBackup,
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("dashboard_auto_backup_disabled_open_btn")
+                            ) {
+                                Text("تفعيل", fontWeight = FontWeight.Bold)
                             }
                         }
                     }

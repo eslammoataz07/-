@@ -186,10 +186,10 @@ fun CustomerPaymentReceiptDialog(
                     OutlinedButton(
                         onClick = {
                             val file = CustomerReceiptGenerator.generatePaymentReceiptPdf(context, receipt, settings, thermal80mm = false)
-                            if (file != null) {
+                            if (file != null && file.exists() && file.length() > 0L) {
                                 ShareHelper.shareFile(context, file, "application/pdf", "إيصال ${receipt.receiptNumber}")
                             } else {
-                                onMessage("تعذر إنشاء ملف PDF للإيصال")
+                                onMessage("تعذر حفظ ملف PDF للإيصال — تم تسجيل الخطأ في سجل الأعطال")
                             }
                         },
                         modifier = Modifier.weight(1f).testTag("receipt_pdf_btn")
@@ -204,10 +204,10 @@ fun CustomerPaymentReceiptDialog(
                     OutlinedButton(
                         onClick = {
                             val file = CustomerReceiptGenerator.generatePaymentReceiptPdf(context, receipt, settings, thermal80mm = true)
-                            if (file != null) {
+                            if (file != null && file.exists() && file.length() > 0L) {
                                 ShareHelper.shareFile(context, file, "application/pdf", "إيصال حراري ${receipt.receiptNumber}")
                             } else {
-                                onMessage("تعذر إنشاء الإيصال الحراري")
+                                onMessage("تعذر حفظ الإيصال الحراري — تم تسجيل الخطأ في سجل الأعطال")
                             }
                         },
                         modifier = Modifier.weight(1f).testTag("receipt_thermal_btn")

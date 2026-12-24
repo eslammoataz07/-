@@ -49,7 +49,10 @@ import com.example.data.model.*
         SyncConflictEntity::class,
         MediaAssetEntity::class,
         MediaLocalStateEntity::class,
-        DamagedStockEntryEntity::class
+        DamagedStockEntryEntity::class,
+        LanSyncLogEntity::class,
+        LanPeerEntity::class,
+        LanRejectedOperationEntity::class
     ],
     version = AppDatabase.CURRENT_DB_VERSION,
     exportSchema = true
@@ -82,9 +85,10 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun syncDao(): SyncDao
     abstract fun mediaDao(): MediaDao
     abstract fun damagedStockDao(): DamagedStockDao
+    abstract fun lanSyncDao(): LanSyncDao
 
     companion object {
-        const val CURRENT_DB_VERSION = 27
+        const val CURRENT_DB_VERSION = 29
 
         @Volatile
         private var INSTANCE: AppDatabase? = null
@@ -1005,6 +1009,77 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_27_28 = object : Migration(27, 28) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `lan_sync_log` (
+                        `lanSeq` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `eventKey` TEXT NOT NULL,
+                        `originDeviceId` TEXT NOT NULL,
+                        `originSeq` INTEGER NOT NULL,
+                        `lineJson` TEXT NOT NULL,
+                        `driveRelayed` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_lan_sync_log_eventKey` ON `lan_sync_log` (`eventKey`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_lan_sync_log_driveRelayed_lanSeq` ON `lan_sync_log` (`driveRelayed`, `lanSeq`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_lan_sync_log_originDeviceId_lanSeq` ON `lan_sync_log` (`originDeviceId`, `lanSeq`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `lan_peers` (
+                        `deviceId` TEXT NOT NULL PRIMARY KEY,
+                        `deviceName` TEXT NOT NULL,
+                        `deviceIndex` INTEGER NOT NULL,
+                        `tokenHash` TEXT NOT NULL,
+                        `lastReceivedPeerSeq` INTEGER NOT NULL,
+                        `lastAckedHubSeq` INTEGER NOT NULL,
+                        `pairedAt` INTEGER NOT NULL,
+                        `lastSeenAt` INTEGER NOT NULL,
+                        `revoked` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_lan_peers_deviceIndex` ON `lan_peers` (`deviceIndex`)")
+
+                SyncTriggers.installAll(db, forceReinstall = true)
+            }
+        }
+
+        val MIGRATION_28_29 = object : Migration(28, 29) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `lan_peers` ADD COLUMN `deviceRole` TEXT NOT NULL DEFAULT 'CASHIER'")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `lan_rejected_operations` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `eventKey` TEXT NOT NULL,
+                        `deviceId` TEXT NOT NULL,
+                        `deviceName` TEXT NOT NULL,
+                        `deviceRole` TEXT NOT NULL,
+                        `userId` TEXT,
+                        `tableName` TEXT NOT NULL,
+                        `entityId` TEXT NOT NULL,
+                        `opType` TEXT NOT NULL,
+                        `requiredPermission` TEXT NOT NULL,
+                        `reasonAr` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `acknowledged` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_lan_rejected_operations_eventKey` ON `lan_rejected_operations` (`eventKey`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_lan_rejected_operations_acknowledged_createdAt` ON `lan_rejected_operations` (`acknowledged`, `createdAt`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_lan_rejected_operations_deviceId_createdAt` ON `lan_rejected_operations` (`deviceId`, `createdAt`)")
+
+                SyncTriggers.installAll(db, forceReinstall = true)
+            }
+        }
+
         val SYNC_TRIGGERS_CALLBACK = object : Callback() {
             override fun onOpen(db: SupportSQLiteDatabase) {
                 super.onOpen(db)
@@ -1045,7 +1120,9 @@ abstract class AppDatabase : RoomDatabase() {
                     MIGRATION_23_24,
                     MIGRATION_24_25,
                     MIGRATION_25_26,
-                    MIGRATION_26_27
+                    MIGRATION_26_27,
+                    MIGRATION_27_28,
+                    MIGRATION_28_29
                 )
                 .addCallback(SYNC_TRIGGERS_CALLBACK)
                 .build()

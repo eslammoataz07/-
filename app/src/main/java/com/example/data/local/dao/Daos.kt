@@ -1732,6 +1732,9 @@ interface AccountDao {
     @Query("SELECT * FROM financial_transactions WHERE type = :type AND referenceNumber = :refNumber ORDER BY date DESC LIMIT 1")
     suspend fun getTransactionByTypeAndRef(type: String, refNumber: String): FinancialTransactionEntity?
 
+    @Query("SELECT * FROM financial_transactions WHERE id = :id LIMIT 1")
+    suspend fun getTransactionById(id: String): FinancialTransactionEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertTransaction(transaction: FinancialTransactionEntity)
 
@@ -1817,6 +1820,9 @@ interface ExpenseDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertExpenses(expenses: List<ExpenseEntity>)
+
+    @Query("SELECT * FROM expenses WHERE id = :id LIMIT 1")
+    suspend fun getExpenseById(id: String): ExpenseEntity?
 
     @Delete
     suspend fun deleteExpense(expense: ExpenseEntity)
@@ -1916,6 +1922,9 @@ interface IncomeDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertIncomes(incomes: List<IncomeEntity>)
+
+    @Query("SELECT * FROM incomes WHERE id = :id LIMIT 1")
+    suspend fun getIncomeById(id: String): IncomeEntity?
 
     @Delete
     suspend fun deleteIncome(income: IncomeEntity)

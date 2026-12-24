@@ -544,12 +544,47 @@ internal class StoreFinanceLedgerDelegate(
         }
 
         val customerSales = db.saleDao().getSalesByCustomerAscSync(customerId)
+        val returnsBySaleId = linkedMapOf<String, List<ReturnEntity>>()
+        val allCustomerReturnIds = mutableListOf<String>()
+        for (s in customerSales) {
+            val rets = db.returnDao().getReturnsForInvoice(s.id)
+            returnsBySaleId[s.id] = rets
+            for (r in rets) allCustomerReturnIds.add(r.id)
+        }
+        val derivedDebtOffsetBySaleId = mutableMapOf<String, Double>()
+        val allocatedReturnIds = mutableSetOf<String>()
+        val legacyOffsetKeys = mutableSetOf<Pair<String, String>>()
+        for (lEntry in allCustomerLedger) {
+            if (lEntry.type != CustomerLedgerType.RETURN_DEBT_OFFSET.name) continue
+            val refSaleId = lEntry.refId?.takeIf { it.isNotBlank() }
+            if (refSaleId != null) {
+                derivedDebtOffsetBySaleId[refSaleId] = round2((derivedDebtOffsetBySaleId[refSaleId] ?: 0.0) + round2(lEntry.credit))
+            }
+            if (lEntry.id.startsWith("ret_offset_")) {
+                val matchedReturnId = allCustomerReturnIds.firstOrNull { retId ->
+                    lEntry.id.startsWith("ret_offset_${retId}_")
+                }
+                if (matchedReturnId != null) allocatedReturnIds.add(matchedReturnId)
+            } else if (refSaleId != null && lEntry.refNumber.isNotBlank()) {
+                legacyOffsetKeys.add(refSaleId to lEntry.refNumber)
+            }
+        }
+        for (s in customerSales) {
+            for (ret in returnsBySaleId[s.id].orEmpty()) {
+                if (ret.debtOffset > 0.0001 &&
+                    ret.id !in allocatedReturnIds &&
+                    (ret.originalInvoiceId to "RET-${ret.returnNumber}") !in legacyOffsetKeys
+                ) {
+                    derivedDebtOffsetBySaleId[s.id] = round2((derivedDebtOffsetBySaleId[s.id] ?: 0.0) + ret.debtOffset)
+                }
+            }
+        }
+
         var remainingPool = unallocatedPool
         for (sale in customerSales) {
             if (sale.status == SaleStatus.VOIDED.name) continue
-            val saleReturns = db.returnDao().getReturnsForInvoice(sale.id)
-            val debtOffset = if (saleReturns.isNotEmpty()) {
-                round2(saleReturns.sumOf { it.debtOffset })
+            val debtOffset = if (derivedDebtOffsetBySaleId.containsKey(sale.id) || returnsBySaleId[sale.id].orEmpty().isNotEmpty()) {
+                round2(derivedDebtOffsetBySaleId[sale.id] ?: 0.0)
             } else {
                 round2(sale.debtOffsetAmount)
             }
