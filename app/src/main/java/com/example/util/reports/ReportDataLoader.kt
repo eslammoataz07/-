@@ -332,6 +332,9 @@ object ReportDataLoader {
                         pendingCost += s.valueAtCost
                     }
                 }
+                val damageImageCounts = db.mediaDao()
+                    .getOwnerMediaCounts(com.example.data.model.MediaOwnerType.DAMAGE.name)
+                    .associate { it.ownerId to it.docCount }
                 LoadedReportData(
                     type = type,
                     bounds = bounds,
@@ -347,7 +350,8 @@ object ReportDataLoader {
                     damagedWriteOffByProduct = byProduct,
                     damagedWriteOffSummary = writeOffSummary,
                     damagedPendingTotalQty = round2(pendingQty),
-                    damagedPendingTotalCostValue = if (showCost) round2(pendingCost) else null
+                    damagedPendingTotalCostValue = if (showCost) round2(pendingCost) else null,
+                    damagedImageCounts = damageImageCounts
                 )
             }
         }

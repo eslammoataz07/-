@@ -240,7 +240,7 @@ internal class StoreDamagedStockDelegate(
     ): DamagedStockEntryEntity = db.withTransaction {
         val actor = repo.requireAuthorizedActor(
             currentUser,
-            Permissions.INVENTORY_ADJUST,
+            Permissions.INVENTORY_WRITE_OFF,
             "إعدام رصيد تالف"
         )
         val existing = db.damagedStockDao().getEntryById(entryId)
@@ -309,6 +309,11 @@ internal class StoreDamagedStockDelegate(
         writeOffEntryId: String = UUID.randomUUID().toString(),
         deviceId: String = ""
     ): Pair<DamagedStockEntryEntity, DamagedStockEntryEntity> = db.withTransaction {
+        repo.requireAuthorizedActor(
+            currentUser,
+            Permissions.INVENTORY_WRITE_OFF,
+            "الإعدام المباشر للمخزون (هالك)"
+        )
         val dmg = markStockDamaged(
             productId = productId,
             quantity = quantity,

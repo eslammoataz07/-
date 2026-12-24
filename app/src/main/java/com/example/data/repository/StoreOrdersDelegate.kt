@@ -260,6 +260,21 @@ internal class StoreOrdersDelegate(
             orderOrInvoiceLevelDiscount = roundedDiscount,
             discountActionLabel = "تطبيق خصم على الطلب"
         )
+        repo.enforcePriceTierPermission(
+            actor = actor,
+            customerId = order.customerId,
+            lines = items.map {
+                StoreRepository.PriceTierValidationLine(
+                    id = it.id,
+                    productId = it.productId,
+                    productName = it.productName,
+                    itemType = it.itemType,
+                    unitPrice = it.unitPrice,
+                    priceTier = it.priceTier
+                )
+            },
+            actionLabel = "تغيير فئة السعر يدوياً في الطلب"
+        )
 
         // Check competing open-order stock reservations before creating the order
         repo.validateStockAvailabilityIfRequired(
@@ -347,12 +362,13 @@ internal class StoreOrdersDelegate(
         if (orderMaterialsToInsert.isNotEmpty()) {
             db.orderItemMaterialDao().insertMaterials(orderMaterialsToInsert)
         }
+        val merchantDiscTag = if (finalOrder.notes.contains("خصم تاجر مقترح")) " • خصم تاجر مقترح" else ""
         db.auditLogDao().insertLog(
             AuditLogEntity(
                 userId = currentUser?.id ?: "",
                 userName = currentUser?.fullName ?: "النظام",
                 action = "إنشاء طلب جديد",
-                details = "طلب #${finalOrder.orderNumber} للعميل ${finalOrder.customerName} بقيمة ${finalOrder.finalAmount} ج.م"
+                details = "طلب #${finalOrder.orderNumber} للعميل ${finalOrder.customerName} بقيمة ${finalOrder.finalAmount} ج.م$merchantDiscTag"
             )
         )
         OrderSaveOutcome(
@@ -480,6 +496,31 @@ internal class StoreOrdersDelegate(
             },
             orderOrInvoiceLevelDiscount = roundedDiscount,
             discountActionLabel = "تطبيق خصم عند تعديل الطلب"
+        )
+        repo.enforcePriceTierPermission(
+            actor = actor,
+            customerId = updatedOrder.customerId ?: existing.customerId,
+            lines = items.map {
+                StoreRepository.PriceTierValidationLine(
+                    id = it.id,
+                    productId = it.productId,
+                    productName = it.productName,
+                    itemType = it.itemType,
+                    unitPrice = it.unitPrice,
+                    priceTier = it.priceTier
+                )
+            },
+            existingLinesById = existingItems.associate { prev ->
+                prev.id to StoreRepository.PriceTierValidationLine(
+                    id = prev.id,
+                    productId = prev.productId,
+                    productName = prev.productName,
+                    itemType = prev.itemType,
+                    unitPrice = prev.unitPrice,
+                    priceTier = prev.priceTier
+                )
+            },
+            actionLabel = "تغيير فئة السعر يدوياً عند تعديل الطلب"
         )
 
         // Check competing open-order stock reservations excluding this order's own previous rows
@@ -685,13 +726,14 @@ internal class StoreOrdersDelegate(
         if (existing.notes != finalOrder.notes) {
             changedParts.add("الملاحظات")
         }
+        val merchantDiscEditTag = if (finalOrder.notes.contains("خصم تاجر مقترح")) " • خصم تاجر مقترح" else ""
         val summarySuffix = if (changedParts.isNotEmpty()) " | التعديلات: ${changedParts.joinToString("، ")}" else ""
         db.auditLogDao().insertLog(
             AuditLogEntity(
                 userId = actor.id,
                 userName = actor.fullName,
                 action = "تعديل طلب أونلاين",
-                details = "طلب #${InvoiceNumbering.format(finalOrder.orderNumber)} • الإجمالي: ${round2(existing.finalAmount)} ← ${round2(finalOrder.finalAmount)} ج.م$summarySuffix"
+                details = "طلب #${InvoiceNumbering.format(finalOrder.orderNumber)} • الإجمالي: ${round2(existing.finalAmount)} ← ${round2(finalOrder.finalAmount)} ج.م$summarySuffix$merchantDiscEditTag"
             )
         )
 

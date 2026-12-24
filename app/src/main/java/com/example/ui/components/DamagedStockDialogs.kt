@@ -31,6 +31,7 @@ fun MarkDamagedDialog(
     currency: String,
     canViewCost: Boolean,
     allowNegativeStock: Boolean,
+    canWriteOff: Boolean = true,
     onDismiss: () -> Unit,
     onConfirm: (qty: Double, reason: String, notes: String, writeOffNow: Boolean) -> Unit
 ) {
@@ -122,14 +123,19 @@ fun MarkDamagedDialog(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("إعدام مباشر كخسارة هالك", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
                         Text(
-                            text = if (writeOffNow) "يُخصم من المخزون ويُحتسب خسارة فوراً (بدون أثر نقدي)" else "يُنقل لرصيد التالف قيد المعالجة دون أثر على الربح الآن",
+                            text = when {
+                                !canWriteOff -> "يتطلب صلاحية إعدام المخزون التالف (هالك)"
+                                writeOffNow -> "يُخصم من المخزون ويُحتسب خسارة فوراً (بدون أثر نقدي)"
+                                else -> "يُنقل لرصيد التالف قيد المعالجة دون أثر على الربح الآن"
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                     Switch(
-                        checked = writeOffNow,
-                        onCheckedChange = { writeOffNow = it },
+                        checked = canWriteOff && writeOffNow,
+                        enabled = canWriteOff,
+                        onCheckedChange = { if (canWriteOff) writeOffNow = it },
                         modifier = Modifier.testTag("damaged_writeoff_now_switch")
                     )
                 }

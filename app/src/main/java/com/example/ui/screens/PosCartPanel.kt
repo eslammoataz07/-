@@ -109,8 +109,14 @@ fun PosCartPanel(
     val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
     val isCheckoutInProgress by viewModel.isCheckoutInProgress.collectAsStateWithLifecycle()
     val canViewCost = (currentUser?.hasPermission(Permissions.PRODUCTS_VIEW_COST) == true) && !cashierMode
-    val canChangePriceTier = currentUser == null || currentUser?.hasPermission(Permissions.POS_DISCOUNT) == true
+    val canApplyDiscount = currentUser?.hasPermission(Permissions.POS_DISCOUNT) == true
+    val canChangePriceTier = currentUser?.hasPermission(Permissions.POS_PRICE_TIER) == true
     val suggestedDiscountPct by viewModel.posDefaultDiscountSuggestedPercent.collectAsStateWithLifecycle()
+    val appliedMerchantDiscountPct by viewModel.posMerchantDiscountAppliedPercent.collectAsStateWithLifecycle()
+    val merchantDiscountDismissed by viewModel.posMerchantDiscountDismissed.collectAsStateWithLifecycle()
+    val showThumbsInPos by viewModel.showThumbsInPos.collectAsStateWithLifecycle()
+    val productThumbMap by viewModel.productThumbMap.collectAsStateWithLifecycle()
+    val mediaEnabled = storeSettings?.mediaEnabled == true
 
     var showCustomerPicker by rememberSaveable { mutableStateOf(false) }
     var openPickerForDeferred by rememberSaveable { mutableStateOf(false) }
@@ -423,19 +429,6 @@ fun PosCartPanel(
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
-                                val sugPct = suggestedDiscountPct
-                                if (sugPct != null && sugPct > 0.0) {
-                                    Text(
-                                        text = if (canChangePriceTier) {
-                                            "خصم افتراضي للتاجر: ${com.example.util.formatCurrencyAmount(sugPct)}% (قابل للتعديل)"
-                                        } else {
-                                            "خصم مقترح للتاجر: ${com.example.util.formatCurrencyAmount(sugPct)}% (يتطلب صلاحية الخصم)"
-                                        },
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = Color(0xFF6A1B9A),
-                                        modifier = Modifier.testTag("pos_merchant_discount_hint")
-                                    )
-                                }
                             }
                         }
                         if (currentCust != null) {
@@ -471,6 +464,8 @@ fun PosCartPanel(
                                 cashierMode = cashierMode,
                                 showAdvancedItemOptions = showAdvancedOptions,
                                 canChangePriceTier = canChangePriceTier,
+                                thumbHash = if (mediaEnabled && showThumbsInPos) productThumbMap[item.product.id] else null,
+                                mediaStorage = if (mediaEnabled && showThumbsInPos) viewModel.mediaStorage else null,
                                 onPriceTierChange = { tier -> viewModel.setCartItemPriceTier(item.product.id, tier) },
                                 onQuantityChange = { viewModel.updateCartItemQuantity(item.product.id, it) },
                                 onPriceChange = { viewModel.updateCartItemPrice(item.product.id, it) },
@@ -603,6 +598,71 @@ fun PosCartPanel(
                                             singleLine = true,
                                             shape = RoundedCornerShape(8.dp)
                                         )
+                                    }
+                                }
+                            }
+
+                            val sugMerchantPct = suggestedDiscountPct
+                            if (sugMerchantPct != null && sugMerchantPct > 0.0 && !merchantDiscountDismissed) {
+                                val sugAmount = com.example.util.calcPercentAmount(preInvoiceDiscountBase, sugMerchantPct)
+                                val isApplied = appliedMerchantDiscountPct != null
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = Color(0xFFF3E5F5),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 4.dp)
+                                        .testTag("pos_merchant_discount_banner")
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = if (isApplied) {
+                                                    "خصم تاجر مقترح مطبّق ${com.example.util.formatCurrencyAmount(sugMerchantPct)}% (= ${String.format(Locale.US, "%.2f", sugAmount)} $currency)"
+                                                } else {
+                                                    "خصم التاجر المقترح ${com.example.util.formatCurrencyAmount(sugMerchantPct)}% (= ${String.format(Locale.US, "%.2f", sugAmount)} $currency)"
+                                                },
+                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                                color = Color(0xFF6A1B9A)
+                                            )
+                                            if (!canApplyDiscount) {
+                                                Text(
+                                                    text = "يتطلب صلاحية تطبيق الخصومات",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                        }
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            if (isApplied) {
+                                                TextButton(
+                                                    onClick = { viewModel.clearAppliedMerchantDiscount() },
+                                                    modifier = Modifier.testTag("pos_merchant_discount_clear")
+                                                ) {
+                                                    Text("إلغاء", fontSize = 11.sp, color = MaterialTheme.colorScheme.error)
+                                                }
+                                            } else {
+                                                TextButton(
+                                                    onClick = { viewModel.applySuggestedMerchantDiscount() },
+                                                    enabled = canApplyDiscount,
+                                                    modifier = Modifier.testTag("pos_merchant_discount_apply")
+                                                ) {
+                                                    Text("تطبيق", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                                }
+                                                TextButton(
+                                                    onClick = { viewModel.dismissSuggestedMerchantDiscount() },
+                                                    modifier = Modifier.testTag("pos_merchant_discount_dismiss")
+                                                ) {
+                                                    Text("تجاهل", fontSize = 11.sp)
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1194,12 +1254,16 @@ fun PosCartPanel(
                                 showUnreliableWarning = true
                                 return@Button
                             }
-                            viewModel.setPosDiscount(invoiceDiscount)
+                            val effectiveNotesForSale = if (appliedMerchantDiscountPct != null && invoiceDiscount > 0.0) {
+                                val tag = "خصم تاجر مقترح ${com.example.util.formatCurrencyAmount(appliedMerchantDiscountPct!!)}%"
+                                if (notes.contains("خصم تاجر مقترح")) notes else if (notes.isBlank()) tag else "$notes | $tag"
+                            } else notes
+                            viewModel.setPosDiscount(invoiceDiscount, preserveMerchantSource = appliedMerchantDiscountPct != null)
                             viewModel.checkoutSale(
                                 paidAmount = paidAmount,
                                 paymentMethod = if (isSplitPaymentMode) com.example.util.SplitPaymentCalculator.MIXED_PAYMENT_LABEL else selectedMethod,
                                 accountId = selectedAccountId,
-                                notes = notes,
+                                notes = effectiveNotesForSale,
                                 paymentLines = if (isSplitPaymentMode) splitPaymentLinesToSubmit else emptyList(),
                                 onSuccess = onSuccess
                             )
@@ -1360,12 +1424,16 @@ fun PosCartPanel(
                     customerName = cust.name,
                     contextAction = "POS_CREDIT_SALE"
                 )
-                viewModel.setPosDiscount(invoiceDiscount)
+                val effectiveNotesForUnreliable = if (appliedMerchantDiscountPct != null && invoiceDiscount > 0.0) {
+                    val tag = "خصم تاجر مقترح ${com.example.util.formatCurrencyAmount(appliedMerchantDiscountPct!!)}%"
+                    if (notes.contains("خصم تاجر مقترح")) notes else if (notes.isBlank()) tag else "$notes | $tag"
+                } else notes
+                viewModel.setPosDiscount(invoiceDiscount, preserveMerchantSource = appliedMerchantDiscountPct != null)
                 viewModel.checkoutSale(
                     paidAmount = paidAmount,
                     paymentMethod = if (isSplitPaymentMode) com.example.util.SplitPaymentCalculator.MIXED_PAYMENT_LABEL else selectedMethod,
                     accountId = selectedAccountId,
-                    notes = notes,
+                    notes = effectiveNotesForUnreliable,
                     paymentLines = if (isSplitPaymentMode) splitPaymentLinesToSubmit else emptyList(),
                     onSuccess = onSuccess
                 )
@@ -1394,6 +1462,8 @@ fun CartItemRow(
     cashierMode: Boolean = false,
     showAdvancedItemOptions: Boolean = true,
     canChangePriceTier: Boolean = true,
+    thumbHash: String? = null,
+    mediaStorage: com.example.util.media.MediaStorage? = null,
     onPriceTierChange: (com.example.data.model.PriceTier) -> Unit = {},
     onQuantityChange: (Double) -> Unit,
     onPriceChange: (Double) -> Unit,
@@ -1420,6 +1490,16 @@ fun CartItemRow(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                if (!thumbHash.isNullOrBlank() && mediaStorage != null && !isCustomJob) {
+                    com.example.ui.components.MediaLocalThumbBox(
+                        thumbHash = thumbHash,
+                        storage = mediaStorage,
+                        contentDescriptionText = item.displayName,
+                        size = 36.dp,
+                        cornerRadius = 6.dp
+                    ) {}
+                    Spacer(modifier = Modifier.width(8.dp))
+                }
                 Column(modifier = Modifier.weight(1.2f)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(

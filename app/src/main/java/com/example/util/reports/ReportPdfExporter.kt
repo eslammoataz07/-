@@ -937,6 +937,7 @@ object ReportPdfExporter {
                 val entryRows = data.damagedEntries.take(maxDetailRows).map { e ->
                     val kindLabel = com.example.data.model.DamagedStockKind.fromString(e.kind).labelAr
                     val reasonLabel = com.example.data.model.DamagedStockReason.fromString(e.reason).labelAr
+                    val imgCount = data.damagedImageCounts[e.id] ?: 0
                     if (showProfit) {
                         listOf(
                             ReportDataLoader.formatCairoDateTime(e.createdAt),
@@ -944,7 +945,8 @@ object ReportPdfExporter {
                             kindLabel,
                             fmtNum(e.quantity),
                             fmtMoney(e.quantity * e.unitCost, cur),
-                            reasonLabel
+                            reasonLabel,
+                            imgCount.toString()
                         )
                     } else {
                         listOf(
@@ -952,23 +954,26 @@ object ReportPdfExporter {
                             e.productName,
                             kindLabel,
                             fmtNum(e.quantity),
-                            reasonLabel
+                            reasonLabel,
+                            imgCount.toString()
                         )
                     }
                 }
                 val entryCols = if (showProfit) listOf(
-                    TableColumn("التاريخ", 0.18f),
-                    TableColumn("الصنف", 0.24f, Layout.Alignment.ALIGN_NORMAL),
-                    TableColumn("العملية", 0.15f),
+                    TableColumn("التاريخ", 0.16f),
+                    TableColumn("الصنف", 0.22f, Layout.Alignment.ALIGN_NORMAL),
+                    TableColumn("العملية", 0.14f),
                     TableColumn("الكمية", 0.10f),
-                    TableColumn("القيمة", 0.15f),
-                    TableColumn("السبب", 0.18f)
+                    TableColumn("القيمة", 0.14f),
+                    TableColumn("السبب", 0.16f),
+                    TableColumn("الصور", 0.08f)
                 ) else listOf(
-                    TableColumn("التاريخ", 0.20f),
-                    TableColumn("الصنف", 0.30f, Layout.Alignment.ALIGN_NORMAL),
-                    TableColumn("العملية", 0.18f),
-                    TableColumn("الكمية", 0.12f),
-                    TableColumn("السبب", 0.20f)
+                    TableColumn("التاريخ", 0.18f),
+                    TableColumn("الصنف", 0.28f, Layout.Alignment.ALIGN_NORMAL),
+                    TableColumn("العملية", 0.16f),
+                    TableColumn("الكمية", 0.11f),
+                    TableColumn("السبب", 0.18f),
+                    TableColumn("الصور", 0.09f)
                 )
                 tables.add(TableSection("سجل حركات التالف والهالك", entryCols, entryRows))
                 rowCount += entryRows.size

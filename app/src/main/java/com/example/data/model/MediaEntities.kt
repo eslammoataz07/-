@@ -7,7 +7,8 @@ import java.util.UUID
 
 enum class MediaOwnerType {
     PRODUCT,
-    PURCHASE
+    PURCHASE,
+    DAMAGE
 }
 
 enum class MediaKind {

@@ -29,7 +29,8 @@ data class MediaCacheStats(
     val missingLocalFullCount: Int,
     val missingLocalThumbCount: Int,
     val pendingUploadCount: Int,
-    val erroredCount: Int
+    val erroredCount: Int,
+    val damageImageCount: Int = 0
 )
 
 /**
@@ -220,10 +221,10 @@ class MediaRepository(
         orderedAssetIds: List<String>,
         currentUser: UserEntity?
     ) {
-        val requiredPerm = if (ownerType == MediaOwnerType.PURCHASE.name) {
-            Permissions.PURCHASES_MANAGE
-        } else {
-            Permissions.PRODUCTS_EDIT
+        val requiredPerm = when (ownerType) {
+            MediaOwnerType.PURCHASE.name -> Permissions.PURCHASES_MANAGE
+            MediaOwnerType.DAMAGE.name -> Permissions.INVENTORY_ADJUST
+            else -> Permissions.PRODUCTS_EDIT
         }
         requireAuthorized(currentUser, requiredPerm, "إعادة ترتيب الوسائط")
         val now = clock()
@@ -436,6 +437,85 @@ class MediaRepository(
     }
 
     // -------------------------------------------------------------------------
+    // Damaged Stock Event Images (INVENTORY_ADJUST, max 3 per event)
+    // -------------------------------------------------------------------------
+
+    fun observeDamageImages(damageEntryId: String): Flow<List<MediaAssetEntity>> =
+        db.mediaDao().getAssetsForOwnerFlow(MediaOwnerType.DAMAGE.name, damageEntryId)
+
+    fun observeDamageImageCounts(): Flow<Map<String, Int>> =
+        db.mediaDao().getOwnerMediaCountsFlow(MediaOwnerType.DAMAGE.name)
+            .map { rows -> rows.associate { it.ownerId to it.docCount } }
+
+    suspend fun getDamageImageCounts(): Map<String, Int> =
+        db.mediaDao().getOwnerMediaCounts(MediaOwnerType.DAMAGE.name)
+            .associate { it.ownerId to it.docCount }
+
+    suspend fun getDamageImages(damageEntryId: String, currentUser: UserEntity?): List<MediaAssetEntity> {
+        requireAuthorized(currentUser, Permissions.INVENTORY_ADJUST, "عرض صور التالف")
+        return db.mediaDao().getAssetsForOwner(MediaOwnerType.DAMAGE.name, damageEntryId)
+    }
+
+    suspend fun addDamageImageFromUri(
+        context: Context,
+        damageEntryId: String,
+        uri: Uri,
+        displayName: String = "",
+        currentUser: UserEntity?
+    ): MediaAssetEntity = withContext(Dispatchers.IO) {
+        val actor = requireAuthorized(currentUser, Permissions.INVENTORY_ADJUST, "إضافة صورة لحدث تالف")
+        ensureMediaEnabled()
+        val existingCount = db.mediaDao().countLiveAssetsForOwner(MediaOwnerType.DAMAGE.name, damageEntryId)
+        if (existingCount >= MediaPrefs.DEFAULT_MAX_PRODUCT_IMAGES) {
+            throw IllegalStateException("الحد الأقصى لصور حدث التالف هو ${MediaPrefs.DEFAULT_MAX_PRODUCT_IMAGES} صور")
+        }
+        val processed = MediaProcessor.processImageFromUri(context, uri, MediaProcessor.PRODUCT_MAX_DIMENSION_PX)
+        saveProcessedAsset(
+            ownerType = MediaOwnerType.DAMAGE.name,
+            ownerId = damageEntryId,
+            processed = processed,
+            displayName = displayName,
+            actor = actor,
+            maxAllowed = MediaPrefs.DEFAULT_MAX_PRODUCT_IMAGES,
+            limitMessage = "الحد الأقصى لصور حدث التالف هو ${MediaPrefs.DEFAULT_MAX_PRODUCT_IMAGES} صور",
+            auditAction = "إضافة صورة تالف"
+        )
+    }
+
+    suspend fun addDamageImageFromBytes(
+        damageEntryId: String,
+        sourceBytes: ByteArray,
+        displayName: String = "",
+        currentUser: UserEntity?
+    ): MediaAssetEntity = withContext(Dispatchers.IO) {
+        val actor = requireAuthorized(currentUser, Permissions.INVENTORY_ADJUST, "إضافة صورة لحدث تالف")
+        ensureMediaEnabled()
+        val existingCount = db.mediaDao().countLiveAssetsForOwner(MediaOwnerType.DAMAGE.name, damageEntryId)
+        if (existingCount >= MediaPrefs.DEFAULT_MAX_PRODUCT_IMAGES) {
+            throw IllegalStateException("الحد الأقصى لصور حدث التالف هو ${MediaPrefs.DEFAULT_MAX_PRODUCT_IMAGES} صور")
+        }
+        val processed = MediaProcessor.processImageBytes(sourceBytes, MediaProcessor.PRODUCT_MAX_DIMENSION_PX)
+        saveProcessedAsset(
+            ownerType = MediaOwnerType.DAMAGE.name,
+            ownerId = damageEntryId,
+            processed = processed,
+            displayName = displayName,
+            actor = actor,
+            maxAllowed = MediaPrefs.DEFAULT_MAX_PRODUCT_IMAGES,
+            limitMessage = "الحد الأقصى لصور حدث التالف هو ${MediaPrefs.DEFAULT_MAX_PRODUCT_IMAGES} صور",
+            auditAction = "إضافة صورة تالف"
+        )
+    }
+
+    suspend fun deleteDamageImage(
+        assetId: String,
+        currentUser: UserEntity?
+    ) {
+        val actor = requireAuthorized(currentUser, Permissions.INVENTORY_ADJUST, "حذف صورة حدث تالف")
+        softDeleteAssetInternal(assetId, MediaOwnerType.DAMAGE.name, actor, "حذف صورة تالف")
+    }
+
+    // -------------------------------------------------------------------------
     // Shared Internal Helpers
     // -------------------------------------------------------------------------
 
@@ -638,6 +718,7 @@ class MediaRepository(
         val live = db.mediaDao().getAllLiveAssetsSync()
         val prodImgs = live.count { it.ownerType == MediaOwnerType.PRODUCT.name }
         val purchDocs = live.filter { it.ownerType == MediaOwnerType.PURCHASE.name }
+        val damageImgs = live.count { it.ownerType == MediaOwnerType.DAMAGE.name }
         val purchImgs = purchDocs.count { it.kind == MediaKind.IMAGE.name }
         val purchPdfs = purchDocs.count { it.kind == MediaKind.PDF.name }
 
@@ -661,7 +742,8 @@ class MediaRepository(
             missingLocalFullCount = missingFull,
             missingLocalThumbCount = missingThumb,
             pendingUploadCount = pendingFull + pendingThumb,
-            erroredCount = errored
+            erroredCount = errored,
+            damageImageCount = damageImgs
         )
     }
 }

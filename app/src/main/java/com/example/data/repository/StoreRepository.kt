@@ -2424,6 +2424,77 @@ class StoreRepository(
         }
     }
 
+    internal data class PriceTierValidationLine(
+        val id: String = "",
+        val productId: String,
+        val productName: String,
+        val itemType: String,
+        val unitPrice: Double,
+        val priceTier: String
+    )
+
+    /**
+     * Single shared permission rule for manual price-tier overrides (POS_PRICE_TIER).
+     * Applying the customer's resolved default tier requires NO permission.
+     * Changing an item away from that default tier (or spoofing another tier's price)
+     * requires Permissions.POS_PRICE_TIER.
+     */
+    internal suspend fun enforcePriceTierPermission(
+        actor: UserEntity,
+        customerId: String?,
+        lines: List<PriceTierValidationLine>,
+        existingLinesById: Map<String, PriceTierValidationLine> = emptyMap(),
+        actionLabel: String = "تغيير فئة السعر يدوياً"
+    ) {
+        if (actor.hasPermission(Permissions.POS_PRICE_TIER)) return
+
+        val customer = customerId?.takeIf { it.isNotBlank() }?.let { db.customerDao().getCustomerById(it) }
+        val defaultTier = com.example.data.model.CustomerPricing.effectiveTierForCustomer(customer)
+
+        for (line in lines) {
+            if (line.itemType == ItemType.CUSTOM_JOB.name || line.productId.isBlank()) continue
+            val submittedTier = com.example.data.model.PriceTier.fromString(line.priceTier)
+            val prev = existingLinesById[line.id]
+            if (prev != null &&
+                prev.productId == line.productId &&
+                com.example.data.model.PriceTier.fromString(prev.priceTier) == submittedTier &&
+                kotlin.math.abs(round2(prev.unitPrice) - round2(line.unitPrice)) <= 0.01
+            ) {
+                continue
+            }
+            val prod = db.productDao().getProductById(line.productId) ?: continue
+            val resolvedDefault = com.example.data.model.CustomerPricing.resolvePrice(prod, defaultTier)
+
+            if (submittedTier != resolvedDefault.appliedTier) {
+                requirePermission(
+                    actor,
+                    Permissions.POS_PRICE_TIER,
+                    "$actionLabel (${line.productName}: ${resolvedDefault.appliedTier.labelAr} ← ${submittedTier.labelAr})"
+                )
+            }
+            val roundedUnit = round2(line.unitPrice)
+            val defaultUnit = round2(resolvedDefault.unitPrice)
+            if (kotlin.math.abs(roundedUnit - defaultUnit) > 0.01) {
+                val matchesOtherTier = (prod.wholesalePrice > 0.0 &&
+                    kotlin.math.abs(roundedUnit - round2(prod.wholesalePrice)) <= 0.01 &&
+                    kotlin.math.abs(round2(prod.wholesalePrice) - defaultUnit) > 0.01) ||
+                    (prod.specialPrice > 0.0 &&
+                        kotlin.math.abs(roundedUnit - round2(prod.specialPrice)) <= 0.01 &&
+                        kotlin.math.abs(round2(prod.specialPrice) - defaultUnit) > 0.01) ||
+                    (resolvedDefault.appliedTier != com.example.data.model.PriceTier.RETAIL &&
+                        prod.sellPrice > 0.0 &&
+                        kotlin.math.abs(roundedUnit - round2(prod.sellPrice)) <= 0.01)
+                if (matchesOtherTier) {
+                    requirePermission(
+                        actor,
+                        Permissions.POS_PRICE_TIER,
+                        "$actionLabel (${line.productName}: سعر لا يطابق فئة العميل الافتراضية ${resolvedDefault.appliedTier.labelAr})"
+                    )
+                }
+            }
+        }
+    }
+
     suspend fun getOrderBySaleId(saleId: String): OrderEntity? =
         ordersDelegate.getOrderBySaleId(saleId)
 

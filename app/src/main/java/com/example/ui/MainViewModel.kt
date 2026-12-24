@@ -50,6 +50,7 @@ class MainViewModel @JvmOverloads constructor(
     // Current User & Auth Session (delegated to AuthManager)
     val currentUser: StateFlow<UserEntity?> = authManager.currentUser
     val isLocked: StateFlow<Boolean> = authManager.isLocked
+    val isAuthReady: StateFlow<Boolean> = authManager.isAuthReady
     val appLockEnabled: StateFlow<Boolean> = authManager.appLockEnabled
     val passwordResetNotice: StateFlow<String?> = authManager.passwordResetNotice
     val pendingPinChangeUser: StateFlow<UserEntity?> = authManager.pendingPinChangeUser
@@ -99,11 +100,20 @@ class MainViewModel @JvmOverloads constructor(
         mediaPrefs.showThumbsInLists = enabled
         _showThumbsInLists.value = enabled
     }
+    private val _showThumbsInPos = MutableStateFlow(mediaPrefs.showThumbsInPos)
+    val showThumbsInPos: StateFlow<Boolean> = _showThumbsInPos.asStateFlow()
+    fun setShowThumbsInPos(enabled: Boolean) {
+        mediaPrefs.showThumbsInPos = enabled
+        _showThumbsInPos.value = enabled
+    }
     val productThumbMap: StateFlow<Map<String, String>> = mediaRepository
         .observeProductPrimaryThumbMap()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
     val purchaseDocCounts: StateFlow<Map<String, Int>> = mediaRepository
         .observePurchaseDocCounts()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+    val damageImageCounts: StateFlow<Map<String, Int>> = mediaRepository
+        .observeDamageImageCounts()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
 
     // Master & Small Configuration Flows (growing transactional tables use SQL aggregates & paged queries)
@@ -182,7 +192,10 @@ class MainViewModel @JvmOverloads constructor(
 
     private val _posDefaultDiscountSuggestedPercent = MutableStateFlow<Double?>(null)
     val posDefaultDiscountSuggestedPercent: StateFlow<Double?> = _posDefaultDiscountSuggestedPercent.asStateFlow()
-    private var posDiscountIsAutoMerchant: Boolean = false
+    private val _posMerchantDiscountAppliedPercent = MutableStateFlow<Double?>(null)
+    val posMerchantDiscountAppliedPercent: StateFlow<Double?> = _posMerchantDiscountAppliedPercent.asStateFlow()
+    private val _posMerchantDiscountDismissed = MutableStateFlow(false)
+    val posMerchantDiscountDismissed: StateFlow<Boolean> = _posMerchantDiscountDismissed.asStateFlow()
 
     private val _posTaxEnabled = MutableStateFlow(false)
     val posTaxEnabled: StateFlow<Boolean> = _posTaxEnabled.asStateFlow()
@@ -842,7 +855,7 @@ class MainViewModel @JvmOverloads constructor(
             }
         }
         _cart.value = currentList
-        applyDefaultMerchantDiscountIfEligible(_selectedCustomer.value, currentList, onlyIfCartChanged = true)
+        recalculateAppliedMerchantDiscountIfActive()
         invalidateSaleAttemptId()
     }
 
@@ -908,9 +921,7 @@ class MainViewModel @JvmOverloads constructor(
                 item.copy(quantity = roundedQty, customMaterials = scaledMats)
             } else item
         }
-        if (posDiscountIsAutoMerchant) {
-            applyDefaultMerchantDiscountIfEligible(_selectedCustomer.value, _cart.value, onlyIfCartChanged = true)
-        }
+        recalculateAppliedMerchantDiscountIfActive()
         invalidateSaleAttemptId()
     }
 
@@ -918,9 +929,7 @@ class MainViewModel @JvmOverloads constructor(
         _cart.value = _cart.value.map {
             if (it.product.id == productId) it.copy(unitPrice = newPrice) else it
         }
-        if (posDiscountIsAutoMerchant) {
-            applyDefaultMerchantDiscountIfEligible(_selectedCustomer.value, _cart.value, onlyIfCartChanged = true)
-        }
+        recalculateAppliedMerchantDiscountIfActive()
         invalidateSaleAttemptId()
     }
 
@@ -928,6 +937,7 @@ class MainViewModel @JvmOverloads constructor(
         _cart.value = _cart.value.map {
             if (it.product.id == productId) it.copy(discount = discountAmount.coerceAtLeast(0.0)) else it
         }
+        recalculateAppliedMerchantDiscountIfActive()
         invalidateSaleAttemptId()
     }
 
@@ -940,9 +950,7 @@ class MainViewModel @JvmOverloads constructor(
 
     fun removeFromCart(productId: String) {
         _cart.value = _cart.value.filterNot { it.product.id == productId }
-        if (posDiscountIsAutoMerchant) {
-            applyDefaultMerchantDiscountIfEligible(_selectedCustomer.value, _cart.value, onlyIfCartChanged = true)
-        }
+        recalculateAppliedMerchantDiscountIfActive()
         invalidateSaleAttemptId()
     }
 
@@ -951,7 +959,8 @@ class MainViewModel @JvmOverloads constructor(
         _selectedCustomer.value = null
         _posDiscount.value = 0.0
         _posDefaultDiscountSuggestedPercent.value = null
-        posDiscountIsAutoMerchant = false
+        _posMerchantDiscountAppliedPercent.value = null
+        _posMerchantDiscountDismissed.value = false
         invalidateSaleAttemptId()
     }
 
@@ -983,7 +992,7 @@ class MainViewModel @JvmOverloads constructor(
             }
         }
         if (prevId != customer?.id) {
-            applyDefaultMerchantDiscountIfEligible(customer, _cart.value, onlyIfCartChanged = false)
+            updateSuggestedMerchantDiscountForCustomer(customer)
             invalidateSaleAttemptId()
         } else {
             persistPosStateToSavedState()
@@ -992,9 +1001,9 @@ class MainViewModel @JvmOverloads constructor(
 
     fun setCartItemPriceTier(productId: String, tier: com.example.data.model.PriceTier) {
         val user = currentUser.value
-        val canChangeTier = user == null || user.hasPermission(Permissions.POS_DISCOUNT)
+        val canChangeTier = user?.hasPermission(Permissions.POS_PRICE_TIER) == true
         if (!canChangeTier) {
-            showMessage("تغيير فئة السعر يتطلب صلاحية تطبيق الخصومات")
+            showMessage("تغيير فئة السعر يتطلب صلاحية تغيير فئة السعر يدوياً")
             return
         }
         var fallbackHint: String? = null
@@ -1012,57 +1021,73 @@ class MainViewModel @JvmOverloads constructor(
             }
         }
         if (!fallbackHint.isNullOrBlank()) showMessage(fallbackHint!!)
-        if (posDiscountIsAutoMerchant) {
-            applyDefaultMerchantDiscountIfEligible(_selectedCustomer.value, _cart.value, onlyIfCartChanged = true)
-        }
+        recalculateAppliedMerchantDiscountIfActive()
         invalidateSaleAttemptId()
     }
 
-    private fun applyDefaultMerchantDiscountIfEligible(
-        customer: CustomerEntity?,
-        items: List<CartItem>,
-        onlyIfCartChanged: Boolean
-    ) {
-        val pct = customer?.defaultDiscountPercent?.coerceIn(0.0, 100.0) ?: 0.0
-        if (pct <= 0.0) {
-            _posDefaultDiscountSuggestedPercent.value = null
-            if (!onlyIfCartChanged || posDiscountIsAutoMerchant) {
-                _posDiscount.value = 0.0
-                posDiscountIsAutoMerchant = false
-            }
-            return
-        }
+    private fun computeMerchantDiscountAmount(percent: Double, items: List<CartItem>): Double {
         val subtotal = com.example.util.sumMoney(items.map { it.subtotal })
-        val discountAmount = if (subtotal > 0.0) {
-            java.math.BigDecimal(subtotal.toString())
-                .multiply(java.math.BigDecimal(pct.toString()))
-                .divide(java.math.BigDecimal("100"), 2, java.math.RoundingMode.HALF_UP)
-                .toDouble()
-        } else {
-            0.0
+        if (subtotal <= 0.0 || percent <= 0.0) return 0.0
+        return java.math.BigDecimal(subtotal.toString())
+            .multiply(java.math.BigDecimal(percent.toString()))
+            .divide(java.math.BigDecimal("100"), 2, java.math.RoundingMode.HALF_UP)
+            .toDouble()
+    }
+
+    private fun updateSuggestedMerchantDiscountForCustomer(customer: CustomerEntity?) {
+        val pct = customer?.defaultDiscountPercent?.coerceIn(0.0, 100.0) ?: 0.0
+        // NEVER auto-apply merchant discount. Clear any previously applied merchant discount when switching customers.
+        if (_posMerchantDiscountAppliedPercent.value != null) {
+            _posMerchantDiscountAppliedPercent.value = null
+            _posDiscount.value = 0.0
         }
+        _posMerchantDiscountDismissed.value = false
+        _posDefaultDiscountSuggestedPercent.value = if (pct > 0.0) pct else null
+    }
+
+    private fun recalculateAppliedMerchantDiscountIfActive() {
+        val appliedPct = _posMerchantDiscountAppliedPercent.value ?: return
+        _posDiscount.value = computeMerchantDiscountAmount(appliedPct, _cart.value)
+    }
+
+    fun applySuggestedMerchantDiscount(): Boolean {
+        val pct = _posDefaultDiscountSuggestedPercent.value ?: return false
+        if (pct <= 0.0) return false
         val user = currentUser.value
-        val canApplyDiscount = user == null || user.hasPermission(Permissions.POS_DISCOUNT)
-        if (canApplyDiscount) {
-            _posDefaultDiscountSuggestedPercent.value = pct
-            if (!onlyIfCartChanged || posDiscountIsAutoMerchant) {
-                _posDiscount.value = discountAmount
-                posDiscountIsAutoMerchant = true
-            }
-        } else {
-            _posDefaultDiscountSuggestedPercent.value = pct
-            if (!onlyIfCartChanged) {
-                _posDiscount.value = 0.0
-                posDiscountIsAutoMerchant = false
-                showMessage("الخصم الافتراضي لهذا العميل ${pct}% — يتطلب صلاحية تطبيق الخصومات")
-            }
+        val canApplyDiscount = user?.hasPermission(Permissions.POS_DISCOUNT) == true
+        if (!canApplyDiscount) {
+            showMessage("تطبيق خصم التاجر المقترح يتطلب صلاحية تطبيق الخصومات")
+            return false
+        }
+        val discountAmount = computeMerchantDiscountAmount(pct, _cart.value)
+        _posMerchantDiscountAppliedPercent.value = pct
+        _posMerchantDiscountDismissed.value = false
+        _posDiscount.value = discountAmount
+        invalidateSaleAttemptId()
+        return true
+    }
+
+    fun dismissSuggestedMerchantDiscount() {
+        _posMerchantDiscountDismissed.value = true
+    }
+
+    fun clearAppliedMerchantDiscount() {
+        if (_posMerchantDiscountAppliedPercent.value != null) {
+            _posMerchantDiscountAppliedPercent.value = null
+            _posDiscount.value = 0.0
+            invalidateSaleAttemptId()
         }
     }
 
-    fun setPosDiscount(discount: Double) {
+    fun setPosDiscount(discount: Double, preserveMerchantSource: Boolean = false) {
         val normalized = com.example.util.round2(discount.coerceAtLeast(0.0))
+        if (!preserveMerchantSource && _posMerchantDiscountAppliedPercent.value != null) {
+            val expected = computeMerchantDiscountAmount(_posMerchantDiscountAppliedPercent.value!!, _cart.value)
+            if (kotlin.math.abs(expected - normalized) > 0.005) {
+                _posMerchantDiscountAppliedPercent.value = null
+            }
+        }
         if (kotlin.math.abs(_posDiscount.value - normalized) > 0.0001) {
-            posDiscountIsAutoMerchant = false
             _posDiscount.value = normalized
             invalidateSaleAttemptId()
         }

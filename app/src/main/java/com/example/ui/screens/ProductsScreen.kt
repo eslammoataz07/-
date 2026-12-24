@@ -56,6 +56,7 @@ fun ProductsScreen(
     val canEditProducts = currentUser == null || currentUser?.hasPermission(com.example.data.model.Permissions.PRODUCTS_EDIT) == true
     val canViewCost = currentUser == null || currentUser?.hasPermission(com.example.data.model.Permissions.PRODUCTS_VIEW_COST) == true
     val canAdjustInventory = currentUser == null || currentUser?.hasPermission(com.example.data.model.Permissions.INVENTORY_ADJUST) == true
+    val canWriteOffStock = currentUser?.hasPermission(com.example.data.model.Permissions.INVENTORY_WRITE_OFF) == true
 
     val products by viewModel.products.collectAsStateWithLifecycle()
     val categories by viewModel.categories.collectAsStateWithLifecycle()
@@ -694,6 +695,7 @@ fun ProductsScreen(
             currency = currency,
             canViewCost = canViewCost,
             allowNegativeStock = settings?.allowNegativeStock == true,
+            canWriteOff = canWriteOffStock,
             onDismiss = { productToMarkDamaged = null },
             onConfirm = { qty, reason, notes, writeOffNow ->
                 viewModel.markStockDamaged(

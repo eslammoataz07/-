@@ -69,6 +69,9 @@ class AuthManager private constructor(
     private val _isLocked = MutableStateFlow(true)
     val isLocked: StateFlow<Boolean> = _isLocked.asStateFlow()
 
+    private val _isAuthReady = MutableStateFlow(false)
+    val isAuthReady: StateFlow<Boolean> = _isAuthReady.asStateFlow()
+
     private val _pendingPinChangeUser = MutableStateFlow<UserEntity?>(null)
     val pendingPinChangeUser: StateFlow<UserEntity?> = _pendingPinChangeUser.asStateFlow()
 
@@ -122,6 +125,10 @@ class AuthManager private constructor(
         _currentUser.value = user
     }
 
+    internal fun setAuthReadyForTesting(ready: Boolean) {
+        _isAuthReady.value = ready
+    }
+
     private val securityStateLock = Any()
 
     fun setAppLockEnabled(enabled: Boolean) {
@@ -152,11 +159,14 @@ class AuthManager private constructor(
      * - Upgrade with existing store data, >1 user, or any user with non-blank pinHash/mustChangePin:
      *   appLockEnabled = true to preserve existing protection.
      */
-    suspend fun syncInitialSecurityState() {
+    suspend fun syncInitialSecurityState(markReadyIfEmpty: Boolean = false) {
         val users = db.userDao().getAllUsersList()
         val hasExistingData = hasAnyStoreOperationalData()
         if (users.isEmpty() && !hasExistingData) {
             // Database has not been seeded yet; wait until initializeCleanDatabase or user insertion
+            if (markReadyIfEmpty) {
+                _isAuthReady.value = true
+            }
             return
         }
         val anyUserHasPin = users.any { it.pinHash.isNotBlank() || it.mustChangePin }
@@ -212,6 +222,7 @@ class AuthManager private constructor(
                 _isLocked.value = true
             }
         }
+        _isAuthReady.value = true
     }
 
     private suspend fun hasAnyStoreOperationalData(): Boolean {

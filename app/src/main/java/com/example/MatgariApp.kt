@@ -287,7 +287,7 @@ class MatgariApp : Application(), ImageLoaderFactory {
                 }
                 database.syncDao().setDeviceId(deviceIdentity.deviceId)
                 repository.initializeCleanDatabase()
-                authManager.syncInitialSecurityState()
+                authManager.syncInitialSecurityState(markReadyIfEmpty = true)
                 runCatching {
                     DatabaseBackupUtils.backupDatabaseFile(
                         context = this@MatgariApp,

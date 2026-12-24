@@ -1089,10 +1089,14 @@ fun CustomerFormDialog(
                         discountError = null
                     },
                     enabled = canManageCustomers,
-                    label = { Text("خصم افتراضي (%) اختياري") },
+                    label = { Text("نسبة خصم التاجر المقترح (%)") },
                     placeholder = { Text("0") },
                     isError = discountError != null,
-                    supportingText = discountError?.let { msg -> { Text(msg) } },
+                    supportingText = {
+                        Text(
+                            discountError ?: "اقتراح اختياري يُعرض عند اختيار العميل ولا يُطبّق تلقائياً (0 = غير مفعّل)"
+                        )
+                    },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     modifier = Modifier.fillMaxWidth().testTag("customer_default_discount_input"),
                     singleLine = true

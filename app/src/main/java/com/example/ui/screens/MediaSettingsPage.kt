@@ -74,6 +74,7 @@ fun MediaSettingsPage(
     val settings by viewModel.storeSettings.collectAsStateWithLifecycle()
     val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
     val showThumbs by viewModel.showThumbsInLists.collectAsStateWithLifecycle()
+    val showThumbsInPos by viewModel.showThumbsInPos.collectAsStateWithLifecycle()
     val effectiveSettings = settings ?: StoreSettingsEntity()
     val canBackup = currentUser?.hasPermission(Permissions.BACKUP_RESTORE) == true
     val canEditSettings = currentUser?.hasPermission(Permissions.SETTINGS_EDIT) == true
@@ -204,6 +205,14 @@ fun MediaSettingsPage(
                 ) { viewModel.setShowThumbsInLists(it) }
 
                 MediaSwitchRow(
+                    title = "إظهار الصور في الكاشير",
+                    subtitle = "إعداد محلي لعرض صور المنتجات داخل بطاقات الكاشير والسلة",
+                    checked = showThumbsInPos,
+                    enabled = true,
+                    tag = "media_show_thumbs_pos_switch"
+                ) { viewModel.setShowThumbsInPos(it) }
+
+                MediaSwitchRow(
                     title = "مزامنة الوسائط عبر Wi-Fi فقط",
                     subtitle = "يوفّر باقة بيانات الهاتف",
                     checked = wifiOnly,
@@ -233,7 +242,7 @@ fun MediaSettingsPage(
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("الإحصاءات والكاش المحلي", style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold))
                 stats?.let { s ->
-                    Text("صور المنتجات: ${s.productImageCount} • مستندات الشراء: ${s.purchaseDocCount} (صور: ${s.purchaseImageCount}، PDF: ${s.purchasePdfCount})", style = MaterialTheme.typography.bodySmall)
+                    Text("صور المنتجات: ${s.productImageCount} • صور التالف: ${s.damageImageCount} • مستندات الشراء: ${s.purchaseDocCount} (صور: ${s.purchaseImageCount}، PDF: ${s.purchasePdfCount})", style = MaterialTheme.typography.bodySmall)
                     Text("مساحة الكامل: ${formatBytes(s.fullDiskBytes)} • المصغّرات: ${formatBytes(s.thumbDiskBytes)}", style = MaterialTheme.typography.bodySmall)
                     Text("بانتظار الرفع: ${s.pendingUploadCount} • أخطاء: ${s.erroredCount}", style = MaterialTheme.typography.bodySmall)
                 }

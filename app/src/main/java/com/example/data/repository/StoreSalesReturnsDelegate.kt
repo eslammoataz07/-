@@ -473,6 +473,21 @@ internal class StoreSalesReturnsDelegate(
         if (!effectiveCustomerId.isNullOrBlank()) {
             resolvedCustomerEntity = db.customerDao().getCustomerById(effectiveCustomerId)
         }
+        repo.enforcePriceTierPermission(
+            actor = actor,
+            customerId = effectiveCustomerId,
+            lines = items.map {
+                StoreRepository.PriceTierValidationLine(
+                    id = it.id,
+                    productId = it.productId,
+                    productName = it.productName,
+                    itemType = it.itemType,
+                    unitPrice = it.unitPrice,
+                    priceTier = it.priceTier
+                )
+            },
+            actionLabel = "تغيير فئة السعر يدوياً في فاتورة البيع"
+        )
         if (roundedRemaining > 0) {
             if (effectiveCustomerId.isNullOrBlank()) {
                 throw IllegalStateException("البيع بالآجل يتطلب تحديد عميل مسجل")
@@ -785,12 +800,13 @@ internal class StoreSalesReturnsDelegate(
 
         // Audit Log
         val debtNote = if (finalSale.remainingAmount > 0) " (مدفوع: ${finalSale.paidAmount} ج.م - متبقي آجل: ${finalSale.remainingAmount} ج.م)" else " (مسددة بالكامل)"
+        val merchantDiscountAuditNote = if (finalSale.notes.contains("خصم تاجر مقترح")) " • خصم تاجر مقترح" else ""
         db.auditLogDao().insertLog(
             AuditLogEntity(
                 userId = currentUser?.id ?: "",
                 userName = currentUser?.fullName ?: "النظام",
                 action = if (finalSale.remainingAmount > 0) "فاتورة بيع (آجل)" else "فاتورة بيع (نقدي)",
-                details = "فاتورة رقم #$nextInvoiceNumber بمبلغ ${finalSale.finalAmount} ج.م للعميل ${finalSale.customerName}$debtNote"
+                details = "فاتورة رقم #$nextInvoiceNumber بمبلغ ${finalSale.finalAmount} ج.م للعميل ${finalSale.customerName}$debtNote$merchantDiscountAuditNote"
             )
         )
 

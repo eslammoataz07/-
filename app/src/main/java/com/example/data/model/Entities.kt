@@ -37,6 +37,7 @@ object Permissions {
     // POS & Sales (المبيعات ونقاط البيع)
     const val POS_SELL = "POS_SELL"
     const val POS_DISCOUNT = "POS_DISCOUNT"
+    const val POS_PRICE_TIER = "POS_PRICE_TIER"
     const val POS_BELOW_MIN_PRICE = "POS_BELOW_MIN_PRICE"
     const val SALES_VIEW_ALL = "SALES_VIEW_ALL"
     const val SALES_VOID = "SALES_VOID"
@@ -48,6 +49,7 @@ object Permissions {
     const val PRODUCTS_EDIT = "PRODUCTS_EDIT"
     const val PRODUCTS_VIEW_COST = "PRODUCTS_VIEW_COST" // رؤية سعر التكلفة والربح
     const val INVENTORY_ADJUST = "INVENTORY_ADJUST"
+    const val INVENTORY_WRITE_OFF = "INVENTORY_WRITE_OFF"
 
     // Purchases & Suppliers (المشتريات والموردين)
     const val PURCHASES_MANAGE = "PURCHASES_MANAGE"
@@ -81,6 +83,7 @@ object Permissions {
         // Sales
         PermissionDef(POS_SELL, "إجراء عمليات البيع (POS)", "المبيعات ونقاط البيع"),
         PermissionDef(POS_DISCOUNT, "تطبيق خصومات على الفواتير", "المبيعات ونقاط البيع"),
+        PermissionDef(POS_PRICE_TIER, "تغيير فئة السعر يدوياً (تجزئة/جملة/خاص)", "المبيعات ونقاط البيع"),
         PermissionDef(POS_BELOW_MIN_PRICE, "البيع بسعر أقل من الحد الأدنى", "المبيعات ونقاط البيع"),
         PermissionDef(SALES_VIEW_ALL, "استعراض سجل المبيعات الكامل", "المبيعات ونقاط البيع"),
         PermissionDef(SALES_VOID, "إلغاء فواتير البيع", "المبيعات ونقاط البيع"),
@@ -92,6 +95,7 @@ object Permissions {
         PermissionDef(PRODUCTS_EDIT, "إضافة وتعديل وحذف الأصناف", "المنتجات والمخزون"),
         PermissionDef(PRODUCTS_VIEW_COST, "الاطلاع على أسعار الشراء وهوامش الربح", "المنتجات والمخزون"),
         PermissionDef(INVENTORY_ADJUST, "تعديل المخزون والتسويات الجردية", "المنتجات والمخزون"),
+        PermissionDef(INVENTORY_WRITE_OFF, "إعدام المخزون التالف (هالك)", "المنتجات والمخزون"),
 
         // Purchases & Suppliers
         PermissionDef(PURCHASES_MANAGE, "إدارة فواتير المشتريات", "المشتريات والموردين"),

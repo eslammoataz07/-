@@ -113,6 +113,9 @@ fun PosScreen(
     val accounts by viewModel.accounts.collectAsStateWithLifecycle()
     val settings by viewModel.storeSettings.collectAsStateWithLifecycle()
     val heldSales by viewModel.heldSales.collectAsStateWithLifecycle()
+    val showThumbsInPos by viewModel.showThumbsInPos.collectAsStateWithLifecycle()
+    val productThumbMap by viewModel.productThumbMap.collectAsStateWithLifecycle()
+    val mediaEnabled = settings?.mediaEnabled == true
     val currency = settings?.currencySymbol ?: "ج.م"
 
     LaunchedEffect(customers) {
@@ -453,6 +456,9 @@ fun PosScreen(
                                     reservedQuantity = reservedQty,
                                     dimens = dimens,
                                     cashierMode = cashierMode,
+                                    thumbHash = if (mediaEnabled && showThumbsInPos) productThumbMap[product.id] else null,
+                                    mediaStorage = if (mediaEnabled && showThumbsInPos) viewModel.mediaStorage else null,
+                                    showLegacyImage = showThumbsInPos,
                                     onAddToCart = { viewModel.addToCart(product) },
                                     onEditQuantity = { productForDirectQty = product }
                                 )
@@ -824,6 +830,9 @@ fun PosProductCard(
     reservedQuantity: Double = 0.0,
     dimens: PosDimens = PosDimens.Normal,
     cashierMode: Boolean = false,
+    thumbHash: String? = null,
+    mediaStorage: com.example.util.media.MediaStorage? = null,
+    showLegacyImage: Boolean = true,
     onAddToCart: () -> Unit,
     onEditQuantity: () -> Unit
 ) {
@@ -919,50 +928,80 @@ fun PosProductCard(
                 }
             }
 
-            if (!product.imageUri.isNullOrBlank()) {
-                val context = LocalContext.current
-                val imageRequest = remember(context, product.imageUri) {
-                    coil.request.ImageRequest.Builder(context)
-                        .data(product.imageUri)
-                        .size(coil.size.Size(160, 160))
-                        .precision(coil.size.Precision.INEXACT)
-                        .memoryCachePolicy(coil.request.CachePolicy.ENABLED)
-                        .diskCachePolicy(coil.request.CachePolicy.ENABLED)
-                        .crossfade(false)
-                        .build()
-                }
-                Spacer(modifier = Modifier.height(4.dp))
-                coil.compose.AsyncImage(
-                    model = imageRequest,
-                    contentDescription = product.name,
-                    contentScale = androidx.compose.ui.layout.ContentScale.Crop,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(70.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                )
-            }
-
             Spacer(modifier = Modifier.height(6.dp))
 
-            Text(
-                text = product.name,
-                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = dimens.productNameMaxLines,
-                overflow = TextOverflow.Ellipsis
-            )
+            val hasMediaThumb = !thumbHash.isNullOrBlank() && mediaStorage != null
+            val hasLegacyImage = !hasMediaThumb && showLegacyImage && !product.imageUri.isNullOrBlank()
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (hasMediaThumb) {
+                    com.example.ui.components.MediaLocalThumbBox(
+                        thumbHash = thumbHash,
+                        storage = mediaStorage!!,
+                        contentDescriptionText = product.name,
+                        size = if (cashierMode) 40.dp else 44.dp,
+                        cornerRadius = 8.dp
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(MaterialTheme.colorScheme.surfaceVariant),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Image,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                } else if (hasLegacyImage) {
+                    val context = LocalContext.current
+                    val imageRequest = remember(context, product.imageUri) {
+                        coil.request.ImageRequest.Builder(context)
+                            .data(product.imageUri)
+                            .size(coil.size.Size(96, 96))
+                            .precision(coil.size.Precision.INEXACT)
+                            .memoryCachePolicy(coil.request.CachePolicy.ENABLED)
+                            .diskCachePolicy(coil.request.CachePolicy.ENABLED)
+                            .crossfade(false)
+                            .build()
+                    }
+                    coil.compose.AsyncImage(
+                        model = imageRequest,
+                        contentDescription = product.name,
+                        contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+                        modifier = Modifier
+                            .size(if (cashierMode) 40.dp else 44.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                    )
+                }
 
-            Spacer(modifier = Modifier.height(4.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = product.name,
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = dimens.productNameMaxLines,
+                        overflow = TextOverflow.Ellipsis
+                    )
 
-            Text(
-                text = String.format(Locale.US, "%.2f %s", product.sellPrice, currency),
-                style = MaterialTheme.typography.bodyMedium.copy(
-                    fontSize = dimens.priceFontSize,
-                    fontWeight = FontWeight.Bold
-                ),
-                color = if (isService) Color(0xFF673AB7) else MaterialTheme.colorScheme.primary
-            )
+                    Spacer(modifier = Modifier.height(2.dp))
+
+                    Text(
+                        text = String.format(Locale.US, "%.2f %s", product.sellPrice, currency),
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontSize = dimens.priceFontSize,
+                            fontWeight = FontWeight.Bold
+                        ),
+                        color = if (isService) Color(0xFF673AB7) else MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
         }
     }
 }

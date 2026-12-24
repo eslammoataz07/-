@@ -104,6 +104,7 @@ fun OrdersScreen(
     val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
     val isOrderSaving by viewModel.isOrderSaving.collectAsStateWithLifecycle()
     val canApplyDiscount = currentUser?.hasPermission(Permissions.POS_DISCOUNT) == true
+    val canChangePriceTier = currentUser?.hasPermission(Permissions.POS_PRICE_TIER) == true
     val canManageCustomers = currentUser?.hasPermission(Permissions.CUSTOMERS_MANAGE) == true
     val canManageOrders = currentUser?.hasPermission(Permissions.ORDERS_MANAGE) == true
     val canOverrideReservedStock = currentUser?.hasPermission(Permissions.INVENTORY_ADJUST) == true
@@ -321,6 +322,7 @@ fun OrdersScreen(
             currency = currency,
             isSaving = isOrderSaving,
             canApplyDiscount = canApplyDiscount,
+            canChangePriceTier = canChangePriceTier,
             canManageCustomers = canManageCustomers,
             onDismiss = { if (!isOrderSaving) showCreateOrderDialog = false },
             onAddNewCustomer = { newCust ->
@@ -380,6 +382,7 @@ fun OrdersScreen(
             currency = currency,
             isSaving = isOrderSaving,
             canApplyDiscount = canApplyDiscount,
+            canChangePriceTier = canChangePriceTier,
             canManageCustomers = canManageCustomers,
             editingOrder = orderToEdit,
             initialItems = existingItems,
@@ -794,6 +797,7 @@ fun CreateOrderDialog(
     onConfirmWithMaterials: ((OrderEntity, List<OrderItemEntity>, Map<String, List<CustomJobMaterialInput>>) -> Unit)? = null,
     isSaving: Boolean = false,
     canApplyDiscount: Boolean = true,
+    canChangePriceTier: Boolean = true,
     canManageCustomers: Boolean = true,
     defaultCountryCode: String = com.example.util.PhoneNumberFormatter.DEFAULT_COUNTRY_CODE,
     editingOrder: OrderEntity? = null,
@@ -836,6 +840,8 @@ fun CreateOrderDialog(
     var orderDiscountMode by remember(editingOrder?.id) { mutableStateOf(OrderDiscountMode.AMOUNT) }
     var discountClippedNotice by remember { mutableStateOf<String?>(null) }
     var notes by remember(editingOrder?.id) { mutableStateOf(editingOrder?.notes ?: "") }
+    var merchantDiscountDismissed by remember(editingOrder?.id, selectedCustomer?.id) { mutableStateOf(false) }
+    var merchantDiscountAppliedPct by remember(editingOrder?.id, selectedCustomer?.id) { mutableStateOf<Double?>(null) }
 
     val orderItems = remember(editingOrder?.id) {
         mutableStateListOf<OrderItemEntity>().apply { addAll(initialItems) }
@@ -850,7 +856,7 @@ fun CreateOrderDialog(
     var showAddCustomJobDialog by remember { mutableStateOf(false) }
     var warningUnreliableCustomer by remember { mutableStateOf<CustomerEntity?>(null) }
 
-    fun applyCustomerPricingToOrderItems(customer: CustomerEntity?, alsoApplyDiscount: Boolean) {
+    fun applyCustomerPricingToOrderItems(customer: CustomerEntity?) {
         val targetTier = com.example.data.model.CustomerPricing.effectiveTierForCustomer(customer)
         itemPriceTierHints.clear()
         for (idx in orderItems.indices) {
@@ -867,15 +873,12 @@ fun CreateOrderDialog(
                 priceTier = resolved.appliedTier.name
             )
         }
-        if (alsoApplyDiscount && !isEditMode) {
-            val pct = customer?.defaultDiscountPercent?.coerceIn(0.0, 100.0) ?: 0.0
-            if (pct > 0.0 && canApplyDiscount) {
-                orderDiscountMode = OrderDiscountMode.PERCENT
-                orderDiscountInput = formatCurrencyAmount(pct)
-            } else if (pct <= 0.0 && orderDiscountMode == OrderDiscountMode.PERCENT) {
-                orderDiscountInput = ""
-            }
+        // NEVER auto-apply merchant discount; reset any previously applied merchant discount when switching customers.
+        if (merchantDiscountAppliedPct != null) {
+            merchantDiscountAppliedPct = null
+            orderDiscountInput = ""
         }
+        merchantDiscountDismissed = false
     }
 
     val effectiveRawOrderDiscount = if (canApplyDiscount) orderDiscountInput else ""
@@ -1032,24 +1035,12 @@ fun CreateOrderDialog(
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
-                                        if (currentCust != null && currentCust.defaultDiscountPercent > 0.0) {
-                                            Text(
-                                                text = if (canApplyDiscount) {
-                                                    "خصم افتراضي للتاجر: ${formatCurrencyAmount(currentCust.defaultDiscountPercent)}% (قابل للتعديل)"
-                                                } else {
-                                                    "خصم مقترح للتاجر: ${formatCurrencyAmount(currentCust.defaultDiscountPercent)}% (يتطلب صلاحية الخصم)"
-                                                },
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = Color(0xFF6A1B9A),
-                                                modifier = Modifier.testTag("order_merchant_discount_hint")
-                                            )
-                                        }
                                     }
                                 }
                                 if (currentCust != null) {
                                     TextButton(onClick = {
                                         selectedCustomer = null
-                                        applyCustomerPricingToOrderItems(null, alsoApplyDiscount = true)
+                                        applyCustomerPricingToOrderItems(null)
                                     }) {
                                         Text("إلغاء", fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
                                     }
@@ -1305,7 +1296,7 @@ fun CreateOrderDialog(
                                                             com.example.data.model.PriceTier.RETAIL -> MaterialTheme.colorScheme.surface
                                                         },
                                                         modifier = Modifier
-                                                            .clickable(enabled = canApplyDiscount) { showOrderTierMenu = true }
+                                                            .clickable(enabled = canChangePriceTier) { showOrderTierMenu = true }
                                                             .testTag("order_item_tier_badge_${item.id}")
                                                     ) {
                                                         Text(
@@ -1491,6 +1482,80 @@ fun CreateOrderDialog(
                         }
                     }
 
+                    val custSugPct = selectedCustomer?.defaultDiscountPercent?.coerceIn(0.0, 100.0) ?: 0.0
+                    if (custSugPct > 0.0 && !merchantDiscountDismissed) {
+                        item {
+                            val sugAmount = com.example.util.calcPercentAmount(itemsTotal, custSugPct)
+                            val isApplied = merchantDiscountAppliedPct != null
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = Color(0xFFF3E5F5),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("order_merchant_discount_banner")
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = if (isApplied) {
+                                                "خصم تاجر مقترح مطبّق ${formatCurrencyAmount(custSugPct)}% (= ${String.format(Locale.US, "%.2f", sugAmount)} $currency)"
+                                            } else {
+                                                "خصم التاجر المقترح ${formatCurrencyAmount(custSugPct)}% (= ${String.format(Locale.US, "%.2f", sugAmount)} $currency)"
+                                            },
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                            color = Color(0xFF6A1B9A)
+                                        )
+                                        if (!canApplyDiscount) {
+                                            Text(
+                                                text = "يتطلب صلاحية تطبيق الخصومات",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        if (isApplied) {
+                                            TextButton(
+                                                onClick = {
+                                                    merchantDiscountAppliedPct = null
+                                                    orderDiscountInput = ""
+                                                },
+                                                modifier = Modifier.testTag("order_merchant_discount_clear")
+                                            ) {
+                                                Text("إلغاء", fontSize = 11.sp, color = MaterialTheme.colorScheme.error)
+                                            }
+                                        } else {
+                                            TextButton(
+                                                onClick = {
+                                                    orderDiscountMode = OrderDiscountMode.PERCENT
+                                                    orderDiscountInput = formatCurrencyAmount(custSugPct)
+                                                    merchantDiscountAppliedPct = custSugPct
+                                                    discountClippedNotice = null
+                                                },
+                                                enabled = canApplyDiscount,
+                                                modifier = Modifier.testTag("order_merchant_discount_apply")
+                                            ) {
+                                                Text("تطبيق", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                            }
+                                            TextButton(
+                                                onClick = { merchantDiscountDismissed = true },
+                                                modifier = Modifier.testTag("order_merchant_discount_dismiss")
+                                            ) {
+                                                Text("تجاهل", fontSize = 11.sp)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     if (canApplyDiscount) {
                         item {
                             OrderLevelDiscountInputSection(
@@ -1501,10 +1566,12 @@ fun CreateOrderDialog(
                                 hasError = !orderSummary.isValid && orderDiscountInput.isNotBlank(),
                                 onDiscountInputChange = {
                                     orderDiscountInput = it
+                                    merchantDiscountAppliedPct = null
                                     discountClippedNotice = null
                                 },
                                 onDiscountModeChange = {
                                     orderDiscountMode = it
+                                    merchantDiscountAppliedPct = null
                                     discountClippedNotice = null
                                 }
                             )
@@ -1601,6 +1668,12 @@ fun CreateOrderDialog(
                                     return@Button
                                 }
                                 val pStatus = if (selectedPaymentMethod == "مدفوع مسبقاً") "PAID" else "UNPAID"
+                                val trimmedNotes = notes.trim()
+                                val finalNotes = if (merchantDiscountAppliedPct != null && effectiveOrderDiscount > 0.0) {
+                                    val tag = "خصم تاجر مقترح ${formatCurrencyAmount(merchantDiscountAppliedPct!!)}%"
+                                    if (trimmedNotes.contains("خصم تاجر مقترح")) trimmedNotes
+                                    else if (trimmedNotes.isBlank()) tag else "$trimmedNotes | $tag"
+                                } else trimmedNotes
                                 val order = if (editingOrder != null) {
                                     editingOrder.copy(
                                         customerId = selectedCustomer?.id,
@@ -1614,7 +1687,7 @@ fun CreateOrderDialog(
                                         finalAmount = grandTotal,
                                         paymentMethod = selectedPaymentMethod,
                                         paymentStatus = pStatus,
-                                        notes = notes.trim()
+                                        notes = finalNotes
                                     )
                                 } else {
                                     OrderEntity(
@@ -1631,7 +1704,7 @@ fun CreateOrderDialog(
                                         finalAmount = grandTotal,
                                         paymentMethod = selectedPaymentMethod,
                                         paymentStatus = pStatus,
-                                        notes = notes.trim()
+                                        notes = finalNotes
                                     )
                                 }
                                 if (onConfirmWithMaterials != null) {
@@ -1707,6 +1780,12 @@ fun CreateOrderDialog(
                 warningUnreliableCustomer = null
                 onProceedUnreliable(unreliableCust)
                 val pStatus = if (selectedPaymentMethod == "مدفوع مسبقاً") "PAID" else "UNPAID"
+                val trimmedNotesU = notes.trim()
+                val finalNotesU = if (merchantDiscountAppliedPct != null && effectiveOrderDiscount > 0.0) {
+                    val tag = "خصم تاجر مقترح ${formatCurrencyAmount(merchantDiscountAppliedPct!!)}%"
+                    if (trimmedNotesU.contains("خصم تاجر مقترح")) trimmedNotesU
+                    else if (trimmedNotesU.isBlank()) tag else "$trimmedNotesU | $tag"
+                } else trimmedNotesU
                 val order = if (editingOrder != null) {
                     editingOrder.copy(
                         customerId = selectedCustomer?.id,
@@ -1720,7 +1799,7 @@ fun CreateOrderDialog(
                         finalAmount = grandTotal,
                         paymentMethod = selectedPaymentMethod,
                         paymentStatus = pStatus,
-                        notes = notes.trim()
+                        notes = finalNotesU
                     )
                 } else {
                     OrderEntity(
@@ -1737,7 +1816,7 @@ fun CreateOrderDialog(
                         finalAmount = grandTotal,
                         paymentMethod = selectedPaymentMethod,
                         paymentStatus = pStatus,
-                        notes = notes.trim()
+                        notes = finalNotesU
                     )
                 }
                 if (onConfirmWithMaterials != null) {
@@ -1764,7 +1843,7 @@ fun CreateOrderDialog(
                         address = cust.address
                     }
                 }
-                applyCustomerPricingToOrderItems(cust, alsoApplyDiscount = true)
+                applyCustomerPricingToOrderItems(cust)
                 showCustomerPicker = false
             },
             onAddNewCustomer = { newCust ->
@@ -1775,7 +1854,7 @@ fun CreateOrderDialog(
                 if (newCust.address.isNotBlank()) {
                     address = newCust.address
                 }
-                applyCustomerPricingToOrderItems(newCust, alsoApplyDiscount = true)
+                applyCustomerPricingToOrderItems(newCust)
                 showCustomerPicker = false
             },
             onDismiss = { showCustomerPicker = false }

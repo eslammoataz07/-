@@ -1139,14 +1139,14 @@ object ReportExcelExporter {
     ): Pair<Int, Int> {
         val showProfit = data.allowProfitAndCost
         val entryHeaders = if (showProfit) {
-            listOf("التاريخ (القاهرة)", "الصنف", "العملية", "الكمية", "تكلفة الوحدة", "القيمة (${data.currency})", "السبب", "ملاحظات")
+            listOf("التاريخ (القاهرة)", "الصنف", "العملية", "الكمية", "تكلفة الوحدة", "القيمة (${data.currency})", "السبب", "عدد الصور", "ملاحظات")
         } else {
-            listOf("التاريخ (القاهرة)", "الصنف", "العملية", "الكمية", "السبب", "ملاحظات")
+            listOf("التاريخ (القاهرة)", "الصنف", "العملية", "الكمية", "السبب", "عدد الصور", "ملاحظات")
         }
         val entryWidths = if (showProfit) {
-            listOf(22.0, 26.0, 16.0, 14.0, 16.0, 18.0, 18.0, 28.0)
+            listOf(22.0, 26.0, 16.0, 14.0, 16.0, 18.0, 18.0, 12.0, 28.0)
         } else {
-            listOf(22.0, 26.0, 16.0, 14.0, 18.0, 28.0)
+            listOf(22.0, 26.0, 16.0, 14.0, 18.0, 12.0, 28.0)
         }
         val specs = listOf(
             StreamingSheetSpec(
@@ -1211,13 +1211,14 @@ object ReportExcelExporter {
                     checkCancelled(isCancelled)
                     val kindLabel = com.example.data.model.DamagedStockKind.fromString(e.kind).labelAr
                     val reasonLabel = com.example.data.model.DamagedStockReason.fromString(e.reason).labelAr
+                    val imgCount = data.damagedImageCounts[e.id] ?: 0
                     s.writeRow(
                         if (showProfit) listOf(
                             ReportDataLoader.formatCairoDateTime(e.createdAt),
-                            e.productName, kindLabel, e.quantity, e.unitCost, round2(e.quantity * e.unitCost), reasonLabel, e.notes
+                            e.productName, kindLabel, e.quantity, e.unitCost, round2(e.quantity * e.unitCost), reasonLabel, imgCount, e.notes
                         ) else listOf(
                             ReportDataLoader.formatCairoDateTime(e.createdAt),
-                            e.productName, kindLabel, e.quantity, reasonLabel, e.notes
+                            e.productName, kindLabel, e.quantity, reasonLabel, imgCount, e.notes
                         )
                     )
                 }

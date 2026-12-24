@@ -51,7 +51,9 @@ fun DamagedStockScreen(
 
     val currency = settings?.currencySymbol ?: "ج.م"
     val canAdjustStock = currentUser?.hasPermission(Permissions.INVENTORY_ADJUST) == true
+    val canWriteOff = currentUser?.hasPermission(Permissions.INVENTORY_WRITE_OFF) == true
     val canViewCost = currentUser?.hasPermission(Permissions.PRODUCTS_VIEW_COST) == true
+    val mediaEnabled = settings?.mediaEnabled == true
 
     val productsById = remember(products) { products.associateBy { it.id } }
     val openItems = remember(damagedBalances, productsById) {
@@ -196,27 +198,40 @@ fun DamagedStockScreen(
                                             )
                                         }
                                     }
-                                    if (canAdjustStock) {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                        ) {
-                                            OutlinedButton(
-                                                onClick = { restoringTarget = product to summary },
-                                                modifier = Modifier.weight(1f).testTag("damaged_restore_btn_${summary.productId}")
+                                    if (canAdjustStock || canWriteOff) {
+                                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                                             ) {
-                                                Icon(Icons.Default.Restore, contentDescription = null, modifier = Modifier.size(16.dp))
-                                                Spacer(Modifier.width(4.dp))
-                                                Text("إعادة للمخزون", fontSize = 12.sp)
+                                                if (canAdjustStock) {
+                                                    OutlinedButton(
+                                                        onClick = { restoringTarget = product to summary },
+                                                        modifier = Modifier.weight(1f).testTag("damaged_restore_btn_${summary.productId}")
+                                                    ) {
+                                                        Icon(Icons.Default.Restore, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                        Spacer(Modifier.width(4.dp))
+                                                        Text("إعادة للمخزون", fontSize = 12.sp)
+                                                    }
+                                                }
+                                                Button(
+                                                    onClick = { writingOffTarget = product to summary },
+                                                    enabled = canWriteOff,
+                                                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                                                    modifier = Modifier.weight(1f).testTag("damaged_writeoff_btn_${summary.productId}")
+                                                ) {
+                                                    Icon(Icons.Default.DeleteForever, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                    Spacer(Modifier.width(4.dp))
+                                                    Text("إعدام", fontSize = 12.sp)
+                                                }
                                             }
-                                            Button(
-                                                onClick = { writingOffTarget = product to summary },
-                                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                                                modifier = Modifier.weight(1f).testTag("damaged_writeoff_btn_${summary.productId}")
-                                            ) {
-                                                Icon(Icons.Default.DeleteForever, contentDescription = null, modifier = Modifier.size(16.dp))
-                                                Spacer(Modifier.width(4.dp))
-                                                Text("إعدام", fontSize = 12.sp)
+                                            if (!canWriteOff) {
+                                                Text(
+                                                    text = "إعدام التالف يتطلب صلاحية إعدام المخزون التالف",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.testTag("damaged_writeoff_hint_${summary.productId}")
+                                                )
                                             }
                                         }
                                     }
@@ -237,7 +252,17 @@ fun DamagedStockScreen(
                         modifier = Modifier.fillMaxSize().testTag("damaged_history_list")
                     ) {
                         items(allEntries, key = { it.id }) { entry ->
-                            DamagedEntryRow(entry = entry, currency = currency, canViewCost = canViewCost)
+                            DamagedEntryRow(
+                                entry = entry,
+                                currency = currency,
+                                canViewCost = canViewCost,
+                                mediaEnabled = mediaEnabled,
+                                canAdjustStock = canAdjustStock,
+                                currentUser = currentUser,
+                                mediaRepository = viewModel.mediaRepository,
+                                mediaStorage = viewModel.mediaStorage,
+                                onMessage = { viewModel.showMessage(it) }
+                            )
                         }
                     }
                 }
@@ -281,7 +306,13 @@ fun DamagedStockScreen(
 private fun DamagedEntryRow(
     entry: DamagedStockEntryEntity,
     currency: String,
-    canViewCost: Boolean
+    canViewCost: Boolean,
+    mediaEnabled: Boolean = false,
+    canAdjustStock: Boolean = false,
+    currentUser: com.example.data.model.UserEntity? = null,
+    mediaRepository: com.example.util.media.MediaRepository? = null,
+    mediaStorage: com.example.util.media.MediaStorage? = null,
+    onMessage: (String) -> Unit = {}
 ) {
     val kind = DamagedStockKind.fromString(entry.kind)
     val reason = DamagedStockReason.fromString(entry.reason)
@@ -295,37 +326,48 @@ private fun DamagedEntryRow(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(10.dp)
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(12.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(entry.productName.ifBlank { entry.productId }, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                Text(
-                    text = "${kind.labelAr} • ${reason.labelAr} • ${ReportDataLoader.formatCairoDateTime(entry.createdAt)}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = badgeColor
-                )
-                if (entry.notes.isNotBlank()) {
-                    Text(entry.notes, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Column(modifier = Modifier.fillMaxWidth().padding(12.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(entry.productName.ifBlank { entry.productId }, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    Text(
+                        text = "${kind.labelAr} • ${reason.labelAr} • ${ReportDataLoader.formatCairoDateTime(entry.createdAt)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = badgeColor
+                    )
+                    if (entry.notes.isNotBlank()) {
+                        Text(entry.notes, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                Column(horizontalAlignment = Alignment.End) {
+                    Text(
+                        text = "${UnitPolicy.formatQty(entry.quantity)} وحدة",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp
+                    )
+                    if (canViewCost) {
+                        Text(
+                            text = "${formatCurrencyAmount(round2(entry.quantity * entry.unitCost))} $currency",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (kind == DamagedStockKind.WRITE_OFF) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
             }
-            Column(horizontalAlignment = Alignment.End) {
-                Text(
-                    text = "${UnitPolicy.formatQty(entry.quantity)} وحدة",
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 13.sp
+            if (mediaEnabled && canAdjustStock && mediaRepository != null && mediaStorage != null) {
+                com.example.ui.components.DamagedEntryMediaSection(
+                    damageEntryId = entry.id,
+                    mediaEnabled = mediaEnabled,
+                    canAdjustStock = canAdjustStock,
+                    currentUser = currentUser,
+                    mediaRepository = mediaRepository,
+                    mediaStorage = mediaStorage,
+                    onMessage = onMessage
                 )
-                if (canViewCost) {
-                    Text(
-                        text = "${formatCurrencyAmount(round2(entry.quantity * entry.unitCost))} $currency",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (kind == DamagedStockKind.WRITE_OFF) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
             }
         }
     }

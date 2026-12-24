@@ -17,6 +17,10 @@ class MediaPrefs(
         get() = prefs.getBoolean(KEY_SHOW_THUMBS_IN_LISTS, true)
         set(value) = prefs.edit().putBoolean(KEY_SHOW_THUMBS_IN_LISTS, value).apply()
 
+    var showThumbsInPos: Boolean
+        get() = prefs.getBoolean(KEY_SHOW_THUMBS_IN_POS, true)
+        set(value) = prefs.edit().putBoolean(KEY_SHOW_THUMBS_IN_POS, value).apply()
+
     var syncMediaOnWifiOnly: Boolean
         get() = prefs.getBoolean(KEY_SYNC_MEDIA_WIFI_ONLY, true)
         set(value) = prefs.edit().putBoolean(KEY_SYNC_MEDIA_WIFI_ONLY, value).apply()
@@ -60,6 +64,7 @@ class MediaPrefs(
         const val ORPHAN_TOMBSTONE_RETENTION_MS = 30L * 24L * 60L * 60L * 1000L // 30 days
 
         private const val KEY_SHOW_THUMBS_IN_LISTS = "show_thumbs_in_lists"
+        private const val KEY_SHOW_THUMBS_IN_POS = "show_thumbs_in_pos"
         private const val KEY_SYNC_MEDIA_WIFI_ONLY = "sync_media_wifi_only"
         private const val KEY_AUTO_DOWNLOAD_FULL = "auto_download_full_images"
         private const val KEY_MAX_FULL_CACHE_BYTES = "max_full_cache_bytes"

@@ -316,6 +316,7 @@ fun MatgariRootApp(
                     val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
                     val hasDueNoteReminder by viewModel.hasDueNoteReminder.collectAsStateWithLifecycle()
                     val isLocked by viewModel.isLocked.collectAsStateWithLifecycle()
+                    val isAuthReady by viewModel.isAuthReady.collectAsStateWithLifecycle()
                     val appLockEnabled by viewModel.appLockEnabled.collectAsStateWithLifecycle()
                     val passwordResetNotice by viewModel.passwordResetNotice.collectAsStateWithLifecycle()
                     val pendingPinChangeUser by viewModel.pendingPinChangeUser.collectAsStateWithLifecycle()
@@ -325,8 +326,8 @@ fun MatgariRootApp(
                     val customers by viewModel.customers.collectAsStateWithLifecycle()
                     val suppliers by viewModel.suppliers.collectAsStateWithLifecycle()
 
-                    LaunchedEffect(appLockEnabled, currentUser?.id) {
-                        if (!appLockEnabled && currentUser == null) {
+                    LaunchedEffect(appLockEnabled, currentUser?.id, isAuthReady) {
+                        if (!isAuthReady || (!appLockEnabled && currentUser == null)) {
                             viewModel.authManager.syncInitialSecurityState()
                         }
                     }
@@ -404,7 +405,11 @@ fun MatgariRootApp(
                             currentUser?.mustChangePin == true
                     )
 
-                    if (isSessionBlocked) {
+                    if (!isAuthReady) {
+                        AuthStartupLoadingScreen(
+                            storeName = settings?.storeName?.ifBlank { "متجري" } ?: "متجري"
+                        )
+                    } else if (isSessionBlocked) {
                         if (showHelpAboutBeforeLogin && pendingPinChangeUser == null) {
                             AboutScreen(onBack = { showHelpAboutBeforeLogin = false })
                         } else {
@@ -667,7 +672,7 @@ fun MatgariRootApp(
                                     val isProtectedScreen = appLockEnabled && (currentScreen is AppScreen.Settings || currentScreen is AppScreen.Backup)
                                     val isReauthValid = !isProtectedScreen || (reauthTicker >= 0L && viewModel.isScreenReauthenticated())
 
-                                    if (!AppScreen.canAccess(currentUser, currentScreen)) {
+                                    if (currentUser != null && !AppScreen.canAccess(currentUser, currentScreen)) {
                                         AccessDeniedScreen(
                                             screen = currentScreen,
                                             currentUser = currentUser,
@@ -1096,6 +1101,39 @@ fun AccessDeniedScreen(
             Icon(Icons.Default.Home, contentDescription = null)
             Spacer(modifier = Modifier.width(8.dp))
             Text("العودة إلى الرئيسية")
+        }
+    }
+}
+
+@Composable
+fun AuthStartupLoadingScreen(storeName: String = "متجري") {
+    Surface(
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("auth_loading_screen"),
+        color = MaterialTheme.colorScheme.background
+    ) {
+        Column(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            androidx.compose.foundation.Image(
+                painter = androidx.compose.ui.res.painterResource(id = R.drawable.app_logo),
+                contentDescription = "شعار متجري",
+                modifier = Modifier.size(64.dp)
+            )
+            Spacer(modifier = Modifier.height(14.dp))
+            Text(
+                text = storeName,
+                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                color = MaterialTheme.colorScheme.onBackground
+            )
+            Spacer(modifier = Modifier.height(16.dp))
+            CircularProgressIndicator(
+                modifier = Modifier.size(28.dp),
+                strokeWidth = 2.5.dp
+            )
         }
     }
 }

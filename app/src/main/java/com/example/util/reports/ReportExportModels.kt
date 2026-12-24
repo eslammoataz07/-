@@ -224,7 +224,8 @@ data class LoadedReportData(
     val damagedWriteOffByProduct: List<DamagedWriteOffByProductRow> = emptyList(),
     val damagedWriteOffSummary: DamagedWriteOffSummary? = null,
     val damagedPendingTotalQty: Double = 0.0,
-    val damagedPendingTotalCostValue: Double? = null
+    val damagedPendingTotalCostValue: Double? = null,
+    val damagedImageCounts: Map<String, Int> = emptyMap()
 ) {
     /** هل يُسمح بإظهار أرقام التكلفة والربح معاً في التقرير */
     val allowProfitAndCost: Boolean get() = canViewProfit && canViewCost
