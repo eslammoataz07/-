@@ -8,6 +8,7 @@ import androidx.room.Update
 import com.example.data.model.MediaAssetEntity
 import com.example.data.model.MediaLocalStateEntity
 import com.example.data.model.OwnerMediaCountRow
+import com.example.data.model.ProductContentHashRow
 import com.example.data.model.ProductThumbRow
 import kotlinx.coroutines.flow.Flow
 
@@ -84,6 +85,15 @@ interface MediaDao {
         """
     )
     fun getAllProductThumbRowsFlow(): Flow<List<ProductThumbRow>>
+
+    @Query(
+        """
+        SELECT ownerId, contentHash FROM media_assets
+        WHERE ownerType = 'PRODUCT' AND deleted = 0 AND contentHash != ''
+        ORDER BY ownerId ASC, isPrimary DESC, sortOrder ASC, createdAt ASC, id ASC
+        """
+    )
+    suspend fun getAllProductContentHashRows(): List<ProductContentHashRow>
 
     @Query(
         """

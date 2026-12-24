@@ -22,6 +22,8 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import kotlin.math.ceil
+import kotlin.math.min
+import kotlin.math.roundToInt
 
 data class CatalogOptions(
     val title: String = "كتالوج المنتجات",
@@ -58,7 +60,8 @@ object ProductCatalogPdfGenerator {
         options: CatalogOptions,
         currentUser: UserEntity?,
         onProgress: ((done: Int, total: Int) -> Unit)? = null,
-        isCancelled: () -> Boolean = { false }
+        isCancelled: () -> Boolean = { false },
+        fullImageMap: Map<String, String> = emptyMap()
     ): List<File> = withContext(Dispatchers.IO) {
         if (products.isEmpty()) return@withContext emptyList()
 
@@ -126,10 +129,11 @@ object ProductCatalogPdfGenerator {
                         val left = PAGE_WIDTH - MARGIN_X - (colFromRight + 1) * cellW - colFromRight * gap
                         val top = MARGIN_TOP + row * (cellH + gap)
                         val cellRect = RectF(left, top, left + cellW, top + cellH)
+                        val fullHash = fullImageMap[product.id]
                         val thumbHash = thumbMap[product.id]
-                        val thumbFile = storage.thumbFileOrNull(thumbHash) ?: storage.fullFileOrNull(thumbHash)
+                        val imageFile = resolveCatalogImageFile(storage, fullHash, thumbHash)
                         val reserved = reservedStockMap[product.id] ?: 0.0
-                        drawProductCell(canvas, product, thumbFile, reserved, settings, options, currentUser, cellRect)
+                        drawProductCell(canvas, product, imageFile, reserved, settings, options, currentUser, cellRect)
                         doneCount++
                     }
                     com.example.util.invoice.InvoiceRenderer.finishPageCompat(doc, page, isRobo)
@@ -266,17 +270,22 @@ object ProductCatalogPdfGenerator {
 
         var drewBitmap = false
         if (thumbFile != null && thumbFile.exists() && thumbFile.length() > 0L) {
-            val bmp = runCatching {
-                BitmapFactory.decodeFile(thumbFile.absolutePath, BitmapFactory.Options().apply { inSampleSize = 1 })
-            }.getOrNull()
-            if (bmp != null) {
+            val targetPxW = (imgRect.width() * 2f).roundToInt().coerceAtLeast(1)
+            val targetPxH = (imgRect.height() * 2f).roundToInt().coerceAtLeast(1)
+            val bmp = decodeScaledBitmap(thumbFile, targetPxW, targetPxH)
+            if (bmp != null && bmp.width > 0 && bmp.height > 0) {
                 try {
+                    val whiteBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+                    canvas.drawRoundRect(imgRect, 6f, 6f, whiteBg)
                     val src = Rect(0, 0, bmp.width, bmp.height)
-                    canvas.drawBitmap(bmp, src, imgRect, Paint(Paint.FILTER_BITMAP_FLAG))
+                    val dst = calculateFitCenterRect(imgRect, bmp.width, bmp.height)
+                    canvas.drawBitmap(bmp, src, dst, Paint(Paint.FILTER_BITMAP_FLAG))
                     drewBitmap = true
                 } finally {
                     bmp.recycle()
                 }
+            } else {
+                bmp?.recycle()
             }
         }
         if (!drewBitmap) {
@@ -351,4 +360,46 @@ object ProductCatalogPdfGenerator {
             canvas.drawText(availLabel, rect.left + pad, rect.bottom - pad - 2f, aPaint)
         }
     }
+
+    internal fun resolveCatalogImageFile(
+        storage: MediaStorage,
+        fullHash: String?,
+        thumbHash: String?
+    ): File? =
+        storage.fullFileOrNull(fullHash)
+            ?: storage.fullFileOrNull(thumbHash)
+            ?: storage.thumbFileOrNull(thumbHash)
+
+    internal fun calculateFitCenterRect(imgRect: RectF, bmpWidth: Int, bmpHeight: Int): RectF {
+        if (bmpWidth <= 0 || bmpHeight <= 0) return RectF(imgRect)
+        val scale = min(imgRect.width() / bmpWidth.toFloat(), imgRect.height() / bmpHeight.toFloat())
+        val dstW = bmpWidth * scale
+        val dstH = bmpHeight * scale
+        val left = imgRect.left + (imgRect.width() - dstW) / 2f
+        val top = imgRect.top + (imgRect.height() - dstH) / 2f
+        return RectF(left, top, left + dstW, top + dstH)
+    }
+
+    internal fun calculateInSampleSize(srcWidth: Int, srcHeight: Int, reqWidth: Int, reqHeight: Int): Int {
+        var inSampleSize = 1
+        if (srcWidth <= 0 || srcHeight <= 0 || reqWidth <= 0 || reqHeight <= 0) return inSampleSize
+        if (srcHeight > reqHeight || srcWidth > reqWidth) {
+            val halfHeight = srcHeight / 2
+            val halfWidth = srcWidth / 2
+            while ((halfHeight / inSampleSize) >= reqHeight && (halfWidth / inSampleSize) >= reqWidth) {
+                inSampleSize *= 2
+            }
+        }
+        return inSampleSize.coerceAtLeast(1)
+    }
+
+    private fun decodeScaledBitmap(file: File, reqWidth: Int, reqHeight: Int): Bitmap? = runCatching {
+        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, boundsOpts)
+        val sampleSize = calculateInSampleSize(boundsOpts.outWidth, boundsOpts.outHeight, reqWidth, reqHeight)
+        BitmapFactory.decodeFile(
+            file.absolutePath,
+            BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        )
+    }.getOrNull()
 }

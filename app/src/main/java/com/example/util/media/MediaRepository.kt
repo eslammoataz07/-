@@ -95,6 +95,20 @@ class MediaRepository(
         return map
     }
 
+    /**
+     * استعلام واحد خفيف يُعيد خريطة `productId -> contentHash` لتحميل الصورة الأصلية أولاً في كتالوج PDF.
+     */
+    suspend fun getProductPrimaryContentHashMap(): Map<String, String> {
+        val rows = db.mediaDao().getAllProductContentHashRows()
+        val map = HashMap<String, String>(rows.size)
+        for (row in rows) {
+            if (!map.containsKey(row.ownerId)) {
+                map[row.ownerId] = row.contentHash
+            }
+        }
+        return map
+    }
+
     fun observeProductPrimaryThumbMap(): Flow<Map<String, String>> =
         db.mediaDao().getAllProductThumbRowsFlow().map { rows ->
             val map = HashMap<String, String>(rows.size)

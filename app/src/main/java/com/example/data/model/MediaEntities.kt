@@ -72,6 +72,11 @@ data class ProductThumbRow(
     val thumbHash: String
 )
 
+data class ProductContentHashRow(
+    val ownerId: String,
+    val contentHash: String
+)
+
 data class OwnerMediaCountRow(
     val ownerId: String,
     val docCount: Int

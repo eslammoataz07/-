@@ -519,6 +519,7 @@ fun CatalogBuilderDialog(
                         progressTotal = chosen.size
                         scope.launch {
                             try {
+                                val fullImageMap = viewModel.mediaRepository.getProductPrimaryContentHashMap()
                                 val files = ProductCatalogPdfGenerator.generateCatalogPdfs(
                                     context = context,
                                     products = chosen,
@@ -537,7 +538,8 @@ fun CatalogBuilderDialog(
                                         progressDone = d
                                         progressTotal = t
                                     },
-                                    isCancelled = { cancelFlag.get() }
+                                    isCancelled = { cancelFlag.get() },
+                                    fullImageMap = fullImageMap
                                 )
                                 if (files.size == 1) {
                                     WhatsAppLauncher.shareFile(
