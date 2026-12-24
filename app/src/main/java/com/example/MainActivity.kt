@@ -1153,6 +1153,10 @@ fun GlobalSearchDialog(
     val products by viewModel.products.collectAsStateWithLifecycle()
     val customers by viewModel.customers.collectAsStateWithLifecycle()
     val suppliers by viewModel.suppliers.collectAsStateWithLifecycle()
+    val settings by viewModel.storeSettings.collectAsStateWithLifecycle()
+    val showThumbsInPos by viewModel.showThumbsInPos.collectAsStateWithLifecycle()
+    val productThumbMap by viewModel.productThumbMap.collectAsStateWithLifecycle()
+    val showThumbs = (settings?.mediaEnabled == true) && showThumbsInPos
 
     val canViewProducts = AppScreen.canAccess(currentUser, AppScreen.Products)
     val canViewCustomers = AppScreen.canAccess(currentUser, AppScreen.Customers)
@@ -1220,9 +1224,25 @@ fun GlobalSearchDialog(
                         if (matchedProducts.isNotEmpty()) {
                             item { Text("المنتجات:", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary) }
                             items(matchedProducts, key = { it.id }, contentType = { "product" }) { p ->
+                                val thumbHash = if (showThumbs) productThumbMap[p.id] else null
                                 Card(modifier = Modifier.fillMaxWidth().clickable { onNavigateToProduct(p.id) }) {
-                                    Row(modifier = Modifier.padding(10.dp).fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                        Text(p.name, fontWeight = FontWeight.Bold)
+                                    Row(
+                                        modifier = Modifier.padding(10.dp).fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        if (!thumbHash.isNullOrBlank()) {
+                                            com.example.ui.components.MediaLocalThumbBox(
+                                                thumbHash = thumbHash,
+                                                storage = viewModel.mediaStorage,
+                                                contentDescriptionText = p.name,
+                                                size = 36.dp,
+                                                cornerRadius = 8.dp
+                                            ) {
+                                                Box(modifier = Modifier.fillMaxSize())
+                                            }
+                                        }
+                                        Text(p.name, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
                                         Text("${p.sellPrice} ج.م")
                                     }
                                 }

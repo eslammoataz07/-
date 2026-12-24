@@ -600,17 +600,17 @@ class StreamingBackupAndEncryptionTest {
     }
 
     // -------------------------------------------------------------------------
-    // 5. Schema Guard Against Room 24.json
+    // 5. Schema Guard Against Room 27.json
     // -------------------------------------------------------------------------
 
     @Test
     fun schemaGuard_backupStreamingCodecCoversAllAppDatabaseV24TablesAndColumns() {
         val candidates = listOf(
-            File("schemas/com.example.data.local.AppDatabase/24.json"),
-            File("app/schemas/com.example.data.local.AppDatabase/24.json")
+            File("schemas/com.example.data.local.AppDatabase/27.json"),
+            File("app/schemas/com.example.data.local.AppDatabase/27.json")
         )
         val schemaFile = candidates.firstOrNull { it.exists() }
-            ?: error("Could not locate Room schema 24.json from ${File(".").absolutePath}")
+            ?: error("Could not locate Room schema 27.json from ${File(".").absolutePath}")
 
         val schemaJson = JSONObject(schemaFile.readText(Charsets.UTF_8))
         val entities = schemaJson.getJSONObject("database").getJSONArray("entities")
@@ -624,7 +624,8 @@ class StreamingBackupAndEncryptionTest {
             "sync_state",
             "sync_outbox",
             "sync_events",
-            "sync_conflicts"
+            "sync_conflicts",
+            "media_local_state" // device-local media upload/download tracking
         )
         val userSensitiveFields = setOf("pinCode", "pinHash", "pinSalt", "mustChangePin")
 
@@ -634,7 +635,7 @@ class StreamingBackupAndEncryptionTest {
             if (tableName in intentionallyExcludedTables) continue
 
             val coveredCols = coverage[tableName]
-                ?: fail("Table '$tableName' in AppDatabase v24 is missing from BackupStreamingCodec").let { return }
+                ?: fail("Table '$tableName' in AppDatabase v27 is missing from BackupStreamingCodec").let { return }
 
             val fields = entity.getJSONArray("fields")
             val schemaCols = mutableSetOf<String>()
@@ -647,7 +648,7 @@ class StreamingBackupAndEncryptionTest {
             assertTrue("Table '$tableName' missing columns in BackupStreamingCodec: $missingCols", missingCols.isEmpty())
 
             val extraCols = coveredCols - schemaCols
-            assertTrue("Table '$tableName' has unknown columns not in schema v24: $extraCols", extraCols.isEmpty())
+            assertTrue("Table '$tableName' has unknown columns not in schema v27: $extraCols", extraCols.isEmpty())
         }
     }
 

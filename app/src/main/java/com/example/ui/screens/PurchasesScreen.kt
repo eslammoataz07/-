@@ -65,6 +65,9 @@ fun PurchasesScreen(
     val settings by viewModel.storeSettings.collectAsStateWithLifecycle()
     val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
     val purchaseDocCounts by viewModel.purchaseDocCounts.collectAsStateWithLifecycle()
+    val showThumbsInPos by viewModel.showThumbsInPos.collectAsStateWithLifecycle()
+    val productThumbMap by viewModel.productThumbMap.collectAsStateWithLifecycle()
+    val mediaEnabled = settings?.mediaEnabled == true
     val currency = settings?.currencySymbol ?: "ج.م"
 
     var search by remember { mutableStateOf("") }
@@ -283,6 +286,8 @@ fun PurchasesScreen(
     if (showProductPicker) {
         ProductPickerForPurchaseDialog(
             products = products,
+            productThumbMap = if (mediaEnabled && showThumbsInPos) productThumbMap else emptyMap(),
+            mediaStorage = if (mediaEnabled && showThumbsInPos) viewModel.mediaStorage else null,
             onSelect = {
                 viewModel.addToPurchaseCart(it)
                 showProductPicker = false
@@ -1046,7 +1051,9 @@ fun PurchaseDetailsDialog(
 fun ProductPickerForPurchaseDialog(
     products: List<ProductEntity>,
     onSelect: (ProductEntity) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    productThumbMap: Map<String, String> = emptyMap(),
+    mediaStorage: com.example.util.media.MediaStorage? = null
 ) {
     var search by remember { mutableStateOf("") }
     var selectedType by remember { mutableStateOf("ALL") } // ALL, PRODUCT, MATERIAL
@@ -1135,16 +1142,28 @@ fun ProductPickerForPurchaseDialog(
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     items(filtered, key = { it.id }, contentType = { "product" }) { p ->
                         val isMaterial = p.itemType == com.example.data.model.ItemType.MATERIAL.name
+                        val thumbHash = if (mediaStorage != null) productThumbMap[p.id] else null
                         Card(
                             modifier = Modifier.fillMaxWidth().clickable { onSelect(p) },
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
                         ) {
                             Row(
                                 modifier = Modifier.padding(12.dp).fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Column {
+                                if (!thumbHash.isNullOrBlank() && mediaStorage != null) {
+                                    com.example.ui.components.MediaLocalThumbBox(
+                                        thumbHash = thumbHash,
+                                        storage = mediaStorage,
+                                        contentDescriptionText = p.name,
+                                        size = 38.dp,
+                                        cornerRadius = 8.dp
+                                    ) {
+                                        Box(modifier = Modifier.fillMaxSize())
+                                    }
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         Text(p.name, fontWeight = FontWeight.Bold)
                                         Spacer(modifier = Modifier.width(6.dp))

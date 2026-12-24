@@ -103,6 +103,9 @@ fun OrdersScreen(
     val settings by viewModel.storeSettings.collectAsStateWithLifecycle()
     val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
     val isOrderSaving by viewModel.isOrderSaving.collectAsStateWithLifecycle()
+    val showThumbsInPos by viewModel.showThumbsInPos.collectAsStateWithLifecycle()
+    val productThumbMap by viewModel.productThumbMap.collectAsStateWithLifecycle()
+    val showProductThumbs = (settings?.mediaEnabled == true) && showThumbsInPos
     val canApplyDiscount = currentUser?.hasPermission(Permissions.POS_DISCOUNT) == true
     val canChangePriceTier = currentUser?.hasPermission(Permissions.POS_PRICE_TIER) == true
     val canManageCustomers = currentUser?.hasPermission(Permissions.CUSTOMERS_MANAGE) == true
@@ -324,6 +327,8 @@ fun OrdersScreen(
             canApplyDiscount = canApplyDiscount,
             canChangePriceTier = canChangePriceTier,
             canManageCustomers = canManageCustomers,
+            productThumbMap = if (showProductThumbs) productThumbMap else emptyMap(),
+            mediaStorage = if (showProductThumbs) viewModel.mediaStorage else null,
             onDismiss = { if (!isOrderSaving) showCreateOrderDialog = false },
             onAddNewCustomer = { newCust ->
                 viewModel.saveCustomer(newCust) {}
@@ -384,6 +389,8 @@ fun OrdersScreen(
             canApplyDiscount = canApplyDiscount,
             canChangePriceTier = canChangePriceTier,
             canManageCustomers = canManageCustomers,
+            productThumbMap = if (showProductThumbs) productThumbMap else emptyMap(),
+            mediaStorage = if (showProductThumbs) viewModel.mediaStorage else null,
             editingOrder = orderToEdit,
             initialItems = existingItems,
             initialMaterials = existingMats,
@@ -802,7 +809,9 @@ fun CreateOrderDialog(
     defaultCountryCode: String = com.example.util.PhoneNumberFormatter.DEFAULT_COUNTRY_CODE,
     editingOrder: OrderEntity? = null,
     initialItems: List<OrderItemEntity> = emptyList(),
-    initialMaterials: Map<String, List<CustomJobMaterialInput>> = emptyMap()
+    initialMaterials: Map<String, List<CustomJobMaterialInput>> = emptyMap(),
+    productThumbMap: Map<String, String> = emptyMap(),
+    mediaStorage: com.example.util.media.MediaStorage? = null
 ) {
     val isEditMode = editingOrder != null
     fun formatEditableAmount(amount: Double): String {
@@ -1865,6 +1874,8 @@ fun CreateOrderDialog(
     if (showProductPicker) {
         ProductPickerForPurchaseDialog(
             products = products,
+            productThumbMap = productThumbMap,
+            mediaStorage = mediaStorage,
             onSelect = { prod ->
                 val targetTier = com.example.data.model.CustomerPricing.effectiveTierForCustomer(selectedCustomer)
                 val resolved = com.example.data.model.CustomerPricing.resolvePrice(prod, targetTier)
