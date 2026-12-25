@@ -38,10 +38,15 @@ class LanPeerAutoSyncController(
     private val periodicIntervalMs: Long = DEFAULT_PERIODIC_INTERVAL_MS,
     private val clock: () -> Long = { System.currentTimeMillis() }
 ) {
+    private val stateLock = Any()
     private val syncMutex = Mutex()
     private var debounceJob: Job? = null
     private var periodicJob: Job? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile
+    private var isSyncRunning: Boolean = false
+    @Volatile
+    private var pendingResyncRequested: Boolean = false
     @Volatile
     private var lastForegroundTriggerMs: Long = 0L
 
@@ -51,11 +56,30 @@ class LanPeerAutoSyncController(
     fun onLocalTableChanged() {
         if (coordinator.applier.isApplyingRemote) return
         if (!isPeerAutoSyncEligible()) return
-        debounceJob?.cancel()
-        debounceJob = scope.launch(Dispatchers.IO) {
-            delay(debounceDelayMs)
-            if (coordinator.applier.isApplyingRemote || !isPeerAutoSyncEligible()) return@launch
-            triggerSyncOnce()
+        synchronized(stateLock) {
+            // يلغي مؤقت الانتظار (debounce) فقط، ولا يلغي أي دورة مزامنة جارية.
+            debounceJob?.cancel()
+            if (isSyncRunning) {
+                pendingResyncRequested = true
+            }
+            debounceJob = scope.launch(Dispatchers.IO) {
+                delay(debounceDelayMs)
+                if (coordinator.applier.isApplyingRemote || !isPeerAutoSyncEligible()) return@launch
+                val shouldStart = synchronized(stateLock) {
+                    debounceJob = null
+                    if (isSyncRunning) {
+                        pendingResyncRequested = true
+                        false
+                    } else {
+                        true
+                    }
+                }
+                if (shouldStart) {
+                    scope.launch(Dispatchers.IO) {
+                        triggerSyncOnce()
+                    }
+                }
+            }
         }
     }
 
@@ -108,34 +132,60 @@ class LanPeerAutoSyncController(
     suspend fun triggerSyncOnce(rediscoverOnFailure: Boolean = true): LanSyncCycleResult? {
         if (!isPeerAutoSyncEligible()) return null
         return syncMutex.withLock {
-            val hubId = prefs.pairedHubId ?: return@withLock null
-            val fp = prefs.pairedHubFingerprint ?: return@withLock null
-            val host = prefs.pairedHubHost
-            val port = prefs.pairedHubPort
-
-            var result: LanSyncCycleResult? = null
-            if (!host.isNullOrBlank()) {
-                val client = transportFactory(host, port, fp)
-                result = coordinator.syncWithHub(client)
-                if (result.ok || result.errorCode != "HUB_UNREACHABLE") {
-                    return@withLock result
+            var lastResult: LanSyncCycleResult? = null
+            synchronized(stateLock) {
+                isSyncRunning = true
+            }
+            try {
+                while (isPeerAutoSyncEligible() && !coordinator.applier.isApplyingRemote) {
+                    synchronized(stateLock) {
+                        pendingResyncRequested = false
+                        debounceJob?.cancel()
+                        debounceJob = null
+                    }
+                    lastResult = runSingleSyncCycleLocked(rediscoverOnFailure)
+                    val shouldRunFollowUp = synchronized(stateLock) {
+                        pendingResyncRequested && isPeerAutoSyncEligible() && !coordinator.applier.isApplyingRemote
+                    }
+                    if (!shouldRunFollowUp) break
+                }
+                lastResult
+            } finally {
+                synchronized(stateLock) {
+                    isSyncRunning = false
                 }
             }
-
-            if (!rediscoverOnFailure) return@withLock result
-
-            val found = discoverHub(hubId)
-            if (found != null) {
-                val ipChanged = found.host != host || found.port != port
-                prefs.pairedHubHost = found.host
-                prefs.pairedHubPort = found.port
-                if (ipChanged || host.isNullOrBlank()) {
-                    val retryClient = transportFactory(found.host, found.port, fp)
-                    return@withLock coordinator.syncWithHub(retryClient)
-                }
-            }
-            result
         }
+    }
+
+    private suspend fun runSingleSyncCycleLocked(rediscoverOnFailure: Boolean): LanSyncCycleResult? {
+        val hubId = prefs.pairedHubId ?: return null
+        val fp = prefs.pairedHubFingerprint ?: return null
+        val host = prefs.pairedHubHost
+        val port = prefs.pairedHubPort
+
+        var result: LanSyncCycleResult? = null
+        if (!host.isNullOrBlank()) {
+            val client = transportFactory(host, port, fp)
+            result = coordinator.syncWithHub(client)
+            if (result.ok || result.errorCode != "HUB_UNREACHABLE") {
+                return result
+            }
+        }
+
+        if (!rediscoverOnFailure) return result
+
+        val found = discoverHub(hubId)
+        if (found != null) {
+            val ipChanged = found.host != host || found.port != port
+            prefs.pairedHubHost = found.host
+            prefs.pairedHubPort = found.port
+            if (ipChanged || host.isNullOrBlank()) {
+                val retryClient = transportFactory(found.host, found.port, fp)
+                return coordinator.syncWithHub(retryClient)
+            }
+        }
+        return result
     }
 
     private suspend fun discoverHub(targetHubId: String): DiscoveredLanHub? {

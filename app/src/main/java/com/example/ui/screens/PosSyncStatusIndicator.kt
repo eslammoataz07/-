@@ -395,17 +395,13 @@ fun PosSyncStatusIndicator(
                             syncFeedbackAr = "بدأت المزامنة في الخلفية — يمكنك متابعة البيع طبيعياً."
                             scope.launch {
                                 if (app != null && app.lanSyncPrefs.isPairedToHub) {
-                                    val host = app.lanSyncPrefs.pairedHubHost
-                                    val port = app.lanSyncPrefs.pairedHubPort
-                                    val fp = app.lanSyncPrefs.pairedHubFingerprint
-                                    if (!host.isNullOrBlank() && !fp.isNullOrBlank()) {
-                                        val client = LanTlsClient(
-                                            host = host,
-                                            port = port,
-                                            pinnedFingerprintSha256 = fp
-                                        )
-                                        val lanRes = app.lanSyncCoordinator.syncWithHub(client)
-                                        syncFeedbackAr = lanRes.messageAr
+                                    if (app.lanSyncPrefs.needsInitialSnapshot) {
+                                        syncFeedbackAr = "يلزم استكمال تنزيل نسخة المتجر الكاملة من إعدادات المزامنة أولاً."
+                                    } else {
+                                        val lanRes = app.lanPeerAutoSyncController.triggerSyncOnce(rediscoverOnFailure = true)
+                                        if (lanRes != null) {
+                                            syncFeedbackAr = lanRes.messageAr
+                                        }
                                     }
                                 }
                                 if (cloudState.isLinkedActive && cloudState.canSyncNow) {

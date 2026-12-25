@@ -1303,10 +1303,12 @@ class LanSyncCoordinator(
             // Step 1: Capture any new local changes from sync_outbox into lan_sync_log
             harvestLocalOutboxIntoLanLog()
 
-            // Step 2: Push pending local entries to Hub (advance cursor ONLY after Hub ACK)
+            // Step 2: Push pending local entries to Hub (advance cursor ONLY after Hub ACK).
+            // Never split an atomic operation group (sale/return/purchase/order/count + items + movements)
+            // across two PUSH batches, even if that makes the batch exceed batchSize (250).
             val dao = db.lanSyncDao()
             while (true) {
-                val pending = dao.getLocalEntriesToPush(myDeviceId, prefs.lastLocalPeerUploadedSeq, batchSize)
+                val pending = selectAtomicPushBatch(dao, myDeviceId, prefs.lastLocalPeerUploadedSeq)
                 if (pending.isEmpty()) break
 
                 val batchMaxSeq = pending.maxOf { it.lanSeq }
@@ -1499,6 +1501,93 @@ class LanSyncCoordinator(
             }
         }
     }
+
+    private suspend fun selectAtomicPushBatch(
+        dao: com.example.data.local.dao.LanSyncDao,
+        deviceId: String,
+        afterSeq: Long
+    ): List<LanSyncLogEntity> {
+        val batch = dao.getLocalEntriesToPush(deviceId, afterSeq, batchSize).toMutableList()
+        if (batch.isEmpty() || batch.size < batchSize) return batch
+
+        // Extend the batch across any composite atomic operation (sale/return/purchase/order/count)
+        // that crosses the batch boundary, even if the resulting batch exceeds batchSize.
+        while (true) {
+            val peek = dao.getLocalEntriesToPush(deviceId, batch.last().lanSeq, batchSize)
+            if (peek.isEmpty()) break
+
+            val combined = ArrayList<LanSyncLogEntity>(batch.size + peek.size)
+            combined.addAll(batch)
+            combined.addAll(peek)
+            val groupKeyByEventKey = resolveGroupKeysForEntries(combined)
+
+            val activeCompositeGroups = HashSet<String>()
+            for (entry in batch) {
+                val gk = groupKeyByEventKey[entry.eventKey] ?: continue
+                if (isCompositeAtomicGroupKey(gk)) {
+                    activeCompositeGroups.add(gk)
+                }
+            }
+            if (activeCompositeGroups.isEmpty()) break
+
+            var lastCrossingIndex = -1
+            var expanded = true
+            while (expanded) {
+                expanded = false
+                for (i in peek.indices) {
+                    val gk = groupKeyByEventKey[peek[i].eventKey] ?: continue
+                    if (gk in activeCompositeGroups && i > lastCrossingIndex) {
+                        for (j in (lastCrossingIndex + 1)..i) {
+                            val includedKey = groupKeyByEventKey[peek[j].eventKey] ?: continue
+                            if (isCompositeAtomicGroupKey(includedKey)) {
+                                activeCompositeGroups.add(includedKey)
+                            }
+                        }
+                        lastCrossingIndex = i
+                        expanded = true
+                    }
+                }
+            }
+            if (lastCrossingIndex < 0) break
+
+            batch.addAll(peek.subList(0, lastCrossingIndex + 1))
+            if (lastCrossingIndex < peek.lastIndex || peek.size < batchSize) {
+                break
+            }
+        }
+        return batch
+    }
+
+    private fun resolveGroupKeysForEntries(entries: List<LanSyncLogEntity>): Map<String, String> {
+        val candidates = ArrayList<Pair<LanLogItem, SyncLogLine>>(entries.size)
+        for (entry in entries) {
+            val line = SyncLogLine.fromJsonLine(entry.lineJson) ?: continue
+            if (SyncTableRegistry.BY_TABLE_NAME[line.table] == null) continue
+            candidates.add(
+                LanLogItem(
+                    eventKey = entry.eventKey,
+                    originDeviceId = entry.originDeviceId,
+                    originSeq = entry.lanSeq,
+                    lineJson = entry.lineJson
+                ) to line
+            )
+        }
+        val grouped = LanAtomicOperationHelper.groupAtomicOperations(candidates)
+        val result = HashMap<String, String>(candidates.size)
+        for ((groupKey, pairs) in grouped) {
+            for ((item, _) in pairs) {
+                result[item.eventKey] = groupKey
+            }
+        }
+        return result
+    }
+
+    private fun isCompositeAtomicGroupKey(groupKey: String): Boolean =
+        groupKey.startsWith("sale:") ||
+            groupKey.startsWith("return:") ||
+            groupKey.startsWith("purchase:") ||
+            groupKey.startsWith("order:") ||
+            groupKey.startsWith("count:")
 
     companion object {
         const val DEFAULT_BATCH_SIZE = 250

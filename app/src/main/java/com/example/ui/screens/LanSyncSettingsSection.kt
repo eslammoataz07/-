@@ -151,22 +151,23 @@ fun LanSyncSettingsSection(
             isBusy = true
             errorMessageAr = null
             scope.launch {
-                val host = discoveredHub?.host ?: prefs.pairedHubHost
-                val port = discoveredHub?.port ?: prefs.pairedHubPort
-                val fp = prefs.pairedHubFingerprint
-                if (host.isNullOrBlank() || fp.isNullOrBlank()) {
-                    errorMessageAr = "تعذّر العثور على عنوان الجهاز الرئيسي على الواي فاي."
+                if (prefs.needsInitialSnapshot) {
+                    errorMessageAr = "يلزم استكمال تنزيل نسخة المتجر الكاملة أولاً قبل المزامنة التزايدية."
                     isBusy = false
                     return@launch
                 }
-                val client = LanTlsClient(
-                    host = host,
-                    port = port,
-                    pinnedFingerprintSha256 = fp
-                )
-                val res = coordinator.syncWithHub(client)
-                statusMessageAr = res.messageAr
-                errorMessageAr = if (res.ok) null else res.messageAr
+                val fresh = discoveredHub
+                if (fresh != null) {
+                    prefs.pairedHubHost = fresh.host
+                    prefs.pairedHubPort = fresh.port
+                }
+                val res = app.lanPeerAutoSyncController.triggerSyncOnce(rediscoverOnFailure = true)
+                if (res == null) {
+                    errorMessageAr = "تعذّر العثور على عنوان الجهاز الرئيسي على الواي فاي."
+                } else {
+                    statusMessageAr = res.messageAr
+                    errorMessageAr = if (res.ok) null else res.messageAr
+                }
                 lastSyncAtMs = prefs.lastSyncAtMs
                 isBusy = false
             }

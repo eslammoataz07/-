@@ -6,6 +6,7 @@ import androidx.test.core.app.ApplicationProvider
 import com.example.MatgariApp
 import com.example.cloud.SyncEngine
 import com.example.cloud.SyncKeyStore
+import com.example.cloud.SyncLogLine
 import com.example.cloud.SyncTableRegistry
 import com.example.data.local.AppDatabase
 import com.example.data.model.AccountEntity
@@ -13,6 +14,7 @@ import com.example.data.model.CategoryEntity
 import com.example.data.model.CustomerEntity
 import com.example.data.model.LanDeviceRole
 import com.example.data.model.LanRejectedOperationEntity
+import com.example.data.model.LanSyncLogEntity
 import com.example.data.model.Permissions
 import com.example.data.model.ProductEntity
 import com.example.data.model.SaleEntity
@@ -24,8 +26,16 @@ import com.example.data.model.UserRole
 import com.example.data.repository.StoreRepository
 import com.example.ui.MainViewModel
 import com.example.util.SecurityUtils
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -39,6 +49,8 @@ import org.robolectric.annotation.Config
 import java.io.File
 import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * اختبارات موثوقية وتقوية المزامنة المحلية (LAN) وحماية البيانات:
@@ -551,7 +563,7 @@ class LanReliabilityAndHardeningTest {
             val resetRes = vm.executeResetOperationalData("9514")
             assertTrue("يجب إيقاف التصفير عند فشل النسخة الاحتياطية", resetRes.isFailure)
             assertTrue(
-                "يجب عرض سبب عربي واضح",
+                "يجب عرض سبب عربي واضح (actual=${vm.snackbarMessage.value}, err=${resetRes.exceptionOrNull()?.message})",
                 vm.snackbarMessage.value?.contains("النسخة الاحتياطية الوقائية فشلت") == true
             )
             assertNotNull(
@@ -639,5 +651,295 @@ class LanReliabilityAndHardeningTest {
         assertEquals(LanRejectedOperationEntity.STATUS_PENDING, rej!!.status)
         assertEquals(1, rej.itemCount)
         assertEquals("[]", rej.itemsJson)
+    }
+
+    @Test
+    fun pushBatching_keepsInvoiceIntactAcrossBatchBoundary_evenWhenExceeding250() = runBlocking {
+        val hub = createNode("hub_batch", "جهاز المدير", initialIndex = 1)
+        val (admin, _, prod) = seedStore(hub, productPrice = 50.0, stock = 100.0)
+
+        val peer = createNode("peer_batch", "كاشير دفعات")
+        peer.db.syncDao().setDeviceId(peer.id)
+        pairPeer(hub, peer, LanDeviceRole.ADMIN)
+        assertTrue(peer.coordinator.pullAndApplyInitialSnapshot(inMemoryTransport(hub), false).ok)
+
+        peer.activeUserId = admin.id
+        peer.db.syncDao().setActiveUserId(admin.id)
+
+        // Seed 247 preceding single-row entries so the following multi-row sale starts right before 250
+        // and crosses the 250-item batch boundary.
+        for (i in 1..247) {
+            peer.db.categoryDao().insertCategory(
+                CategoryEntity(id = "cat_pad_$i", name = "تصنيف $i")
+            )
+        }
+
+        // Create a complete invoice with 3 items (sale + 3 sale_items + 3 stock_movements + financial tx + customer ledger)
+        val saleId = "sale_boundary_250"
+        val unitTotal = 50.0 * 2.0
+        val grandTotal = unitTotal * 3.0
+        val sale = SaleEntity(
+            id = saleId,
+            invoiceNumber = 90001L,
+            customerId = "cust_1",
+            customerName = "أحمد عميل",
+            totalAmount = grandTotal,
+            finalAmount = grandTotal,
+            paidAmount = grandTotal / 2.0,
+            remainingAmount = grandTotal / 2.0,
+            paidAtSale = grandTotal / 2.0,
+            creditAtSale = grandTotal / 2.0,
+            paymentMethod = "نقدي + آجل",
+            accountId = "acc_cash",
+            userId = admin.id,
+            userName = "مدير",
+            createdAt = nowMs
+        )
+        val items = (1..3).map { idx ->
+            SaleItemEntity(
+                id = "si_boundary_$idx",
+                saleId = saleId,
+                productId = prod.id,
+                productName = prod.name,
+                unitPrice = prod.sellPrice,
+                buyCost = prod.buyPrice,
+                quantity = 2.0,
+                subtotal = unitTotal
+            )
+        }
+        peer.repo.createSale(sale, items, emptyMap(), admin)
+
+        // Add one more trailing entry after the sale so there are items past the invoice boundary
+        peer.db.categoryDao().insertCategory(CategoryEntity(id = "cat_after_boundary", name = "تصنيف لاحق"))
+
+        val recordedPushBatches = mutableListOf<List<LanLogItem>>()
+        val recordingTransport = object : LanClientTransport {
+            override suspend fun send(request: LanRequest): LanResponse {
+                if (request.command == LanCommand.PUSH) {
+                    recordedPushBatches.add(request.items)
+                }
+                return hub.coordinator.handleHubRequest(request)
+            }
+        }
+
+        val syncRes = peer.coordinator.syncWithHub(recordingTransport)
+        assertTrue("فشلت المزامنة: ${syncRes.messageAr}", syncRes.ok)
+        assertTrue("يجب إرسال دفعة PUSH واحدة على الأقل", recordedPushBatches.isNotEmpty())
+
+        // Locate all PUSH batches that contain ANY row belonging to sale_boundary_250
+        val batchesContainingSale = recordedPushBatches.mapIndexedNotNull { idx, batchItems ->
+            val saleRows = batchItems.mapNotNull { SyncLogLine.fromJsonLine(it.lineJson) }.filter { line ->
+                (line.table == SyncTableRegistry.TABLE_SALES && line.id == saleId) ||
+                    (line.table == SyncTableRegistry.TABLE_SALE_ITEMS && line.payload?.optString("saleId") == saleId) ||
+                    (line.table == SyncTableRegistry.TABLE_STOCK_MOVEMENTS && line.payload?.optString("referenceId") == saleId) ||
+                    (line.table == SyncTableRegistry.TABLE_FINANCIAL_TRANSACTIONS && line.payload?.optString("referenceId") == saleId) ||
+                    (line.table == SyncTableRegistry.TABLE_CUSTOMER_LEDGER && line.payload?.optString("refId") == saleId)
+            }
+            if (saleRows.isNotEmpty()) idx to saleRows else null
+        }
+
+        assertEquals(
+            "يجب ألا تُقسم الفاتورة وأصنافها وحركاتها على أكثر من دفعة PUSH واحدة",
+            1,
+            batchesContainingSale.size
+        )
+        val (saleBatchIdx, saleBatchRows) = batchesContainingSale.first()
+        val saleBatchSize = recordedPushBatches[saleBatchIdx].size
+        assertTrue(
+            "يجب أن تتجاوز الدفعة الأولى 250 لإبقاء الفاتورة كاملة دون تقسيم (size=$saleBatchSize)",
+            saleBatchSize > 250
+        )
+        assertTrue(
+            "يجب أن تحتوي الدفعة على رأس الفاتورة وكل أصنافها وحركاتها (>= 9 سجل، فعلي=${saleBatchRows.size})",
+            saleBatchRows.size >= 9
+        )
+        assertNotNull(hub.db.saleDao().getSaleById(saleId))
+        assertEquals(3, hub.db.saleDao().getItemsForSaleSync(saleId).size)
+        assertEquals(94.0, hub.db.productDao().getProductById("prod_1")!!.currentStock, 0.001)
+    }
+
+    @Test
+    fun autoSyncController_doesNotCancelInFlightSync_andRunsFollowUpCycleForChangesDuringSync() = runBlocking {
+        val hub = createNode("hub_slow", "جهاز المدير", initialIndex = 1)
+        val (admin, _, _) = seedStore(hub, productPrice = 100.0, stock = 10.0)
+
+        val peer = createNode("peer_slow", "كاشير متتابع")
+        peer.db.syncDao().setDeviceId(peer.id)
+        pairPeer(hub, peer, LanDeviceRole.ADMIN)
+        assertTrue(peer.coordinator.pullAndApplyInitialSnapshot(inMemoryTransport(hub), false).ok)
+
+        peer.activeUserId = admin.id
+        peer.db.syncDao().setActiveUserId(admin.id)
+
+        // First local change before Cycle #1 starts
+        peer.db.categoryDao().insertCategory(CategoryEntity(id = "cat_first_change", name = "تغيير أول"))
+
+        val cycle1PushStarted = CompletableDeferred<Unit>()
+        val releaseCycle1 = CompletableDeferred<Unit>()
+        val cycle2PushDone = CompletableDeferred<Unit>()
+        val pushCallCount = AtomicInteger(0)
+        val cycle1WasCancelled = AtomicBoolean(false)
+
+        val controllerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val controller = LanPeerAutoSyncController(
+                appContext = app,
+                prefs = peer.prefs,
+                coordinator = peer.coordinator,
+                scope = controllerScope,
+                transportFactory = { _, _, _ ->
+                    object : LanClientTransport {
+                        override suspend fun send(request: LanRequest): LanResponse {
+                            if (request.command == LanCommand.PUSH) {
+                                val callNum = pushCallCount.incrementAndGet()
+                                if (callNum == 1) {
+                                    cycle1PushStarted.complete(Unit)
+                                    try {
+                                        releaseCycle1.await()
+                                    } catch (ce: CancellationException) {
+                                        cycle1WasCancelled.set(true)
+                                        throw ce
+                                    }
+                                    return hub.coordinator.handleHubRequest(request)
+                                }
+                                val resp = hub.coordinator.handleHubRequest(request)
+                                if (callNum >= 2) {
+                                    cycle2PushDone.complete(Unit)
+                                }
+                                return resp
+                            }
+                            return hub.coordinator.handleHubRequest(request)
+                        }
+                    }
+                },
+                debounceDelayMs = 40L,
+                periodicIntervalMs = 60_000L
+            )
+
+            // Trigger debounce -> Cycle #1 starts
+            controller.onLocalTableChanged()
+            withTimeout(5_000L) {
+                cycle1PushStarted.await()
+            }
+
+            // Emit multiple consecutive local changes WHILE slow Cycle #1 is in-flight
+            peer.db.categoryDao().insertCategory(CategoryEntity(id = "cat_during_sync_1", name = "أثناء المزامنة 1"))
+            controller.onLocalTableChanged()
+            delay(15L)
+            peer.db.categoryDao().insertCategory(CategoryEntity(id = "cat_during_sync_2", name = "أثناء المزامنة 2"))
+            controller.onLocalTableChanged()
+            delay(15L)
+            peer.db.categoryDao().insertCategory(CategoryEntity(id = "cat_during_sync_3", name = "أثناء المزامنة 3"))
+            controller.onLocalTableChanged()
+
+            // Wait longer than debounceDelayMs while Cycle #1 is still blocked
+            delay(80L)
+            assertFalse("ممنوع إلغاء دورة المزامنة الجارية بسبب debounce", cycle1WasCancelled.get())
+
+            // Allow Cycle #1 to complete -> Cycle #2 MUST start automatically and deliver the new changes
+            releaseCycle1.complete(Unit)
+            withTimeout(5_000L) {
+                cycle2PushDone.await()
+            }
+            // Give Cycle #2 a brief moment to finish applying/acknowledging
+            delay(100L)
+
+            assertFalse("يجب ألا تُلغى دورة المزامنة الأولى", cycle1WasCancelled.get())
+            assertTrue("يجب تشغيل دورة مزامنة ثانية على الأقل", pushCallCount.get() >= 2)
+
+            val hubCats = hub.db.categoryDao().getAllCategories().first().map { it.id }.toSet()
+            assertTrue("يجب وصول التغيير الأول", "cat_first_change" in hubCats)
+            assertTrue("يجب وصول التغيير أثناء المزامنة 1", "cat_during_sync_1" in hubCats)
+            assertTrue("يجب وصول التغيير أثناء المزامنة 2", "cat_during_sync_2" in hubCats)
+            assertTrue("يجب وصول التغيير أثناء المزامنة 3", "cat_during_sync_3" in hubCats)
+        } finally {
+            controllerScope.cancel()
+        }
+    }
+
+    @Test
+    fun pushBatching_keepsInterleavedOperationsIntactAcrossBoundary() = runBlocking {
+        val hub = createNode("hub_interleave", "جهاز المدير", initialIndex = 1)
+        val (admin, _, prod) = seedStore(hub, productPrice = 50.0, stock = 100.0)
+
+        val peer = createNode("peer_interleave", "كاشير متداخل")
+        peer.db.syncDao().setDeviceId(peer.id)
+        pairPeer(hub, peer, LanDeviceRole.ADMIN)
+        assertTrue(peer.coordinator.pullAndApplyInitialSnapshot(inMemoryTransport(hub), false).ok)
+
+        peer.activeUserId = admin.id
+        peer.db.syncDao().setActiveUserId(admin.id)
+
+        // Seed 249 rows so S1 starts at row 250 (inside initial batch), then interleave S2 and S1 across 251..253
+        val dao = peer.db.lanSyncDao()
+        var seq = 1L
+        suspend fun insertLog(table: String, id: String, payloadJson: String) {
+            val line = SyncLogLine(
+                table = table,
+                id = id,
+                op = "UPSERT",
+                hlc = "${nowMs + seq}:0001:${peer.id}",
+                deviceId = peer.id,
+                updatedAt = nowMs + seq,
+                payload = org.json.JSONObject(payloadJson),
+                actorUserId = admin.id
+            ).toJsonLine()
+            dao.insertLogIgnore(
+                LanSyncLogEntity(
+                    eventKey = "ev_il_${peer.id}_$seq",
+                    originDeviceId = peer.id,
+                    originSeq = seq,
+                    lineJson = line,
+                    createdAt = nowMs + seq
+                )
+            )
+            seq++
+        }
+
+        for (i in 1..249) {
+            insertLog(
+                SyncTableRegistry.TABLE_CATEGORIES,
+                "cat_il_$i",
+                """{"id":"cat_il_$i","name":"تصنيف $i"}"""
+            )
+        }
+        // Row 250: S1 header (inside batch 1)
+        insertLog(SyncTableRegistry.TABLE_SALES, "sale_il_1", """{"id":"sale_il_1","invoiceNumber":111,"finalAmount":50.0,"paidAmount":50.0,"remainingAmount":0.0,"totalAmount":50.0,"paidAtSale":50.0,"creditAtSale":0.0,"paymentMethod":"نقدي","accountId":"acc_cash","userId":"${admin.id}","userName":"مدير","createdAt":$nowMs}""")
+        // Row 251: S2 header (inside peek)
+        insertLog(SyncTableRegistry.TABLE_SALES, "sale_il_2", """{"id":"sale_il_2","invoiceNumber":222,"finalAmount":50.0,"paidAmount":50.0,"remainingAmount":0.0,"totalAmount":50.0,"paidAtSale":50.0,"creditAtSale":0.0,"paymentMethod":"نقدي","accountId":"acc_cash","userId":"${admin.id}","userName":"مدير","createdAt":$nowMs}""")
+        // Row 252: S1 item (pulls S1 and S2 header into batch 1)
+        insertLog(SyncTableRegistry.TABLE_SALE_ITEMS, "si_il_1", """{"id":"si_il_1","saleId":"sale_il_1","productId":"${prod.id}","productName":"${prod.name}","unitPrice":50.0,"buyCost":20.0,"quantity":1.0,"subtotal":50.0}""")
+        // Row 253: S2 item (MUST also stay in batch 1 so S2 is not split!)
+        insertLog(SyncTableRegistry.TABLE_SALE_ITEMS, "si_il_2", """{"id":"si_il_2","saleId":"sale_il_2","productId":"${prod.id}","productName":"${prod.name}","unitPrice":50.0,"buyCost":20.0,"quantity":1.0,"subtotal":50.0}""")
+        // Row 254: trailing unrelated category
+        insertLog(SyncTableRegistry.TABLE_CATEGORIES, "cat_il_after", """{"id":"cat_il_after","name":"بعد"}""")
+
+        val recordedPushBatches = mutableListOf<List<LanLogItem>>()
+        val recordingTransport = object : LanClientTransport {
+            override suspend fun send(request: LanRequest): LanResponse {
+                if (request.command == LanCommand.PUSH) {
+                    recordedPushBatches.add(request.items)
+                }
+                return hub.coordinator.handleHubRequest(request)
+            }
+        }
+
+        val syncRes = peer.coordinator.syncWithHub(recordingTransport)
+        assertTrue("فشلت المزامنة: ${syncRes.messageAr}", syncRes.ok)
+
+        fun batchIndexesForSale(targetSaleId: String): List<Int> =
+            recordedPushBatches.mapIndexedNotNull { idx, items ->
+                val hit = items.mapNotNull { SyncLogLine.fromJsonLine(it.lineJson) }.any { line ->
+                    (line.table == SyncTableRegistry.TABLE_SALES && line.id == targetSaleId) ||
+                        (line.table == SyncTableRegistry.TABLE_SALE_ITEMS && line.payload?.optString("saleId") == targetSaleId)
+                }
+                if (hit) idx else null
+            }
+
+        assertEquals("يجب ألا تُقسم الفاتورة المتداخلة الأولى", listOf(0), batchIndexesForSale("sale_il_1"))
+        assertEquals("يجب ألا تُقسم الفاتورة المتداخلة الثانية", listOf(0), batchIndexesForSale("sale_il_2"))
+        assertTrue("يجب أن تتجاوز الدفعة الأولى 250", recordedPushBatches[0].size >= 253)
+        assertEquals(1, hub.db.saleDao().getItemsForSaleSync("sale_il_1").size)
+        assertEquals(1, hub.db.saleDao().getItemsForSaleSync("sale_il_2").size)
     }
 }
