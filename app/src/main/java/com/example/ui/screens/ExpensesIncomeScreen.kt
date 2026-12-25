@@ -477,15 +477,25 @@ fun AddExpenseDialog(
                 Text("تسجيل مصروف سريع 💸", style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold))
                 Spacer(modifier = Modifier.height(12.dp))
 
+                val parsedExpenseAmount = com.example.util.UnitPolicy.parseNonNegativeAmountOrNull(amountInput)
+                val expenseAmountError = when {
+                    amountInput.isBlank() -> null
+                    parsedExpenseAmount == null -> "صيغة المبلغ غير صالحة"
+                    parsedExpenseAmount <= 0.0 -> "مبلغ المصروف يجب أن يكون أكبر من الصفر"
+                    else -> null
+                }
+
                 // 1. Amount First
                 OutlinedTextField(
                     value = amountInput,
                     onValueChange = {
-                        amountInput = it
+                        amountInput = com.example.util.UnitPolicy.normalizeDecimalInput(it)
                         errorMessage = null
                     },
                     label = { Text("قيمة المبلغ ($currency) *") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    isError = expenseAmountError != null,
+                    supportingText = expenseAmountError?.let { err -> { Text(err) } },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     modifier = Modifier.fillMaxWidth().testTag("expense_amount_input"),
                     singleLine = true,
                     shape = RoundedCornerShape(10.dp)
@@ -570,11 +580,16 @@ fun AddExpenseDialog(
                     OutlinedButton(onClick = onDismiss, modifier = Modifier.weight(1f)) { Text("إلغاء") }
                     Button(
                         onClick = {
-                            val amt = amountInput.toDoubleOrNull() ?: 0.0
+                            val amt = parsedExpenseAmount
                             val finalCat = if (selectedCategory == "أخرى" && customCategory.isNotBlank()) customCategory else selectedCategory
                             if (selectedAccountId.isBlank() || accounts.none { it.id == selectedAccountId }) {
                                 errorMessage = "اختر الخزينة"
                                 onValidationError("اختر الخزينة")
+                                return@Button
+                            }
+                            if (amt == null) {
+                                errorMessage = "صيغة المبلغ غير صالحة"
+                                onValidationError("صيغة المبلغ غير صالحة")
                                 return@Button
                             }
                             if (amt <= 0.0) {
@@ -585,7 +600,7 @@ fun AddExpenseDialog(
                             errorMessage = null
                             onConfirm(finalCat, amt, selectedAccountId, notes)
                         },
-                        enabled = (amountInput.toDoubleOrNull() ?: 0.0) > 0,
+                        enabled = parsedExpenseAmount != null && parsedExpenseAmount > 0.0,
                         colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
                         modifier = Modifier.weight(1.8f).testTag("save_expense_button")
                     ) {
@@ -618,15 +633,25 @@ fun AddIncomeDialog(
                 Text("تسجيل إيراد سريع 💰", style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold))
                 Spacer(modifier = Modifier.height(12.dp))
 
+                val parsedIncomeAmount = com.example.util.UnitPolicy.parseNonNegativeAmountOrNull(amountInput)
+                val incomeAmountError = when {
+                    amountInput.isBlank() -> null
+                    parsedIncomeAmount == null -> "صيغة المبلغ غير صالحة"
+                    parsedIncomeAmount <= 0.0 -> "مبلغ الإيراد يجب أن يكون أكبر من الصفر"
+                    else -> null
+                }
+
                 // 1. Amount
                 OutlinedTextField(
                     value = amountInput,
                     onValueChange = {
-                        amountInput = it
+                        amountInput = com.example.util.UnitPolicy.normalizeDecimalInput(it)
                         errorMessage = null
                     },
                     label = { Text("قيمة الإيراد ($currency) *") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    isError = incomeAmountError != null,
+                    supportingText = incomeAmountError?.let { err -> { Text(err) } },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     modifier = Modifier.fillMaxWidth().testTag("income_amount_input"),
                     singleLine = true,
                     shape = RoundedCornerShape(10.dp)
@@ -710,10 +735,14 @@ fun AddIncomeDialog(
                     OutlinedButton(onClick = onDismiss, modifier = Modifier.weight(1f)) { Text("إلغاء") }
                     Button(
                         onClick = {
-                            val amt = amountInput.toDoubleOrNull() ?: 0.0
+                            val amt = parsedIncomeAmount
                             val finalSrc = if (selectedSource == "أخرى" && customSource.isNotBlank()) customSource else selectedSource
                             if (selectedAccountId.isBlank() || accounts.none { it.id == selectedAccountId }) {
                                 errorMessage = "اختر الخزينة"
+                                return@Button
+                            }
+                            if (amt == null) {
+                                errorMessage = "صيغة المبلغ غير صالحة"
                                 return@Button
                             }
                             if (amt <= 0.0) {
@@ -723,7 +752,7 @@ fun AddIncomeDialog(
                             errorMessage = null
                             onConfirm(finalSrc, amt, selectedAccountId, notes)
                         },
-                        enabled = (amountInput.toDoubleOrNull() ?: 0.0) > 0,
+                        enabled = parsedIncomeAmount != null && parsedIncomeAmount > 0.0,
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32)),
                         modifier = Modifier.weight(1.8f).testTag("save_income_button")
                     ) {

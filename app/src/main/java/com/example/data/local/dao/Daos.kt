@@ -1274,6 +1274,9 @@ interface PurchaseDao {
     @Query("SELECT * FROM purchase_items")
     suspend fun getAllPurchaseItemsSync(): List<PurchaseItemEntity>
 
+    @Query("SELECT * FROM purchase_items WHERE id = :id LIMIT 1")
+    suspend fun getPurchaseItemById(id: String): PurchaseItemEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertPurchaseItems(items: List<PurchaseItemEntity>)
 
@@ -1388,6 +1391,9 @@ interface ReturnDao {
 
     @Query("SELECT * FROM return_items")
     suspend fun getAllReturnItemsSync(): List<ReturnItemEntity>
+
+    @Query("SELECT * FROM return_items WHERE id = :id LIMIT 1")
+    suspend fun getReturnItemById(id: String): ReturnItemEntity?
 
     @Query("""
         SELECT return_items.* FROM return_items
@@ -1995,6 +2001,9 @@ interface InventoryCountDao {
     @Query("SELECT * FROM inventory_count_items")
     suspend fun getAllCountItemsSync(): List<InventoryCountItemEntity>
 
+    @Query("SELECT * FROM inventory_count_items WHERE id = :id LIMIT 1")
+    suspend fun getCountItemById(id: String): InventoryCountItemEntity?
+
     @Query("DELETE FROM inventory_counts")
     suspend fun deleteAllInventoryCounts()
 
@@ -2163,6 +2172,9 @@ interface OrderDao {
 
     @Query("SELECT * FROM order_items")
     suspend fun getAllOrderItemsSync(): List<OrderItemEntity>
+
+    @Query("SELECT * FROM order_items WHERE id = :id LIMIT 1")
+    suspend fun getOrderItemById(id: String): OrderItemEntity?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertOrderItems(items: List<OrderItemEntity>)
@@ -2393,6 +2405,9 @@ interface SaleItemMaterialDao {
 
     @Query("SELECT * FROM sale_item_materials")
     suspend fun getAllMaterialsSync(): List<SaleItemMaterialEntity>
+
+    @Query("SELECT * FROM sale_item_materials WHERE id = :id LIMIT 1")
+    suspend fun getMaterialById(id: String): SaleItemMaterialEntity?
 
     @Query("DELETE FROM sale_item_materials WHERE saleId = :saleId")
     suspend fun deleteMaterialsForSale(saleId: String)
@@ -2638,6 +2653,9 @@ interface OrderItemMaterialDao {
 
     @Query("SELECT * FROM order_item_materials")
     suspend fun getAllMaterialsSync(): List<OrderItemMaterialEntity>
+
+    @Query("SELECT * FROM order_item_materials WHERE id = :id LIMIT 1")
+    suspend fun getMaterialById(id: String): OrderItemMaterialEntity?
 
     @Query("SELECT * FROM order_item_materials WHERE orderId = :orderId")
     suspend fun getMaterialsForOrder(orderId: String): List<OrderItemMaterialEntity>
@@ -3041,6 +3059,16 @@ interface DamagedStockDao {
         WHERE kind = 'WRITE_OFF' AND createdAt >= :startTime AND createdAt <= :endTime
     """)
     suspend fun getWriteOffSummaryBetweenSync(startTime: Long, endTime: Long): DamagedWriteOffSummary
+
+    @Query("""
+        SELECT
+            COALESCE(SUM(quantity * unitCost), 0.0) AS totalLoss,
+            COUNT(*) AS entryCount,
+            COALESCE(SUM(quantity), 0.0) AS totalQty
+        FROM damaged_stock_entries
+        WHERE kind = 'WRITE_OFF' AND createdAt >= :startTime AND createdAt <= :endTime
+    """)
+    fun getWriteOffSummaryBetween(startTime: Long, endTime: Long): Flow<DamagedWriteOffSummary>
 
     @Query("""
         SELECT

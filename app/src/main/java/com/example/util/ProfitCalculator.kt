@@ -23,7 +23,9 @@ data class ProfitReportData(
     val totalCreditSales: Double,      // المبيعات الآجلة (المتبقي كدين)
     val invoiceCount: Int,
     val returnCount: Int,
-    val hasMissingCost: Boolean        // هل توجد أصناف بيعت بتكلفة شراء غير مسجلة (0)
+    val hasMissingCost: Boolean,       // هل توجد أصناف بيعت بتكلفة شراء غير مسجلة (0)
+    val damagedWriteOffLoss: Double = 0.0,
+    val damagedWriteOffCount: Int = 0
 )
 
 object ProfitCalculator {
@@ -38,7 +40,9 @@ object ProfitCalculator {
         products: List<ProductEntity> = emptyList(),
         periodStartTime: Long = 0L,
         periodEndTime: Long = Long.MAX_VALUE,
-        precomputedProductsById: Map<String, ProductEntity>? = null
+        precomputedProductsById: Map<String, ProductEntity>? = null,
+        damagedWriteOffLoss: Double = 0.0,
+        damagedWriteOffCount: Int = 0
     ): ProfitReportData {
         val productsById = precomputedProductsById ?: products.associateBy { it.id }
         val activeSales = periodSales.filter { it.status != SaleStatus.VOIDED.name }
@@ -135,10 +139,11 @@ object ProfitCalculator {
         val netCogs = round2(soldCostSum - returnedCostSum)
         val grossProfit = round2(netRevenue - netCogs)
 
-        // 5. Operating Expenses & Other Incomes
+        // 5. Operating Expenses, Other Incomes & Damaged Write-Off Losses
         val expensesSum = round2(periodExpenses.sumOf { it.amount })
         val incomesSum = round2(periodIncomes.sumOf { it.amount })
-        val netProfit = round2(grossProfit + incomesSum - expensesSum)
+        val writeOffLoss = round2(damagedWriteOffLoss.coerceAtLeast(0.0))
+        val netProfit = round2(grossProfit + incomesSum - expensesSum - writeOffLoss)
 
         return ProfitReportData(
             grossSales = round2(grossSalesSum),
@@ -157,7 +162,9 @@ object ProfitCalculator {
             totalCreditSales = round2(totalCredit),
             invoiceCount = invoiceCount,
             returnCount = returnCount,
-            hasMissingCost = hasMissing
+            hasMissingCost = hasMissing,
+            damagedWriteOffLoss = writeOffLoss,
+            damagedWriteOffCount = damagedWriteOffCount
         )
     }
 

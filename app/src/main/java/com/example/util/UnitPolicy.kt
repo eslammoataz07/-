@@ -135,4 +135,18 @@ object UnitPolicy {
         if (!allowDecimals && hasFractionalPart(rounded)) return null
         return rounded
     }
+
+    /**
+     * يحلّل المبلغ المدخل (مع تطبيع الأرقام العربية/الفارسية والفاصلة العشرية)،
+     * أو يرجع null إذا كان النص غير صالح أو سالباً أو غير منتهٍ، بدون تحويل الإدخال الخاطئ إلى صفر.
+     */
+    fun parseNonNegativeAmountOrNull(raw: String): Double? {
+        val normalized = normalizeDecimalInput(raw)
+        if (normalized.isEmpty()) return null
+        val candidate = if (normalized.startsWith(".")) "0$normalized" else normalized
+        if (!Regex("^[0-9]+(\\.[0-9]+)?$").matches(candidate)) return null
+        val parsed = candidate.toDoubleOrNull() ?: return null
+        if (parsed.isNaN() || parsed.isInfinite() || parsed < 0.0) return null
+        return parsed
+    }
 }

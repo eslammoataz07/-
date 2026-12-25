@@ -10,6 +10,7 @@ import com.example.data.model.ItemType
 import com.example.data.model.Permissions
 import com.example.data.model.StockMovementEntity
 import com.example.data.model.StockMovementType
+import com.example.data.model.SyncStateEntity
 import com.example.data.model.UserEntity
 import com.example.util.UnitPolicy
 import com.example.util.round2
@@ -97,7 +98,7 @@ internal class StoreDamagedStockDelegate(
         val normalizedReason = DamagedStockReason.fromString(reason).name
         val unitCost = round2(product.buyPrice.coerceAtLeast(0.0))
         val newStock = UnitPolicy.roundQty(product.currentStock - qty)
-        val resolvedDeviceId = deviceId.ifBlank { db.syncDao().getStateValue("local_device_id") ?: "" }
+        val resolvedDeviceId = deviceId.ifBlank { db.syncDao().getStateValue(SyncStateEntity.KEY_DEVICE_ID) ?: "" }
 
         val entry = DamagedStockEntryEntity(
             id = entryId,
@@ -182,7 +183,7 @@ internal class StoreDamagedStockDelegate(
         val unitCost = round2((source?.unitCost ?: avgCost).coerceAtLeast(0.0))
         val now = System.currentTimeMillis()
         val newStock = UnitPolicy.roundQty(product.currentStock + qty)
-        val resolvedDeviceId = deviceId.ifBlank { db.syncDao().getStateValue("local_device_id") ?: "" }
+        val resolvedDeviceId = deviceId.ifBlank { db.syncDao().getStateValue(SyncStateEntity.KEY_DEVICE_ID) ?: "" }
 
         val entry = DamagedStockEntryEntity(
             id = entryId,
@@ -268,7 +269,7 @@ internal class StoreDamagedStockDelegate(
         val loss = round2(qty * unitCost)
         val normalizedReason = DamagedStockReason.fromString(reason.ifBlank { source?.reason ?: "" }).name
         val now = System.currentTimeMillis()
-        val resolvedDeviceId = deviceId.ifBlank { db.syncDao().getStateValue("local_device_id") ?: "" }
+        val resolvedDeviceId = deviceId.ifBlank { db.syncDao().getStateValue(SyncStateEntity.KEY_DEVICE_ID) ?: "" }
 
         val entry = DamagedStockEntryEntity(
             id = entryId,

@@ -1526,6 +1526,20 @@ fun ProductFormDialog(
         }
     }
 
+    val parsedBuyPrice = if (itemType == ItemType.SERVICE.name) calculatedRecipeCost
+        else com.example.util.UnitPolicy.parseNonNegativeAmountOrNull(buyPrice)
+    val parsedSellPrice = com.example.util.UnitPolicy.parseNonNegativeAmountOrNull(sellPrice)
+    val parsedWholesalePrice = com.example.util.UnitPolicy.parseNonNegativeAmountOrNull(wholesalePrice)
+    val buyPriceError = if (itemType != ItemType.SERVICE.name && buyPrice.isNotBlank() && parsedBuyPrice == null) {
+        "صيغة سعر الشراء غير صالحة"
+    } else null
+    val sellPriceError = if (itemType != ItemType.MATERIAL.name && sellPrice.isNotBlank() && parsedSellPrice == null) {
+        "صيغة سعر البيع غير صالحة"
+    } else null
+    val wholesalePriceError = if (itemType == ItemType.PRODUCT.name && wholesalePrice.isNotBlank() && parsedWholesalePrice == null) {
+        "صيغة سعر الجملة غير صالحة"
+    } else null
+
     val parsedCurrentStock = if (itemType == ItemType.SERVICE.name) 0.0
         else com.example.util.UnitPolicy.parseQtyOrNull(currentStock.ifBlank { "0" }, allowDecimals = allowDecimalQty)
     val parsedMinStock = if (itemType == ItemType.SERVICE.name) 0.0
@@ -1656,9 +1670,11 @@ fun ProductFormDialog(
                         item {
                             OutlinedTextField(
                                 value = sellPrice,
-                                onValueChange = { sellPrice = it },
+                                onValueChange = { sellPrice = com.example.util.UnitPolicy.normalizeDecimalInput(it) },
                                 label = { Text("سعر البيع الافتراضي للخدمة ($currency) *") },
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                isError = sellPriceError != null,
+                                supportingText = sellPriceError?.let { err -> { Text(err) } },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                 modifier = Modifier.fillMaxWidth().testTag("product_sell_price_input"),
                                 singleLine = true
                             )
@@ -1753,7 +1769,7 @@ fun ProductFormDialog(
                                             Text("إجمالي تكلفة الخامات للوحدة:", style = MaterialTheme.typography.labelMedium)
                                             Text(String.format(Locale.US, "%.2f %s", calculatedRecipeCost, currency), fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
                                         }
-                                        val sPrice = sellPrice.toDoubleOrNull() ?: 0.0
+                                        val sPrice = parsedSellPrice ?: 0.0
                                         if (sPrice > 0) {
                                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                                 Text("الربح المقدر للوحدة:", style = MaterialTheme.typography.labelMedium)
@@ -1816,8 +1832,10 @@ fun ProductFormDialog(
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedTextField(
                                     value = buyPrice,
-                                    onValueChange = { buyPrice = it },
+                                    onValueChange = { buyPrice = com.example.util.UnitPolicy.normalizeDecimalInput(it) },
                                     label = { Text("تكلفة الوحدة ($currency) *") },
+                                    isError = buyPriceError != null,
+                                    supportingText = buyPriceError?.let { err -> { Text(err) } },
                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                     modifier = Modifier.weight(1f).testTag("product_buy_price_input"),
                                     singleLine = true
@@ -1886,16 +1904,20 @@ fun ProductFormDialog(
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedTextField(
                                     value = sellPrice,
-                                    onValueChange = { sellPrice = it },
+                                    onValueChange = { sellPrice = com.example.util.UnitPolicy.normalizeDecimalInput(it) },
                                     label = { Text("سعر البيع ($currency) *") },
+                                    isError = sellPriceError != null,
+                                    supportingText = sellPriceError?.let { err -> { Text(err) } },
                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                     modifier = Modifier.weight(1f).testTag("product_sell_price_input"),
                                     singleLine = true
                                 )
                                 OutlinedTextField(
                                     value = buyPrice,
-                                    onValueChange = { buyPrice = it },
+                                    onValueChange = { buyPrice = com.example.util.UnitPolicy.normalizeDecimalInput(it) },
                                     label = { Text("سعر الشراء / التكلفة") },
+                                    isError = buyPriceError != null,
+                                    supportingText = buyPriceError?.let { err -> { Text(err) } },
                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                     modifier = Modifier.weight(1f).testTag("product_buy_price_input"),
                                     singleLine = true
@@ -2032,8 +2054,10 @@ fun ProductFormDialog(
                                     )
                                     OutlinedTextField(
                                         value = wholesalePrice,
-                                        onValueChange = { wholesalePrice = it },
+                                        onValueChange = { wholesalePrice = com.example.util.UnitPolicy.normalizeDecimalInput(it) },
                                         label = { Text("سعر الجملة") },
+                                        isError = wholesalePriceError != null,
+                                        supportingText = wholesalePriceError?.let { err -> { Text(err) } },
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                         modifier = Modifier.weight(1f),
                                         singleLine = true
@@ -2077,8 +2101,8 @@ fun ProductFormDialog(
                     Button(
                         onClick = {
                             if (name.isBlank()) return@Button
-                            if (stockValidationError != null || minStockValidationError != null) return@Button
-                            val costPrice = if (itemType == ItemType.SERVICE.name) calculatedRecipeCost else (buyPrice.toDoubleOrNull() ?: 0.0)
+                            if (stockValidationError != null || minStockValidationError != null || buyPriceError != null || sellPriceError != null || wholesalePriceError != null) return@Button
+                            val costPrice = if (itemType == ItemType.SERVICE.name) calculatedRecipeCost else (parsedBuyPrice ?: 0.0)
                             val finalUnit = unit.trim().ifBlank { if (itemType == ItemType.MATERIAL.name) "ورقة" else "قطعة" }
                             val finalAllowDecimal = if (itemType == ItemType.SERVICE.name) false else allowDecimalQty
                             val updated = product.copy(
@@ -2087,8 +2111,8 @@ fun ProductFormDialog(
                                 barcode = barcode.trim(),
                                 categoryId = selectedCategoryId,
                                 buyPrice = costPrice,
-                                sellPrice = sellPrice.toDoubleOrNull() ?: 0.0,
-                                wholesalePrice = wholesalePrice.toDoubleOrNull() ?: 0.0,
+                                sellPrice = if (itemType == ItemType.MATERIAL.name) 0.0 else (parsedSellPrice ?: 0.0),
+                                wholesalePrice = if (itemType == ItemType.PRODUCT.name) (parsedWholesalePrice ?: 0.0) else 0.0,
                                 currentStock = if (itemType == ItemType.SERVICE.name) 0.0 else (parsedCurrentStock ?: product.currentStock),
                                 minStock = if (itemType == ItemType.SERVICE.name) 0.0 else (parsedMinStock ?: 5.0),
                                 unit = finalUnit,
@@ -2099,7 +2123,7 @@ fun ProductFormDialog(
                             )
                             onSaveWithRecipe(updated, recipeList)
                         },
-                        enabled = name.isNotBlank() && stockValidationError == null && minStockValidationError == null,
+                        enabled = name.isNotBlank() && stockValidationError == null && minStockValidationError == null && buyPriceError == null && sellPriceError == null && wholesalePriceError == null,
                         modifier = Modifier.weight(2f).testTag("save_product_button")
                     ) {
                         Text(if (isNew) "حفظ الصنف" else "تحديث الصنف")

@@ -2709,10 +2709,10 @@ class StoreRepository(
      * - Store settings and business configurations
      * - Default cash account (reset to 0.0 balance)
      */
-    suspend fun clearOperationalData(currentUser: UserEntity?) {
+    suspend fun clearOperationalData(currentUser: UserEntity?, propagateToOtherDevices: Boolean = false) {
         requireAuthorizedActor(currentUser, Permissions.DATA_WIPE, "مسح وتصفير بيانات المتجر")
         com.example.util.BackupHelper.backupMutex.withLock {
-            clearOperationalDataInternal()
+            clearOperationalDataInternal(propagateToOtherDevices = propagateToOtherDevices)
         }
         onAllBiometricsReset?.invoke()
         com.example.core.security.BiometricSettingsManager.peekInstance()?.clearAllPatterns()
@@ -2721,10 +2721,10 @@ class StoreRepository(
         com.example.util.scan.PosPrefs.clearIfInitialized()
     }
 
-    suspend fun clearAllData(currentUser: UserEntity?) {
+    suspend fun clearAllData(currentUser: UserEntity?, propagateToOtherDevices: Boolean = false) {
         requireAuthorizedActor(currentUser, Permissions.DATA_WIPE, "مسح وتصفير بيانات المتجر")
         com.example.util.BackupHelper.backupMutex.withLock {
-            clearOperationalDataInternal()
+            clearOperationalDataInternal(propagateToOtherDevices = propagateToOtherDevices)
         }
         onAllBiometricsReset?.invoke()
         com.example.core.security.BiometricSettingsManager.peekInstance()?.clearAllPatterns()
@@ -2733,76 +2733,100 @@ class StoreRepository(
         com.example.util.scan.PosPrefs.clearIfInitialized()
     }
 
-    private suspend fun clearOperationalDataInternal() = db.withTransaction {
-        // Operational records
-        db.saleDao().deleteAllSaleItems()
-        db.saleDao().deleteAllSales()
-        db.purchaseDao().deleteAllPurchaseItems()
-        db.purchaseDao().deleteAllPurchases()
-        db.returnDao().deleteAllReturnItems()
-        db.returnDao().deleteAllReturns()
-        db.shipmentDao().deleteAllShipments()
-        db.orderItemMaterialDao().deleteAll()
-        db.noteDao().deleteAll()
-        db.mediaDao().deleteAllAssets()
-        db.mediaDao().deleteAllLocalStates()
-        db.orderDao().deleteAllOrderItems()
-        db.orderDao().deleteAllOrders()
-        db.stockMovementDao().deleteAllStockMovements()
-        db.damagedStockDao().deleteAllEntries()
-        db.inventoryCountDao().deleteAllInventoryCountItems()
-        db.inventoryCountDao().deleteAllInventoryCounts()
-        db.inventoryCountDao().deleteAllDraftItems()
-        db.inventoryCountDao().deleteAllDrafts()
-        db.accountDao().deleteAllTransactions()
-        db.expenseDao().deleteAllExpenses()
-        db.incomeDao().deleteAllIncomes()
-        db.productDao().deleteAllProducts()
-        db.categoryDao().deleteAllCategories()
-        db.serviceRecipeItemDao().deleteAll()
-        db.saleItemMaterialDao().deleteAll()
-        db.customerDao().deleteAllCustomers()
-        db.supplierDao().deleteAllSuppliers()
-        db.customerLedgerDao().deleteAll()
-        db.supplierLedgerDao().deleteAll()
-        db.auditLogDao().deleteAllAuditLogs()
+    private suspend fun clearOperationalDataInternal(propagateToOtherDevices: Boolean = false) = db.withTransaction {
+        val wasApplyingRemote = db.syncDao().getStateValue(SyncStateEntity.KEY_APPLYING_REMOTE) == "1"
+        if (!propagateToOtherDevices) {
+            db.syncDao().setApplyingRemote(true)
+        }
+        try {
+            // Operational records
+            db.saleDao().deleteAllSaleItems()
+            db.saleDao().deleteAllSales()
+            db.purchaseDao().deleteAllPurchaseItems()
+            db.purchaseDao().deleteAllPurchases()
+            db.returnDao().deleteAllReturnItems()
+            db.returnDao().deleteAllReturns()
+            db.shipmentDao().deleteAllShipments()
+            db.orderItemMaterialDao().deleteAll()
+            db.noteDao().deleteAll()
+            db.mediaDao().deleteAllAssets()
+            db.mediaDao().deleteAllLocalStates()
+            db.orderDao().deleteAllOrderItems()
+            db.orderDao().deleteAllOrders()
+            db.stockMovementDao().deleteAllStockMovements()
+            db.damagedStockDao().deleteAllEntries()
+            db.inventoryCountDao().deleteAllInventoryCountItems()
+            db.inventoryCountDao().deleteAllInventoryCounts()
+            db.inventoryCountDao().deleteAllDraftItems()
+            db.inventoryCountDao().deleteAllDrafts()
+            db.accountDao().deleteAllTransactions()
+            db.expenseDao().deleteAllExpenses()
+            db.incomeDao().deleteAllIncomes()
+            db.productDao().deleteAllProducts()
+            db.categoryDao().deleteAllCategories()
+            db.serviceRecipeItemDao().deleteAll()
+            db.saleItemMaterialDao().deleteAll()
+            db.customerDao().deleteAllCustomers()
+            db.supplierDao().deleteAllSuppliers()
+            db.customerLedgerDao().deleteAll()
+            db.supplierLedgerDao().deleteAll()
+            db.auditLogDao().deleteAllAuditLogs()
 
-        // Reset treasury accounts: delete secondary accounts and reset cash drawer to 0.0
-        db.accountDao().deleteNonDefaultAccounts()
-        val cashAccount = db.accountDao().getAccountById("acc_cash")
-        if (cashAccount != null) {
-            db.accountDao().updateAccount(cashAccount.copy(balance = 0.0))
-        } else {
-            db.accountDao().insertAccount(
-                AccountEntity(
-                    id = "acc_cash",
-                    name = "الخزينة الرئيسية (كاش)",
-                    type = AccountType.CASH_DRAWER.name,
-                    balance = 0.0,
-                    isDefault = true
+            // Reset treasury accounts: delete secondary accounts and reset cash drawer to 0.0
+            db.accountDao().deleteNonDefaultAccounts()
+            val cashAccount = db.accountDao().getAccountById("acc_cash")
+            if (cashAccount != null) {
+                db.accountDao().updateAccount(cashAccount.copy(balance = 0.0))
+            } else {
+                db.accountDao().insertAccount(
+                    AccountEntity(
+                        id = "acc_cash",
+                        name = "الخزينة الرئيسية (كاش)",
+                        type = AccountType.CASH_DRAWER.name,
+                        balance = 0.0,
+                        isDefault = true
+                    )
                 )
-            )
-        }
+            }
 
-        // Preserve all user accounts; if empty ensure Admin user without default PIN
-        if (db.userDao().getUserCount() == 0) {
-            val adminUser = UserEntity(
-                id = "admin_user",
-                username = "admin",
-                pinCode = "",
-                pinHash = "",
-                pinSalt = "",
-                mustChangePin = false,
-                fullName = "مدير المتجر",
-                role = UserRole.ADMIN.name,
-                permissions = Permissions.getAllPermissions().joinToString(",")
-            )
-            db.userDao().insertUser(adminUser)
-        }
+            // Preserve all user accounts; if empty ensure Admin user without default PIN
+            if (db.userDao().getUserCount() == 0) {
+                val adminUser = UserEntity(
+                    id = "admin_user",
+                    username = "admin",
+                    pinCode = "",
+                    pinHash = "",
+                    pinSalt = "",
+                    mustChangePin = false,
+                    fullName = "مدير المتجر",
+                    role = UserRole.ADMIN.name,
+                    permissions = Permissions.getAllPermissions().joinToString(",")
+                )
+                db.userDao().insertUser(adminUser)
+            }
 
-        // Update settings: mark sampleDataLoaded = false, preserve other store settings
-        val settings = db.storeSettingsDao().getSettings() ?: StoreSettingsEntity()
-        db.storeSettingsDao().updateSettings(settings.copy(sampleDataLoaded = false))
+            // Update settings: mark sampleDataLoaded = false, preserve other store settings
+            val settings = db.storeSettingsDao().getSettings() ?: StoreSettingsEntity()
+            db.storeSettingsDao().updateSettings(settings.copy(sampleDataLoaded = false))
+
+            if (!propagateToOtherDevices) {
+                // Clear pending sync records safely so a local wipe never broadcasts to Drive or LAN
+                db.syncDao().deleteAllOutbox()
+                db.syncDao().deleteAllTombstones()
+                db.syncDao().deleteAllEvents()
+                db.syncDao().deleteAllConflicts()
+                db.lanSyncDao().deleteAllLogs()
+                db.syncDao().deleteStateByPrefix(com.example.cloud.SyncLocalApplier.ORIGIN_META_PREFIX)
+                db.syncDao().deleteStateByPrefix(com.example.cloud.SyncLocalApplier.RENUM_SALE_PREFIX)
+                db.syncDao().deleteStateByPrefix(com.example.cloud.SyncLocalApplier.RENUM_RET_REF_PREFIX)
+                db.syncDao().putStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ, 0L)
+                db.syncDao().putStateLong(SyncStateEntity.KEY_LOCAL_OUTBOX_UPLOADED_SEQ, 0L)
+            }
+        } finally {
+            if (!propagateToOtherDevices) {
+                db.syncDao().setApplyingRemote(wasApplyingRemote)
+            }
+        }
     }
 
     // Reconciliation Checks (delegated to StoreFinanceLedgerDelegate)
@@ -3107,6 +3131,8 @@ class StoreRepository(
     suspend fun getDamagedBalancesSync() = db.damagedStockDao().getDamagedBalancesSync()
     suspend fun getDamagedWriteOffSummaryBetween(startTime: Long, endTime: Long) =
         db.damagedStockDao().getWriteOffSummaryBetweenSync(startTime, endTime)
+    fun getDamagedWriteOffSummaryBetweenFlow(startTime: Long, endTime: Long) =
+        db.damagedStockDao().getWriteOffSummaryBetween(startTime, endTime)
     suspend fun getDamagedWriteOffByReason(startTime: Long, endTime: Long) =
         db.damagedStockDao().getWriteOffSummaryByReasonSync(startTime, endTime)
     suspend fun getDamagedWriteOffByProduct(startTime: Long, endTime: Long) =

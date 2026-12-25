@@ -1362,9 +1362,10 @@ internal class StoreFinanceLedgerDelegate(
             val openSales = db.saleDao().getOpenInvoicesForCustomer(c.id)
             val openInvoicesSum = sumMoney(openSales.map { round2(maxOf(0.0, it.remainingAmount - it.debtOffsetAmount)) })
             val ledgerEntries = db.customerLedgerDao().getLedgerForCustomerSync(c.id)
-            val ledgerBal = round2(ledgerEntries.lastOrNull()?.runningBalance ?: 0.0)
-            val diff = round2(c.balance - openInvoicesSum)
-            if (Math.abs(c.balance - ledgerBal) > 0.01 || (c.balance > 0 && Math.abs(diff) > 0.01)) {
+            // Ledger balance reflects ALL entries including OPENING balances and manual ADJUSTMENTs.
+            val ledgerBal = round2(ledgerEntries.sumOf { round2(it.debit) - round2(it.credit) })
+            val diff = round2(c.balance - ledgerBal)
+            if (Math.abs(diff) > 0.01) {
                 discrepancies.add(
                     CustomerDiscrepancy(
                         customer = c,
@@ -1382,13 +1383,22 @@ internal class StoreFinanceLedgerDelegate(
     suspend fun reconcileCustomer(customerId: String, reason: String, currentUser: UserEntity?) = db.withTransaction {
         repo.requireAuthorizedActor(currentUser, Permissions.CUSTOMERS_ADJUST_BALANCE, "تسوية رصيد العميل")
         val customer = db.customerDao().getCustomerById(customerId) ?: return@withTransaction
-        val openSales = db.saleDao().getOpenInvoicesForCustomer(customerId)
-        val openInvoicesSum = sumMoney(openSales.map { round2(maxOf(0.0, it.remainingAmount - it.debtOffsetAmount)) })
-        adjustCustomerBalance(
-            customerId = customerId,
-            newBalance = openInvoicesSum,
-            reason = "تسوية فحص التطابق مع الفواتير النشطة: $reason",
-            currentUser = currentUser
+        val ledgerEntries = db.customerLedgerDao().getLedgerForCustomerSync(customerId)
+        val ledgerBal = round2(ledgerEntries.sumOf { round2(it.debit) - round2(it.credit) })
+        val oldBalance = round2(customer.balance)
+        if (Math.abs(round2(oldBalance - ledgerBal)) <= 0.01) {
+            return@withTransaction
+        }
+        // Reconcile ONLY the cached balance to match the authoritative ledger balance.
+        // Never wipe OPENING/ADJUSTMENT debt with no open invoice and never post a duplicate ADJUSTMENT entry.
+        db.customerDao().updateCustomer(customer.copy(balance = ledgerBal))
+        db.auditLogDao().insertLog(
+            AuditLogEntity(
+                userId = currentUser?.id ?: "",
+                userName = currentUser?.fullName ?: "النظام",
+                action = "تسوية فحص التطابق",
+                details = "مطابقة رصيد العميل ${customer.name} من $oldBalance إلى رصيد دفتر الأستاذ $ledgerBal ج.م - السبب: $reason"
+            )
         )
     }
 

@@ -3354,15 +3354,18 @@ class MainViewModel @JvmOverloads constructor(
                         repository.getReturnItemsPeriodAggregate(start, end),
                         repository.getExpensesPeriodSummary(start, end),
                         repository.getIncomesPeriodSummary(start, end)
-                    ) { retItems, exp, inc -> Triple(retItems, exp, inc) }
-                ) { (salesAgg, cogsAgg, returnsSummary), (returnItemsAgg, expensesSummary, incomesSummary) ->
+                    ) { retItems, exp, inc -> Triple(retItems, exp, inc) },
+                    repository.getDamagedWriteOffSummaryBetweenFlow(start, end)
+                ) { (salesAgg, cogsAgg, returnsSummary), (returnItemsAgg, expensesSummary, incomesSummary), writeOffSummary ->
                     com.example.util.ProfitCalculator.fromSqlAggregates(
                         salesAgg = salesAgg,
                         cogsAgg = cogsAgg,
                         returnsSummary = returnsSummary,
                         returnItemsAgg = returnItemsAgg,
                         expensesSummary = expensesSummary,
-                        incomesSummary = incomesSummary
+                        incomesSummary = incomesSummary,
+                        damagedWriteOffLoss = writeOffSummary.totalLoss,
+                        damagedWriteOffCount = writeOffSummary.entryCount
                     )
                 }
             }

@@ -529,7 +529,7 @@ class SyncEngine(
                         )
                     }
 
-                    lanBridge?.onRemoteLinesPulledFromDrive(myDeviceId, now, snapshotLines)
+                    lanBridge?.onRemoteLinesPulledFromDrive(myDeviceId, now, localLines)
                     db.syncDao().deleteAllOutbox()
                     db.syncDao().putStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ, 0L)
                     db.syncDao().putStateLong(KEY_SEGMENTS_SINCE_SNAPSHOT, 0L)

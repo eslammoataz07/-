@@ -1302,12 +1302,12 @@ class AuthManager private constructor(
             val remaining = delegationLockout.getRemainingLockoutSeconds()
             return Result.failure(IllegalStateException("تم قفل التحقق مؤقتاً لتكرار الخطأ. انتظر $remaining ثانية"))
         }
-        val cleanPin = pin.trim()
+        val cleanPin = com.example.util.PhoneNumberFormatter.normalizeArabicDigits(pin).trim()
         val matched: UserEntity? = when {
             cleanPin.isBlank() -> null
             SecurityUtils.verifyPin(cleanPin, targetUser.pinSalt, targetUser.pinHash) -> targetUser
             else -> db.userDao().getAllUsersList().firstOrNull {
-                it.isActive && it.role == UserRole.ADMIN.name && SecurityUtils.verifyPin(cleanPin, it.pinSalt, it.pinHash)
+                it.isActive && !it.mustChangePin && it.role == UserRole.ADMIN.name && SecurityUtils.verifyPin(cleanPin, it.pinSalt, it.pinHash)
             }
         }
         if (matched == null) {
@@ -1630,7 +1630,7 @@ class AuthManager private constructor(
             return Result.failure(SecurityException("يجب تغيير رمز PIN الافتراضي أولاً"))
         }
 
-        val normalizedPin = pin.trim()
+        val normalizedPin = com.example.util.PhoneNumberFormatter.normalizeArabicDigits(pin).trim()
         val isValid = SecurityUtils.verifyPin(normalizedPin, user.pinSalt, user.pinHash)
         if (!isValid) {
             val lockedSec = reauthLockout.recordFailedAttempt()
@@ -1815,7 +1815,13 @@ class AuthManager private constructor(
             return Result.failure(IllegalStateException("لا يوجد حساب مدير نشط مسجل في النظام"))
         }
 
-        val matchedAdmin = admins.firstOrNull { SecurityUtils.verifyPin(pin, it.pinSalt, it.pinHash) }
+        val eligibleAdmins = admins.filter { !it.mustChangePin }
+        if (eligibleAdmins.isEmpty()) {
+            return Result.failure(SecurityException("يجب تغيير رمز PIN المؤقت للمدير أولاً قبل التفويض"))
+        }
+
+        val normalizedPin = com.example.util.PhoneNumberFormatter.normalizeArabicDigits(pin).trim()
+        val matchedAdmin = eligibleAdmins.firstOrNull { SecurityUtils.verifyPin(normalizedPin, it.pinSalt, it.pinHash) }
 
         if (matchedAdmin == null) {
             val lockedSec = delegationLockout.recordFailedAttempt()

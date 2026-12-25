@@ -1883,7 +1883,7 @@ internal class StoreSalesReturnsDelegate(
                 eventType = SyncEventEntity.TYPE_PURCHASE_RETURN_VOID,
                 targetId = ret.id,
                 payloadJson = payloadJson,
-                deviceId = db.syncDao().getStateValue("local_device_id"),
+                deviceId = db.syncDao().getStateValue(SyncStateEntity.KEY_DEVICE_ID),
                 createdAt = System.currentTimeMillis()
             )
         )

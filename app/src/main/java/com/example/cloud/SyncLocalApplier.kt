@@ -166,7 +166,7 @@ class SyncLocalApplier(
             SyncTableRegistry.TABLE_PRODUCTS ->
                 db.productDao().getProductById(entityId)?.let { EntityJsonCodec.encodeProduct(it, excluded) }
             SyncTableRegistry.TABLE_SERVICE_RECIPE_ITEMS ->
-                db.serviceRecipeItemDao().getAllRecipeItems().first().firstOrNull { it.id == entityId }
+                db.serviceRecipeItemDao().getRecipeItemById(entityId)
                     ?.let { EntityJsonCodec.encodeServiceRecipeItem(it, excluded) }
             SyncTableRegistry.TABLE_CUSTOMERS ->
                 db.customerDao().getCustomerById(entityId)?.let { EntityJsonCodec.encodeCustomer(it, excluded) }
@@ -629,7 +629,7 @@ class SyncLocalApplier(
             }
 
             SyncTableRegistry.TABLE_SERVICE_RECIPE_ITEMS -> {
-                val existing = db.serviceRecipeItemDao().getAllRecipeItems().first().firstOrNull { it.id == line.id }
+                val existing = db.serviceRecipeItemDao().getRecipeItemById(line.id)
                 if (!shouldApplyMaster(line.table, line.id, existing?.updatedAt, existing?.deviceId, line, isSnapshot)) {
                     return SingleLineOutcome(false)
                 }
@@ -1032,6 +1032,20 @@ class SyncLocalApplier(
 
             SyncTableRegistry.TABLE_INVENTORY_COUNTS -> {
                 val decoded = FullSyncCodec.decodeInventoryCount(payload)
+                val existing = db.inventoryCountDao().getCountById(decoded.id)
+                if (existing != null) {
+                    val existingApproved = existing.status.equals("APPROVED", ignoreCase = true)
+                    val incomingApproved = decoded.status.equals("APPROVED", ignoreCase = true)
+                    if (existingApproved && !incomingApproved) {
+                        return SingleLineOutcome(false)
+                    }
+                    if (existingApproved && incomingApproved && decoded.date <= existing.date) {
+                        return SingleLineOutcome(false)
+                    }
+                    if (!existingApproved && !incomingApproved && decoded.date < existing.date) {
+                        return SingleLineOutcome(false)
+                    }
+                }
                 db.inventoryCountDao().insertCount(decoded)
                 SingleLineOutcome(true)
             }
@@ -1855,16 +1869,16 @@ class SyncLocalApplier(
 
     // --- Fast single-row lookup helpers via SQLite ---
     private suspend fun querySaleItemById(id: String): SaleItemEntity? =
-        db.saleDao().getAllSaleItemsSync().firstOrNull { it.id == id }
+        db.saleDao().getSaleItemById(id)
 
     private suspend fun querySaleItemMaterialById(id: String): SaleItemMaterialEntity? =
-        db.saleItemMaterialDao().getAllMaterialsSync().firstOrNull { it.id == id }
+        db.saleItemMaterialDao().getMaterialById(id)
 
     private suspend fun queryPurchaseItemById(id: String): PurchaseItemEntity? =
-        db.purchaseDao().getAllPurchaseItemsSync().firstOrNull { it.id == id }
+        db.purchaseDao().getPurchaseItemById(id)
 
     private suspend fun queryReturnItemById(id: String): ReturnItemEntity? =
-        db.returnDao().getAllReturnItemsSync().firstOrNull { it.id == id }
+        db.returnDao().getReturnItemById(id)
 
     private fun queryStockMovementById(id: String): StockMovementEntity? {
         db.openHelper.readableDatabase.query("SELECT id, productId, productName, type, quantityChange, remainingStockAfter, referenceId, referenceNumber, notes, userId, date FROM stock_movements WHERE id = ? LIMIT 1", arrayOf(id)).use { c ->
@@ -1977,19 +1991,19 @@ class SyncLocalApplier(
     }
 
     private suspend fun queryOrderItemById(id: String): OrderItemEntity? =
-        db.orderDao().getAllOrderItemsSync().firstOrNull { it.id == id }
+        db.orderDao().getOrderItemById(id)
 
     private suspend fun queryOrderItemMaterialById(id: String): OrderItemMaterialEntity? =
-        db.orderItemMaterialDao().getAllMaterialsSync().firstOrNull { it.id == id }
+        db.orderItemMaterialDao().getMaterialById(id)
 
     private suspend fun queryShipmentById(id: String): ShipmentEntity? =
-        db.shipmentDao().getAllShipmentsSync().firstOrNull { it.id == id }
+        db.shipmentDao().getShipmentById(id)
 
     private suspend fun queryInventoryCountById(id: String): InventoryCountEntity? =
-        db.inventoryCountDao().getAllCounts().first().firstOrNull { it.id == id }
+        db.inventoryCountDao().getCountById(id)
 
     private suspend fun queryInventoryCountItemById(id: String): InventoryCountItemEntity? =
-        db.inventoryCountDao().getAllCountItemsSync().firstOrNull { it.id == id }
+        db.inventoryCountDao().getCountItemById(id)
 
     private fun queryAuditLogById(id: String): AuditLogEntity? {
         db.openHelper.readableDatabase.query("SELECT id, userId, userName, action, details, timestamp FROM audit_logs WHERE id = ? LIMIT 1", arrayOf(id)).use { c ->

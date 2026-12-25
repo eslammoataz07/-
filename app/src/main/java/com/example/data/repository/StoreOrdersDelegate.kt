@@ -817,15 +817,21 @@ internal class StoreOrdersDelegate(
 
             // Order is considered paid (paidAmount = finalAmount and SALE_PAYMENT into default account)
             // if paymentStatus == "PAID" OR paymentMethod == "عند الاستلام" OR paymentMethod == "مدفوع مسبقاً".
-            // ONLY "آجل" is recorded as customer debt.
-            val isCredit = order.paymentMethod == "آجل" && order.paymentStatus != "PAID"
+            // Both "آجل" and "CREDIT" are recorded as customer debt when unpaid.
+            val normalizedPaymentMethod = order.paymentMethod.trim()
+            val isCreditMethod = normalizedPaymentMethod == "آجل" ||
+                normalizedPaymentMethod.equals("CREDIT", ignoreCase = true)
+            val isCredit = isCreditMethod && order.paymentStatus != "PAID"
             val isPaid = !isCredit && (order.paymentStatus == "PAID" ||
-                    order.paymentMethod == "عند الاستلام" ||
-                    order.paymentMethod == "مدفوع مسبقاً" ||
-                    order.paymentMethod != "آجل")
+                    normalizedPaymentMethod == "عند الاستلام" ||
+                    normalizedPaymentMethod == "مدفوع مسبقاً" ||
+                    !isCreditMethod)
 
             val roundedOrderFinal = round2(order.finalAmount)
             val roundedOrderDiscount = round2(order.discount)
+            if (isPaid && roundedOrderFinal > 0.0 && defaultAcc == null) {
+                throw IllegalStateException("لا يوجد حساب خزينة لاستلام قيمة الطلب المدفوع. يرجى إنشاء حساب خزينة أولاً أو تحويل الطلب إلى آجل.")
+            }
             val roundedOrderPaid = if (isPaid) roundedOrderFinal else 0.0
             val roundedOrderRemaining = if (isPaid) 0.0 else roundedOrderFinal
             val effectivePaymentMethod = if (isCredit) "آجل" else order.paymentMethod

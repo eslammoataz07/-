@@ -4,6 +4,8 @@ import com.example.cloud.SyncLogLine
 import com.example.cloud.SyncTableRegistry
 import com.example.data.model.LanDeviceRole
 import com.example.data.model.Permissions
+import com.example.data.model.StockMovementType
+import com.example.data.model.SyncEventEntity
 import com.example.data.model.UserEntity
 
 data class LanPermissionDecision(
@@ -104,9 +106,9 @@ object LanDevicePermissionPolicy {
             SyncTableRegistry.TABLE_CUSTOMER_LEDGER -> {
                 val entryType = payload?.optString("type", "")?.uppercase().orEmpty()
                 when {
-                    entryType.contains("SALE") -> Permissions.POS_SELL
                     entryType.contains("RETURN") || entryType.contains("DEBT_OFFSET") || entryType.contains("CREDIT") ->
                         Permissions.SALES_RETURN
+                    entryType.contains("SALE") -> Permissions.POS_SELL
                     entryType.contains("ADJUST") -> Permissions.CUSTOMERS_ADJUST_BALANCE
                     else -> Permissions.CUSTOMERS_COLLECT
                 }
@@ -115,10 +117,16 @@ object LanDevicePermissionPolicy {
             SyncTableRegistry.TABLE_STOCK_MOVEMENTS -> {
                 val movType = payload?.optString("type", "")?.uppercase().orEmpty()
                 when {
-                    movType.startsWith("SALE") || movType.startsWith("ORDER") -> Permissions.POS_SELL
+                    movType == StockMovementType.SALE_RETURN.name -> Permissions.SALES_RETURN
+                    movType == StockMovementType.PURCHASE_RETURN.name -> Permissions.PURCHASES_MANAGE
+                    movType == StockMovementType.DAMAGE.name ||
+                        movType == StockMovementType.DAMAGE_RESTORE.name ||
+                        movType == StockMovementType.LOSS.name ||
+                        movType.contains("DAMAGED") ||
+                        movType.contains("WRITE_OFF") -> Permissions.INVENTORY_WRITE_OFF
+                    movType.contains("PURCHASE") -> Permissions.PURCHASES_MANAGE
                     movType.contains("RETURN") -> Permissions.SALES_RETURN
-                    movType.startsWith("PURCHASE") -> Permissions.PURCHASES_MANAGE
-                    movType.contains("DAMAGED") || movType.contains("WRITE_OFF") -> Permissions.INVENTORY_WRITE_OFF
+                    movType.startsWith("SALE") || movType.startsWith("ORDER") -> Permissions.POS_SELL
                     else -> Permissions.INVENTORY_ADJUST
                 }
             }
@@ -127,8 +135,11 @@ object LanDevicePermissionPolicy {
                 val txType = payload?.optString("type", "")?.uppercase().orEmpty()
                 val refType = payload?.optString("referenceType", "")?.uppercase().orEmpty()
                 when {
+                    refType.contains("PURCHASE_RETURN") || txType.contains("PURCHASE_RETURN") ->
+                        Permissions.PURCHASES_MANAGE
+                    refType.contains("SALE_RETURN") || txType.contains("SALE_RETURN") ||
+                        refType.contains("RETURN") || txType.contains("RETURN") -> Permissions.SALES_RETURN
                     refType.contains("SALE") || txType.contains("SALE") -> Permissions.POS_SELL
-                    refType.contains("RETURN") || txType.contains("RETURN") -> Permissions.SALES_RETURN
                     refType.contains("CUSTOMER") || txType.contains("COLLECTION") || txType.contains("CUSTOMER_PAYMENT") ->
                         Permissions.CUSTOMERS_COLLECT
                     refType.contains("PURCHASE") || refType.contains("SUPPLIER") || txType.contains("PURCHASE") || txType.contains("SUPPLIER") ->
@@ -147,10 +158,15 @@ object LanDevicePermissionPolicy {
 
             SyncTableRegistry.TABLE_SYNC_EVENTS -> {
                 val evType = payload?.optString("eventType", "")?.uppercase().orEmpty()
-                when {
-                    evType == "VOID_SALE" -> Permissions.SALES_VOID
-                    evType == "VOID_PURCHASE" -> Permissions.PURCHASES_MANAGE
-                    evType == "ORDER_STATUS" -> Permissions.ORDERS_MANAGE
+                when (evType) {
+                    SyncEventEntity.TYPE_SALE_VOID,
+                    "VOID_SALE" -> Permissions.SALES_VOID
+                    SyncEventEntity.TYPE_PURCHASE_VOID,
+                    SyncEventEntity.TYPE_PURCHASE_RETURN_VOID,
+                    "VOID_PURCHASE" -> Permissions.PURCHASES_MANAGE
+                    SyncEventEntity.TYPE_ORDER_STATUS,
+                    SyncEventEntity.TYPE_ORDER_EDIT -> Permissions.ORDERS_MANAGE
+                    SyncEventEntity.TYPE_CUSTOMER_MERGE -> Permissions.CUSTOMERS_MANAGE
                     else -> Permissions.SETTINGS_EDIT
                 }
             }

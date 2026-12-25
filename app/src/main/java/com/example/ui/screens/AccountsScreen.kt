@@ -266,12 +266,20 @@ fun AddAccountDialog(
 
                 Spacer(modifier = Modifier.height(10.dp))
 
+                val parsedOpeningBalance = if (balanceInput.isBlank()) 0.0
+                    else com.example.util.UnitPolicy.parseNonNegativeAmountOrNull(balanceInput)
+                val openingBalanceError = if (balanceInput.isNotBlank() && parsedOpeningBalance == null) {
+                    "صيغة الرصيد الافتتاحي غير صالحة"
+                } else null
+
                 OutlinedTextField(
                     value = balanceInput,
-                    onValueChange = { balanceInput = it },
+                    onValueChange = { balanceInput = com.example.util.UnitPolicy.normalizeDecimalInput(it) },
                     label = { Text("الرصيد الافتتاحي ($currency)") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.fillMaxWidth(),
+                    isError = openingBalanceError != null,
+                    supportingText = openingBalanceError?.let { err -> { Text(err) } },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    modifier = Modifier.fillMaxWidth().testTag("account_opening_balance_input"),
                     singleLine = true
                 )
 
@@ -281,12 +289,12 @@ fun AddAccountDialog(
                     OutlinedButton(onClick = onDismiss, modifier = Modifier.weight(1f)) { Text("إلغاء") }
                     Button(
                         onClick = {
-                            if (name.isNotBlank()) {
-                                onConfirm(name.trim(), selectedType, balanceInput.toDoubleOrNull() ?: 0.0)
+                            if (name.isNotBlank() && parsedOpeningBalance != null) {
+                                onConfirm(name.trim(), selectedType, parsedOpeningBalance)
                             }
                         },
-                        enabled = name.isNotBlank(),
-                        modifier = Modifier.weight(1.5f)
+                        enabled = name.isNotBlank() && parsedOpeningBalance != null,
+                        modifier = Modifier.weight(1.5f).testTag("confirm_add_account_button")
                     ) {
                         Text("إضافة الحساب")
                     }
@@ -355,12 +363,22 @@ fun TransferMoneyDialog(
 
                 Spacer(modifier = Modifier.height(10.dp))
 
+                val parsedTransferAmount = com.example.util.UnitPolicy.parseNonNegativeAmountOrNull(amountInput)
+                val transferAmountError = when {
+                    amountInput.isBlank() -> null
+                    parsedTransferAmount == null -> "صيغة المبلغ غير صالحة"
+                    parsedTransferAmount <= 0.0 -> "المبلغ المحول يجب أن يكون أكبر من الصفر"
+                    else -> null
+                }
+
                 OutlinedTextField(
                     value = amountInput,
-                    onValueChange = { amountInput = it },
+                    onValueChange = { amountInput = com.example.util.UnitPolicy.normalizeDecimalInput(it) },
                     label = { Text("المبلغ المحول ($currency)") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.fillMaxWidth(),
+                    isError = transferAmountError != null,
+                    supportingText = transferAmountError?.let { err -> { Text(err) } },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    modifier = Modifier.fillMaxWidth().testTag("transfer_amount_input"),
                     singleLine = true
                 )
 
@@ -376,8 +394,8 @@ fun TransferMoneyDialog(
 
                 Spacer(modifier = Modifier.height(16.dp))
 
-                val parsedTransferAmount = amountInput.toDoubleOrNull() ?: 0.0
-                val isTransferValid = parsedTransferAmount > 0.0 &&
+                val isTransferValid = parsedTransferAmount != null &&
+                    parsedTransferAmount > 0.0 &&
                     fromAccountId.isNotBlank() &&
                     toAccountId.isNotBlank() &&
                     fromAccountId != toAccountId
@@ -386,12 +404,12 @@ fun TransferMoneyDialog(
                     OutlinedButton(onClick = onDismiss, modifier = Modifier.weight(1f)) { Text("إلغاء") }
                     Button(
                         onClick = {
-                            if (isTransferValid) {
+                            if (isTransferValid && parsedTransferAmount != null) {
                                 onConfirm(fromAccountId, toAccountId, parsedTransferAmount, notes)
                             }
                         },
                         enabled = isTransferValid,
-                        modifier = Modifier.weight(1.5f)
+                        modifier = Modifier.weight(1.5f).testTag("confirm_transfer_button")
                     ) {
                         Text("تأكيد التحويل")
                     }
