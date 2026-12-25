@@ -88,6 +88,8 @@ fun LanSyncSettingsSection(
     var peerToRevoke by remember { mutableStateOf<LanPeerEntity?>(null) }
     var showUnpairConfirm by remember { mutableStateOf(false) }
     var discoveredHub by remember { mutableStateOf<DiscoveredLanHub?>(null) }
+    var pendingSnapshotConfirmSummary by remember { mutableStateOf<com.example.cloud.StoreDataSummary?>(null) }
+    var pendingSnapshotClient by remember { mutableStateOf<LanTlsClient?>(null) }
 
     LaunchedEffect(hubState.isRunning, peers) {
         hubToggleChecked = hubState.isRunning || prefs.hubModeEnabled
@@ -514,15 +516,122 @@ fun LanSyncSettingsSection(
                     pairedHubHost = prefs.pairedHubHost
                     pairedHubPort = prefs.pairedHubPort
                     pairedHubFp = prefs.pairedHubFingerprint
-                    statusMessageAr = res.messageAr
-                    errorMessageAr = if (res.ok) null else res.messageAr
-                    isBusy = false
-                    if (res.ok) {
+                    if (!res.ok) {
+                        statusMessageAr = res.messageAr
+                        errorMessageAr = res.messageAr
+                        isBusy = false
+                        return@launch
+                    }
+                    val snapRes = coordinator.pullAndApplyInitialSnapshot(
+                        transport = client,
+                        userConfirmedOverwrite = false
+                    )
+                    if (snapRes.needsConfirmation) {
+                        pendingSnapshotConfirmSummary = snapRes.localSummary
+                        pendingSnapshotClient = client
+                        statusMessageAr = snapRes.messageAr
+                        errorMessageAr = null
+                        isBusy = false
+                    } else if (snapRes.ok) {
+                        app.ensureLanPeerAutoSyncHooksRegistered()
+                        statusMessageAr = snapRes.messageAr
+                        errorMessageAr = null
+                        lastSyncAtMs = prefs.lastSyncAtMs
+                        isBusy = false
                         runPeerSyncNow()
+                    } else {
+                        statusMessageAr = snapRes.messageAr
+                        errorMessageAr = snapRes.messageAr
+                        isBusy = false
                     }
                 }
             },
             onDismiss = { showScannerDialog = false }
+        )
+    }
+
+    val confirmSummary = pendingSnapshotConfirmSummary
+    val confirmClient = pendingSnapshotClient
+    if (confirmSummary != null && confirmClient != null) {
+        AlertDialog(
+            onDismissRequest = { /* يجب اختيار إما أخذ نسخة واستبدال أو إلغاء الربط */ },
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.WarningAmber,
+                    contentDescription = "بيانات محلية موجودة",
+                    tint = MaterialTheme.colorScheme.error
+                )
+            },
+            title = { Text("هذا الجهاز يحتوي على بيانات محلية") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "لم يتم مسح أي بيانات بعد. لإكمال الربط المحلي ونقل نسخة متسقة من بيانات الجهاز الرئيسي، سيتم أولاً أخذ نسخة احتياطية موثقة على هذا الجهاز قبل الاستبدال."
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "الأصناف: ${confirmSummary.productsCount} • العملاء: ${confirmSummary.customersCount}\nالمبيعات: ${confirmSummary.salesCount} • المشتريات: ${confirmSummary.purchasesCount}",
+                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingSnapshotConfirmSummary = null
+                        pendingSnapshotClient = null
+                        isBusy = true
+                        errorMessageAr = null
+                        scope.launch {
+                            val snapRes = coordinator.pullAndApplyInitialSnapshot(
+                                transport = confirmClient,
+                                userConfirmedOverwrite = true
+                            )
+                            statusMessageAr = snapRes.messageAr
+                            errorMessageAr = if (snapRes.ok) null else snapRes.messageAr
+                            lastSyncAtMs = prefs.lastSyncAtMs
+                            isBusy = false
+                            if (snapRes.ok) {
+                                app.ensureLanPeerAutoSyncHooksRegistered()
+                                runPeerSyncNow()
+                            }
+                        }
+                    },
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("lan_snapshot_confirm_replace_btn")
+                ) {
+                    Text("أخذ نسخة احتياطية واستبدال")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        pendingSnapshotConfirmSummary = null
+                        pendingSnapshotClient = null
+                        prefs.clearPairing()
+                        coordinator.refreshRuntimeStatus()
+                        isPairedToHub = false
+                        pairedHubName = null
+                        pairedHubHost = null
+                        pairedHubFp = null
+                        discoveredHub = null
+                        statusMessageAr = "تم إلغاء الربط والاحتفاظ بالبيانات المحلية كما هي."
+                        errorMessageAr = null
+                    },
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("lan_snapshot_cancel_keep_btn")
+                ) {
+                    Text("إلغاء والاحتفاظ بالبيانات")
+                }
+            }
         )
     }
 
@@ -576,6 +685,7 @@ fun LanSyncSettingsSection(
                 Button(
                     onClick = {
                         prefs.clearPairing()
+                        coordinator.refreshRuntimeStatus()
                         isPairedToHub = false
                         pairedHubName = null
                         pairedHubHost = null

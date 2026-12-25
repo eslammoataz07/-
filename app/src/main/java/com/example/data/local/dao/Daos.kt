@@ -2797,6 +2797,10 @@ interface SyncDao {
         putState(SyncStateEntity(SyncStateEntity.KEY_DEVICE_ID, deviceId))
     }
 
+    suspend fun setActiveUserId(userId: String?) {
+        putState(SyncStateEntity(SyncStateEntity.KEY_ACTIVE_USER_ID, userId?.trim().orEmpty()))
+    }
+
     suspend fun setApplyingRemote(applying: Boolean) {
         putState(SyncStateEntity(SyncStateEntity.KEY_APPLYING_REMOTE, if (applying) "1" else "0"))
     }
@@ -2837,6 +2841,9 @@ interface SyncDao {
 
     @Query("SELECT COUNT(*) FROM sync_outbox WHERE uploaded = 0")
     suspend fun countPendingOutbox(): Int
+
+    @Query("SELECT COUNT(*) FROM sync_outbox WHERE uploaded = 0")
+    fun observePendingOutboxCount(): Flow<Int>
 
     @Query("SELECT COUNT(*) FROM sync_outbox WHERE uploaded = 0 AND tableName = :tableName")
     suspend fun countPendingOutboxForTable(tableName: String): Int
@@ -2884,6 +2891,9 @@ interface SyncDao {
 
     @Query("SELECT * FROM sync_conflicts WHERE resolved = 0 ORDER BY createdAt DESC")
     suspend fun getUnresolvedConflicts(): List<SyncConflictEntity>
+
+    @Query("SELECT * FROM sync_conflicts ORDER BY resolved ASC, createdAt DESC")
+    fun observeAllConflicts(): Flow<List<SyncConflictEntity>>
 
     @Query("SELECT * FROM sync_conflicts ORDER BY createdAt DESC")
     suspend fun getAllConflicts(): List<SyncConflictEntity>

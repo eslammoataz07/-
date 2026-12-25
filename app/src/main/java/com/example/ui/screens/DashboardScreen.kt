@@ -51,7 +51,8 @@ fun DashboardScreen(
     onNavigateToSuppliers: () -> Unit,
     onSelectSale: (SaleEntity) -> Unit,
     onNavigateToBackup: () -> Unit = {},
-    onNavigateToCloudSync: () -> Unit = {}
+    onNavigateToCloudSync: () -> Unit = {},
+    onNavigateToConflicts: () -> Unit = {}
 ) {
     val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
     val cloudSyncState by viewModel.cloudSyncManager.state.collectAsStateWithLifecycle()
@@ -62,6 +63,17 @@ fun DashboardScreen(
         dismissedAtMillis = cloudSyncState.staleBackupBannerDismissedAtMillis
     )
     val isAdminUser = currentUser?.role == com.example.data.model.UserRole.ADMIN.name
+    val unresolvedConflictsFlow = remember(isAdminUser, viewModel.cloudSyncManager, viewModel.cloudSyncManager.syncEngine) {
+        if (isAdminUser) {
+            viewModel.cloudSyncManager.unresolvedConflictsFlow
+        } else {
+            kotlinx.coroutines.flow.flowOf(emptyList())
+        }
+    }
+    val unresolvedConflicts by unresolvedConflictsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+    val negativeStockConflicts = remember(unresolvedConflicts) {
+        unresolvedConflicts.filter { it.type == com.example.data.model.SyncConflictEntity.TYPE_NEGATIVE_STOCK }
+    }
     val autoBackupDisabledWarningAr = if (isAdminUser) {
         viewModel.autoBackupManager.getAutoBackupDisabledWarningText(autoBackupState)
     } else {
@@ -244,6 +256,110 @@ fun DashboardScreen(
                                     .testTag("dashboard_reauth_btn")
                             ) {
                                 Text("إعادة الربط", fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (isAdminUser && negativeStockConflicts.isNotEmpty()) {
+                item {
+                    Card(
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.errorContainer
+                        ),
+                        border = androidx.compose.foundation.BorderStroke(
+                            1.dp,
+                            MaterialTheme.colorScheme.error.copy(alpha = 0.45f)
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("dashboard_negative_stock_alert_banner")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.WarningAmber,
+                                    contentDescription = "تنبيه مخزون سالب",
+                                    tint = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                                Text(
+                                    text = "تنبيه للمدير: مخزون سالب بعد المزامنة (${negativeStockConflicts.size})",
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            negativeStockConflicts.take(3).forEach { conflict ->
+                                val productTitle = conflict.titleAr
+                                    .removePrefix("مخزون سالب بعد دمج المزامنة:")
+                                    .removePrefix("مخزون سالب بعد المزامنة:")
+                                    .trim()
+                                    .ifBlank { conflict.titleAr }
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                                    ) {
+                                        Text(
+                                            text = productTitle,
+                                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                        if (conflict.detailsAr.isNotBlank()) {
+                                            Text(
+                                                text = conflict.detailsAr,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            if (negativeStockConflicts.size > 3) {
+                                Text(
+                                    text = "وغيرها (${negativeStockConflicts.size - 3}) أصناف تحتاج مراجعة.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Button(
+                                    onClick = onNavigateToConflicts,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = MaterialTheme.colorScheme.error,
+                                        contentColor = MaterialTheme.colorScheme.onError
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("dashboard_negative_stock_conflicts_btn")
+                                ) {
+                                    Text("عرض التعارضات", fontWeight = FontWeight.Bold)
+                                }
+                                OutlinedButton(
+                                    onClick = onNavigateToInventory,
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("dashboard_negative_stock_inventory_btn")
+                                ) {
+                                    Text("فتح المخزون", color = MaterialTheme.colorScheme.onErrorContainer)
+                                }
                             }
                         }
                     }

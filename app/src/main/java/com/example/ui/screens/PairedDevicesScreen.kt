@@ -68,6 +68,9 @@ fun PairedDevicesScreen(
     var peerToRevoke by remember { mutableStateOf<LanPeerEntity?>(null) }
     var peerForRoleChange by remember { mutableStateOf<LanPeerEntity?>(null) }
     var showAcknowledgedRejected by remember { mutableStateOf(true) }
+    var actionFeedbackAr by remember { mutableStateOf<String?>(null) }
+    var actionFeedbackIsError by remember { mutableStateOf(false) }
+    var busyRejectedId by remember { mutableStateOf<Long?>(null) }
 
     val visibleRejected = remember(rejectedOps, showAcknowledgedRejected) {
         if (showAcknowledgedRejected) rejectedOps else rejectedOps.filter { !it.acknowledged }
@@ -268,6 +271,49 @@ fun PairedDevicesScreen(
             }
         }
 
+        if (!actionFeedbackAr.isNullOrBlank()) {
+            item {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (actionFeedbackIsError) {
+                        MaterialTheme.colorScheme.errorContainer
+                    } else {
+                        MaterialTheme.colorScheme.primaryContainer
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("rejected_op_feedback_banner")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (actionFeedbackIsError) Icons.Default.ErrorOutline else Icons.Default.CheckCircleOutline,
+                            contentDescription = "نتيجة الإجراء",
+                            tint = if (actionFeedbackIsError) {
+                                MaterialTheme.colorScheme.onErrorContainer
+                            } else {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            },
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = actionFeedbackAr.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (actionFeedbackIsError) {
+                                MaterialTheme.colorScheme.onErrorContainer
+                            } else {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+        }
+
         if (rejectedOps.isNotEmpty()) {
             item {
                 Row(
@@ -330,6 +376,26 @@ fun PairedDevicesScreen(
                 RejectedOperationCard(
                     op = op,
                     userDisplayName = op.userId?.let { userNamesById[it] ?: it } ?: "غير معروف",
+                    isBusy = busyRejectedId == op.id,
+                    onRetry = {
+                        busyRejectedId = op.id
+                        scope.launch {
+                            val res = coordinator.retryRejectedOperation(op.id)
+                            actionFeedbackAr = res.messageAr
+                            actionFeedbackIsError = !res.ok
+                            busyRejectedId = null
+                        }
+                    },
+                    onAccept = {
+                        val admin = currentUser ?: return@RejectedOperationCard
+                        busyRejectedId = op.id
+                        scope.launch {
+                            val res = coordinator.acceptRejectedOperation(op.id, admin)
+                            actionFeedbackAr = res.messageAr
+                            actionFeedbackIsError = !res.ok
+                            busyRejectedId = null
+                        }
+                    },
                     onAcknowledge = {
                         scope.launch { coordinator.acknowledgeRejectedOperation(op.id) }
                     }
@@ -704,6 +770,9 @@ private fun PairedDeviceDetailCard(
 private fun RejectedOperationCard(
     op: LanRejectedOperationEntity,
     userDisplayName: String,
+    isBusy: Boolean,
+    onRetry: () -> Unit,
+    onAccept: () -> Unit,
     onAcknowledge: () -> Unit
 ) {
     val roleLabel = LanDeviceRole.fromString(op.deviceRole).labelAr
@@ -712,11 +781,20 @@ private fun RejectedOperationCard(
         else Permissions.getPermissionDescription(op.requiredPermission)
     }
     val tableLabel = remember(op.tableName) { tableNameArabicLabel(op.tableName) }
+    val isAccepted = op.status == LanRejectedOperationEntity.STATUS_ACCEPTED
+    val statusLabel = when (op.status) {
+        LanRejectedOperationEntity.STATUS_ACCEPTED -> "تم القبول"
+        LanRejectedOperationEntity.STATUS_RETRIED_FAILED -> "فشلت إعادة المحاولة"
+        else -> "قيد المراجعة"
+    }
+    val canAct = !isAccepted && op.itemsJson.isNotBlank() && op.itemsJson != "[]"
 
     Card(
         shape = RoundedCornerShape(12.dp),
         colors = CardDefaults.cardColors(
-            containerColor = if (op.acknowledged) {
+            containerColor = if (isAccepted) {
+                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
+            } else if (op.acknowledged) {
                 MaterialTheme.colorScheme.surfaceContainerLow
             } else {
                 MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f)
@@ -724,7 +802,9 @@ private fun RejectedOperationCard(
         ),
         border = BorderStroke(
             width = 1.dp,
-            color = if (op.acknowledged) {
+            color = if (isAccepted) {
+                MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+            } else if (op.acknowledged) {
                 MaterialTheme.colorScheme.outlineVariant
             } else {
                 MaterialTheme.colorScheme.error.copy(alpha = 0.55f)
@@ -749,12 +829,16 @@ private fun RejectedOperationCard(
                     modifier = Modifier.weight(1f)
                 ) {
                     Icon(
-                        imageVector = if (op.acknowledged) Icons.Default.Done else Icons.Default.GppBad,
-                        contentDescription = if (op.acknowledged) "تمت المراجعة" else "عملية مرفوضة",
-                        tint = if (op.acknowledged) {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        } else {
-                            MaterialTheme.colorScheme.error
+                        imageVector = when {
+                            isAccepted -> Icons.Default.CheckCircle
+                            op.acknowledged -> Icons.Default.Done
+                            else -> Icons.Default.GppBad
+                        },
+                        contentDescription = statusLabel,
+                        tint = when {
+                            isAccepted -> MaterialTheme.colorScheme.primary
+                            op.acknowledged -> MaterialTheme.colorScheme.onSurfaceVariant
+                            else -> MaterialTheme.colorScheme.error
                         },
                         modifier = Modifier.size(18.dp)
                     )
@@ -763,10 +847,32 @@ private fun RejectedOperationCard(
                         style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold)
                     )
                 }
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = when (op.status) {
+                        LanRejectedOperationEntity.STATUS_ACCEPTED -> MaterialTheme.colorScheme.primaryContainer
+                        LanRejectedOperationEntity.STATUS_RETRIED_FAILED -> MaterialTheme.colorScheme.errorContainer
+                        else -> MaterialTheme.colorScheme.secondaryContainer
+                    }
+                ) {
+                    Text(
+                        text = statusLabel,
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = when (op.status) {
+                            LanRejectedOperationEntity.STATUS_ACCEPTED -> MaterialTheme.colorScheme.onPrimaryContainer
+                            LanRejectedOperationEntity.STATUS_RETRIED_FAILED -> MaterialTheme.colorScheme.onErrorContainer
+                            else -> MaterialTheme.colorScheme.onSecondaryContainer
+                        },
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                    )
+                }
+            }
+
+            if (op.itemCount > 1) {
                 Text(
-                    text = formatPairedTimestamp(op.createdAt),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    text = "عملية كاملة (${op.itemCount} سجل)",
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                    color = MaterialTheme.colorScheme.primary
                 )
             }
 
@@ -777,23 +883,47 @@ private fun RejectedOperationCard(
             )
 
             Text(
-                text = "الجدول: $tableLabel • المستخدم: $userDisplayName • الصلاحية: $permLabel",
+                text = "الجدول: $tableLabel • المستخدم: $userDisplayName • الصلاحية: $permLabel • ${formatPairedTimestamp(op.createdAt)}",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
-            if (!op.acknowledged) {
+            if (canAct || !op.acknowledged) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    TextButton(
-                        onClick = onAcknowledge,
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("rejected_op_ack_btn_${op.id}")
-                    ) {
-                        Text("تمت المراجعة")
+                    if (canAct) {
+                        OutlinedButton(
+                            onClick = onRetry,
+                            enabled = !isBusy,
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("rejected_op_retry_btn_${op.id}")
+                        ) {
+                            Text("إعادة المحاولة")
+                        }
+                        Button(
+                            onClick = onAccept,
+                            enabled = !isBusy,
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("rejected_op_accept_btn_${op.id}")
+                        ) {
+                            Text("قبول")
+                        }
+                    }
+                    if (!op.acknowledged && !isAccepted) {
+                        TextButton(
+                            onClick = onAcknowledge,
+                            enabled = !isBusy,
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("rejected_op_ack_btn_${op.id}")
+                        ) {
+                            Text("تمت المراجعة")
+                        }
                     }
                 }
             }

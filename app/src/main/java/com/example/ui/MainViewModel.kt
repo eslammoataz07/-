@@ -47,6 +47,9 @@ class MainViewModel @JvmOverloads constructor(
             (getApplication<Application>() as MatgariApp).biometricAuthenticator = value
         }
 
+    @androidx.annotation.VisibleForTesting
+    internal var preClearBackupRunnerForTesting: (() -> Result<File>)? = null
+
     // Current User & Auth Session (delegated to AuthManager)
     val currentUser: StateFlow<UserEntity?> = authManager.currentUser
     val isLocked: StateFlow<Boolean> = authManager.isLocked
@@ -2642,10 +2645,14 @@ class MainViewModel @JvmOverloads constructor(
             if (currentUser.value?.hasPermission(Permissions.DATA_WIPE) != true) {
                 repository.clearOperationalData(currentUser.value)
             }
-            try {
-                com.example.util.DatabaseBackupUtils.backupDatabaseFile(getApplication(), "pre_clear", db)
-            } catch (e: Exception) {
-                e.printStackTrace()
+            val backupRes = preClearBackupRunnerForTesting?.invoke()
+                ?: com.example.util.DatabaseBackupUtils.backupDatabaseFileResult(getApplication(), "pre_clear", db)
+            if (backupRes.isFailure) {
+                val reason = backupRes.exceptionOrNull()?.message?.takeIf { it.isNotBlank() }
+                    ?: "تعذر إنشاء النسخة الاحتياطية الوقائية"
+                val err = "تم إيقاف مسح البيانات لأن النسخة الاحتياطية الوقائية فشلت: $reason"
+                showMessage(err)
+                return Result.failure(backupRes.exceptionOrNull() ?: java.io.IOException(err))
             }
             cloudSyncManager.pauseSyncForRestore()
             try {
@@ -2725,10 +2732,14 @@ class MainViewModel @JvmOverloads constructor(
             if (currentUser.value?.hasPermission(Permissions.DATA_WIPE) != true) {
                 repository.clearOperationalData(currentUser.value)
             }
-            try {
-                com.example.util.DatabaseBackupUtils.backupDatabaseFile(getApplication(), "pre_clear", db)
-            } catch (e: Exception) {
-                e.printStackTrace()
+            val backupRes = preClearBackupRunnerForTesting?.invoke()
+                ?: com.example.util.DatabaseBackupUtils.backupDatabaseFileResult(getApplication(), "pre_clear", db)
+            if (backupRes.isFailure) {
+                val reason = backupRes.exceptionOrNull()?.message?.takeIf { it.isNotBlank() }
+                    ?: "تعذر إنشاء النسخة الاحتياطية الوقائية"
+                val err = "تم إيقاف مسح البيانات لأن النسخة الاحتياطية الوقائية فشلت: $reason"
+                showMessage(err)
+                return Result.failure(backupRes.exceptionOrNull() ?: java.io.IOException(err))
             }
             repository.clearOperationalData(currentUser.value)
             com.example.util.NoteReminderScheduler.cancelAllReminders(getApplication())

@@ -273,6 +273,7 @@ class LanPairedDevicesAuthTest {
         )
         val res = peer.coordinator.pairWithHub(payload, loopback(hub, "hub_fp_valid"))
         assertTrue("فشل الربط: ${res.messageAr}", res.ok)
+        peer.prefs.needsInitialSnapshot = false
         assertEquals(role.name, hub.db.lanSyncDao().getPeerById(peer.id)?.deviceRole)
     }
 
@@ -514,6 +515,7 @@ class LanPairedDevicesAuthTest {
 
         pairPeer(hub, cashierDev, LanDeviceRole.CASHIER)
         cashierDev.activeUserId = salesUser.id
+        cashierDev.db.syncDao().setActiveUserId(salesUser.id)
 
         // Record a legitimate sale on the cashier device
         cashierDev.repo.createSale(
@@ -717,12 +719,13 @@ class LanPairedDevicesAuthTest {
                 VALUES ('peer_legacy_1', 'كاشير قديم', 2, 'hash_legacy_1', 12, 34, 1000, 2000, 0)
                 """.trimIndent()
             )
+            sqldb.execSQL("ALTER TABLE `sync_outbox` DROP COLUMN `actorUserId`")
             sqldb.execSQL("PRAGMA user_version = 28")
         }
 
         val migratedDb = Room.databaseBuilder(app, AppDatabase::class.java, dbFile.absolutePath)
             .allowMainThreadQueries()
-            .addMigrations(AppDatabase.MIGRATION_28_29)
+            .addMigrations(AppDatabase.MIGRATION_28_29, AppDatabase.MIGRATION_29_30)
             .build()
         openDbs.add(migratedDb)
 

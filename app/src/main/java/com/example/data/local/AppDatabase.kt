@@ -88,7 +88,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun lanSyncDao(): LanSyncDao
 
     companion object {
-        const val CURRENT_DB_VERSION = 29
+        const val CURRENT_DB_VERSION = 30
 
         @Volatile
         private var INSTANCE: AppDatabase? = null
@@ -1080,6 +1080,17 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_29_30 = object : Migration(29, 30) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `sync_outbox` ADD COLUMN `actorUserId` TEXT")
+                db.execSQL("ALTER TABLE `lan_rejected_operations` ADD COLUMN `groupKey` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `lan_rejected_operations` ADD COLUMN `itemsJson` TEXT NOT NULL DEFAULT '[]'")
+                db.execSQL("ALTER TABLE `lan_rejected_operations` ADD COLUMN `itemCount` INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE `lan_rejected_operations` ADD COLUMN `status` TEXT NOT NULL DEFAULT 'PENDING'")
+                SyncTriggers.installAll(db, forceReinstall = true)
+            }
+        }
+
         val SYNC_TRIGGERS_CALLBACK = object : Callback() {
             override fun onOpen(db: SupportSQLiteDatabase) {
                 super.onOpen(db)
@@ -1122,7 +1133,8 @@ abstract class AppDatabase : RoomDatabase() {
                     MIGRATION_25_26,
                     MIGRATION_26_27,
                     MIGRATION_27_28,
-                    MIGRATION_28_29
+                    MIGRATION_28_29,
+                    MIGRATION_29_30
                 )
                 .addCallback(SYNC_TRIGGERS_CALLBACK)
                 .build()

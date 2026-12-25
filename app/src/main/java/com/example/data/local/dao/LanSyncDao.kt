@@ -53,6 +53,17 @@ interface LanSyncDao {
 
     @Query(
         """
+        SELECT COUNT(*) FROM lan_sync_log
+        WHERE originDeviceId = :originDeviceId AND lanSeq > :sinceSeq
+        """
+    )
+    fun observeLocalPendingPushCount(
+        originDeviceId: String,
+        sinceSeq: Long
+    ): Flow<Int>
+
+    @Query(
+        """
         SELECT * FROM lan_sync_log
         WHERE driveRelayed = 0 AND originDeviceId != :hubDeviceId
         ORDER BY lanSeq ASC
@@ -142,6 +153,15 @@ interface LanSyncDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertRejectedOperationIgnore(entry: LanRejectedOperationEntity): Long
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertRejectedOperation(entry: LanRejectedOperationEntity): Long
+
+    @Query("SELECT * FROM lan_rejected_operations WHERE id = :id LIMIT 1")
+    suspend fun getRejectedOperationById(id: Long): LanRejectedOperationEntity?
+
+    @Query("SELECT * FROM lan_rejected_operations WHERE eventKey = :eventKey LIMIT 1")
+    suspend fun getRejectedOperationByEventKey(eventKey: String): LanRejectedOperationEntity?
+
     @Query("SELECT * FROM lan_rejected_operations ORDER BY createdAt DESC, id DESC LIMIT :limit")
     fun observeRejectedOperations(limit: Int = 200): Flow<List<LanRejectedOperationEntity>>
 
@@ -159,6 +179,18 @@ interface LanSyncDao {
 
     @Query("UPDATE lan_rejected_operations SET acknowledged = 1 WHERE acknowledged = 0")
     suspend fun acknowledgeAllRejectedOperations()
+
+    @Query("UPDATE lan_rejected_operations SET status = :status, acknowledged = :acknowledged WHERE id = :id")
+    suspend fun updateRejectedOperationStatus(id: Long, status: String, acknowledged: Boolean)
+
+    @Query("UPDATE lan_rejected_operations SET status = :status, reasonAr = :reasonAr, requiredPermission = :requiredPermission, userId = :userId WHERE id = :id")
+    suspend fun updateRejectedOperationRetryResult(
+        id: Long,
+        status: String,
+        reasonAr: String,
+        requiredPermission: String,
+        userId: String?
+    )
 
     @Query("DELETE FROM lan_rejected_operations")
     suspend fun deleteAllRejectedOperations()

@@ -58,6 +58,10 @@ class LanSyncPrefs(
         get() = prefs.getString(KEY_PAIRED_DEVICE_ROLE, "CASHIER") ?: "CASHIER"
         set(value) = prefs.edit().putString(KEY_PAIRED_DEVICE_ROLE, value).apply()
 
+    var needsInitialSnapshot: Boolean
+        get() = prefs.getBoolean(KEY_NEEDS_INITIAL_SNAPSHOT, false)
+        set(value) = prefs.edit().putBoolean(KEY_NEEDS_INITIAL_SNAPSHOT, value).apply()
+
     val isPairedToHub: Boolean
         get() = !pairedHubId.isNullOrBlank() &&
             !pairedHubFingerprint.isNullOrBlank() &&
@@ -132,6 +136,7 @@ class LanSyncPrefs(
             remove(KEY_PAIRED_STORE_ID)
             putLong(KEY_LAST_LOCAL_PEER_UPLOADED_SEQ, 0L)
             putLong(KEY_LAST_LOCAL_HUB_ACKED_SEQ, 0L)
+            putBoolean(KEY_NEEDS_INITIAL_SNAPSHOT, false)
             apply()
         }
     }
@@ -158,5 +163,6 @@ class LanSyncPrefs(
         private const val KEY_LAST_SYNC_AT_MS = "last_sync_at_ms"
         private const val KEY_LAST_SYNC_STATUS_AR = "last_sync_status_ar"
         private const val KEY_LAST_ERROR_AR = "last_error_ar"
+        private const val KEY_NEEDS_INITIAL_SNAPSHOT = "needs_initial_snapshot"
     }
 }

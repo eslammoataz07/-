@@ -54,7 +54,8 @@ fun CloudSyncSettingsPage(
     @Suppress("UNUSED_PARAMETER") onNavigateToSecurity: () -> Unit = {},
     @Suppress("UNUSED_PARAMETER") onNavigateToUsers: () -> Unit = {},
     onNavigateToBackup: () -> Unit = {},
-    onNavigateToPairedDevices: () -> Unit = {}
+    onNavigateToPairedDevices: () -> Unit = {},
+    onNavigateToConflicts: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -1188,6 +1189,17 @@ fun CloudSyncSettingsPage(
                                             }
                                         }
                                     }
+                                }
+                                Button(
+                                    onClick = onNavigateToConflicts,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                        .testTag("cloud_open_conflicts_screen_btn")
+                                ) {
+                                    Icon(Icons.Default.Visibility, contentDescription = null)
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("مراجعة جميع التعارضات", fontWeight = FontWeight.Bold)
                                 }
                             }
                         }

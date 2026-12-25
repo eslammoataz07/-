@@ -57,6 +57,7 @@ interface LanClientTransport {
 
 enum class LanCommand(val wireName: String) {
     PAIR("PAIR"),
+    SNAPSHOT("SNAPSHOT"),
     PUSH("PUSH"),
     PULL("PULL"),
     ACK("ACK"),
@@ -64,6 +65,59 @@ enum class LanCommand(val wireName: String) {
 
     companion object {
         fun fromWire(value: String): LanCommand? = entries.firstOrNull { it.wireName == value }
+    }
+}
+
+data class LanRejectedSummary(
+    val eventKey: String,
+    val groupKey: String = "",
+    val tableName: String,
+    val entityId: String,
+    val opType: String,
+    val requiredPermission: String,
+    val reasonAr: String,
+    val userId: String? = null,
+    val deviceRole: String = "",
+    val itemCount: Int = 1,
+    val itemsJson: String = "[]",
+    val createdAt: Long = 0L
+) {
+    fun toJsonObject(): JSONObject = JSONObject().apply {
+        put("ek", eventKey)
+        if (groupKey.isNotBlank()) put("gk", groupKey)
+        put("t", tableName)
+        put("id", entityId)
+        put("op", opType)
+        put("perm", requiredPermission)
+        put("reason", reasonAr)
+        if (!userId.isNullOrBlank()) put("uid", userId)
+        if (deviceRole.isNotBlank()) put("role", deviceRole)
+        put("cnt", itemCount)
+        if (itemsJson.isNotBlank()) put("items", itemsJson)
+        if (createdAt > 0L) put("ts", createdAt)
+    }
+
+    companion object {
+        fun fromJsonObject(obj: JSONObject): LanRejectedSummary? {
+            val ek = obj.optString("ek", "").trim()
+            val t = obj.optString("t", "").trim()
+            val id = obj.optString("id", "").trim()
+            if (ek.isBlank() || t.isBlank() || id.isBlank()) return null
+            return LanRejectedSummary(
+                eventKey = ek,
+                groupKey = obj.optString("gk", ""),
+                tableName = t,
+                entityId = id,
+                opType = obj.optString("op", "UPSERT"),
+                requiredPermission = obj.optString("perm", ""),
+                reasonAr = obj.optString("reason", ""),
+                userId = obj.optString("uid", "").takeIf { it.isNotBlank() && it != "null" },
+                deviceRole = obj.optString("role", ""),
+                itemCount = obj.optInt("cnt", 1).coerceAtLeast(1),
+                itemsJson = obj.optString("items", "[]"),
+                createdAt = obj.optLong("ts", 0L)
+            )
+        }
     }
 }
 
@@ -77,6 +131,7 @@ data class LanRequest(
     val batchSeq: Long = 0L,
     val sinceHubSeq: Long = 0L,
     val ackedHubSeq: Long = 0L,
+    val snapshotOffset: Int = 0,
     val maxItems: Int = DEFAULT_PULL_LIMIT,
     val items: List<LanLogItem> = emptyList()
 ) {
@@ -90,6 +145,7 @@ data class LanRequest(
         if (batchSeq > 0L) put("batchSeq", batchSeq)
         if (sinceHubSeq > 0L) put("since", sinceHubSeq)
         if (ackedHubSeq > 0L) put("acked", ackedHubSeq)
+        if (snapshotOffset > 0) put("snapOff", snapshotOffset)
         put("limit", maxItems)
         if (items.isNotEmpty()) {
             val arr = JSONArray()
@@ -124,6 +180,7 @@ data class LanRequest(
                 batchSeq = obj.optLong("batchSeq", 0L),
                 sinceHubSeq = obj.optLong("since", 0L),
                 ackedHubSeq = obj.optLong("acked", 0L),
+                snapshotOffset = obj.optInt("snapOff", 0).coerceAtLeast(0),
                 maxItems = obj.optInt("limit", DEFAULT_PULL_LIMIT).coerceIn(1, 2000),
                 items = items
             )
@@ -178,6 +235,9 @@ data class LanResponse(
     val hubMaxSeq: Long = 0L,
     val rejectedCount: Int = 0,
     val rejectedSummaryAr: String? = null,
+    val rejectedOps: List<LanRejectedSummary> = emptyList(),
+    val snapshotTotal: Int = 0,
+    val snapshotId: String = "",
     val hasMore: Boolean = false,
     val items: List<LanLogItem> = emptyList(),
     val deviceIndexMap: Map<String, Int> = emptyMap()
@@ -197,6 +257,13 @@ data class LanResponse(
         if (hubMaxSeq > 0L) put("hubMax", hubMaxSeq)
         if (rejectedCount > 0) put("rejCount", rejectedCount)
         if (!rejectedSummaryAr.isNullOrBlank()) put("rejMsg", rejectedSummaryAr)
+        if (rejectedOps.isNotEmpty()) {
+            val rArr = JSONArray()
+            for (r in rejectedOps) rArr.put(r.toJsonObject())
+            put("rejOps", rArr)
+        }
+        if (snapshotTotal > 0) put("snapTotal", snapshotTotal)
+        if (snapshotId.isNotBlank()) put("snapId", snapshotId)
         put("more", hasMore)
         if (items.isNotEmpty()) {
             val arr = JSONArray()
@@ -219,6 +286,8 @@ data class LanResponse(
         const val ERR_PAIRING_LOCKED = "PAIRING_LOCKED"
         const val ERR_NO_FREE_INDEX = "NO_FREE_DEVICE_INDEX"
         const val ERR_INTERNAL = "INTERNAL_ERROR"
+        const val ERR_SNAPSHOT_REQUIRED = "SNAPSHOT_REQUIRED"
+        const val ERR_SNAPSHOT_CHANGED = "SNAPSHOT_CHANGED"
 
         fun error(code: String, messageAr: String): LanResponse =
             LanResponse(ok = false, errorCode = code, errorMessageAr = messageAr)
@@ -231,6 +300,14 @@ data class LanResponse(
                 for (i in 0 until itemsArr.length()) {
                     val itemObj = itemsArr.optJSONObject(i) ?: continue
                     LanLogItem.fromJsonObject(itemObj)?.let { items.add(it) }
+                }
+            }
+            val rejArr = obj.optJSONArray("rejOps")
+            val rejOps = ArrayList<LanRejectedSummary>(rejArr?.length() ?: 0)
+            if (rejArr != null) {
+                for (i in 0 until rejArr.length()) {
+                    val rObj = rejArr.optJSONObject(i) ?: continue
+                    LanRejectedSummary.fromJsonObject(rObj)?.let { rejOps.add(it) }
                 }
             }
             val mapObj = obj.optJSONObject("devIdxMap")
@@ -257,6 +334,9 @@ data class LanResponse(
                 hubMaxSeq = obj.optLong("hubMax", 0L),
                 rejectedCount = obj.optInt("rejCount", 0),
                 rejectedSummaryAr = obj.optString("rejMsg", "").takeIf { it.isNotBlank() && it != "null" },
+                rejectedOps = rejOps,
+                snapshotTotal = obj.optInt("snapTotal", 0),
+                snapshotId = obj.optString("snapId", ""),
                 hasMore = obj.optBoolean("more", false),
                 items = items,
                 deviceIndexMap = idxMap

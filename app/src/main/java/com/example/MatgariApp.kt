@@ -155,7 +155,19 @@ class MatgariApp : Application(), ImageLoaderFactory {
             },
             onCurrentUserInvalidated = {
                 authManager.onCurrentUserRemovedFromSync()
+            },
+            safetyBackupCreator = { tag ->
+                DatabaseBackupUtils.backupDatabaseFileResult(this, tag, database)
             }
+        )
+    }
+
+    val lanPeerAutoSyncController: com.example.cloud.lan.LanPeerAutoSyncController by lazy {
+        com.example.cloud.lan.LanPeerAutoSyncController(
+            appContext = this,
+            prefs = lanSyncPrefs,
+            coordinator = lanSyncCoordinator,
+            scope = applicationScope
         )
     }
 
@@ -340,8 +352,13 @@ class MatgariApp : Application(), ImageLoaderFactory {
                     ensureCloudMasterSyncHooksRegistered()
                 }
                 database.syncDao().setDeviceId(deviceIdentity.deviceId)
+                database.syncDao().setActiveUserId(authManager.currentUser.value?.id)
                 repository.initializeCleanDatabase()
                 authManager.syncInitialSecurityState(markReadyIfEmpty = true)
+                database.syncDao().setActiveUserId(authManager.currentUser.value?.id)
+                if (lanSyncPrefs.isPairedToHub && !lanSyncPrefs.hubModeEnabled) {
+                    ensureLanPeerAutoSyncHooksRegistered()
+                }
                 runCatching {
                     DatabaseBackupUtils.backupDatabaseFile(
                         context = this@MatgariApp,
@@ -407,6 +424,26 @@ class MatgariApp : Application(), ImageLoaderFactory {
                 }
             )
             cloudSyncManager.registerConnectivityCallback(applicationScope)
+        }
+    }
+
+    @Volatile
+    private var lanPeerHooksRegistered = false
+
+    fun ensureLanPeerAutoSyncHooksRegistered() {
+        if (lanPeerHooksRegistered) return
+        synchronized(this) {
+            if (lanPeerHooksRegistered) return
+            lanPeerHooksRegistered = true
+            val trackedTables = SyncTableRegistry.ALL_TABLE_NAMES.toTypedArray()
+            database.invalidationTracker.addObserver(
+                object : InvalidationTracker.Observer(trackedTables) {
+                    override fun onInvalidated(tables: Set<String>) {
+                        lanPeerAutoSyncController.onLocalTableChanged()
+                    }
+                }
+            )
+            lanPeerAutoSyncController.registerWifiConnectivityCallback()
         }
     }
 

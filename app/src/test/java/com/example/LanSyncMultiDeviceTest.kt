@@ -275,7 +275,9 @@ class LanSyncMultiDeviceTest {
         val parsed = LanPairingPayload.parseQrJson(payload.toQrJson())
         assertNotNull("يجب أن ينجح تحليل رمز QR", parsed)
         val client = newTlsClient(hub, identity, parsed!!.certFingerprintSha256)
-        peer.coordinator.pairWithHub(parsed, client)
+        val res = peer.coordinator.pairWithHub(parsed, client)
+        if (res.ok) peer.prefs.needsInitialSnapshot = false
+        res
     }
 
     private suspend fun createCashSale(
@@ -345,6 +347,7 @@ class LanSyncMultiDeviceTest {
         val goodClient = newTlsClient(hub, identity, identity.fingerprintSha256)
         val pairOk = peerB.coordinator.pairWithHub(payload, goodClient)
         assertTrue("يجب أن ينجح الربط الصحيح: ${pairOk.messageAr}", pairOk.ok)
+        peerB.prefs.needsInitialSnapshot = false
         assertEquals(0, hub.index)
         assertEquals(1, peerB.index)
 
@@ -729,13 +732,14 @@ class LanSyncMultiDeviceTest {
             sqldb.execSQL("DROP TABLE IF EXISTS lan_sync_log")
             sqldb.execSQL("DROP TABLE IF EXISTS lan_peers")
             sqldb.execSQL("DROP TABLE IF EXISTS lan_rejected_operations")
+            sqldb.execSQL("ALTER TABLE sync_outbox DROP COLUMN actorUserId")
             sqldb.execSQL("PRAGMA user_version = 27")
         }
 
-        // Re-open with Room v29 and MIGRATION_27_28 + MIGRATION_28_29
+        // Re-open with Room v30 and MIGRATION_27_28 + MIGRATION_28_29 + MIGRATION_29_30
         val migratedDb = Room.databaseBuilder(app, AppDatabase::class.java, dbFile.absolutePath)
             .allowMainThreadQueries()
-            .addMigrations(AppDatabase.MIGRATION_27_28, AppDatabase.MIGRATION_28_29)
+            .addMigrations(AppDatabase.MIGRATION_27_28, AppDatabase.MIGRATION_28_29, AppDatabase.MIGRATION_29_30)
             .build()
         openDbs.add(migratedDb)
 

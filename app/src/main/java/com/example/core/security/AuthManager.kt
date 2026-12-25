@@ -14,7 +14,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -102,6 +104,14 @@ class AuthManager private constructor(
 
     init {
         scope.launch {
+            _currentUser
+                .map { it?.id }
+                .distinctUntilChanged()
+                .collect { uid ->
+                    persistActiveUserId(uid)
+                }
+        }
+        scope.launch {
             try {
                 syncInitialSecurityState()
                 db.userDao().getAllUsers().collect { users ->
@@ -122,6 +132,14 @@ class AuthManager private constructor(
             } catch (_: Exception) {
                 // Database may be closed in unit tests
             }
+        }
+    }
+
+    private suspend fun persistActiveUserId(userId: String?) {
+        try {
+            db.syncDao().setActiveUserId(userId?.takeIf { it.isNotBlank() })
+        } catch (_: Exception) {
+            // Database may be closed in unit tests
         }
     }
 
@@ -217,6 +235,7 @@ class AuthManager private constructor(
                 _currentUser.value = cleanAdmin
                 _isLocked.value = false
                 _selectedLoginUserId.value = cleanAdmin.id
+                persistActiveUserId(cleanAdmin.id)
             }
         } else {
             val current = _currentUser.value
@@ -224,8 +243,10 @@ class AuthManager private constructor(
                 _currentUser.value = null
                 _isLocked.value = true
                 _pendingPinChangeUser.value = current.copy(mustChangePin = true)
+                persistActiveUserId(null)
             } else if (current == null) {
                 _isLocked.value = true
+                persistActiveUserId(null)
             }
         }
         _isAuthReady.value = true
@@ -580,6 +601,7 @@ class AuthManager private constructor(
         _currentUser.value = updatedAdmin
         _isLocked.value = false
         _selectedLoginUserId.value = updatedAdmin.id
+        persistActiveUserId(updatedAdmin.id)
         reauthenticatedUserId = updatedAdmin.id
         _lastReauthTimestamp.value = currentTimeProvider()
         _reauthSessionActive.value = true
@@ -674,6 +696,7 @@ class AuthManager private constructor(
         _currentUser.value = activeMainAdmin
         _isLocked.value = false
         _selectedLoginUserId.value = activeMainAdmin.id
+        persistActiveUserId(activeMainAdmin.id)
         updateActivity()
 
         db.auditLogDao().insertLog(
@@ -804,6 +827,7 @@ class AuthManager private constructor(
         _currentUser.value = updatedUser
         _isLocked.value = false
         _selectedLoginUserId.value = updatedUser.id
+        persistActiveUserId(updatedUser.id)
         updateActivity()
 
         db.auditLogDao().insertLog(
@@ -853,6 +877,7 @@ class AuthManager private constructor(
         _currentUser.value = user
         _isLocked.value = false
         _selectedLoginUserId.value = user.id
+        persistActiveUserId(user.id)
         updateActivity()
 
         db.auditLogDao().insertLog(
@@ -1075,6 +1100,7 @@ class AuthManager private constructor(
         _currentUser.value = user
         _isLocked.value = false
         _selectedLoginUserId.value = user.id
+        persistActiveUserId(user.id)
         updateActivity()
 
         db.auditLogDao().insertLog(
@@ -1884,6 +1910,7 @@ class AuthManager private constructor(
             _currentUser.value = updatedUser
             _isLocked.value = false
             _selectedLoginUserId.value = updatedUser.id
+            persistActiveUserId(updatedUser.id)
             updateActivity()
             db.auditLogDao().insertLog(
                 AuditLogEntity(
@@ -1895,6 +1922,7 @@ class AuthManager private constructor(
             )
         } else if (_currentUser.value?.id == userId) {
             _currentUser.value = updatedUser
+            persistActiveUserId(updatedUser.id)
         }
 
         return Result.success(Unit)

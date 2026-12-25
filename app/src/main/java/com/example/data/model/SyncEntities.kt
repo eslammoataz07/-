@@ -42,6 +42,7 @@ data class SyncStateEntity(
         const val KEY_DRIVE_START_PAGE_TOKEN = "drive_start_page_token"
         const val KEY_LOCAL_OUTBOX_UPLOADED_SEQ = "local_outbox_uploaded_seq"
         const val KEY_LOCAL_SEGMENT_SEQ = "local_segment_seq"
+        const val KEY_ACTIVE_USER_ID = "activeUserId"
     }
 }
 
@@ -63,7 +64,8 @@ data class SyncOutboxEntity(
     val entityId: String,
     val opType: String, // "UPSERT", "DELETE", "EVENT"
     val createdAt: Long = System.currentTimeMillis(),
-    val uploaded: Boolean = false
+    val uploaded: Boolean = false,
+    val actorUserId: String? = null
 )
 
 /**

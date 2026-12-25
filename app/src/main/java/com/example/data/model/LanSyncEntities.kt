@@ -99,5 +99,15 @@ data class LanRejectedOperationEntity(
     val requiredPermission: String,
     val reasonAr: String,
     val createdAt: Long = System.currentTimeMillis(),
-    val acknowledged: Boolean = false
-)
+    val acknowledged: Boolean = false,
+    val groupKey: String = "",
+    val itemsJson: String = "[]",
+    val itemCount: Int = 1,
+    val status: String = STATUS_PENDING
+) {
+    companion object {
+        const val STATUS_PENDING = "PENDING"
+        const val STATUS_ACCEPTED = "ACCEPTED"
+        const val STATUS_RETRIED_FAILED = "RETRIED_FAILED"
+    }
+}

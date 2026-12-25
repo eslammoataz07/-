@@ -17,7 +17,7 @@ import com.example.data.model.SyncStateEntity
  */
 object SyncTriggers {
 
-    const val TRIGGERS_VERSION = "9"
+    const val TRIGGERS_VERSION = "10"
 
     private const val NOW_MS_EXPR =
         "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)"
@@ -27,6 +27,9 @@ object SyncTriggers {
 
     private const val DEVICE_ID_EXPR =
         "NULLIF((SELECT value FROM sync_state WHERE key = '${SyncStateEntity.KEY_DEVICE_ID}'), '')"
+
+    private const val ACTOR_USER_ID_EXPR =
+        "NULLIF((SELECT value FROM sync_state WHERE key = '${SyncStateEntity.KEY_ACTIVE_USER_ID}'), '')"
 
     data class TrackedTableSpec(
         val tableName: String,
@@ -196,12 +199,12 @@ object SyncTriggers {
             val t = spec.tableName
             val colsCsv = spec.trackedUpdateColumns.joinToString(", ") { "`$it`" }
             val outboxInsertUpsert = if (hasOutbox) {
-                "INSERT INTO `sync_outbox` (`tableName`, `entityId`, `opType`, `createdAt`, `uploaded`) VALUES ('$t', CAST(NEW.`id` AS TEXT), 'UPSERT', $NOW_MS_EXPR, 0);"
+                "INSERT INTO `sync_outbox` (`tableName`, `entityId`, `opType`, `createdAt`, `uploaded`, `actorUserId`) VALUES ('$t', CAST(NEW.`id` AS TEXT), 'UPSERT', $NOW_MS_EXPR, 0, $ACTOR_USER_ID_EXPR);"
             } else {
                 ""
             }
             val outboxInsertDelete = if (hasOutbox) {
-                "INSERT INTO `sync_outbox` (`tableName`, `entityId`, `opType`, `createdAt`, `uploaded`) VALUES ('$t', CAST(OLD.`id` AS TEXT), 'DELETE', $NOW_MS_EXPR, 0);"
+                "INSERT INTO `sync_outbox` (`tableName`, `entityId`, `opType`, `createdAt`, `uploaded`, `actorUserId`) VALUES ('$t', CAST(OLD.`id` AS TEXT), 'DELETE', $NOW_MS_EXPR, 0, $ACTOR_USER_ID_EXPR);"
             } else {
                 ""
             }
@@ -274,8 +277,8 @@ object SyncTriggers {
                     AFTER INSERT ON `$t`
                     WHEN $NOT_APPLYING_REMOTE
                     BEGIN
-                        INSERT INTO `sync_outbox` (`tableName`, `entityId`, `opType`, `createdAt`, `uploaded`)
-                        VALUES ('$t', CAST(NEW.`id` AS TEXT), 'UPSERT', $NOW_MS_EXPR, 0);
+                        INSERT INTO `sync_outbox` (`tableName`, `entityId`, `opType`, `createdAt`, `uploaded`, `actorUserId`)
+                        VALUES ('$t', CAST(NEW.`id` AS TEXT), 'UPSERT', $NOW_MS_EXPR, 0, $ACTOR_USER_ID_EXPR);
                     END;
                     """.trimIndent()
                 )
@@ -303,8 +306,8 @@ object SyncTriggers {
                         NEW.`showItemsOnLabel` IS NOT OLD.`showItemsOnLabel`
                     )
                     BEGIN
-                        INSERT INTO `sync_outbox` (`tableName`, `entityId`, `opType`, `createdAt`, `uploaded`)
-                        VALUES ('order_shipments', CAST(NEW.`id` AS TEXT), 'UPSERT', $NOW_MS_EXPR, 0);
+                        INSERT INTO `sync_outbox` (`tableName`, `entityId`, `opType`, `createdAt`, `uploaded`, `actorUserId`)
+                        VALUES ('order_shipments', CAST(NEW.`id` AS TEXT), 'UPSERT', $NOW_MS_EXPR, 0, $ACTOR_USER_ID_EXPR);
                     END;
                     """.trimIndent()
                 )
@@ -325,8 +328,8 @@ object SyncTriggers {
                         NEW.`totalVarianceQty` IS NOT OLD.`totalVarianceQty`
                     )
                     BEGIN
-                        INSERT INTO `sync_outbox` (`tableName`, `entityId`, `opType`, `createdAt`, `uploaded`)
-                        VALUES ('inventory_counts', CAST(NEW.`id` AS TEXT), 'UPSERT', $NOW_MS_EXPR, 0);
+                        INSERT INTO `sync_outbox` (`tableName`, `entityId`, `opType`, `createdAt`, `uploaded`, `actorUserId`)
+                        VALUES ('inventory_counts', CAST(NEW.`id` AS TEXT), 'UPSERT', $NOW_MS_EXPR, 0, $ACTOR_USER_ID_EXPR);
                     END;
                     """.trimIndent()
                 )
@@ -342,8 +345,8 @@ object SyncTriggers {
                 AFTER INSERT ON `sync_events`
                 WHEN $NOT_APPLYING_REMOTE
                 BEGIN
-                    INSERT INTO `sync_outbox` (`tableName`, `entityId`, `opType`, `createdAt`, `uploaded`)
-                    VALUES ('sync_events', NEW.`id`, 'EVENT', $NOW_MS_EXPR, 0);
+                    INSERT INTO `sync_outbox` (`tableName`, `entityId`, `opType`, `createdAt`, `uploaded`, `actorUserId`)
+                    VALUES ('sync_events', NEW.`id`, 'EVENT', $NOW_MS_EXPR, 0, $ACTOR_USER_ID_EXPR);
                 END;
                 """.trimIndent()
             )

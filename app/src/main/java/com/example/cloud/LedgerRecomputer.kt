@@ -300,22 +300,34 @@ class LedgerRecomputer(private val db: AppDatabase) {
             val product = db.productDao().getProductById(productId) ?: continue
             if (product.itemType == ItemType.SERVICE.name) continue
 
-            val movements = mutableListOf<Pair<String, Double>>()
+            val movements = mutableListOf<StockMoveRef>()
             sqliteDb.query(
-                "SELECT id, quantityChange FROM stock_movements WHERE productId = ? ORDER BY date ASC, id ASC",
+                "SELECT id, quantityChange, type, referenceId, referenceNumber FROM stock_movements WHERE productId = ? ORDER BY date ASC, id ASC",
                 arrayOf(productId)
             ).use { c ->
                 while (c.moveToNext()) {
-                    movements.add(c.getString(0) to c.getDouble(1))
+                    movements.add(
+                        StockMoveRef(
+                            id = c.getString(0),
+                            qtyChange = c.getDouble(1),
+                            type = c.getString(2).orEmpty(),
+                            referenceId = c.getString(3),
+                            referenceNumber = c.getString(4).orEmpty()
+                        )
+                    )
                 }
             }
             var running = 0.0
-            for ((movId, qtyChange) in movements) {
-                running = com.example.util.UnitPolicy.roundQty(running + qtyChange)
+            val negativeCausingMoves = mutableListOf<StockMoveRef>()
+            for (move in movements) {
+                running = com.example.util.UnitPolicy.roundQty(running + move.qtyChange)
                 sqliteDb.execSQL(
                     "UPDATE stock_movements SET remainingStockAfter = ? WHERE id = ?",
-                    arrayOf<Any>(running, movId)
+                    arrayOf<Any>(running, move.id)
                 )
+                if (running < -0.0001 && move.qtyChange < -0.0001) {
+                    negativeCausingMoves.add(move)
+                }
             }
             sqliteDb.execSQL(
                 "UPDATE products SET currentStock = ? WHERE id = ?",
@@ -326,6 +338,42 @@ class LedgerRecomputer(private val db: AppDatabase) {
             // Detect negative stock conflict (never delete any sale!)
             val negConflictId = "${SyncConflictEntity.TYPE_NEGATIVE_STOCK}:$productId"
             if (running < -0.0001) {
+                val causingRefs = LinkedHashSet<String>()
+                for (move in negativeCausingMoves) {
+                    val isSaleMove = move.type.startsWith("SALE", ignoreCase = true)
+                    val formattedInv = if (isSaleMove && !move.referenceId.isNullOrBlank()) {
+                        sqliteDb.query(
+                            "SELECT invoiceNumber FROM sales WHERE id = ? LIMIT 1",
+                            arrayOf(move.referenceId)
+                        ).use { sc ->
+                            if (sc.moveToFirst()) {
+                                val invNum = sc.getLong(0)
+                                if (invNum > 0L) com.example.util.InvoiceNumbering.format(invNum) else null
+                            } else {
+                                null
+                            }
+                        }
+                    } else {
+                        null
+                    }
+                    val label = when {
+                        !formattedInv.isNullOrBlank() -> "فاتورة #$formattedInv"
+                        isSaleMove && move.referenceNumber.isNotBlank() -> "فاتورة #${move.referenceNumber}"
+                        move.referenceNumber.isNotBlank() -> "مرجع #${move.referenceNumber}"
+                        !move.referenceId.isNullOrBlank() && isSaleMove -> "فاتورة (${move.referenceId.take(6)})"
+                        else -> null
+                    }
+                    if (!label.isNullOrBlank()) {
+                        causingRefs.add(label)
+                    }
+                }
+                val invoicesPart = if (causingRefs.isNotEmpty()) {
+                    val shown = causingRefs.take(8).joinToString("، ")
+                    val extra = if (causingRefs.size > 8) " وغيرها (${causingRefs.size - 8})" else ""
+                    " الفواتير المتسببة: $shown$extra."
+                } else {
+                    ""
+                }
                 db.syncDao().upsertConflict(
                     SyncConflictEntity(
                         id = negConflictId,
@@ -333,7 +381,7 @@ class LedgerRecomputer(private val db: AppDatabase) {
                         entityType = SyncTableRegistry.TABLE_PRODUCTS,
                         entityId = productId,
                         titleAr = "مخزون سالب بعد دمج المزامنة: ${product.name}",
-                        detailsAr = "أصبح رصيد الصنف «${product.name}» يساوي ${IntegrityChecker.formatNum(running, true)} بعد دمج عمليات الأجهزة. لم تُحذف أي فاتورة — يرجى مراجعة الجرد الفعلي وتسوية الفرق.",
+                        detailsAr = "أصبح رصيد الصنف «${product.name}» يساوي ${IntegrityChecker.formatNum(running, true)} بعد دمج عمليات الأجهزة.$invoicesPart لم تُحذف أي فاتورة — يرجى مراجعة الجرد الفعلي وتسوية الفرق.",
                         createdAt = now,
                         resolved = false
                     )
@@ -1147,4 +1195,12 @@ class LedgerRecomputer(private val db: AppDatabase) {
             conflictsDetected = conflictsDetected
         )
     }
+
+    private data class StockMoveRef(
+        val id: String,
+        val qtyChange: Double,
+        val type: String,
+        val referenceId: String?,
+        val referenceNumber: String
+    )
 }

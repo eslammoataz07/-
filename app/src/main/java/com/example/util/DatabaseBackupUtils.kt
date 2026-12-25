@@ -57,16 +57,32 @@ object DatabaseBackupUtils {
         tag: String = "auto",
         database: AppDatabase? = null,
         customDbName: String? = null
-    ): File? {
+    ): File? = backupDatabaseFileResult(context, tag, database, customDbName).getOrNull()
+
+    fun backupDatabaseFileResult(
+        context: Context,
+        tag: String = "auto",
+        database: AppDatabase? = null,
+        customDbName: String? = null
+    ): Result<File> {
         return try {
             val dbName = customDbName ?: DB_NAME
             val dbFile = context.getDatabasePath(dbName)
-            if (!dbFile.exists() || dbFile.length() == 0L) return null
+            if (!dbFile.exists() || dbFile.length() == 0L) {
+                return Result.failure(java.io.IOException("ملف قاعدة البيانات غير موجود أو فارغ"))
+            }
 
             // Step 1: Force WAL checkpoint before copying
-            checkpointDatabase(context, database, dbName)
+            val checkpointOk = checkpointDatabase(context, database, dbName)
+            if (!checkpointOk) {
+                return Result.failure(java.io.IOException("تعذّر إتمام حفظ المعاملات المؤقتة (WAL checkpoint) قبل النسخ"))
+            }
 
-            val backupDir = File(context.filesDir, "db_backups").apply { mkdirs() }
+            val backupDir = File(context.filesDir, "db_backups").apply {
+                if (!exists() && !mkdirs()) {
+                    return Result.failure(java.io.IOException("تعذّر إنشاء مجلد النسخ الاحتياطي"))
+                }
+            }
             val timeStamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
             val backupFile = File(backupDir, "db_${tag}_${timeStamp}.db")
 
@@ -118,7 +134,7 @@ object DatabaseBackupUtils {
                 backupFile.delete()
                 if (backupWal.exists()) backupWal.delete()
                 if (backupShm.exists()) backupShm.delete()
-                return null
+                return Result.failure(java.io.IOException("فشل فحص سلامة ملف النسخة الاحتياطية (integrity_check)"))
             }
 
             // Step 4: Keep up to 10 latest auto backups to manage storage
@@ -132,10 +148,15 @@ object DatabaseBackupUtils {
                 }
             }
 
-            backupFile
+            Result.success(backupFile)
         } catch (e: Exception) {
             e.printStackTrace()
-            null
+            val reason = if (StorageSpaceHelper.isDiskFullThrowable(e)) {
+                "مساحة التخزين غير كافية لإنشاء النسخة الاحتياطية"
+            } else {
+                e.message?.takeIf { it.isNotBlank() } ?: "خطأ غير معروف أثناء إنشاء النسخة الاحتياطية"
+            }
+            Result.failure(java.io.IOException(reason, e))
         }
     }
 }

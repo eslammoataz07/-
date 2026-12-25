@@ -1,25 +1,44 @@
 package com.example.cloud.lan
 
+import androidx.room.withTransaction
 import com.example.cloud.AffectedEntities
 import com.example.cloud.HlcTimestamp
 import com.example.cloud.HybridLogicalClock
 import com.example.cloud.LedgerRecomputer
+import com.example.cloud.StoreDataSummary
 import com.example.cloud.SyncLocalApplier
 import com.example.cloud.SyncLogLine
 import com.example.cloud.SyncTableRegistry
 import com.example.data.local.AppDatabase
+import com.example.data.model.AuditLogEntity
 import com.example.data.model.LanDeviceRole
 import com.example.data.model.LanPeerEntity
 import com.example.data.model.LanRejectedOperationEntity
 import com.example.data.model.LanSyncLogEntity
 import com.example.data.model.SyncStateEntity
+import com.example.data.model.UserEntity
+import com.example.data.model.UserRole
 import com.example.util.InvoiceNumbering
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.io.IOException
+import java.util.UUID
+
+data class LanRuntimeStatus(
+    val isSyncing: Boolean = false,
+    val isPaired: Boolean = false,
+    val isHubModeEnabled: Boolean = false,
+    val hubReachable: Boolean? = null,
+    val lastSyncAtMs: Long = 0L,
+    val lastErrorAr: String? = null
+)
 
 data class LanSyncCycleResult(
     val ok: Boolean,
@@ -51,6 +70,9 @@ class LanSyncCoordinator(
     private val knownDriveDeviceIndicesProvider: () -> Map<String, Int> = { emptyMap() },
     private val currentUserIdProvider: () -> String? = { null },
     private val onCurrentUserInvalidated: (suspend () -> Unit)? = null,
+    private val safetyBackupCreator: (String) -> Result<File> = {
+        Result.failure(IOException("لا توجد خدمة نسخ احتياطي مهيأة على هذا الجهاز"))
+    },
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val batchSize: Int = DEFAULT_BATCH_SIZE
 ) : LanDriveSyncBridge {
@@ -61,8 +83,38 @@ class LanSyncCoordinator(
     )
     val recomputer = LedgerRecomputer(db = db)
 
+    private data class CachedSnapshot(
+        val snapshotId: String,
+        val hubMaxSeq: Long,
+        val lines: List<LanLogItem>,
+        val deviceIndexMap: Map<String, Int>,
+        val createdAtMs: Long
+    )
+
     private val mutex = Mutex()
     private val hlc by lazy { HybridLogicalClock(deviceIdProvider(), clock) }
+    private val activeSnapshotsByPeer = HashMap<String, CachedSnapshot>()
+
+    private val _runtimeStatus = MutableStateFlow(
+        LanRuntimeStatus(
+            isSyncing = false,
+            isPaired = prefs.isPairedToHub,
+            isHubModeEnabled = prefs.hubModeEnabled,
+            hubReachable = null,
+            lastSyncAtMs = prefs.lastSyncAtMs,
+            lastErrorAr = prefs.lastErrorAr
+        )
+    )
+    val runtimeStatus: StateFlow<LanRuntimeStatus> = _runtimeStatus.asStateFlow()
+
+    fun refreshRuntimeStatus() {
+        _runtimeStatus.value = _runtimeStatus.value.copy(
+            isPaired = prefs.isPairedToHub,
+            isHubModeEnabled = prefs.hubModeEnabled,
+            lastSyncAtMs = prefs.lastSyncAtMs,
+            lastErrorAr = prefs.lastErrorAr
+        )
+    }
 
     fun observePeers(): Flow<List<LanPeerEntity>> = db.lanSyncDao().observeAllPeers()
 
@@ -95,6 +147,173 @@ class LanSyncCoordinator(
         db.lanSyncDao().acknowledgeAllRejectedOperations()
     }
 
+    /**
+     * إعادة محاولة تقييم وتطبيق عملية مرفوضة كاملة (كوحدة واحدة) بعد تعديل صلاحية الجهاز أو المستخدم.
+     */
+    suspend fun retryRejectedOperation(rejectedId: Long): LanRejectedActionResult = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val dao = db.lanSyncDao()
+            val record = dao.getRejectedOperationById(rejectedId)
+                ?: return@withLock LanRejectedActionResult(ok = false, messageAr = "لم يُعثر على العملية المرفوضة")
+            if (record.status == LanRejectedOperationEntity.STATUS_ACCEPTED) {
+                return@withLock LanRejectedActionResult(ok = true, messageAr = "تم قبول هذه العملية بالفعل")
+            }
+            val items = LanAtomicOperationHelper.decodeItemsJson(record.itemsJson)
+            if (items.isEmpty()) {
+                return@withLock LanRejectedActionResult(
+                    ok = false,
+                    messageAr = "لا توجد بيانات محفوظة لإعادة المحاولة لهذه العملية"
+                )
+            }
+            val peer = dao.getPeerById(record.deviceId)
+                ?: return@withLock LanRejectedActionResult(ok = false, messageAr = "الجهاز المرسل غير موجود")
+            if (peer.revoked) {
+                return@withLock LanRejectedActionResult(ok = false, messageAr = "الجهاز ملغى — أعد ربطه أولاً")
+            }
+            val peerRole = LanDeviceRole.fromString(peer.deviceRole)
+            val parsedPairs = items.mapNotNull { item ->
+                val line = SyncLogLine.fromJsonLine(item.lineJson) ?: return@mapNotNull null
+                if (SyncTableRegistry.BY_TABLE_NAME[line.table] == null) return@mapNotNull null
+                item to line
+            }
+            if (parsedPairs.isEmpty()) {
+                return@withLock LanRejectedActionResult(ok = false, messageAr = "بيانات العملية المحفوظة غير صالحة")
+            }
+
+            // Re-evaluate anti-spoofing and intersection policy for every row in the atomic unit
+            val groupActorId = resolveGroupActorUserIdLocked(parsedPairs, emptyMap(), "")
+            val actingUser = groupActorId?.let { db.userDao().getUserById(it) }
+            for ((_, line) in parsedPairs) {
+                if (line.deviceId != peer.deviceId) {
+                    val reason = "مرفوض: محاولة إرسال عملية منسوبة لجهاز آخر (${line.deviceId})"
+                    dao.updateRejectedOperationRetryResult(
+                        id = record.id,
+                        status = LanRejectedOperationEntity.STATUS_RETRIED_FAILED,
+                        reasonAr = reason,
+                        requiredPermission = "DEVICE_IDENTITY",
+                        userId = groupActorId
+                    )
+                    return@withLock LanRejectedActionResult(ok = false, messageAr = reason)
+                }
+                val decision = LanDevicePermissionPolicy.evaluate(line = line, deviceRole = peerRole, actingUser = actingUser)
+                if (!decision.allowed) {
+                    dao.updateRejectedOperationRetryResult(
+                        id = record.id,
+                        status = LanRejectedOperationEntity.STATUS_RETRIED_FAILED,
+                        reasonAr = decision.reasonAr,
+                        requiredPermission = decision.requiredPermission,
+                        userId = groupActorId
+                    )
+                    return@withLock LanRejectedActionResult(ok = false, messageAr = decision.reasonAr)
+                }
+            }
+
+            val applied = applyAcceptedItemsLocked(peer, parsedPairs)
+            dao.updateRejectedOperationStatus(record.id, LanRejectedOperationEntity.STATUS_ACCEPTED, acknowledged = true)
+            LanRejectedActionResult(
+                ok = true,
+                appliedCount = applied,
+                messageAr = "تمت إعادة المحاولة وقبول العملية كاملة ($applied سجل)"
+            )
+        }
+    }
+
+    /**
+     * قبول استثنائي من المدير لعملية مرفوضة كاملة (كوحدة واحدة) وتطبيقها ثم بثّها لبقية الأجهزة وDrive.
+     */
+    suspend fun acceptRejectedOperation(
+        rejectedId: Long,
+        adminUser: UserEntity
+    ): LanRejectedActionResult = withContext(Dispatchers.IO) {
+        if (adminUser.role != UserRole.ADMIN.name || !adminUser.isActive) {
+            return@withContext LanRejectedActionResult(
+                ok = false,
+                messageAr = "قبول العمليات المرفوضة متاح للمدير النشط فقط"
+            )
+        }
+        mutex.withLock {
+            val dao = db.lanSyncDao()
+            val record = dao.getRejectedOperationById(rejectedId)
+                ?: return@withLock LanRejectedActionResult(ok = false, messageAr = "لم يُعثر على العملية المرفوضة")
+            if (record.status == LanRejectedOperationEntity.STATUS_ACCEPTED) {
+                return@withLock LanRejectedActionResult(ok = true, messageAr = "تم قبول هذه العملية بالفعل")
+            }
+            val items = LanAtomicOperationHelper.decodeItemsJson(record.itemsJson)
+            if (items.isEmpty()) {
+                return@withLock LanRejectedActionResult(
+                    ok = false,
+                    messageAr = "لا توجد بيانات محفوظة لقبول هذه العملية"
+                )
+            }
+            val parsedPairs = items.mapNotNull { item ->
+                val line = SyncLogLine.fromJsonLine(item.lineJson) ?: return@mapNotNull null
+                if (SyncTableRegistry.BY_TABLE_NAME[line.table] == null) return@mapNotNull null
+                item to line
+            }
+            if (parsedPairs.isEmpty()) {
+                return@withLock LanRejectedActionResult(ok = false, messageAr = "بيانات العملية المحفوظة غير صالحة")
+            }
+            val originPeer = dao.getPeerById(record.deviceId)
+            val applied = applyAcceptedItemsLocked(originPeer, parsedPairs)
+            dao.updateRejectedOperationStatus(record.id, LanRejectedOperationEntity.STATUS_ACCEPTED, acknowledged = true)
+            db.auditLogDao().insertLog(
+                AuditLogEntity(
+                    userId = adminUser.id,
+                    userName = adminUser.fullName.ifBlank { adminUser.username },
+                    action = "قبول عملية مزامنة مرفوضة",
+                    details = "تم قبول العملية (${record.tableName}:${record.entityId} — ${parsedPairs.size} سجل) من جهاز «${record.deviceName}» بعد مراجعة المدير",
+                    timestamp = clock()
+                )
+            )
+            LanRejectedActionResult(
+                ok = true,
+                appliedCount = applied,
+                messageAr = "تم قبول العملية كاملة ($applied سجل) وإرسالها للمزامنة"
+            )
+        }
+    }
+
+    private suspend fun applyAcceptedItemsLocked(
+        originPeer: LanPeerEntity?,
+        acceptedPairs: List<Pair<LanLogItem, SyncLogLine>>
+    ): Int {
+        if (acceptedPairs.isEmpty()) return 0
+        val dao = db.lanSyncDao()
+        val devIndexMap = buildDeviceIndexMapLocked()
+        hlc.restore(db.syncDao().getStateValue(SyncStateEntity.KEY_HLC_LAST))
+        for ((_, line) in acceptedPairs) {
+            val remoteHlc = HlcTimestamp.parse(line.hlc)
+            if (remoteHlc != null) hlc.receive(remoteHlc)
+        }
+        val applyRes = applier.applyLinesChunked(
+            lines = acceptedPairs.map { it.second },
+            isSnapshot = false,
+            sourceFileName = null,
+            deviceIndexByDeviceId = devIndexMap
+        )
+        if (!applyRes.affected.isEmpty()) {
+            recomputer.recomputeAffected(applyRes.affected)
+        }
+        val applyTime = clock()
+        for ((item, line) in acceptedPairs) {
+            dao.insertLogIgnore(
+                LanSyncLogEntity(
+                    eventKey = item.eventKey,
+                    originDeviceId = originPeer?.deviceId ?: item.originDeviceId,
+                    originSeq = item.originSeq,
+                    lineJson = line.toJsonLine(),
+                    driveRelayed = false,
+                    createdAt = applyTime
+                )
+            )
+        }
+        db.syncDao().putState(SyncStateEntity(SyncStateEntity.KEY_HLC_LAST, hlc.current().encode()))
+        if (applyRes.currentUserInvalidated) {
+            onCurrentUserInvalidated?.invoke()
+        }
+        return acceptedPairs.size
+    }
+
     suspend fun countPendingDriveRelay(): Int = withContext(Dispatchers.IO) {
         db.lanSyncDao().countPendingDriveRelay(deviceIdProvider())
     }
@@ -103,6 +322,9 @@ class LanSyncCoordinator(
         val myId = deviceIdProvider()
         db.lanSyncDao().getLocalEntriesToPush(myId, prefs.lastLocalPeerUploadedSeq, 10_000).size
     }
+
+    fun observeLocalPendingPushCount(): Flow<Int> =
+        db.lanSyncDao().observeLocalPendingPushCount(deviceIdProvider(), prefs.lastLocalPeerUploadedSeq)
 
     // =========================================================================
     // 1. Independent Outbox Harvesting (never depends on sync_outbox.uploaded)
@@ -159,6 +381,8 @@ class LanSyncCoordinator(
         myDeviceId: String
     ): SyncLogLine? {
         val tickHlc = hlc.tick().encode()
+        // Record the exact actor captured in sync_outbox at write time; never use sync-time currentUser!
+        val changeTimeActor = item.actorUserId?.takeIf { it.isNotBlank() && it != "null" }
         return if (item.opType.equals("DELETE", ignoreCase = true)) {
             val deleteTs = db.syncDao().getTombstone(item.tableName, item.entityId)?.deletedAt ?: item.createdAt
             SyncLogLine(
@@ -168,7 +392,8 @@ class LanSyncCoordinator(
                 hlc = tickHlc,
                 deviceId = myDeviceId,
                 updatedAt = deleteTs,
-                payload = null
+                payload = null,
+                actorUserId = changeTimeActor
             )
         } else {
             val payload = applier.readRowForUpload(item.tableName, item.entityId) ?: return null
@@ -180,7 +405,8 @@ class LanSyncCoordinator(
                 hlc = tickHlc,
                 deviceId = myDeviceId,
                 updatedAt = ts,
-                payload = payload
+                payload = payload,
+                actorUserId = changeTimeActor
             )
         }
     }
@@ -279,6 +505,7 @@ class LanSyncCoordinator(
         try {
             when (request.command) {
                 LanCommand.PAIR -> handlePair(request)
+                LanCommand.SNAPSHOT -> handleSnapshot(request)
                 LanCommand.PUSH -> handlePush(request)
                 LanCommand.PULL -> handlePull(request)
                 LanCommand.ACK -> handleAck(request)
@@ -369,6 +596,71 @@ class LanSyncCoordinator(
         return peer to null
     }
 
+    private suspend fun handleSnapshot(request: LanRequest): LanResponse = mutex.withLock {
+        val (peer, err) = authenticatePeerLocked(request)
+        if (err != null || peer == null) return@withLock err!!
+
+        val now = clock()
+        val cached = activeSnapshotsByPeer[peer.deviceId]
+        val snapshot = if (request.snapshotOffset == 0 || cached == null || now - cached.createdAtMs > SNAPSHOT_CACHE_TTL_MS) {
+            // Capture a single point-in-time consistent snapshot inside one DB transaction
+            harvestLocalOutboxLocked()
+            val myDeviceId = deviceIdProvider()
+            val snapHlc = hlc.current().encode().ifBlank { HlcTimestamp(now, 0, myDeviceId).encode() }
+            val (snapLines, hubMaxSeq, devIdxMap) = db.withTransaction {
+                val exported = applier.exportFullSnapshotLines(myDeviceId, snapHlc)
+                val maxSeq = db.lanSyncDao().getMaxLanSeq()
+                val idxMap = buildDeviceIndexMapLocked()
+                Triple(exported, maxSeq, idxMap)
+            }
+            val snapId = UUID.randomUUID().toString()
+            val items = snapLines.mapIndexed { idx, line ->
+                LanLogItem(
+                    eventKey = "snap:$snapId:$idx",
+                    originDeviceId = myDeviceId,
+                    originSeq = idx.toLong() + 1L,
+                    lineJson = line.toJsonLine(),
+                    hubSeq = hubMaxSeq
+                )
+            }
+            val created = CachedSnapshot(
+                snapshotId = snapId,
+                hubMaxSeq = hubMaxSeq,
+                lines = items,
+                deviceIndexMap = devIdxMap,
+                createdAtMs = now
+            )
+            activeSnapshotsByPeer[peer.deviceId] = created
+            created
+        } else {
+            cached
+        }
+
+        val start = request.snapshotOffset.coerceIn(0, snapshot.lines.size)
+        val limit = request.maxItems.coerceIn(1, 2000)
+        val end = (start + limit).coerceAtMost(snapshot.lines.size)
+        val page = snapshot.lines.subList(start, end)
+        val hasMore = end < snapshot.lines.size
+        if (!hasMore) {
+            activeSnapshotsByPeer.remove(peer.deviceId)
+        }
+
+        LanResponse(
+            ok = true,
+            hubDeviceId = deviceIdProvider(),
+            hubDeviceName = deviceNameProvider(),
+            storeId = storeIdProvider(),
+            assignedDeviceIndex = peer.deviceIndex,
+            deviceRole = peer.deviceRole,
+            hubMaxSeq = snapshot.hubMaxSeq,
+            snapshotTotal = snapshot.lines.size,
+            snapshotId = snapshot.snapshotId,
+            hasMore = hasMore,
+            items = page,
+            deviceIndexMap = snapshot.deviceIndexMap
+        )
+    }
+
     private suspend fun handlePush(request: LanRequest): LanResponse = mutex.withLock {
         val (peer, err) = authenticatePeerLocked(request)
         if (err != null || peer == null) return@withLock err!!
@@ -387,81 +679,113 @@ class LanSyncCoordinator(
             if (dao.hasEventKey(item.eventKey)) continue
             val line = SyncLogLine.fromJsonLine(item.lineJson) ?: continue
             if (SyncTableRegistry.BY_TABLE_NAME[line.table] == null) continue
-            // Enforce anti-spoofing: a peer can only push its own authored lines.
-            if (line.deviceId != peer.deviceId) {
-                dao.insertRejectedOperationIgnore(
-                    LanRejectedOperationEntity(
-                        eventKey = item.eventKey,
-                        deviceId = peer.deviceId,
-                        deviceName = peer.deviceName,
-                        deviceRole = peerRole.name,
-                        userId = request.actingUserId.takeIf { it.isNotBlank() },
-                        tableName = line.table,
-                        entityId = line.id,
-                        opType = line.op,
-                        requiredPermission = "DEVICE_IDENTITY",
-                        reasonAr = "مرفوض: محاولة إرسال عملية منسوبة لجهاز آخر (${line.deviceId})",
-                        createdAt = clock()
-                    )
-                )
-                continue
-            }
-            val payloadUserId = line.payload?.optString("userId", "")
-                ?.takeIf { it.isNotBlank() && it != "null" }
+            val payloadUserId = line.actorUserId?.takeIf { it.isNotBlank() && it != "null" }
+                ?: line.payload?.optString("userId", "")?.takeIf { it.isNotBlank() && it != "null" }
             if (payloadUserId != null) {
                 batchParentUserIds["${line.table}:${line.id}"] = payloadUserId
             }
             parsedCandidates.add(item to line)
         }
 
-        // Hub-side intersection authorization: effective = deviceRole ∩ actingUser
-        val newItems = ArrayList<Pair<LanLogItem, SyncLogLine>>()
-        var rejectedCount = 0
+        // Group related rows (sale + items + stock/ledger/financial movements) into atomic units
+        val groups = LanAtomicOperationHelper.groupAtomicOperations(parsedCandidates)
+        val acceptedItems = ArrayList<Pair<LanLogItem, SyncLogLine>>()
+        val rejectedSummaries = ArrayList<LanRejectedSummary>()
+        var rejectedLineCount = 0
         var firstRejectedReason: String? = null
-        val userCache = HashMap<String, com.example.data.model.UserEntity?>()
+        val userCache = HashMap<String, UserEntity?>()
         val now = clock()
 
-        for ((item, line) in parsedCandidates) {
-            val actingUserId = resolveActingUserIdLocked(line, batchParentUserIds, request.actingUserId)
-            val actingUser = if (actingUserId != null) {
-                userCache.getOrPut(actingUserId) { db.userDao().getUserById(actingUserId) }
+        for ((groupKey, unitPairs) in groups) {
+            val primaryPair = LanAtomicOperationHelper.primaryPairForGroup(groupKey, unitPairs)
+            val groupActorId = resolveGroupActorUserIdLocked(unitPairs, batchParentUserIds, request.actingUserId)
+            val actingUser = if (groupActorId != null) {
+                userCache.getOrPut(groupActorId) { db.userDao().getUserById(groupActorId) }
             } else {
                 null
             }
-            val decision = LanDevicePermissionPolicy.evaluate(
-                line = line,
-                deviceRole = peerRole,
-                actingUser = actingUser
-            )
-            if (!decision.allowed) {
-                rejectedCount++
-                if (firstRejectedReason == null) firstRejectedReason = decision.reasonAr
-                dao.insertRejectedOperationIgnore(
-                    LanRejectedOperationEntity(
-                        eventKey = item.eventKey,
-                        deviceId = peer.deviceId,
-                        deviceName = peer.deviceName,
+
+            var denialPerm: String? = null
+            var denialReason: String? = null
+
+            // Check anti-spoofing and permission intersection for EVERY row in the unit
+            for ((_, line) in unitPairs) {
+                if (line.deviceId != peer.deviceId) {
+                    denialPerm = "DEVICE_IDENTITY"
+                    denialReason = "مرفوض: محاولة إرسال عملية منسوبة لجهاز آخر (${line.deviceId})"
+                    break
+                }
+                val decision = LanDevicePermissionPolicy.evaluate(
+                    line = line,
+                    deviceRole = peerRole,
+                    actingUser = actingUser
+                )
+                if (!decision.allowed) {
+                    denialPerm = decision.requiredPermission
+                    denialReason = decision.reasonAr
+                    break
+                }
+            }
+
+            if (denialReason != null) {
+                rejectedLineCount += unitPairs.size
+                val fullReason = if (unitPairs.size > 1) {
+                    "تم رفض العملية كاملة (${unitPairs.size} سجل) كوحدة واحدة: $denialReason"
+                } else {
+                    denialReason
+                }
+                if (firstRejectedReason == null) firstRejectedReason = fullReason
+                val allItemsJson = LanAtomicOperationHelper.encodeItemsJson(unitPairs.map { it.first })
+                val rejEventKey = primaryPair.first.eventKey
+                val rejEntity = LanRejectedOperationEntity(
+                    eventKey = rejEventKey,
+                    deviceId = peer.deviceId,
+                    deviceName = peer.deviceName,
+                    deviceRole = peerRole.name,
+                    userId = groupActorId,
+                    tableName = primaryPair.second.table,
+                    entityId = primaryPair.second.id,
+                    opType = primaryPair.second.op,
+                    requiredPermission = denialPerm ?: "UNKNOWN",
+                    reasonAr = fullReason,
+                    createdAt = now,
+                    acknowledged = false,
+                    groupKey = groupKey,
+                    itemsJson = allItemsJson,
+                    itemCount = unitPairs.size,
+                    status = LanRejectedOperationEntity.STATUS_PENDING
+                )
+                dao.insertRejectedOperationIgnore(rejEntity)
+                rejectedSummaries.add(
+                    LanRejectedSummary(
+                        eventKey = rejEventKey,
+                        groupKey = groupKey,
+                        tableName = rejEntity.tableName,
+                        entityId = rejEntity.entityId,
+                        opType = rejEntity.opType,
+                        requiredPermission = rejEntity.requiredPermission,
+                        reasonAr = fullReason,
+                        userId = groupActorId,
                         deviceRole = peerRole.name,
-                        userId = actingUserId,
-                        tableName = line.table,
-                        entityId = line.id,
-                        opType = line.op,
-                        requiredPermission = decision.requiredPermission,
-                        reasonAr = decision.reasonAr,
+                        itemCount = unitPairs.size,
+                        itemsJson = allItemsJson,
                         createdAt = now
                     )
                 )
                 continue
             }
 
-            val remoteHlc = HlcTimestamp.parse(line.hlc)
-            if (remoteHlc != null) hlc.receive(remoteHlc)
-            newItems.add(item to line)
+            // Whole unit allowed -> add all rows atomically
+            for (pair in unitPairs) {
+                val remoteHlc = HlcTimestamp.parse(pair.second.hlc)
+                if (remoteHlc != null) hlc.receive(remoteHlc)
+                acceptedItems.add(pair)
+            }
         }
 
-        if (newItems.isNotEmpty()) {
+        if (acceptedItems.isNotEmpty()) {
             val applyRes = applier.applyLinesChunked(
-                lines = newItems.map { it.second },
+                lines = acceptedItems.map { it.second },
                 isSnapshot = false,
                 sourceFileName = null,
                 deviceIndexByDeviceId = devIndexMap
@@ -470,7 +794,7 @@ class LanSyncCoordinator(
                 recomputer.recomputeAffected(applyRes.affected)
             }
             val applyTime = clock()
-            for ((item, line) in newItems) {
+            for ((item, line) in acceptedItems) {
                 dao.insertLogIgnore(
                     LanSyncLogEntity(
                         eventKey = item.eventKey,
@@ -497,8 +821,8 @@ class LanSyncCoordinator(
         }
         val effectiveRecvSeq = maxOf(peer.lastReceivedPeerSeq, maxBatchSeq)
 
-        val rejSummary = if (rejectedCount > 0) {
-            "تم رفض $rejectedCount عملية لعدم كفاية الصلاحيات: ${firstRejectedReason.orEmpty()}"
+        val rejSummary = if (rejectedLineCount > 0) {
+            "تم رفض $rejectedLineCount عملية لعدم كفاية الصلاحيات: ${firstRejectedReason.orEmpty()}"
         } else {
             null
         }
@@ -510,10 +834,31 @@ class LanSyncCoordinator(
             deviceRole = peerRole.name,
             receivedPeerSeq = effectiveRecvSeq,
             hubMaxSeq = dao.getMaxLanSeq(),
-            rejectedCount = rejectedCount,
+            rejectedCount = rejectedLineCount,
             rejectedSummaryAr = rejSummary,
+            rejectedOps = rejectedSummaries,
             deviceIndexMap = devIndexMap
         )
+    }
+
+    private suspend fun resolveGroupActorUserIdLocked(
+        unitPairs: List<Pair<LanLogItem, SyncLogLine>>,
+        batchParentUserIds: Map<String, String>,
+        fallbackRequestUserId: String
+    ): String? {
+        // 1. Prefer actorUserId captured directly in sync_outbox at exact change time
+        for ((_, line) in unitPairs) {
+            val captured = line.actorUserId?.takeIf { it.isNotBlank() && it != "null" }
+            if (captured != null) return captured
+        }
+        // 2. Fallback to author userId stored on parent/row payload or existing parent record in DB
+        for ((_, line) in unitPairs) {
+            val resolved = resolveActingUserIdLocked(line, batchParentUserIds, "")
+            if (!resolved.isNullOrBlank()) return resolved
+        }
+        // 3. Only if nothing was captured on the row (legacy callers), honor request field
+        //    (real Peer syncWithHub() always sends "" so sync-time active user is NEVER substituted)
+        return fallbackRequestUserId.takeIf { it.isNotBlank() && it != "null" }
     }
 
     private suspend fun resolveActingUserIdLocked(
@@ -521,6 +866,9 @@ class LanSyncCoordinator(
         batchParentUserIds: Map<String, String>,
         fallbackRequestUserId: String
     ): String? {
+        val captured = line.actorUserId?.takeIf { it.isNotBlank() && it != "null" }
+        if (captured != null) return captured
+
         val payload = line.payload
         val direct = payload?.optString("userId", "")
             ?.takeIf { it.isNotBlank() && it != "null" }
@@ -558,6 +906,7 @@ class LanSyncCoordinator(
             SyncTableRegistry.TABLE_STOCK_MOVEMENTS,
             SyncTableRegistry.TABLE_FINANCIAL_TRANSACTIONS -> {
                 val refId = payload?.optString("referenceId", "")?.takeIf { it.isNotBlank() && it != "null" }
+                    ?: payload?.optString("refId", "")?.takeIf { it.isNotBlank() && it != "null" }
                 if (refId != null) {
                     batchParentUserIds["sales:$refId"]
                         ?: batchParentUserIds["returns:$refId"]
@@ -743,13 +1092,178 @@ class LanSyncCoordinator(
         if (resp.deviceRole.isNotBlank()) {
             prefs.pairedDeviceRole = resp.deviceRole
         }
+        prefs.needsInitialSnapshot = true
         prefs.lastErrorAr = null
         val roleLabel = LanDeviceRole.fromString(resp.deviceRole).labelAr
         prefs.lastSyncStatusAr = "تم الربط بالجهاز الرئيسي (جهاز #${resp.assignedDeviceIndex} • $roleLabel)"
+        _runtimeStatus.value = _runtimeStatus.value.copy(
+            isPaired = true,
+            hubReachable = true,
+            lastErrorAr = null
+        )
         LanSyncCycleResult(
             ok = true,
             messageAr = "تم الربط بنجاح — رقم الجهاز: ${resp.assignedDeviceIndex} ($roleLabel)"
         )
+    }
+
+    suspend fun inspectLocalDataForPairing(): Pair<Boolean, StoreDataSummary> =
+        applier.inspectLocalBusinessData()
+
+    /**
+     * يسحب لقطة كاملة ومتسقة من الجهاز الرئيسي قبل بدء المزامنة التزايدية.
+     * إذا كان الجهاز الفرعي يحتوي على بيانات، لا يمسح أي شيء إلا بعد تأكيد صريح ونجاح نسخة احتياطية موثقة.
+     */
+    suspend fun pullAndApplyInitialSnapshot(
+        transport: LanClientTransport,
+        userConfirmedOverwrite: Boolean = false
+    ): LanSnapshotResult = withContext(Dispatchers.IO) {
+        val peerToken = prefs.pairedPeerToken
+        if (!prefs.isPairedToHub || peerToken.isNullOrBlank()) {
+            return@withContext LanSnapshotResult(
+                ok = false,
+                errorCode = LanResponse.ERR_UNAUTHORIZED,
+                messageAr = "هذا الجهاز غير مربوط بجهاز رئيسي بعد"
+            )
+        }
+
+        val (hasLocalData, localSummary) = applier.inspectLocalBusinessData()
+        if (hasLocalData && !userConfirmedOverwrite) {
+            return@withContext LanSnapshotResult(
+                ok = false,
+                needsConfirmation = true,
+                localSummary = localSummary,
+                errorCode = "LOCAL_DATA_EXISTS",
+                messageAr = "هذا الجهاز يحتوي على بيانات حالية (${localSummary.productsCount} صنف • ${localSummary.salesCount} فاتورة). لن يتم المسح إلا بعد تأكيدك وأخذ نسخة احتياطية."
+            )
+        }
+
+        var backupPath: String? = null
+        if (hasLocalData) {
+            val backupRes = safetyBackupCreator("pre_lan_pair")
+            val backupFile = backupRes.getOrElse { err ->
+                val msg = "تم إيقاف استبدال البيانات لأن النسخة الاحتياطية فشلت: ${err.message ?: "خطأ غير معروف"}"
+                prefs.lastErrorAr = msg
+                return@withContext LanSnapshotResult(
+                    ok = false,
+                    errorCode = "BACKUP_FAILED",
+                    messageAr = msg
+                )
+            }
+            backupPath = backupFile.absolutePath
+        }
+
+        val myDeviceId = deviceIdProvider()
+        val myDeviceName = deviceNameProvider()
+        val allLines = ArrayList<SyncLogLine>()
+        var expectedSnapshotId = ""
+        var snapshotHubMaxSeq = 0L
+        var devIndexMap: Map<String, Int> = emptyMap()
+        var offset = 0
+
+        try {
+            while (true) {
+                val resp = transport.send(
+                    LanRequest(
+                        command = LanCommand.SNAPSHOT,
+                        deviceId = myDeviceId,
+                        deviceName = myDeviceName,
+                        authToken = peerToken,
+                        snapshotOffset = offset,
+                        maxItems = batchSize
+                    )
+                )
+                if (!resp.ok) {
+                    val msg = resp.errorMessageAr ?: "تعذّر سحب اللقطة الكاملة من الجهاز الرئيسي"
+                    prefs.lastErrorAr = msg
+                    return@withContext LanSnapshotResult(
+                        ok = false,
+                        backupPath = backupPath,
+                        errorCode = resp.errorCode,
+                        messageAr = msg
+                    )
+                }
+                if (expectedSnapshotId.isEmpty()) {
+                    expectedSnapshotId = resp.snapshotId
+                    snapshotHubMaxSeq = resp.hubMaxSeq
+                    devIndexMap = resp.deviceIndexMap
+                } else if (resp.snapshotId.isNotBlank() && resp.snapshotId != expectedSnapshotId) {
+                    val msg = "تغيّرت اللقطة على الجهاز الرئيسي أثناء النقل، أعد المحاولة"
+                    return@withContext LanSnapshotResult(
+                        ok = false,
+                        backupPath = backupPath,
+                        errorCode = LanResponse.ERR_SNAPSHOT_CHANGED,
+                        messageAr = msg
+                    )
+                }
+                for (item in resp.items) {
+                    val line = SyncLogLine.fromJsonLine(item.lineJson) ?: continue
+                    if (SyncTableRegistry.BY_TABLE_NAME[line.table] == null) continue
+                    allLines.add(line)
+                }
+                offset += resp.items.size
+                if (!resp.hasMore || resp.items.isEmpty()) break
+            }
+
+            // Replace local database atomically in a single Room transaction
+            val applyRes = applier.replaceAllDataAtomicallyFromCloud(
+                snapshotLines = allLines,
+                deltaSegments = emptyList(),
+                deviceIndexByDeviceId = devIndexMap,
+                recomputeInTx = {
+                    recomputer.recomputeAllInCurrentTransaction()
+                }
+            )
+
+            // Reset local LAN log and advance Hub cursor strictly to the snapshot point
+            db.lanSyncDao().deleteAllLogs()
+            prefs.lastOutboxHarvestSeq = 0L
+            prefs.lastLocalPeerUploadedSeq = 0L
+            prefs.lastLocalHubAckedSeq = snapshotHubMaxSeq
+            prefs.needsInitialSnapshot = false
+            prefs.lastSyncAtMs = clock()
+            prefs.lastErrorAr = null
+            prefs.lastSyncStatusAr = "تم استلام النسخة الكاملة من المتجر (${applyRes.appliedCount} سجل)"
+
+            // Acknowledge snapshot sequence to Hub (best effort — cursor is already saved locally)
+            runCatching {
+                transport.send(
+                    LanRequest(
+                        command = LanCommand.ACK,
+                        deviceId = myDeviceId,
+                        deviceName = myDeviceName,
+                        authToken = peerToken,
+                        ackedHubSeq = snapshotHubMaxSeq
+                    )
+                )
+            }
+
+            if (applyRes.currentUserInvalidated) {
+                onCurrentUserInvalidated?.invoke()
+            }
+            _runtimeStatus.value = _runtimeStatus.value.copy(
+                isPaired = true,
+                hubReachable = true,
+                lastSyncAtMs = prefs.lastSyncAtMs,
+                lastErrorAr = null
+            )
+
+            LanSnapshotResult(
+                ok = true,
+                appliedCount = applyRes.appliedCount,
+                backupPath = backupPath,
+                messageAr = "تم تحميل بيانات المتجر الكاملة بنجاح (${applyRes.appliedCount} سجل)"
+            )
+        } catch (e: IOException) {
+            val msg = "انقطع الاتصال أثناء تحميل اللقطة الكاملة من الجهاز الرئيسي"
+            prefs.lastErrorAr = msg
+            LanSnapshotResult(
+                ok = false,
+                backupPath = backupPath,
+                errorCode = "HUB_UNREACHABLE",
+                messageAr = msg
+            )
+        }
     }
 
     suspend fun syncWithHub(
@@ -763,14 +1277,27 @@ class LanSyncCoordinator(
                 messageAr = "هذا الجهاز غير مربوط بجهاز رئيسي بعد"
             )
         }
+        if (prefs.needsInitialSnapshot) {
+            return@withContext LanSyncCycleResult(
+                ok = false,
+                errorCode = LanResponse.ERR_SNAPSHOT_REQUIRED,
+                messageAr = "يلزم تحميل النسخة الكاملة من الجهاز الرئيسي أولاً قبل المزامنة التزايدية"
+            )
+        }
 
         val myDeviceId = deviceIdProvider()
         val myDeviceName = deviceNameProvider()
-        val myUserId = currentUserIdProvider().orEmpty()
+        // Never send the sync-time logged-in user; Hub strictly reads each change's own actorUserId.
+        val myUserId = ""
         var totalPushed = 0
         var totalPulled = 0
         var totalRejected = 0
         var lastRejectedSummary: String? = null
+        _runtimeStatus.value = _runtimeStatus.value.copy(
+            isSyncing = true,
+            isPaired = true,
+            isHubModeEnabled = prefs.hubModeEnabled
+        )
 
         try {
             // Step 1: Capture any new local changes from sync_outbox into lan_sync_log
@@ -810,6 +1337,31 @@ class LanSyncCoordinator(
                 if (pushResp.rejectedCount > 0) {
                     totalRejected += pushResp.rejectedCount
                     if (lastRejectedSummary == null) lastRejectedSummary = pushResp.rejectedSummaryAr
+                }
+                // Persist rejected atomic operations locally on the Peer too (so neither side loses them silently)
+                if (pushResp.rejectedOps.isNotEmpty()) {
+                    for (rej in pushResp.rejectedOps) {
+                        dao.insertRejectedOperationIgnore(
+                            LanRejectedOperationEntity(
+                                eventKey = rej.eventKey,
+                                deviceId = myDeviceId,
+                                deviceName = myDeviceName,
+                                deviceRole = rej.deviceRole.ifBlank { prefs.pairedDeviceRole },
+                                userId = rej.userId,
+                                tableName = rej.tableName,
+                                entityId = rej.entityId,
+                                opType = rej.opType,
+                                requiredPermission = rej.requiredPermission,
+                                reasonAr = rej.reasonAr,
+                                createdAt = if (rej.createdAt > 0L) rej.createdAt else clock(),
+                                acknowledged = false,
+                                groupKey = rej.groupKey,
+                                itemsJson = rej.itemsJson,
+                                itemCount = rej.itemCount,
+                                status = LanRejectedOperationEntity.STATUS_PENDING
+                            )
+                        )
+                    }
                 }
                 if (pushResp.deviceRole.isNotBlank()) {
                     prefs.pairedDeviceRole = pushResp.deviceRole
@@ -907,6 +1459,14 @@ class LanSyncCoordinator(
                 "اكتملت المزامنة المحلية (إرسال $totalPushed • استلام $totalPulled)"
             }
             prefs.lastSyncStatusAr = statusMsg
+            _runtimeStatus.value = LanRuntimeStatus(
+                isSyncing = false,
+                isPaired = prefs.isPairedToHub,
+                isHubModeEnabled = prefs.hubModeEnabled,
+                hubReachable = true,
+                lastSyncAtMs = now,
+                lastErrorAr = lastRejectedSummary
+            )
             LanSyncCycleResult(
                 ok = true,
                 pushedCount = totalPushed,
@@ -918,6 +1478,14 @@ class LanSyncCoordinator(
             val msg = "الجهاز الرئيسي غير متاح — سيتم الإرسال عند الاتصال"
             prefs.lastSyncStatusAr = msg
             prefs.lastErrorAr = e.message
+            _runtimeStatus.value = LanRuntimeStatus(
+                isSyncing = false,
+                isPaired = prefs.isPairedToHub,
+                isHubModeEnabled = prefs.hubModeEnabled,
+                hubReachable = false,
+                lastSyncAtMs = prefs.lastSyncAtMs,
+                lastErrorAr = msg
+            )
             LanSyncCycleResult(
                 ok = false,
                 pushedCount = totalPushed,
@@ -925,11 +1493,16 @@ class LanSyncCoordinator(
                 errorCode = "HUB_UNREACHABLE",
                 messageAr = msg
             )
+        } finally {
+            if (_runtimeStatus.value.isSyncing) {
+                _runtimeStatus.value = _runtimeStatus.value.copy(isSyncing = false)
+            }
         }
     }
 
     companion object {
         const val DEFAULT_BATCH_SIZE = 250
+        const val SNAPSHOT_CACHE_TTL_MS = 5 * 60 * 1000L
 
         fun localEventKey(
             deviceId: String,

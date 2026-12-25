@@ -284,6 +284,16 @@ fun PosScreen(
             )
         }
 
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp),
+            horizontalArrangement = Arrangement.End,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            PosSyncStatusIndicator(viewModel = viewModel)
+        }
+
         val failedPrintState by PrintCoordinator.failedPrintState.collectAsStateWithLifecycle()
         ThermalPrintingProgressBanner(modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp))
         if (failedPrintState != null) {

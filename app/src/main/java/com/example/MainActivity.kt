@@ -85,6 +85,7 @@ class MainActivity : FragmentActivity() {
         val app = application as? MatgariApp
         if (app?.isDatabaseReady() == true) {
             app.cloudSyncManager.startForegroundSync(lifecycleScope)
+            app.lanPeerAutoSyncController.startForeground()
         }
     }
 
@@ -100,6 +101,7 @@ class MainActivity : FragmentActivity() {
         val app = application as? MatgariApp
         if (app?.isDatabaseReady() == true) {
             app.cloudSyncManager.stopForegroundSync()
+            app.lanPeerAutoSyncController.stopForeground()
             viewModel.invalidateScreenReauth()
         }
     }
@@ -709,6 +711,10 @@ fun MatgariRootApp(
                                                     onNavigateToCloudSync = {
                                                         pendingSettingsTargetPage = SettingsPage.CLOUD
                                                         currentScreen = AppScreen.Settings
+                                                    },
+                                                    onNavigateToConflicts = {
+                                                        pendingSettingsTargetPage = SettingsPage.CONFLICTS
+                                                        currentScreen = AppScreen.Settings
                                                     }
                                                 )
                                             }
@@ -783,6 +789,22 @@ fun MatgariRootApp(
                                                     onBack = { currentScreen = AppScreen.More },
                                                     onNavigateToUsers = { currentScreen = AppScreen.Users },
                                                     onNavigateToBackup = { currentScreen = AppScreen.Backup },
+                                                    onNavigateToConflictTarget = { target ->
+                                                        when (target) {
+                                                            ConflictActionTarget.INVENTORY -> currentScreen = AppScreen.Inventory
+                                                            ConflictActionTarget.PRODUCTS -> currentScreen = AppScreen.Products
+                                                            ConflictActionTarget.CUSTOMERS -> currentScreen = AppScreen.Customers
+                                                            ConflictActionTarget.SALES -> currentScreen = AppScreen.Pos
+                                                            ConflictActionTarget.ORDERS -> currentScreen = AppScreen.Orders
+                                                            ConflictActionTarget.PURCHASES -> currentScreen = AppScreen.Purchases
+                                                            ConflictActionTarget.USERS -> currentScreen = AppScreen.Users
+                                                            ConflictActionTarget.MEDIA -> {
+                                                                pendingSettingsTargetPage = SettingsPage.MEDIA
+                                                                currentScreen = AppScreen.Settings
+                                                            }
+                                                            ConflictActionTarget.NONE -> Unit
+                                                        }
+                                                    },
                                                     initialPage = pendingSettingsTargetPage ?: SettingsPage.HUB,
                                                     onInitialPageConsumed = { pendingSettingsTargetPage = null }
                                                 )

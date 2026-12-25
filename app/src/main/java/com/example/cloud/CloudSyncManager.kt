@@ -134,6 +134,12 @@ class CloudSyncManager(
     val unresolvedConflictsFlow: Flow<List<SyncConflictEntity>>
         get() = syncEngine?.db?.syncDao()?.observeUnresolvedConflicts() ?: flowOf(emptyList())
 
+    val allConflictsFlow: Flow<List<SyncConflictEntity>>
+        get() = syncEngine?.db?.syncDao()?.observeAllConflicts() ?: flowOf(emptyList())
+
+    val pendingOutboxCountFlow: Flow<Int>
+        get() = syncEngine?.db?.syncDao()?.observePendingOutboxCount() ?: flowOf(0)
+
     private fun buildInitialState(): CloudSyncUiState {
         val configured = identityProvider.isConfigured()
         val identity = identityProvider.currentIdentity
