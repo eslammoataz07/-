@@ -420,10 +420,11 @@ class Section5AuditFixesTest {
         onNode(hasText("المورد:")).assertExists()
         assertEquals(0, onAllNodesWithText("المورد المورد:").fetchSemanticsNodes().size)
 
-        // Clear paidAmountInput -> stays blank (0.0 paid -> 200.0 remaining credit), button enabled!
+        // Clear paidAmountInput -> blank is rejected (must not silently assume 0.0), button disabled with error
         onNode(hasText("المدفوع نقداً")).performTextClearance()
         waitForIdle()
-        onNode(hasTestTag("confirm_purchase_button")).assertIsEnabled()
+        onNode(hasText("يرجى إدخال المبلغ المدفوع")).assertExists()
+        onNode(hasTestTag("confirm_purchase_button")).assertIsNotEnabled()
 
         // Overpaying -> button disabled and error visible
         onNode(hasText("المدفوع نقداً")).performTextInput("999")

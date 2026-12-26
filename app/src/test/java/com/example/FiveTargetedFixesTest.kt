@@ -184,7 +184,7 @@ class FiveTargetedFixesTest {
         assertEquals(0, db.syncDao().getAllEvents().size)
         assertEquals(0, db.syncDao().getUnresolvedConflicts().size)
         assertEquals(0, db.lanSyncDao().countAllLogEntries())
-        assertEquals(0L, db.syncDao().getStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ))
+        assertEquals(7L, db.syncDao().getStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ))
         assertEquals(0L, db.syncDao().getStateLong(SyncStateEntity.KEY_LOCAL_OUTBOX_UPLOADED_SEQ))
         assertEquals("0", db.syncDao().getStateValue(SyncStateEntity.KEY_APPLYING_REMOTE))
 

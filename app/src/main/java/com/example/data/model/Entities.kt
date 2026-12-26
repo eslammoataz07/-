@@ -650,9 +650,10 @@ data class ReturnItemEntity(
 }
 
 enum class AccountType {
-    CASH_DRAWER, // خزينة
-    BANK,        // حساب بنكي
-    WALLET,      // محفظة إلكترونية
+    CASH_DRAWER,      // خزينة
+    BANK,             // حساب بنكي
+    WALLET,           // محفظة إلكترونية
+    SHIPPING_COMPANY, // مع شركة الشحن
     OTHER
 }
 
@@ -719,19 +720,21 @@ data class FinancialTransactionEntity(
     tableName = "expenses",
     indices = [
         androidx.room.Index(value = ["date"]),
-        androidx.room.Index(value = ["category", "date"])
+        androidx.room.Index(value = ["category", "date"]),
+        androidx.room.Index(value = ["orderId"])
     ]
 )
 data class ExpenseEntity(
     @PrimaryKey val id: String = UUID.randomUUID().toString(),
-    val category: String, // إيجار, كهرباء, رواتب, صيانة...
+    val category: String, // إيجار, كهرباء, رواتب, صيانة, شحن طلبات...
     val amount: Double,
     val accountId: String,
     val accountName: String = "",
     val notes: String = "",
     val receiptUri: String? = null,
     val userId: String = "",
-    val date: Long = System.currentTimeMillis()
+    val date: Long = System.currentTimeMillis(),
+    val orderId: String? = null
 )
 
 @Entity(
@@ -986,13 +989,27 @@ data class OrderEntity(
     val discount: Double = 0.0,
     val finalAmount: Double = 0.0,
     val paymentMethod: String = "عند الاستلام",
-    val paymentStatus: String = "UNPAID", // UNPAID, PAID
+    val paymentStatus: String = "UNPAID", // UNPAID, PARTIAL, PAID, REFUNDED, CREDITED
     val notes: String = "",
     val saleId: String? = null,
     val createdAt: Long = System.currentTimeMillis(),
     val deliveredAt: Long? = null,
-    val updatedAt: Long = createdAt
+    val updatedAt: Long = createdAt,
+    @androidx.room.ColumnInfo(defaultValue = "0.0")
+    val depositAmount: Double = 0.0,
+    val depositAccountId: String? = null,
+    val depositTxId: String? = null,
+    @androidx.room.ColumnInfo(defaultValue = "''")
+    val depositResolution: String = "", // "", "APPLIED", "REFUNDED", "CREDITED"
+    val actualShippingCost: Double? = null,
+    val shippingExpenseId: String? = null,
+    val deliveryAccountId: String? = null
 )
+
+enum class OrderDepositCancelAction {
+    REFUND_CASH,
+    CUSTOMER_CREDIT
+}
 
 @Entity(
     tableName = "order_items",

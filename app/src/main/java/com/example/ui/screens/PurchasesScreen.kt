@@ -329,14 +329,23 @@ fun NewPurchaseForm(
     var paymentMethod by remember { mutableStateOf("نقدي") }
     var notes by remember { mutableStateOf("") }
     var showNegativeTreasuryConfirm by remember { mutableStateOf(false) }
+    var itemForPriceEdit by remember { mutableStateOf<PurchaseCartItem?>(null) }
 
     LaunchedEffect(subtotal) {
         paidAmountInput = String.format(Locale.US, "%.2f", subtotal)
     }
 
-    val paidAmount = com.example.util.round2(
-        if (paidAmountInput.isBlank()) 0.0 else (com.example.util.PhoneNumberFormatter.normalizeArabicDigits(paidAmountInput).toDoubleOrNull() ?: 0.0)
-    )
+    val parsedPaidAmount = com.example.util.UnitPolicy.parseStrictPaymentAmountOrNull(paidAmountInput)
+    val paidAmountError: String? = if (purchaseCart.isNotEmpty()) {
+        when {
+            paidAmountInput.isBlank() -> "يرجى إدخال المبلغ المدفوع"
+            parsedPaidAmount == null -> "صيغة المبلغ المدفوع غير صالحة (بدون فواصل آلاف مثل 1,000)"
+            else -> null
+        }
+    } else {
+        null
+    }
+    val paidAmount = parsedPaidAmount ?: 0.0
     val remaining = com.example.util.round2((subtotal - paidAmount).coerceAtLeast(0.0))
     val selectedAccount = remember(accounts, selectedAccountId) {
         accounts.firstOrNull { it.id == selectedAccountId }
@@ -344,7 +353,7 @@ fun NewPurchaseForm(
     val projectedAccountBalance = remember(selectedAccount, paidAmount) {
         if (selectedAccount != null) com.example.util.round2(selectedAccount.balance - paidAmount) else 0.0
     }
-    val wouldTurnTreasuryNegative = paidAmount > 0.005 && selectedAccount != null && projectedAccountBalance < -0.005
+    val wouldTurnTreasuryNegative = parsedPaidAmount != null && paidAmount > 0.005 && selectedAccount != null && projectedAccountBalance < -0.005
 
     Column(
         modifier = Modifier
@@ -445,7 +454,50 @@ fun NewPurchaseForm(
                                         )
                                     }
                                 }
-                                Text("سعر الشراء: ${item.unitBuyPrice} $currency • الإجمالي: ${item.subtotal} $currency", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                                val lastBuyPrice = com.example.util.round2(item.product.buyPrice)
+                                val isAboveSellPrice = item.product.sellPrice > 0.0 && item.unitBuyPrice > item.product.sellPrice + 0.005
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .minimumInteractiveComponentSize()
+                                        .clickable { itemForPriceEdit = item }
+                                        .testTag("purchase_item_price_button_${item.product.id}")
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Text(
+                                            text = "سعر الشراء: ${PurchaseCartItem.formatUnitPrice(item.unitBuyPrice)} $currency • الإجمالي: ${String.format(Locale.US, "%.2f", item.subtotal)} $currency",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                        Icon(
+                                            imageVector = Icons.Default.Edit,
+                                            contentDescription = "تعديل سعر الشراء",
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    }
+                                    if (lastBuyPrice > 0.0) {
+                                        Text(
+                                            text = "آخر سعر شراء: ${String.format(Locale.US, "%.2f", lastBuyPrice)} $currency",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.testTag("purchase_item_last_price_${item.product.id}")
+                                        )
+                                    }
+                                    if (isAboveSellPrice) {
+                                        Text(
+                                            text = "تنبيه: سعر الشراء أعلى من سعر البيع (${String.format(Locale.US, "%.2f", item.product.sellPrice)} $currency)",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.testTag("purchase_item_above_sell_warning_${item.product.id}")
+                                        )
+                                    }
+                                }
                             }
 
                             UnifiedQuantityStepper(
@@ -481,12 +533,13 @@ fun NewPurchaseForm(
                 value = paidAmountInput,
                 onValueChange = { paidAmountInput = it },
                 label = { Text("المدفوع نقداً") },
+                isError = paidAmountError != null,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1f).testTag("purchase_paid_amount_input"),
                 singleLine = true
             )
             OutlinedTextField(
-                value = String.format(Locale.US, "%.2f", remaining),
+                value = if (parsedPaidAmount != null) String.format(Locale.US, "%.2f", remaining) else "-",
                 onValueChange = {},
                 readOnly = true,
                 label = { Text("المتبقي (آجل للمورد)") },
@@ -496,6 +549,7 @@ fun NewPurchaseForm(
 
         val purchaseValidationError = when {
             purchaseCart.isEmpty() -> null
+            paidAmountError != null -> paidAmountError
             paidAmount < 0.0 -> "المبلغ المدفوع لا يمكن أن يكون سالباً"
             paidAmount > subtotal + 0.005 -> "المبلغ المدفوع أكبر من إجمالي فاتورة الشراء"
             paidAmount > 0.0 && selectedAccountId.isNullOrBlank() -> "يرجى اختيار الخزينة أو الحساب لسداد الدفعة"
@@ -503,15 +557,38 @@ fun NewPurchaseForm(
             else -> null
         }
 
-        if (purchaseValidationError != null) {
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = purchaseValidationError,
-                color = MaterialTheme.colorScheme.error,
-                style = MaterialTheme.typography.bodySmall,
-                fontWeight = FontWeight.Bold
-            )
-        } else if (wouldTurnTreasuryNegative && selectedAccount != null) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (purchaseValidationError != null) {
+                Text(
+                    text = purchaseValidationError,
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f).testTag("purchase_validation_error")
+                )
+            } else {
+                Spacer(modifier = Modifier.weight(1f))
+            }
+            TextButton(
+                onClick = {
+                    paidAmountInput = String.format(Locale.US, "%.2f", subtotal)
+                },
+                enabled = purchaseCart.isNotEmpty(),
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("purchase_full_pay_button")
+            ) {
+                Icon(Icons.Default.Payments, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("دفع كامل", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+            }
+        }
+
+        if (purchaseValidationError == null && wouldTurnTreasuryNegative && selectedAccount != null) {
             Spacer(modifier = Modifier.height(6.dp))
             Surface(
                 color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f),
@@ -531,6 +608,7 @@ fun NewPurchaseForm(
 
         Button(
             onClick = {
+                if (purchaseCart.isEmpty() || parsedPaidAmount == null) return@Button
                 if (wouldTurnTreasuryNegative) {
                     showNegativeTreasuryConfirm = true
                 } else {
@@ -575,6 +653,7 @@ fun NewPurchaseForm(
             confirmButton = {
                 Button(
                     onClick = {
+                        if (isCheckoutInProgress) return@Button
                         showNegativeTreasuryConfirm = false
                         viewModel.checkoutPurchase(
                             paidAmount = paidAmount,
@@ -584,6 +663,7 @@ fun NewPurchaseForm(
                             onSuccess = onSuccess
                         )
                     },
+                    enabled = !isCheckoutInProgress,
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
                 ) {
                     Text("متابعة وتسجيل السحب")
@@ -596,6 +676,177 @@ fun NewPurchaseForm(
             }
         )
     }
+
+    itemForPriceEdit?.let { editingItem ->
+        EditPurchaseItemPriceDialog(
+            item = editingItem,
+            currency = currency,
+            onDismiss = { itemForPriceEdit = null },
+            onConfirm = { newUnitBuyPrice ->
+                viewModel.updatePurchaseCartItem(editingItem.product.id, editingItem.quantity, newUnitBuyPrice)
+                itemForPriceEdit = null
+            }
+        )
+    }
+}
+
+@Composable
+fun EditPurchaseItemPriceDialog(
+    item: PurchaseCartItem,
+    currency: String,
+    onDismiss: () -> Unit,
+    onConfirm: (newUnitBuyPrice: Double) -> Unit
+) {
+    var editByTotal by remember(item.product.id) { mutableStateOf(false) }
+    var valueInput by remember(item.product.id) {
+        mutableStateOf(PurchaseCartItem.formatUnitPrice(item.unitBuyPrice))
+    }
+
+    val parsedInput = com.example.util.UnitPolicy.parseNonNegativeAmountOrNull(
+        normalizeArabicDigits(valueInput)
+    )
+    val resolvedUnitPrice = when {
+        parsedInput == null -> null
+        editByTotal -> PurchaseCartItem.deriveUnitBuyPriceFromTotal(parsedInput, item.quantity)
+        else -> if (parsedInput == 0.0) 0.0 else parsedInput
+    }
+    val previewLineSubtotal = resolvedUnitPrice?.let {
+        com.example.util.calcLineGross(it, item.quantity)
+    }
+    val inputError = when {
+        valueInput.isBlank() -> "يرجى إدخال السعر"
+        parsedInput == null -> "صيغة المبلغ غير صالحة"
+        resolvedUnitPrice == null -> "تعذر حساب سعر الوحدة"
+        else -> null
+    }
+    val isAboveSellPrice = resolvedUnitPrice != null &&
+        item.product.sellPrice > 0.0 &&
+        resolvedUnitPrice > item.product.sellPrice + 0.005
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        modifier = Modifier.testTag("purchase_price_edit_dialog"),
+        title = {
+            Text(
+                text = "تعديل سعر الشراء: ${item.product.name}",
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "الكمية: ${com.example.util.UnitPolicy.formatQty(item.quantity)} ${item.product.unit} • آخر سعر شراء: ${String.format(Locale.US, "%.2f", com.example.util.round2(item.product.buyPrice))} $currency",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (item.product.sellPrice > 0.0) {
+                    Text(
+                        text = "سعر البيع الحالي: ${String.format(Locale.US, "%.2f", com.example.util.round2(item.product.sellPrice))} $currency",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = !editByTotal,
+                        onClick = {
+                            if (editByTotal) {
+                                editByTotal = false
+                                valueInput = PurchaseCartItem.formatUnitPrice(resolvedUnitPrice ?: item.unitBuyPrice)
+                            }
+                        },
+                        label = { Text("سعر الوحدة") },
+                        modifier = Modifier.testTag("purchase_price_mode_unit")
+                    )
+                    FilterChip(
+                        selected = editByTotal,
+                        onClick = {
+                            if (!editByTotal) {
+                                editByTotal = true
+                                val currentSub = previewLineSubtotal ?: item.subtotal
+                                valueInput = String.format(Locale.US, "%.2f", currentSub)
+                            }
+                        },
+                        label = { Text("إجمالي البند") },
+                        modifier = Modifier.testTag("purchase_price_mode_total")
+                    )
+                }
+
+                OutlinedTextField(
+                    value = valueInput,
+                    onValueChange = { valueInput = it },
+                    label = {
+                        Text(
+                            if (editByTotal) "إجمالي البند ($currency)"
+                            else "سعر شراء الوحدة ($currency)"
+                        )
+                    },
+                    isError = valueInput.isNotBlank() && parsedInput == null,
+                    supportingText = inputError?.let { msg -> { Text(msg) } },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    modifier = Modifier.fillMaxWidth().testTag("purchase_price_edit_input"),
+                    singleLine = true
+                )
+
+                if (resolvedUnitPrice != null && previewLineSubtotal != null) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "سعر الوحدة المحسوب: ${PurchaseCartItem.formatUnitPrice(resolvedUnitPrice)} $currency",
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.testTag("purchase_price_preview_unit")
+                            )
+                            Text(
+                                text = "إجمالي البند: ${String.format(Locale.US, "%.2f", previewLineSubtotal)} $currency",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.testTag("purchase_price_preview_total")
+                            )
+                        }
+                    }
+                }
+
+                if (isAboveSellPrice) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth().testTag("purchase_price_dialog_above_sell_warning")
+                    ) {
+                        Text(
+                            text = "تنبيه: سعر الشراء الجديد أعلى من سعر البيع (${String.format(Locale.US, "%.2f", com.example.util.round2(item.product.sellPrice))} $currency)",
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
+            }
+        },
+        dismissButton = {
+            OutlinedButton(onClick = onDismiss) {
+                Text("إلغاء")
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val finalUnit = resolvedUnitPrice ?: return@Button
+                    onConfirm(finalUnit)
+                },
+                enabled = resolvedUnitPrice != null,
+                modifier = Modifier.testTag("purchase_price_edit_save_button")
+            ) {
+                Text("حفظ السعر")
+            }
+        }
+    )
 }
 
 @Composable

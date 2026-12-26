@@ -200,6 +200,19 @@ internal class StoreOrdersDelegate(
         if (roundedFinal < 0.0) {
             throw IllegalArgumentException("إجمالي الطلب لا يمكن أن يكون سالباً")
         }
+        val roundedDeposit = round2(order.depositAmount)
+        if (roundedDeposit < 0.0) {
+            throw IllegalArgumentException("قيمة العربون لا يمكن أن تكون سالبة")
+        }
+        if (roundedDeposit > roundedFinal + 0.005) {
+            throw IllegalArgumentException("قيمة العربون ($roundedDeposit) لا يمكن أن تتجاوز إجمالي الطلب ($roundedFinal)")
+        }
+        val depositAccount = if (roundedDeposit > 0.0) {
+            val depAccId = order.depositAccountId?.trim().takeIf { !it.isNullOrEmpty() }
+                ?: throw IllegalArgumentException("يرجى اختيار الحساب الذي استلم العربون")
+            db.accountDao().getAccountById(depAccId)
+                ?: throw IllegalArgumentException("الحساب المحدد لاستلام العربون غير موجود")
+        } else null
 
         for (item in items) {
             if (item.quantity <= 0.0) {
@@ -305,6 +318,15 @@ internal class StoreOrdersDelegate(
         // Resolve existing customer or auto-register new customer atomically within this transaction
         val resolvedCustomer = resolveOrCreateCustomerForOrder(order, nextOrderNumber, actor)
 
+        val depositTxId = if (roundedDeposit > 0.0 && depositAccount != null) {
+            "tx_ord_dep_${order.id}"
+        } else null
+        val resolvedPaymentStatus = when {
+            roundedDeposit >= roundedFinal - 0.005 && roundedFinal > 0.0 -> "PAID"
+            roundedDeposit > 0.0 -> "PARTIAL"
+            else -> order.paymentStatus
+        }
+
         val finalOrder = order.copy(
             orderNumber = nextOrderNumber,
             customerId = resolvedCustomer.customerId,
@@ -312,7 +334,12 @@ internal class StoreOrdersDelegate(
             shippingCost = roundedShipping,
             discount = roundedDiscount,
             finalAmount = roundedFinal,
-            paymentMethod = order.paymentMethod.trim()
+            paymentMethod = order.paymentMethod.trim(),
+            paymentStatus = resolvedPaymentStatus,
+            depositAmount = roundedDeposit,
+            depositAccountId = depositAccount?.id,
+            depositTxId = depositTxId,
+            depositResolution = ""
         )
         val insertedOrderRow = db.orderDao().insertOrderIgnore(finalOrder)
         if (insertedOrderRow == -1L) {
@@ -362,13 +389,35 @@ internal class StoreOrdersDelegate(
         if (orderMaterialsToInsert.isNotEmpty()) {
             db.orderItemMaterialDao().insertMaterials(orderMaterialsToInsert)
         }
+        if (depositTxId != null && depositAccount != null && roundedDeposit > 0.0) {
+            if (db.accountDao().getTransactionById(depositTxId) == null) {
+                db.accountDao().adjustAccountBalance(depositAccount.id, roundedDeposit)
+                db.accountDao().insertTransaction(
+                    FinancialTransactionEntity(
+                        id = depositTxId,
+                        accountId = depositAccount.id,
+                        type = TransactionType.SALE_PAYMENT.name,
+                        amount = roundedDeposit,
+                        referenceId = finalOrder.id,
+                        referenceNumber = "ORD-${finalOrder.orderNumber}",
+                        category = "عربون طلب أونلاين",
+                        paymentMethod = "عربون طلب",
+                        notes = "عربون / دفعة مقدمة لطلب #${finalOrder.orderNumber} (${finalOrder.customerName})",
+                        userId = actor.id
+                    )
+                )
+            }
+        }
         val merchantDiscTag = if (finalOrder.notes.contains("خصم تاجر مقترح")) " • خصم تاجر مقترح" else ""
+        val depositAuditTag = if (roundedDeposit > 0.0 && depositAccount != null) {
+            " • عربون: $roundedDeposit ج.م (${depositAccount.name})"
+        } else ""
         db.auditLogDao().insertLog(
             AuditLogEntity(
                 userId = currentUser?.id ?: "",
                 userName = currentUser?.fullName ?: "النظام",
                 action = "إنشاء طلب جديد",
-                details = "طلب #${finalOrder.orderNumber} للعميل ${finalOrder.customerName} بقيمة ${finalOrder.finalAmount} ج.م$merchantDiscTag"
+                details = "طلب #${finalOrder.orderNumber} للعميل ${finalOrder.customerName} بقيمة ${finalOrder.finalAmount} ج.م$depositAuditTag$merchantDiscTag"
             )
         )
         OrderSaveOutcome(
@@ -436,6 +485,9 @@ internal class StoreOrdersDelegate(
         }
         if (roundedFinal < 0.0) {
             throw IllegalArgumentException("إجمالي الطلب لا يمكن أن يكون سالباً")
+        }
+        if (existing.depositAmount > 0.0 && roundedFinal < round2(existing.depositAmount) - 0.005) {
+            throw IllegalArgumentException("لا يمكن تقليل إجمالي الطلب عن العربون المستلم مسبقاً (${round2(existing.depositAmount)} ج.م)")
         }
 
         for (item in items) {
@@ -635,6 +687,12 @@ internal class StoreOrdersDelegate(
 
         val now = System.currentTimeMillis()
         val nextUpdatedAt = maxOf(now, existing.updatedAt + 1L)
+        val preservedPaymentStatus = when {
+            existing.depositAmount > 0.0 && !existing.depositTxId.isNullOrBlank() -> {
+                if (round2(existing.depositAmount) >= roundedFinal - 0.005 && roundedFinal > 0.0) "PAID" else "PARTIAL"
+            }
+            else -> updatedOrder.paymentStatus
+        }
         val finalOrder = existing.copy(
             customerId = resolvedCustomer.customerId,
             customerName = updatedOrder.customerName.trim(),
@@ -646,9 +704,16 @@ internal class StoreOrdersDelegate(
             discount = roundedDiscount,
             finalAmount = roundedFinal,
             paymentMethod = trimmedPaymentMethod,
-            paymentStatus = updatedOrder.paymentStatus,
+            paymentStatus = preservedPaymentStatus,
             notes = updatedOrder.notes.trim(),
-            updatedAt = nextUpdatedAt
+            updatedAt = nextUpdatedAt,
+            depositAmount = existing.depositAmount,
+            depositAccountId = existing.depositAccountId,
+            depositTxId = existing.depositTxId,
+            depositResolution = existing.depositResolution,
+            actualShippingCost = existing.actualShippingCost,
+            shippingExpenseId = existing.shippingExpenseId,
+            deliveryAccountId = existing.deliveryAccountId
         )
 
         // Mutate order + items + materials while suppressing per-row outbox/status triggers;
@@ -748,7 +813,12 @@ internal class StoreOrdersDelegate(
     suspend fun updateOrderStatus(
         orderId: String,
         newStatus: OrderStatus,
-        currentUser: UserEntity?
+        currentUser: UserEntity?,
+        deliveryAccountId: String? = null,
+        actualShippingCost: Double? = null,
+        shippingExpenseAccountId: String? = null,
+        cancelDepositAction: OrderDepositCancelAction? = null,
+        cancelRefundAccountId: String? = null
     ) = db.withTransaction {
         val order = db.orderDao().getOrderById(orderId) ?: return@withTransaction
         if (order.status == newStatus.name) return@withTransaction
@@ -775,6 +845,76 @@ internal class StoreOrdersDelegate(
         var orderPaymentStatus = order.paymentStatus
         var resolvedCustomerId: String? = order.customerId
         var creditLimitOverrideDetails: String? = null
+        var updatedDepositResolution = order.depositResolution
+        var updatedActualShippingCost = order.actualShippingCost
+        var updatedShippingExpenseId = order.shippingExpenseId
+        var updatedDeliveryAccountId = order.deliveryAccountId
+
+        // Handle unresolved deposit when cancelling or returning a pre-delivery order
+        if ((newStatus == OrderStatus.CANCELLED || newStatus == OrderStatus.RETURNED) && linkedSaleId == null) {
+            val roundedDeposit = round2(order.depositAmount.coerceAtLeast(0.0))
+            val hasActiveDeposit = roundedDeposit > 0.0 &&
+                !order.depositTxId.isNullOrBlank() &&
+                order.depositResolution.isBlank()
+            if (hasActiveDeposit) {
+                val action = cancelDepositAction
+                    ?: throw IllegalStateException("هذا الطلب عليه عربون (${roundedDeposit} ج.م). يرجى اختيار رد العربون نقداً أو تحويله كرصيد للعميل قبل الإلغاء.")
+                when (action) {
+                    OrderDepositCancelAction.REFUND_CASH -> {
+                        val targetRefundAccId = cancelRefundAccountId?.trim()?.takeIf { it.isNotEmpty() }
+                            ?: order.depositAccountId?.trim()?.takeIf { it.isNotEmpty() }
+                            ?: throw IllegalStateException("يرجى اختيار الحساب الذي سيتم رد العربون منه.")
+                        val refundAcc = db.accountDao().getAccountById(targetRefundAccId)
+                            ?: throw IllegalStateException("حساب رد العربون غير موجود.")
+                        val refundTxId = "tx_ord_dep_ref_${order.id}"
+                        if (db.accountDao().getTransactionById(refundTxId) == null) {
+                            db.accountDao().adjustAccountBalance(refundAcc.id, -roundedDeposit)
+                            db.accountDao().insertTransaction(
+                                FinancialTransactionEntity(
+                                    id = refundTxId,
+                                    accountId = refundAcc.id,
+                                    type = TransactionType.SALE_RETURN_REFUND.name,
+                                    amount = roundedDeposit,
+                                    referenceId = order.id,
+                                    referenceNumber = "ORD-${order.orderNumber}",
+                                    category = "رد عربون طلب ملغي",
+                                    paymentMethod = "رد عربون",
+                                    notes = "رد عربون طلب ملغي #${order.orderNumber} (${order.customerName})",
+                                    userId = actor.id
+                                )
+                            )
+                        }
+                        updatedDepositResolution = "REFUNDED"
+                        orderPaymentStatus = "REFUNDED"
+                    }
+                    OrderDepositCancelAction.CUSTOMER_CREDIT -> {
+                        val custId = order.customerId?.trim()?.takeIf { it.isNotEmpty() }
+                            ?: throw IllegalStateException("لا يمكن تحويل العربون كرصيد للعميل لأن الطلب غير مرتبط بعميل مسجل. اختر الرد النقدي أو اربط العميل أولاً.")
+                        db.customerDao().getCustomerById(custId)
+                            ?: throw IllegalStateException("العميل المرتبط بالطلب غير موجود لتحويل العربون لرصيده.")
+                        val creditEntryId = "cl_ord_dep_cr_${order.id}"
+                        val existingCredit = db.customerLedgerDao()
+                            .getEntriesByRefNumber("ORD-${order.orderNumber}")
+                            .any { it.id == creditEntryId }
+                        if (!existingCredit) {
+                            repo.postCustomerEntry(
+                                customerId = custId,
+                                type = CustomerLedgerType.RETURN_CREDIT.name,
+                                debit = 0.0,
+                                credit = roundedDeposit,
+                                refId = order.id,
+                                refNumber = "ORD-${order.orderNumber}",
+                                userId = actor.id,
+                                notes = "تحويل عربون طلب ملغي #${order.orderNumber} إلى رصيد للعميل",
+                                id = creditEntryId
+                            )
+                        }
+                        updatedDepositResolution = "CREDITED"
+                        orderPaymentStatus = "CREDITED"
+                    }
+                }
+            }
+        }
 
         // When order is marked as DELIVERED, automatically convert to Sale if not already done
         if (newStatus == OrderStatus.DELIVERED && linkedSaleId == null) {
@@ -812,30 +952,60 @@ internal class StoreOrdersDelegate(
                 contextLabel = "تسليم طلب #${InvoiceNumbering.format(order.orderNumber)}"
             )
 
-            val defaultAcc = db.accountDao().getAllAccounts().first().firstOrNull { it.isDefault }
-                ?: db.accountDao().getAllAccounts().first().firstOrNull()
+            val allAccounts = db.accountDao().getAllAccounts().first()
+            val selectedDeliveryAcc = if (!deliveryAccountId.isNullOrBlank()) {
+                allAccounts.firstOrNull { it.id == deliveryAccountId.trim() }
+                    ?: throw IllegalStateException("الحساب المحدد لاستلام مبلغ الطلب غير موجود")
+            } else {
+                allAccounts.firstOrNull { it.isDefault } ?: allAccounts.firstOrNull()
+            }
 
-            // Order is considered paid (paidAmount = finalAmount and SALE_PAYMENT into default account)
-            // if paymentStatus == "PAID" OR paymentMethod == "عند الاستلام" OR paymentMethod == "مدفوع مسبقاً".
+            if (actualShippingCost != null && round2(actualShippingCost) < 0.0) {
+                throw IllegalArgumentException("تكلفة الشحن الفعلية لا يمكن أن تكون سالبة")
+            }
+            val roundedActualShipping = actualShippingCost?.let { round2(it) }?.takeIf { it > 0.0 }
+            val selectedShippingExpenseAcc = if (roundedActualShipping != null) {
+                if (!shippingExpenseAccountId.isNullOrBlank()) {
+                    allAccounts.firstOrNull { it.id == shippingExpenseAccountId.trim() }
+                        ?: throw IllegalStateException("الحساب المحدد لدفع تكلفة الشحن الفعلية غير موجود")
+                } else {
+                    selectedDeliveryAcc
+                        ?: allAccounts.firstOrNull { it.isDefault }
+                        ?: allAccounts.firstOrNull()
+                        ?: throw IllegalStateException("لا يوجد حساب خزينة لتسجيل مصروف تكلفة الشحن الفعلية.")
+                }
+            } else null
+
+            // Order is considered paid if paymentStatus == "PAID" OR paymentMethod != credit.
             // Both "آجل" and "CREDIT" are recorded as customer debt when unpaid.
+            // Any previously recorded deposit (depositTxId != null && depositResolution == "") is deducted
+            // so treasury never records the same money twice.
             val normalizedPaymentMethod = order.paymentMethod.trim()
             val isCreditMethod = normalizedPaymentMethod == "آجل" ||
                 normalizedPaymentMethod.equals("CREDIT", ignoreCase = true)
             val isCredit = isCreditMethod && order.paymentStatus != "PAID"
-            val isPaid = !isCredit && (order.paymentStatus == "PAID" ||
-                    normalizedPaymentMethod == "عند الاستلام" ||
-                    normalizedPaymentMethod == "مدفوع مسبقاً" ||
-                    !isCreditMethod)
 
             val roundedOrderFinal = round2(order.finalAmount)
             val roundedOrderDiscount = round2(order.discount)
-            if (isPaid && roundedOrderFinal > 0.0 && defaultAcc == null) {
+            val roundedDeposit = round2(order.depositAmount.coerceAtLeast(0.0)).coerceAtMost(roundedOrderFinal)
+            val hasRecordedDeposit = roundedDeposit > 0.0 &&
+                !order.depositTxId.isNullOrBlank() &&
+                order.depositResolution.isBlank()
+            val appliedDeposit = if (hasRecordedDeposit) roundedDeposit else 0.0
+            val remainingAfterDeposit = round2((roundedOrderFinal - appliedDeposit).coerceAtLeast(0.0))
+
+            val collectedAtDelivery = if (isCredit) 0.0 else remainingAfterDeposit
+            if (collectedAtDelivery > 0.005 && selectedDeliveryAcc == null) {
                 throw IllegalStateException("لا يوجد حساب خزينة لاستلام قيمة الطلب المدفوع. يرجى إنشاء حساب خزينة أولاً أو تحويل الطلب إلى آجل.")
             }
-            val roundedOrderPaid = if (isPaid) roundedOrderFinal else 0.0
-            val roundedOrderRemaining = if (isPaid) 0.0 else roundedOrderFinal
+            val roundedOrderPaid = if (isCredit) appliedDeposit else roundedOrderFinal
+            val roundedOrderRemaining = if (isCredit) remainingAfterDeposit else 0.0
             val effectivePaymentMethod = if (isCredit) "آجل" else order.paymentMethod
-            orderPaymentStatus = if (isPaid) "PAID" else "UNPAID"
+            orderPaymentStatus = when {
+                roundedOrderRemaining <= 0.005 -> "PAID"
+                roundedOrderPaid > 0.005 -> "PARTIAL"
+                else -> "UNPAID"
+            }
 
             // Strict customer linking: NEVER match by name for debt.
             // 1) order.customerId first
@@ -936,10 +1106,15 @@ internal class StoreOrdersDelegate(
                 paidAtSale = roundedOrderPaid,
                 creditAtSale = roundedOrderRemaining,
                 paymentMethod = effectivePaymentMethod,
-                accountId = if (roundedOrderPaid > 0) defaultAcc?.id else null,
+                accountId = when {
+                    collectedAtDelivery > 0.005 -> selectedDeliveryAcc?.id
+                    hasRecordedDeposit -> order.depositAccountId
+                    else -> null
+                },
                 createdAt = saleCreatedAt,
                 dueDate = computedDueDate,
-                notes = "تسليم طلب أونلاين #${order.orderNumber} (${order.source}) - طريقة الدفع: $effectivePaymentMethod",
+                notes = "تسليم طلب أونلاين #${order.orderNumber} (${order.source}) - طريقة الدفع: $effectivePaymentMethod" +
+                    if (hasRecordedDeposit) " (يشمل عربون مسبق $appliedDeposit ج.م)" else "",
                 userId = currentUser?.id ?: "",
                 userName = currentUser?.fullName ?: "مسؤول المبيعات"
             )
@@ -1106,21 +1281,77 @@ internal class StoreOrdersDelegate(
                 db.saleItemMaterialDao().insertMaterials(materialsToInsert)
             }
 
-            if (roundedOrderPaid > 0 && defaultAcc != null) {
-                db.accountDao().adjustAccountBalance(defaultAcc.id, roundedOrderPaid)
-                db.accountDao().insertTransaction(
-                    FinancialTransactionEntity(
-                        accountId = defaultAcc.id,
-                        type = TransactionType.SALE_PAYMENT.name,
-                        amount = roundedOrderPaid,
-                        referenceId = sale.id,
-                        referenceNumber = "ORD-${order.orderNumber}",
-                        category = "مبيعات أونلاين",
-                        paymentMethod = effectivePaymentMethod.trim().ifBlank { "نقدي" },
-                        notes = "تحصيل طلب مسلم #${order.orderNumber} ($effectivePaymentMethod)",
-                        userId = currentUser?.id ?: ""
+            if (collectedAtDelivery > 0.005 && selectedDeliveryAcc != null) {
+                val deliveryTxId = "tx_ord_del_${order.id}"
+                if (db.accountDao().getTransactionById(deliveryTxId) == null) {
+                    db.accountDao().adjustAccountBalance(selectedDeliveryAcc.id, collectedAtDelivery)
+                    db.accountDao().insertTransaction(
+                        FinancialTransactionEntity(
+                            id = deliveryTxId,
+                            accountId = selectedDeliveryAcc.id,
+                            type = TransactionType.SALE_PAYMENT.name,
+                            amount = collectedAtDelivery,
+                            referenceId = sale.id,
+                            referenceNumber = "ORD-${order.orderNumber}",
+                            category = "مبيعات أونلاين",
+                            paymentMethod = effectivePaymentMethod.trim().ifBlank { "نقدي" },
+                            notes = if (hasRecordedDeposit) {
+                                "تحصيل المتبقي بعد خصم عربون ($appliedDeposit ج.م) لطلب مسلم #${order.orderNumber} (${selectedDeliveryAcc.name})"
+                            } else {
+                                "تحصيل طلب مسلم #${order.orderNumber} ($effectivePaymentMethod - ${selectedDeliveryAcc.name})"
+                            },
+                            userId = currentUser?.id ?: "",
+                            date = saleCreatedAt
+                        )
                     )
-                )
+                }
+                updatedDeliveryAccountId = selectedDeliveryAcc.id
+            }
+
+            if (hasRecordedDeposit) {
+                updatedDepositResolution = "APPLIED"
+            }
+
+            // Record optional actual shipping cost as an Expense linked directly to this order
+            if (roundedActualShipping != null && roundedActualShipping > 0.0 &&
+                selectedShippingExpenseAcc != null && order.shippingExpenseId.isNullOrBlank()
+            ) {
+                val expId = "exp_ord_ship_${order.id}"
+                val shipTxId = "tx_ord_ship_${order.id}"
+                if (db.expenseDao().getExpenseById(expId) == null) {
+                    db.expenseDao().insertExpense(
+                        ExpenseEntity(
+                            id = expId,
+                            category = "شحن طلبات",
+                            amount = roundedActualShipping,
+                            accountId = selectedShippingExpenseAcc.id,
+                            accountName = selectedShippingExpenseAcc.name,
+                            notes = "تكلفة شحن فعلية للطلب #${order.orderNumber} (${order.customerName})",
+                            userId = actor.id,
+                            date = saleCreatedAt,
+                            orderId = order.id
+                        )
+                    )
+                }
+                if (db.accountDao().getTransactionById(shipTxId) == null) {
+                    db.accountDao().adjustAccountBalance(selectedShippingExpenseAcc.id, -roundedActualShipping)
+                    db.accountDao().insertTransaction(
+                        FinancialTransactionEntity(
+                            id = shipTxId,
+                            accountId = selectedShippingExpenseAcc.id,
+                            type = TransactionType.EXPENSE.name,
+                            amount = roundedActualShipping,
+                            referenceId = order.id,
+                            referenceNumber = "ORD-${order.orderNumber}",
+                            category = "شحن طلبات",
+                            notes = "تكلفة شحن فعلية للطلب #${order.orderNumber}",
+                            userId = actor.id,
+                            date = saleCreatedAt
+                        )
+                    )
+                }
+                updatedActualShippingCost = roundedActualShipping
+                updatedShippingExpenseId = expId
             }
 
             // If customer exists and remaining > 0, post Customer Debt into Customer Ledger
@@ -1133,7 +1364,11 @@ internal class StoreOrdersDelegate(
                     refId = sale.id,
                     refNumber = "INV-$nextInv",
                     userId = currentUser?.id ?: "",
-                    notes = "فاتورة بيع لطلب آجل #${order.orderNumber}"
+                    notes = if (hasRecordedDeposit) {
+                        "فاتورة بيع لطلب آجل #${order.orderNumber} (بعد خصم عربون $appliedDeposit ج.م)"
+                    } else {
+                        "فاتورة بيع لطلب آجل #${order.orderNumber}"
+                    }
                 )
             }
 
@@ -1145,15 +1380,28 @@ internal class StoreOrdersDelegate(
             status = newStatus.name,
             paymentStatus = orderPaymentStatus,
             saleId = linkedSaleId,
-            deliveredAt = if (newStatus == OrderStatus.DELIVERED) System.currentTimeMillis() else order.deliveredAt
+            deliveredAt = if (newStatus == OrderStatus.DELIVERED) System.currentTimeMillis() else order.deliveredAt,
+            depositResolution = updatedDepositResolution,
+            actualShippingCost = updatedActualShippingCost,
+            shippingExpenseId = updatedShippingExpenseId,
+            deliveryAccountId = updatedDeliveryAccountId
         )
         db.orderDao().updateOrder(updatedOrder)
+        val shipAuditNote = if (newStatus == OrderStatus.DELIVERED && updatedActualShippingCost != null && updatedActualShippingCost > 0.0) {
+            " • مصروف شحن فعلي: $updatedActualShippingCost ج.م"
+        } else ""
+        val depAuditNote = when (updatedDepositResolution) {
+            "APPLIED" -> if (order.depositResolution.isBlank()) " • تم خصم العربون (${round2(order.depositAmount)} ج.م)" else ""
+            "REFUNDED" -> if (order.depositResolution.isBlank()) " • تم رد العربون نقداً (${round2(order.depositAmount)} ج.م)" else ""
+            "CREDITED" -> if (order.depositResolution.isBlank()) " • تم تحويل العربون لرصيد العميل (${round2(order.depositAmount)} ج.م)" else ""
+            else -> ""
+        }
         db.auditLogDao().insertLog(
             AuditLogEntity(
                 userId = currentUser?.id ?: "",
                 userName = currentUser?.fullName ?: "النظام",
                 action = "تحديث حالة طلب",
-                details = "طلب #${order.orderNumber} أصبحت حالته: ${newStatus.name}"
+                details = "طلب #${order.orderNumber} أصبحت حالته: ${newStatus.name}$depAuditNote$shipAuditNote"
             )
         )
         creditLimitOverrideDetails?.let { overrideMsg ->

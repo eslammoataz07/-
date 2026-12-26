@@ -88,7 +88,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun lanSyncDao(): LanSyncDao
 
     companion object {
-        const val CURRENT_DB_VERSION = 30
+        const val CURRENT_DB_VERSION = 31
 
         @Volatile
         private var INSTANCE: AppDatabase? = null
@@ -1091,6 +1091,21 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_30_31 = object : Migration(30, 31) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `orders` ADD COLUMN `depositAmount` REAL NOT NULL DEFAULT 0.0")
+                db.execSQL("ALTER TABLE `orders` ADD COLUMN `depositAccountId` TEXT")
+                db.execSQL("ALTER TABLE `orders` ADD COLUMN `depositTxId` TEXT")
+                db.execSQL("ALTER TABLE `orders` ADD COLUMN `depositResolution` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `orders` ADD COLUMN `actualShippingCost` REAL")
+                db.execSQL("ALTER TABLE `orders` ADD COLUMN `shippingExpenseId` TEXT")
+                db.execSQL("ALTER TABLE `orders` ADD COLUMN `deliveryAccountId` TEXT")
+                db.execSQL("ALTER TABLE `expenses` ADD COLUMN `orderId` TEXT")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_expenses_orderId` ON `expenses` (`orderId`)")
+                SyncTriggers.installAll(db, forceReinstall = true)
+            }
+        }
+
         val SYNC_TRIGGERS_CALLBACK = object : Callback() {
             override fun onOpen(db: SupportSQLiteDatabase) {
                 super.onOpen(db)
@@ -1134,7 +1149,8 @@ abstract class AppDatabase : RoomDatabase() {
                     MIGRATION_26_27,
                     MIGRATION_27_28,
                     MIGRATION_28_29,
-                    MIGRATION_29_30
+                    MIGRATION_29_30,
+                    MIGRATION_30_31
                 )
                 .addCallback(SYNC_TRIGGERS_CALLBACK)
                 .build()

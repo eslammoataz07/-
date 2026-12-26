@@ -108,6 +108,7 @@ fun PosCartPanel(
     val storeSettings by viewModel.storeSettings.collectAsStateWithLifecycle()
     val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
     val isCheckoutInProgress by viewModel.isCheckoutInProgress.collectAsStateWithLifecycle()
+    val isCustomerSaving by viewModel.isCustomerSaving.collectAsStateWithLifecycle()
     val canViewCost = (currentUser?.hasPermission(Permissions.PRODUCTS_VIEW_COST) == true) && !cashierMode
     val canApplyDiscount = currentUser?.hasPermission(Permissions.POS_DISCOUNT) == true
     val canChangePriceTier = currentUser?.hasPermission(Permissions.POS_PRICE_TIER) == true
@@ -142,7 +143,18 @@ fun PosCartPanel(
     val grossAmount = baseTotals.grossAmount
     val itemDiscountsTotal = baseTotals.itemDiscounts
     val preInvoiceDiscountBase = baseTotals.netBeforeTax
-    val enteredVal = normalizeArabicDigits(discountInput).toDoubleOrNull() ?: 0.0
+    val parsedDiscountInput = if (discountInput.isBlank()) {
+        0.0
+    } else {
+        com.example.util.UnitPolicy.parseNonNegativeAmountOrNull(discountInput)
+    }
+    val discountInputError: String? = when {
+        discountInput.isBlank() -> null
+        parsedDiscountInput == null -> "صيغة الخصم غير صالحة"
+        isDiscountPercent && parsedDiscountInput > 100.0 -> "نسبة الخصم بين 0 و 100"
+        else -> null
+    }
+    val enteredVal = parsedDiscountInput ?: 0.0
     val invoiceDiscount = if (isDiscountPercent) {
         com.example.util.calcPercentAmount(preInvoiceDiscountBase, enteredVal)
     } else {
@@ -151,7 +163,8 @@ fun PosCartPanel(
 
     // Synchronize discountInput and isDiscountPercent when viewModel.posDiscount changes externally (e.g. resume/hold/clear)
     LaunchedEffect(discount) {
-        val curVal = normalizeArabicDigits(discountInput).toDoubleOrNull() ?: 0.0
+        if (discountInputError != null) return@LaunchedEffect
+        val curVal = if (discountInput.isBlank()) 0.0 else (com.example.util.UnitPolicy.parseNonNegativeAmountOrNull(discountInput) ?: return@LaunchedEffect)
         val curComputed = if (isDiscountPercent) {
             com.example.util.calcPercentAmount(preInvoiceDiscountBase, curVal)
         } else {
@@ -253,7 +266,7 @@ fun PosCartPanel(
     val splitDraftPaidSum = remember(splitLines) {
         com.example.util.sumMoney(
             splitLines.map { row ->
-                val v = normalizeArabicDigits(row.amountInput).toDoubleOrNull() ?: 0.0
+                val v = com.example.util.UnitPolicy.parseStrictPaymentAmountOrNull(row.amountInput) ?: 0.0
                 if (v > 0.0) com.example.util.round2(v) else 0.0
             }
         )
@@ -265,15 +278,20 @@ fun PosCartPanel(
     val splitHasInvalidLine = isSplitPaymentMode && (
         splitLines.isEmpty() ||
             splitLines.any { row ->
-                val v = normalizeArabicDigits(row.amountInput).toDoubleOrNull() ?: 0.0
-                v <= 0.0 || row.accountId.isNullOrBlank()
+                val v = com.example.util.UnitPolicy.parseStrictPaymentAmountOrNull(row.amountInput)
+                val isCashRow = com.example.util.SplitPaymentCalculator.isCashMethod(row.method)
+                val invalidTendered = isCashRow &&
+                    row.tenderedInput.isNotBlank() &&
+                    com.example.util.UnitPolicy.parseNonNegativeAmountOrNull(row.tenderedInput) == null
+                v == null || v <= 0.0 || row.accountId.isNullOrBlank() || invalidTendered
             }
         )
     val splitPaymentLinesToSubmit: List<com.example.util.SalePaymentLine> = if (isSplitPaymentMode) {
         buildList {
             splitLines.forEach { row ->
-                val amt = com.example.util.round2(normalizeArabicDigits(row.amountInput).toDoubleOrNull() ?: 0.0)
-                val tendered = normalizeArabicDigits(row.tenderedInput).toDoubleOrNull()?.let { com.example.util.round2(it) }
+                val amt = com.example.util.UnitPolicy.parseStrictPaymentAmountOrNull(row.amountInput) ?: 0.0
+                val tendered = if (row.tenderedInput.isBlank()) null
+                else com.example.util.UnitPolicy.parseNonNegativeAmountOrNull(row.tenderedInput)?.let { com.example.util.round2(it) }
                 if (amt > 0.0) {
                     add(
                         com.example.util.SalePaymentLine(
@@ -299,18 +317,32 @@ fun PosCartPanel(
         emptyList()
     }
 
-    val parsedPaid = normalizeArabicDigits(paidAmountInput).toDoubleOrNull()
+    val parsedPaid = com.example.util.UnitPolicy.parseStrictPaymentAmountOrNull(paidAmountInput)
+    val paidAmountError: String? = if (!isSplitPaymentMode) {
+        when {
+            paidAmountInput.isBlank() -> "يرجى إدخال المبلغ المدفوع"
+            parsedPaid == null -> "صيغة المبلغ المدفوع غير صالحة (بدون فواصل آلاف مثل 1,000)"
+            else -> null
+        }
+    } else {
+        null
+    }
+    val hasInvalidSinglePaid = !isSplitPaymentMode && paidAmountError != null
     val paymentTotals = com.example.util.SaleTotalsCalculator.calculate(
         lines = saleLineInputs,
         invoiceDiscount = invoiceDiscount,
         posTaxEnabled = taxEnabled,
         settings = storeSettings,
-        paidAmount = parsedPaid ?: if (selectedMethod == "آجل (مديونية)") 0.0 else null
+        paidAmount = parsedPaid ?: 0.0
     )
     val paidAmount = if (isSplitPaymentMode) splitDraftPaidSum.coerceAtMost(grandTotal) else paymentTotals.paidAmount
     val remaining = if (isSplitPaymentMode) splitRemaining else paymentTotals.remainingAmount
-    val showTenderedSection = !isSplitPaymentMode && selectedMethod != "آجل (مديونية)" && remaining <= 0.001
-    val parsedTendered = normalizeArabicDigits(tenderedAmountInput).toDoubleOrNull()
+    val showTenderedSection = !isSplitPaymentMode && !hasInvalidSinglePaid && selectedMethod != "آجل (مديونية)" && remaining <= 0.001
+    val parsedTendered = if (tenderedAmountInput.isBlank()) null
+    else com.example.util.UnitPolicy.parseNonNegativeAmountOrNull(tenderedAmountInput)
+    val tenderedAmountError = if (showTenderedSection && tenderedAmountInput.isNotBlank() && parsedTendered == null) {
+        "صيغة المبلغ المستلم غير صالحة"
+    } else null
     val recordedTendered = if (showTenderedSection && parsedTendered != null && parsedTendered > 0.0) {
         parsedTendered
     } else {
@@ -319,7 +351,7 @@ fun PosCartPanel(
     LaunchedEffect(recordedTendered) {
         onTenderedRecorded(recordedTendered)
     }
-    val isDeferredWithoutCustomer = remaining > 0.001 && isCurrentCustomerCash
+    val isDeferredWithoutCustomer = !hasInvalidSinglePaid && remaining > 0.001 && isCurrentCustomerCash
     var showUnreliableWarning by remember { mutableStateOf(false) }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -544,8 +576,11 @@ fun PosCartPanel(
                                                     color = if (!isDiscountPercent) MaterialTheme.colorScheme.primary else Color.Transparent,
                                                     modifier = Modifier.clickable {
                                                         isDiscountPercent = false
-                                                        val newDisc = com.example.util.round2(normalizeArabicDigits(discountInput).toDoubleOrNull() ?: 0.0)
-                                                        viewModel.setPosDiscount(newDisc)
+                                                        val parsed = if (discountInput.isBlank()) 0.0
+                                                        else com.example.util.UnitPolicy.parseNonNegativeAmountOrNull(discountInput)
+                                                        if (parsed != null) {
+                                                            viewModel.setPosDiscount(com.example.util.round2(parsed))
+                                                        }
                                                     }
                                                 ) {
                                                     Text(
@@ -561,9 +596,12 @@ fun PosCartPanel(
                                                     color = if (isDiscountPercent) MaterialTheme.colorScheme.primary else Color.Transparent,
                                                     modifier = Modifier.clickable {
                                                         isDiscountPercent = true
-                                                        val entered = normalizeArabicDigits(discountInput).toDoubleOrNull() ?: 0.0
-                                                        val newDisc = com.example.util.calcPercentAmount(preInvoiceDiscountBase, entered)
-                                                        viewModel.setPosDiscount(newDisc)
+                                                        val parsed = if (discountInput.isBlank()) 0.0
+                                                        else com.example.util.UnitPolicy.parseNonNegativeAmountOrNull(discountInput)
+                                                        if (parsed != null && parsed <= 100.0) {
+                                                            val newDisc = com.example.util.calcPercentAmount(preInvoiceDiscountBase, parsed)
+                                                            viewModel.setPosDiscount(newDisc)
+                                                        }
                                                     }
                                                 ) {
                                                     Text(
@@ -581,15 +619,19 @@ fun PosCartPanel(
                                             value = discountInput,
                                             onValueChange = { newText ->
                                                 discountInput = newText
-                                                val entered = normalizeArabicDigits(newText).toDoubleOrNull() ?: 0.0
-                                                val computed = if (isDiscountPercent) {
-                                                    com.example.util.calcPercentAmount(preInvoiceDiscountBase, entered)
-                                                } else {
-                                                    com.example.util.round2(entered)
+                                                val parsed = if (newText.isBlank()) 0.0
+                                                else com.example.util.UnitPolicy.parseNonNegativeAmountOrNull(newText)
+                                                if (parsed != null && (!isDiscountPercent || parsed <= 100.0)) {
+                                                    val computed = if (isDiscountPercent) {
+                                                        com.example.util.calcPercentAmount(preInvoiceDiscountBase, parsed)
+                                                    } else {
+                                                        com.example.util.round2(parsed)
+                                                    }
+                                                    viewModel.setPosDiscount(computed)
                                                 }
-                                                viewModel.setPosDiscount(computed)
                                             },
                                             placeholder = { Text("0.0") },
+                                            isError = discountInputError != null,
                                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                             modifier = Modifier
                                                 .width(85.dp)
@@ -599,6 +641,17 @@ fun PosCartPanel(
                                             shape = RoundedCornerShape(8.dp)
                                         )
                                     }
+                                }
+                                if (discountInputError != null) {
+                                    Text(
+                                        text = discountInputError,
+                                        color = MaterialTheme.colorScheme.error,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(bottom = 4.dp)
+                                            .testTag("pos_discount_error")
+                                    )
                                 }
                             }
 
@@ -726,7 +779,7 @@ fun PosCartPanel(
                                 }
                             }
 
-                            val isDeferredWithoutCustomer = remaining > 0.001 && isCurrentCustomerCash
+                            val isDeferredWithoutCustomer = !hasInvalidSinglePaid && remaining > 0.001 && isCurrentCustomerCash
 
                             // Payment method header + Split Payment toggle
                             Row(
@@ -817,13 +870,14 @@ fun PosCartPanel(
                                         value = paidAmountInput,
                                         onValueChange = { paidAmountInput = it },
                                         label = { Text("المبلغ المدفوع") },
+                                        isError = paidAmountError != null,
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                         modifier = Modifier.weight(1f).testTag("paid_amount_input"),
                                         singleLine = true,
                                         shape = RoundedCornerShape(8.dp)
                                     )
                                     OutlinedTextField(
-                                        value = String.format(Locale.US, "%.2f %s", remaining, currency),
+                                        value = if (hasInvalidSinglePaid) "-" else String.format(Locale.US, "%.2f %s", remaining, currency),
                                         onValueChange = {},
                                         label = { Text("المتبقي (آجل)") },
                                         readOnly = true,
@@ -831,6 +885,38 @@ fun PosCartPanel(
                                         singleLine = true,
                                         shape = RoundedCornerShape(8.dp)
                                     )
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    if (paidAmountError != null) {
+                                        Text(
+                                            text = paidAmountError,
+                                            color = MaterialTheme.colorScheme.error,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.weight(1f).testTag("pos_paid_amount_error")
+                                        )
+                                    } else {
+                                        Spacer(modifier = Modifier.weight(1f))
+                                    }
+                                    TextButton(
+                                        onClick = {
+                                            if (selectedMethod == "آجل (مديونية)") {
+                                                selectedMethod = "نقدي"
+                                            }
+                                            paidAmountInput = String.format(Locale.US, "%.2f", grandTotal)
+                                        },
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("pos_full_pay_button")
+                                    ) {
+                                        Icon(Icons.Default.Payments, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("دفع كامل", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                    }
                                 }
                             } else {
                                 // Split Payment Multi-Line UI
@@ -842,16 +928,27 @@ fun PosCartPanel(
                                         .testTag("pos_split_payment_section")
                                 ) {
                                     splitLines.forEachIndexed { idx, row ->
-                                        val rowAmount = com.example.util.round2(normalizeArabicDigits(row.amountInput).toDoubleOrNull() ?: 0.0)
+                                        val parsedRowAmount = com.example.util.UnitPolicy.parseStrictPaymentAmountOrNull(row.amountInput)
+                                        val rowAmountError = when {
+                                            row.amountInput.isBlank() -> "يرجى إدخال المبلغ"
+                                            parsedRowAmount == null -> "صيغة المبلغ غير صالحة"
+                                            parsedRowAmount <= 0.0 -> "يجب أن يكون أكبر من الصفر"
+                                            else -> null
+                                        }
+                                        val rowAmount = parsedRowAmount ?: 0.0
                                         val otherLinesSum = com.example.util.sumMoney(
                                             splitLines.filterIndexed { i, _ -> i != idx }.map {
-                                                val v = normalizeArabicDigits(it.amountInput).toDoubleOrNull() ?: 0.0
+                                                val v = com.example.util.UnitPolicy.parseStrictPaymentAmountOrNull(it.amountInput) ?: 0.0
                                                 if (v > 0.0) com.example.util.round2(v) else 0.0
                                             }
                                         )
                                         val remainingForThisRow = com.example.util.round2((grandTotal - otherLinesSum).coerceAtLeast(0.0))
                                         val isCashRow = com.example.util.SplitPaymentCalculator.isCashMethod(row.method)
-                                        val rowTendered = normalizeArabicDigits(row.tenderedInput).toDoubleOrNull()
+                                        val rowTendered = if (row.tenderedInput.isBlank()) null
+                                        else com.example.util.UnitPolicy.parseNonNegativeAmountOrNull(row.tenderedInput)
+                                        val rowTenderedError = if (isCashRow && row.tenderedInput.isNotBlank() && rowTendered == null) {
+                                            "صيغة المبلغ غير صالحة"
+                                        } else null
 
                                         Surface(
                                             shape = RoundedCornerShape(10.dp),
@@ -940,6 +1037,8 @@ fun PosCartPanel(
                                                             }
                                                         },
                                                         label = { Text("المبلغ ($currency)") },
+                                                        isError = row.amountInput.isNotBlank() && rowAmountError != null,
+                                                        supportingText = rowAmountError?.let { err -> { Text(err) } },
                                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                                         singleLine = true,
                                                         modifier = Modifier.weight(1f).testTag("pos_split_amount_$idx"),
@@ -955,6 +1054,8 @@ fun PosCartPanel(
                                                                 }
                                                             },
                                                             label = { Text("المستلم (اختياري)") },
+                                                            isError = rowTenderedError != null,
+                                                            supportingText = rowTenderedError?.let { err -> { Text(err) } },
                                                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                                             singleLine = true,
                                                             modifier = Modifier.weight(1f).testTag("pos_split_tendered_$idx"),
@@ -1094,6 +1195,8 @@ fun PosCartPanel(
                                     onValueChange = { tenderedAmountInput = normalizeArabicDigits(it) },
                                     label = { Text("المبلغ المستلم من العميل") },
                                     placeholder = { Text(String.format(Locale.US, "%.2f", grandTotal)) },
+                                    isError = tenderedAmountError != null,
+                                    supportingText = tenderedAmountError?.let { err -> { Text(err) } },
                                     trailingIcon = {
                                         if (tenderedAmountInput.isNotEmpty()) {
                                             IconButton(onClick = { tenderedAmountInput = "" }) {
@@ -1182,7 +1285,7 @@ fun PosCartPanel(
                                         }
                                     }
                                 }
-                            } else if (!isCurrentCustomerCash && remaining > 0.001) {
+                            } else if (!hasInvalidSinglePaid && !isCurrentCustomerCash && remaining > 0.001) {
                                 selectedCustomer?.let { cust ->
                                     Surface(
                                         shape = RoundedCornerShape(10.dp),
@@ -1234,6 +1337,18 @@ fun PosCartPanel(
                     Button(
                         onClick = {
                             if (isCheckoutInProgress) return@Button
+                            if (discountInputError != null) {
+                                viewModel.showMessage(discountInputError)
+                                return@Button
+                            }
+                            if (tenderedAmountError != null) {
+                                viewModel.showMessage(tenderedAmountError)
+                                return@Button
+                            }
+                            if (hasInvalidSinglePaid) {
+                                viewModel.showMessage(paidAmountError ?: "يرجى إدخال مبلغ مدفوع صالح")
+                                return@Button
+                            }
                             if (isSplitPaymentMode) {
                                 if (splitExceedsTotal) {
                                     viewModel.showMessage("مجموع الدفعات المقسّمة أكبر من إجمالي الفاتورة")
@@ -1268,7 +1383,7 @@ fun PosCartPanel(
                                 onSuccess = onSuccess
                             )
                         },
-                        enabled = !isDeferredWithoutCustomer && !isCheckoutInProgress && !splitExceedsTotal && !splitHasInvalidLine,
+                        enabled = !hasInvalidSinglePaid && discountInputError == null && tenderedAmountError == null && !isDeferredWithoutCustomer && !isCheckoutInProgress && !splitExceedsTotal && !splitHasInvalidLine,
                         modifier = Modifier.fillMaxWidth().height(52.dp).testTag("confirm_checkout_button"),
                         shape = RoundedCornerShape(12.dp)
                     ) {
@@ -1280,6 +1395,10 @@ fun PosCartPanel(
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text("جاري حفظ الفاتورة...", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                        } else if (hasInvalidSinglePaid) {
+                            Icon(Icons.Default.ErrorOutline, contentDescription = null)
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("أدخل مبلغاً مدفوعاً صالحاً", fontWeight = FontWeight.Bold, fontSize = 14.sp)
                         } else if (isDeferredWithoutCustomer) {
                             Icon(Icons.Default.Lock, contentDescription = null)
                             Spacer(modifier = Modifier.width(6.dp))
@@ -1352,6 +1471,7 @@ fun PosCartPanel(
             customers = customers,
             forDeferredPayment = openPickerForDeferred,
             canManageCustomers = currentUser == null || currentUser?.hasPermission(Permissions.CUSTOMERS_MANAGE) == true,
+            isCustomerSaving = isCustomerSaving,
             onSelect = { cust ->
                 if (openPickerForDeferred) {
                     if (cust != null && !isCashCustomer(cust)) {
@@ -1796,21 +1916,35 @@ fun CartItemRow(
                                 }
                             }
                         }
+                        val parsedItemDisc = if (inputVal.isBlank()) 0.0
+                        else com.example.util.UnitPolicy.parseNonNegativeAmountOrNull(inputVal)
+                        val itemDiscError = when {
+                            inputVal.isBlank() -> null
+                            parsedItemDisc == null -> "صيغة الخصم غير صالحة"
+                            isPercent && parsedItemDisc > 100.0 -> "النسبة بين 0 و 100"
+                            else -> null
+                        }
                         OutlinedTextField(
                             value = inputVal,
                             onValueChange = { inputVal = it },
                             placeholder = { Text("0.0") },
+                            isError = itemDiscError != null,
+                            supportingText = itemDiscError?.let { err -> { Text(err) } },
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.weight(1f).testTag("cart_item_discount_input"),
                             singleLine = true
                         )
                     }
                 }
             },
             confirmButton = {
+                val parsedItemDisc = if (inputVal.isBlank()) 0.0
+                else com.example.util.UnitPolicy.parseNonNegativeAmountOrNull(inputVal)
+                val itemDiscValid = parsedItemDisc != null && (!isPercent || parsedItemDisc <= 100.0)
                 Button(
                     onClick = {
-                        val num = inputVal.toDoubleOrNull() ?: 0.0
+                        val num = parsedItemDisc ?: return@Button
+                        if (isPercent && num > 100.0) return@Button
                         val finalD = if (isPercent) {
                             com.example.util.calcPercentAmount(itemTotal, num).coerceIn(0.0, itemTotal)
                         } else {
@@ -1818,7 +1952,9 @@ fun CartItemRow(
                         }
                         onDiscountChange(finalD)
                         showItemDiscountDialog = false
-                    }
+                    },
+                    enabled = itemDiscValid,
+                    modifier = Modifier.testTag("cart_item_discount_confirm_button")
                 ) {
                     Text("تطبيق الخصم")
                 }

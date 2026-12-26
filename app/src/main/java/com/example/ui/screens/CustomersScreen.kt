@@ -71,6 +71,8 @@ fun CustomersScreen(
     val accounts by viewModel.accounts.collectAsStateWithLifecycle()
     val settings by viewModel.storeSettings.collectAsStateWithLifecycle()
     val cloudSyncState by viewModel.cloudSyncManager.state.collectAsStateWithLifecycle()
+    val isCustomerSaving by viewModel.isCustomerSaving.collectAsStateWithLifecycle()
+    val isCustomerActionSaving by viewModel.isCustomerActionSaving.collectAsStateWithLifecycle()
     val pendingCustomerIds = cloudSyncState.pendingRowIdsByTable[com.example.cloud.SyncTableRegistry.TABLE_CUSTOMERS].orEmpty()
     val currency = settings?.currencySymbol ?: "ج.م"
 
@@ -513,6 +515,7 @@ fun CustomersScreen(
             customer = customerToEdit!!,
             isNew = isNewCustomer,
             canManageCustomers = canManageCustomers,
+            isSaving = isCustomerSaving,
             defaultCountryCode = settings?.defaultCountryCode ?: com.example.util.PhoneNumberFormatter.DEFAULT_COUNTRY_CODE,
             onDismiss = { showCustomerDialog = false },
             onSave = { updated ->
@@ -534,6 +537,7 @@ fun CustomersScreen(
             currency = currency,
             openInvoices = openInvoicesForPayment,
             preselectedSaleId = preselectedSaleForPayment?.id,
+            isSaving = isCustomerActionSaving,
             onDismiss = {
                 customerForPayment = null
                 preselectedSaleForPayment = null
@@ -643,6 +647,7 @@ fun CustomersScreen(
             customer = customer,
             accounts = accounts,
             currency = currency,
+            isSaving = isCustomerActionSaving,
             onDismiss = { customerForCreditPayout = null },
             onConfirm = { amount, accountId, notes ->
                 viewModel.payoutCustomerCredit(customer.id, amount, accountId, notes) {
@@ -657,6 +662,7 @@ fun CustomersScreen(
         CustomerBalanceAdjustmentDialog(
             customer = customer,
             currency = currency,
+            isSaving = isCustomerActionSaving,
             onDismiss = { customerForBalanceAdjustment = null },
             onConfirm = { newBalance, reason ->
                 viewModel.adjustCustomerBalance(customer.id, newBalance, reason) {
@@ -924,6 +930,7 @@ fun CustomerFormDialog(
     customer: CustomerEntity,
     isNew: Boolean,
     canManageCustomers: Boolean = true,
+    isSaving: Boolean = false,
     defaultCountryCode: String = com.example.util.PhoneNumberFormatter.DEFAULT_COUNTRY_CODE,
     onDismiss: () -> Unit,
     onSave: (CustomerEntity) -> Unit
@@ -932,7 +939,15 @@ fun CustomerFormDialog(
     var phone by remember { mutableStateOf(customer.phone) }
     var address by remember { mutableStateOf(customer.address) }
     var initialBalance by remember { mutableStateOf(if (customer.balance != 0.0) customer.balance.toString() else "0") }
-    var creditLimit by remember { mutableStateOf(if (customer.creditLimit > 0) customer.creditLimit.toString() else "5000") }
+    var creditLimit by remember {
+        mutableStateOf(
+            when {
+                customer.creditLimit > 0 -> customer.creditLimit.toString()
+                isNew -> "5000"
+                else -> ""
+            }
+        )
+    }
     var creditDays by remember { mutableStateOf(if (customer.creditDays > 0) customer.creditDays.toString() else "0") }
     var isUnreliable by remember { mutableStateOf(customer.isUnreliable) }
     var unreliableReason by remember { mutableStateOf(customer.unreliableReason) }
@@ -947,7 +962,49 @@ fun CustomerFormDialog(
             if (customer.defaultDiscountPercent > 0.0) customer.defaultDiscountPercent.toString() else ""
         )
     }
-    var discountError by remember { mutableStateOf<String?>(null) }
+
+    val parsedInitialBalance = if (!isNew) {
+        customer.balance
+    } else if (initialBalance.isBlank()) {
+        0.0
+    } else {
+        com.example.util.UnitPolicy.parseSignedAmountOrNull(initialBalance)
+    }
+    val initialBalanceError = if (isNew && initialBalance.isNotBlank() && parsedInitialBalance == null) {
+        "صيغة الرصيد غير صالحة"
+    } else null
+
+    val parsedCreditLimit = if (creditLimit.isBlank()) {
+        0.0
+    } else {
+        com.example.util.UnitPolicy.parseNonNegativeAmountOrNull(creditLimit)
+    }
+    val creditLimitError = if (creditLimit.isNotBlank() && parsedCreditLimit == null) {
+        "صيغة الحد الائتماني غير صالحة"
+    } else null
+
+    val normalizedCreditDays = com.example.util.UnitPolicy.normalizeDecimalInput(creditDays)
+    val parsedCreditDays = when {
+        normalizedCreditDays.isEmpty() -> 0
+        !Regex("^[0-9]+$").matches(normalizedCreditDays) -> null
+        else -> normalizedCreditDays.toIntOrNull()
+    }
+    val creditDaysError = if (creditDays.isNotBlank() && parsedCreditDays == null) {
+        "أدخل عدداً صحيحاً موجباً"
+    } else null
+
+    val parsedDiscount = if (defaultDiscountPercentText.isBlank()) {
+        0.0
+    } else {
+        com.example.util.UnitPolicy.parseNonNegativeAmountOrNull(defaultDiscountPercentText)
+    }
+    val discountError = when {
+        defaultDiscountPercentText.isBlank() -> null
+        parsedDiscount == null -> "صيغة النسبة غير صالحة"
+        parsedDiscount > 100.0 -> "أدخل نسبة بين 0 و 100"
+        else -> null
+    }
+    val hasNumericError = initialBalanceError != null || creditLimitError != null || creditDaysError != null || discountError != null
 
     Dialog(onDismissRequest = onDismiss) {
         Surface(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth().dialogMaxWidth()) {
@@ -1004,8 +1061,10 @@ fun CustomerFormDialog(
                         value = initialBalance,
                         onValueChange = { initialBalance = it },
                         label = { Text("رصيد افتتاحي (مديونية سابقة)") },
+                        isError = initialBalanceError != null,
+                        supportingText = initialBalanceError?.let { err -> { Text(err) } },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().testTag("customer_initial_balance_input"),
                         singleLine = true
                     )
                 }
@@ -1017,8 +1076,13 @@ fun CustomerFormDialog(
                         value = creditLimit,
                         onValueChange = { creditLimit = it },
                         label = { Text("الحد الائتماني") },
+                        placeholder = { Text("0 (بدون حد)") },
+                        isError = creditLimitError != null,
+                        supportingText = {
+                            Text(creditLimitError ?: "اتركها فارغة أو 0 = بدون حد ائتماني")
+                        },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(1f).testTag("customer_credit_limit_input"),
                         singleLine = true
                     )
                     OutlinedTextField(
@@ -1026,6 +1090,8 @@ fun CustomerFormDialog(
                         onValueChange = { creditDays = it },
                         label = { Text("فترة السماح (أيام)") },
                         placeholder = { Text("0") },
+                        isError = creditDaysError != null,
+                        supportingText = creditDaysError?.let { err -> { Text(err) } },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         modifier = Modifier.weight(1f).testTag("customer_credit_days_input"),
                         singleLine = true
@@ -1086,7 +1152,6 @@ fun CustomerFormDialog(
                     value = defaultDiscountPercentText,
                     onValueChange = {
                         defaultDiscountPercentText = it
-                        discountError = null
                     },
                     enabled = canManageCustomers,
                     label = { Text("نسبة خصم التاجر المقترح (%)") },
@@ -1143,35 +1208,40 @@ fun CustomerFormDialog(
                     OutlinedButton(onClick = onDismiss, modifier = Modifier.weight(1f)) { Text("إلغاء") }
                     Button(
                         onClick = {
-                            if (name.isBlank()) return@Button
-                            val parsedCreditLimit = com.example.util.PhoneNumberFormatter.normalizeArabicDigits(creditLimit).toDoubleOrNull() ?: 5000.0
-                            val parsedCreditDays = (com.example.util.PhoneNumberFormatter.normalizeArabicDigits(creditDays).toIntOrNull() ?: 0).coerceAtLeast(0)
-                            val parsedInitBal = com.example.util.PhoneNumberFormatter.normalizeArabicDigits(initialBalance).toDoubleOrNull() ?: customer.balance
-                            val rawDisc = com.example.util.PhoneNumberFormatter.normalizeArabicDigits(defaultDiscountPercentText).trim()
-                            val parsedDiscount = if (rawDisc.isEmpty()) 0.0 else rawDisc.toDoubleOrNull()
-                            if (parsedDiscount == null || parsedDiscount < 0.0 || parsedDiscount > 100.0) {
-                                discountError = "أدخل نسبة بين 0 و 100"
-                                return@Button
-                            }
+                            if (isSaving || name.isBlank() || hasNumericError) return@Button
+                            val finalCreditLimit = parsedCreditLimit ?: return@Button
+                            val finalCreditDays = parsedCreditDays ?: return@Button
+                            val finalInitBal = parsedInitialBalance ?: return@Button
+                            val finalDiscount = parsedDiscount ?: return@Button
                             val updated = customer.copy(
                                 name = name.trim(),
                                 phone = phone.trim(),
                                 address = address.trim(),
-                                balance = parsedInitBal,
-                                creditLimit = parsedCreditLimit,
-                                creditDays = parsedCreditDays,
+                                balance = finalInitBal,
+                                creditLimit = finalCreditLimit,
+                                creditDays = finalCreditDays,
                                 customerType = customerType,
                                 defaultPriceTier = defaultPriceTier,
-                                defaultDiscountPercent = com.example.util.round2(parsedDiscount),
+                                defaultDiscountPercent = com.example.util.round2(finalDiscount),
                                 isUnreliable = isUnreliable,
                                 unreliableReason = if (isUnreliable) unreliableReason.trim() else ""
                             )
                             onSave(updated)
                         },
-                        enabled = name.isNotBlank(),
+                        enabled = name.isNotBlank() && !hasNumericError && !isSaving,
                         modifier = Modifier.weight(1.5f).testTag("save_customer_button")
                     ) {
-                        Text("حفظ البيانات")
+                        if (isSaving) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("جاري الحفظ...")
+                        } else {
+                            Text("حفظ البيانات")
+                        }
                     }
                 }
             }
@@ -1288,6 +1358,7 @@ fun CustomerPaymentDialog(
     currency: String,
     openInvoices: List<SaleEntity> = emptyList(),
     preselectedSaleId: String? = null,
+    isSaving: Boolean = false,
     onDismiss: () -> Unit,
     onConfirm: ((amount: Double, accountId: String, notes: String) -> Unit)? = null,
     onConfirmWithDetails: ((amount: Double, accountId: String, notes: String, paymentMethod: String, paymentDateMillis: Long, targetSaleId: String?) -> Unit)? = null
@@ -1323,10 +1394,21 @@ fun CustomerPaymentDialog(
 
                 Spacer(modifier = Modifier.height(12.dp))
 
+                val parsedPaymentAmount = com.example.util.UnitPolicy.parseNonNegativeAmountOrNull(amountInput)?.let { round2(it) }
+                val paymentAmountError = when {
+                    amountInput.isBlank() -> "يرجى إدخال المبلغ المحصل"
+                    parsedPaymentAmount == null -> "صيغة المبلغ غير صالحة"
+                    parsedPaymentAmount <= 0.0 -> "المبلغ يجب أن يكون أكبر من الصفر"
+                    else -> null
+                }
+                val isPaymentAmountValid = parsedPaymentAmount != null && parsedPaymentAmount > 0.0
+
                 OutlinedTextField(
                     value = amountInput,
                     onValueChange = { amountInput = it },
                     label = { Text("المبلغ المحصل ($currency)") },
+                    isError = amountInput.isNotBlank() && !isPaymentAmountValid,
+                    supportingText = paymentAmountError?.let { msg -> { Text(msg) } },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     modifier = Modifier.fillMaxWidth().testTag("payment_amount_input"),
                     singleLine = true
@@ -1409,8 +1491,9 @@ fun CustomerPaymentDialog(
                     OutlinedButton(onClick = onDismiss, modifier = Modifier.weight(1f)) { Text("إلغاء") }
                     Button(
                         onClick = {
-                            val amount = com.example.util.PhoneNumberFormatter.normalizeArabicDigits(amountInput).toDoubleOrNull() ?: 0.0
-                            if (amount > 0 && selectedAccountId.isNotBlank()) {
+                            if (isSaving) return@Button
+                            val amount = parsedPaymentAmount ?: return@Button
+                            if (amount > 0.0 && selectedAccountId.isNotBlank()) {
                                 val dateMillis = System.currentTimeMillis() - (selectedDateOffsetDays * 24L * 60L * 60L * 1000L)
                                 if (onConfirmWithDetails != null) {
                                     onConfirmWithDetails(amount, selectedAccountId, notes, paymentMethod, dateMillis, selectedSaleId)
@@ -1419,9 +1502,20 @@ fun CustomerPaymentDialog(
                                 }
                             }
                         },
+                        enabled = isPaymentAmountValid && selectedAccountId.isNotBlank() && !isSaving,
                         modifier = Modifier.weight(1.5f).testTag("confirm_payment_button")
                     ) {
-                        Text("تأكيد التحصيل")
+                        if (isSaving) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("جاري الحفظ...")
+                        } else {
+                            Text("تأكيد التحصيل")
+                        }
                     }
                 }
             }
@@ -1434,6 +1528,7 @@ fun CustomerCreditPayoutDialog(
     customer: CustomerEntity,
     accounts: List<AccountEntity>,
     currency: String,
+    isSaving: Boolean = false,
     onDismiss: () -> Unit,
     onConfirm: (amount: Double, accountId: String, notes: String) -> Unit
 ) {
@@ -1463,12 +1558,25 @@ fun CustomerCreditPayoutDialog(
 
                 Spacer(modifier = Modifier.height(12.dp))
 
+                val parsedAmount = com.example.util.UnitPolicy.parseNonNegativeAmountOrNull(
+                    normalizeArabicDigits(amountInput)
+                )?.let { round2(it) }
+                val amountError = when {
+                    amountInput.isBlank() -> null
+                    parsedAmount == null -> "صيغة المبلغ غير صالحة"
+                    parsedAmount <= 0.0 -> "المبلغ يجب أن يكون أكبر من الصفر"
+                    else -> null
+                }
+                val isAmountValid = parsedAmount != null && parsedAmount > 0.0
+
                 OutlinedTextField(
                     value = amountInput,
                     onValueChange = { amountInput = it },
                     label = { Text("المبلغ المراد صرفه نقداً للعميل ($currency)") },
+                    isError = amountError != null,
+                    supportingText = amountError?.let { err -> { Text(err) } },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().testTag("credit_payout_amount_input"),
                     singleLine = true
                 )
 
@@ -1498,15 +1606,27 @@ fun CustomerCreditPayoutDialog(
                     OutlinedButton(onClick = onDismiss, modifier = Modifier.weight(1f)) { Text("إلغاء") }
                     Button(
                         onClick = {
-                            val amount = amountInput.toDoubleOrNull() ?: 0.0
-                            if (amount > 0 && selectedAccountId.isNotBlank()) {
+                            if (isSaving) return@Button
+                            val amount = parsedAmount ?: return@Button
+                            if (amount > 0.0 && selectedAccountId.isNotBlank()) {
                                 onConfirm(amount, selectedAccountId, notes)
                             }
                         },
+                        enabled = isAmountValid && selectedAccountId.isNotBlank() && !isSaving,
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0288D1)),
-                        modifier = Modifier.weight(1.5f)
+                        modifier = Modifier.weight(1.5f).testTag("confirm_credit_payout_button")
                     ) {
-                        Text("تأكيد صرف الرصيد")
+                        if (isSaving) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("جاري الحفظ...")
+                        } else {
+                            Text("تأكيد صرف الرصيد")
+                        }
                     }
                 }
             }
@@ -1518,11 +1638,24 @@ fun CustomerCreditPayoutDialog(
 fun CustomerBalanceAdjustmentDialog(
     customer: CustomerEntity,
     currency: String,
+    isSaving: Boolean = false,
     onDismiss: () -> Unit,
     onConfirm: (newBalance: Double, reason: String) -> Unit
 ) {
-    var newBalanceInput by remember { mutableStateOf("0.0") }
+    var newBalanceInput by remember { mutableStateOf("") }
     var reason by remember { mutableStateOf("تصحيح محاسبي للرصيد") }
+    var pendingNewBalance by remember { mutableStateOf<Double?>(null) }
+
+    val parsedNewBalance = com.example.util.UnitPolicy.parseSignedAmountOrNull(
+        normalizeArabicDigits(newBalanceInput)
+    )
+    val isBalanceInvalid = newBalanceInput.isNotBlank() && parsedNewBalance == null
+    val balanceMessage = when {
+        newBalanceInput.isBlank() -> "يرجى إدخال الرصيد الجديد"
+        parsedNewBalance == null -> "صيغة الرصيد غير صالحة"
+        else -> null
+    }
+    val oldBalance = round2(customer.balance)
 
     Dialog(onDismissRequest = onDismiss) {
         Surface(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth().dialogMaxWidth()) {
@@ -1533,8 +1666,8 @@ fun CustomerBalanceAdjustmentDialog(
                 )
                 Text("العميل: ${customer.name}", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
                 Text(
-                    text = "الرصيد الحالي في النظام: %.2f %s".format(customer.balance, currency),
-                    color = if (customer.balance > 0) Color.Red else Color(0xFF0288D1),
+                    text = "الرصيد الحالي في النظام: %.2f %s".format(Locale.US, oldBalance, currency),
+                    color = if (oldBalance > 0) Color.Red else Color(0xFF0288D1),
                     style = MaterialTheme.typography.bodySmall
                 )
 
@@ -1544,8 +1677,10 @@ fun CustomerBalanceAdjustmentDialog(
                     value = newBalanceInput,
                     onValueChange = { newBalanceInput = it },
                     label = { Text("الرصيد الجديد المطلوب تحديده ($currency)") },
+                    isError = isBalanceInvalid,
+                    supportingText = balanceMessage?.let { msg -> { Text(msg) } },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().testTag("adjust_balance_input"),
                     singleLine = true
                 )
 
@@ -1573,16 +1708,78 @@ fun CustomerBalanceAdjustmentDialog(
                     OutlinedButton(onClick = onDismiss, modifier = Modifier.weight(1f)) { Text("إلغاء") }
                     Button(
                         onClick = {
-                            val newBal = newBalanceInput.toDoubleOrNull() ?: 0.0
-                            onConfirm(newBal, reason.ifBlank { "تسوية رصيد يدوية" })
+                            val newBal = parsedNewBalance ?: return@Button
+                            pendingNewBalance = newBal
                         },
-                        modifier = Modifier.weight(1.5f)
+                        enabled = parsedNewBalance != null,
+                        modifier = Modifier.weight(1.5f).testTag("adjust_balance_save_button")
                     ) {
                         Text("حفظ وتعديل الرصيد")
                     }
                 }
             }
         }
+    }
+
+    pendingNewBalance?.let { targetNewBalance ->
+        val diff = round2(targetNewBalance - oldBalance)
+        val diffPrefix = if (diff > 0.0) "+" else ""
+        AlertDialog(
+            onDismissRequest = { pendingNewBalance = null },
+            modifier = Modifier.testTag("adjust_balance_confirm_dialog"),
+            title = { Text("تأكيد تعديل الرصيد", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "الرصيد القديم: %.2f %s".format(Locale.US, oldBalance, currency),
+                        modifier = Modifier.testTag("adjust_balance_old_text")
+                    )
+                    Text(
+                        text = "الرصيد الجديد: %.2f %s".format(Locale.US, targetNewBalance, currency),
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.testTag("adjust_balance_new_text")
+                    )
+                    Text(
+                        text = "الفرق: %s%.2f %s".format(Locale.US, diffPrefix, diff, currency),
+                        color = when {
+                            diff > 0.0 -> Color(0xFFD32F2F)
+                            diff < 0.0 -> Color(0xFF2E7D32)
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.testTag("adjust_balance_diff_text")
+                    )
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { pendingNewBalance = null }) {
+                    Text("تراجع")
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (isSaving) return@Button
+                        pendingNewBalance = null
+                        onConfirm(targetNewBalance, reason.ifBlank { "تسوية رصيد يدوية" })
+                    },
+                    enabled = !isSaving,
+                    modifier = Modifier.testTag("adjust_balance_confirm_button")
+                ) {
+                    if (isSaving) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("جاري الحفظ...")
+                    } else {
+                        Text("تأكيد الحفظ")
+                    }
+                }
+            }
+        )
     }
 }
 

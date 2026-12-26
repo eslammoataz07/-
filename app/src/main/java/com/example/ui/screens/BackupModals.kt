@@ -19,6 +19,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -352,6 +353,13 @@ private fun ClearAllDataConfirmDialog(
     restoreState: BackupRestoreDialogState,
     viewModel: MainViewModel
 ) {
+    val context = LocalContext.current
+    val app = context.applicationContext as? com.example.MatgariApp
+    val isSyncLinked = remember(viewModel, app) {
+        viewModel.cloudSyncManager.isCloudLinkActive() ||
+            app?.lanSyncPrefs?.isPairedToHub == true ||
+            app?.lanSyncPrefs?.hubModeEnabled == true
+    }
     AlertDialog(
         onDismissRequest = {
             restoreState.showClearConfirm = false
@@ -362,6 +370,20 @@ private fun ClearAllDataConfirmDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("تحذير: سيتم مسح كافة المنتجات، الفواتير، الحسابات والعملاء! هذا الإجراء لا يمكن التراجع عنه إلا بوجود نسخة احتياطية.")
+                if (isSyncLinked) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        modifier = Modifier.fillMaxWidth().testTag("backup_clear_local_only_sync_notice")
+                    ) {
+                        Text(
+                            text = "ملاحظة المزامنة: هذا المسح يتم على هذا الجهاز فقط، والأجهزة الأخرى ستحتفظ ببياناتها.",
+                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
                 Text(
                     text = if (appLockEnabled) {
                         "أدخل رمز PIN للمدير كتابةً للتأكيد (لا تُقبل البصمة):"

@@ -480,6 +480,7 @@ object FullSyncCodec {
         put("notes", e.notes)
         put("userId", e.userId)
         put("date", e.date)
+        put("orderId", e.orderId ?: JSONObject.NULL)
     }
 
     fun decodeExpense(obj: JSONObject): ExpenseEntity = ExpenseEntity(
@@ -491,7 +492,8 @@ object FullSyncCodec {
         notes = obj.optString("notes", ""),
         receiptUri = null,
         userId = obj.optString("userId", ""),
-        date = obj.optLong("date", System.currentTimeMillis())
+        date = obj.optLong("date", System.currentTimeMillis()),
+        orderId = obj.optNullableString("orderId")
     )
 
     fun encodeIncome(i: IncomeEntity): JSONObject = JSONObject().apply {
@@ -539,6 +541,13 @@ object FullSyncCodec {
         put("createdAt", o.createdAt)
         put("deliveredAt", o.deliveredAt ?: JSONObject.NULL)
         put("updatedAt", o.updatedAt)
+        put("depositAmount", o.depositAmount)
+        put("depositAccountId", o.depositAccountId ?: JSONObject.NULL)
+        put("depositTxId", o.depositTxId ?: JSONObject.NULL)
+        put("depositResolution", o.depositResolution)
+        put("actualShippingCost", o.actualShippingCost ?: JSONObject.NULL)
+        put("shippingExpenseId", o.shippingExpenseId ?: JSONObject.NULL)
+        put("deliveryAccountId", o.deliveryAccountId ?: JSONObject.NULL)
     }
 
     fun decodeOrder(obj: JSONObject): OrderEntity {
@@ -562,7 +571,16 @@ object FullSyncCodec {
             saleId = obj.optNullableString("saleId"),
             createdAt = createdAt,
             deliveredAt = obj.optNullableLong("deliveredAt"),
-            updatedAt = obj.optLong("updatedAt", createdAt)
+            updatedAt = obj.optLong("updatedAt", createdAt),
+            depositAmount = obj.optDoubleSafe("depositAmount"),
+            depositAccountId = obj.optNullableString("depositAccountId"),
+            depositTxId = obj.optNullableString("depositTxId"),
+            depositResolution = obj.optString("depositResolution", ""),
+            actualShippingCost = if (obj.has("actualShippingCost") && !obj.isNull("actualShippingCost")) {
+                obj.optDouble("actualShippingCost").takeIf { !it.isNaN() && !it.isInfinite() }
+            } else null,
+            shippingExpenseId = obj.optNullableString("shippingExpenseId"),
+            deliveryAccountId = obj.optNullableString("deliveryAccountId")
         )
     }
 

@@ -1109,6 +1109,7 @@ object ReportExcelExporter {
         AccountType.CASH_DRAWER.name -> "خزينة نقدية"
         AccountType.BANK.name -> "حساب بنكي"
         AccountType.WALLET.name -> "محفظة إلكترونية"
+        AccountType.SHIPPING_COMPANY.name -> "مع شركة الشحن"
         else -> "أخرى"
     }
 

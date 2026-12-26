@@ -1221,7 +1221,15 @@ internal class StoreSalesReturnsDelegate(
                 }
                 validated
             } else {
-                val originalSalePayments = db.accountDao().getTransactionsByReference(TransactionType.SALE_PAYMENT.name, sale.id)
+                val deliverySalePayments = db.accountDao().getTransactionsByReference(TransactionType.SALE_PAYMENT.name, sale.id)
+                val appliedDepositTx = linkedOrder?.takeIf { it.depositResolution == "APPLIED" && !it.depositTxId.isNullOrBlank() }
+                    ?.depositTxId?.let { txId -> db.accountDao().getTransactionById(txId) }
+                val originalSalePayments = buildList {
+                    if (appliedDepositTx != null && deliverySalePayments.none { it.id == appliedDepositTx.id }) {
+                        add(appliedDepositTx)
+                    }
+                    addAll(deliverySalePayments)
+                }
                 val distinctOriginalAccountIds = originalSalePayments.map { it.accountId }.filter { it.isNotBlank() }.distinct()
                 val shouldAutoDistribute = autoDistributeRefund || (refundAccountId.isNullOrBlank() && distinctOriginalAccountIds.size > 1)
                 if (shouldAutoDistribute && originalSalePayments.isNotEmpty()) {

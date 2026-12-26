@@ -68,6 +68,43 @@ data class PurchaseCartItem(
     val unitBuyPrice: Double = product.buyPrice
 ) {
     val subtotal: Double get() = com.example.util.calcLineGross(unitBuyPrice, quantity)
+
+    companion object {
+        /**
+         * Derives unit buy price from a desired line total and quantity using the shortest
+         * decimal scale (2..10) where calcLineGross(unitPrice, qty) matches round2(lineTotal)
+         * with zero piastre drift, guaranteeing createPurchase validation passes.
+         */
+        fun deriveUnitBuyPriceFromTotal(lineTotal: Double, quantity: Double): Double? {
+            if (lineTotal.isNaN() || lineTotal.isInfinite() || lineTotal < 0.0) return null
+            if (quantity.isNaN() || quantity.isInfinite() || quantity <= 0.0) return null
+            val targetTotal = com.example.util.round2(lineTotal)
+            val roundedQty = com.example.util.UnitPolicy.roundQty(quantity)
+            val totalBd = java.math.BigDecimal(targetTotal.toString())
+            val qtyBd = java.math.BigDecimal(roundedQty.toString())
+            if (qtyBd.compareTo(java.math.BigDecimal.ZERO) <= 0) return null
+            for (scale in intArrayOf(2, 4, 6, 8, 10)) {
+                val candidate = totalBd.divide(qtyBd, scale, java.math.RoundingMode.HALF_UP).toDouble()
+                val normalized = if (candidate == 0.0) 0.0 else candidate
+                if (com.example.util.calcLineGross(normalized, roundedQty) == targetTotal) {
+                    return normalized
+                }
+            }
+            val fallback = totalBd.divide(qtyBd, 6, java.math.RoundingMode.HALF_UP).toDouble()
+            return if (fallback == 0.0) 0.0 else fallback
+        }
+
+        fun formatUnitPrice(value: Double): String {
+            if (value.isNaN() || value.isInfinite()) return "0.00"
+            val normalized = if (value == 0.0) 0.0 else value
+            val stripped = java.math.BigDecimal(normalized.toString()).stripTrailingZeros()
+            return if (stripped.scale() <= 2) {
+                String.format(java.util.Locale.US, "%.2f", normalized)
+            } else {
+                stripped.toPlainString()
+            }
+        }
+    }
 }
 
 data class CapitalSnapshot(

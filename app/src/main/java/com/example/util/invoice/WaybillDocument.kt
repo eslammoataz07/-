@@ -51,11 +51,15 @@ val EGYPT_GOVERNORATES: List<String> = listOf(
 )
 
 fun defaultCodAmount(order: OrderEntity): Double {
-    return if (order.paymentStatus.equals("PAID", ignoreCase = true)) {
-        0.0
-    } else {
-        round2(order.finalAmount.coerceAtLeast(0.0))
+    if (order.paymentStatus.equals("PAID", ignoreCase = true)) {
+        return 0.0
     }
+    val paidDeposit = if (!order.depositTxId.isNullOrBlank() && order.depositAmount > 0.0) {
+        round2(order.depositAmount.coerceAtLeast(0.0))
+    } else {
+        0.0
+    }
+    return round2((order.finalAmount - paidDeposit).coerceAtLeast(0.0))
 }
 
 fun parseShippingCompaniesJson(json: String?): List<ShippingCompanyConfig> {

@@ -42,9 +42,11 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.model.AccountEntity
 import com.example.data.model.CustomerEntity
 import com.example.data.model.CustomJobMaterialInput
 import com.example.data.model.ItemType
+import com.example.data.model.OrderDepositCancelAction
 import com.example.data.model.OrderEntity
 import com.example.data.model.OrderItemEntity
 import com.example.data.model.OrderItemMaterialEntity
@@ -100,6 +102,7 @@ fun OrdersScreen(
     val products by viewModel.products.collectAsStateWithLifecycle()
     val activeMaterials by viewModel.activeMaterials.collectAsStateWithLifecycle()
     val customers by viewModel.customers.collectAsStateWithLifecycle()
+    val accounts by viewModel.accounts.collectAsStateWithLifecycle()
     val settings by viewModel.storeSettings.collectAsStateWithLifecycle()
     val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
     val isOrderSaving by viewModel.isOrderSaving.collectAsStateWithLifecycle()
@@ -127,6 +130,8 @@ fun OrdersScreen(
     var viewingOrder by remember { mutableStateOf<OrderEntity?>(null) }
     var shipmentDialogOrder by remember { mutableStateOf<OrderEntity?>(null) }
     var promptWaybillForOrder by remember { mutableStateOf<OrderEntity?>(null) }
+    var deliverDialogOrder by remember { mutableStateOf<OrderEntity?>(null) }
+    var cancelDialogOrder by remember { mutableStateOf<OrderEntity?>(null) }
 
     val effectiveStatus = selectedStatusFilter ?: "ALL"
     val trimmedQuery = searchQuery.trim()
@@ -273,6 +278,8 @@ fun OrdersScreen(
                                     !hasShipment
                                 ) {
                                     promptWaybillForOrder = order
+                                } else if (newStatus == OrderStatus.DELIVERED) {
+                                    deliverDialogOrder = order
                                 } else {
                                     try {
                                         viewModel.updateOrderStatus(order.id, newStatus)
@@ -322,6 +329,7 @@ fun OrdersScreen(
             products = products.filter { it.isActive },
             materials = activeMaterials,
             customers = customers,
+            accounts = accounts,
             currency = currency,
             isSaving = isOrderSaving,
             canApplyDiscount = canApplyDiscount,
@@ -384,6 +392,7 @@ fun OrdersScreen(
             products = products.filter { it.isActive },
             materials = activeMaterials,
             customers = customers,
+            accounts = accounts,
             currency = currency,
             isSaving = isOrderSaving,
             canApplyDiscount = canApplyDiscount,
@@ -479,18 +488,31 @@ fun OrdersScreen(
             viewModel = viewModel,
             onDismiss = { viewingOrder = null },
             onUpdateStatus = { newStatus ->
-                try {
-                    viewModel.updateOrderStatus(order.id, newStatus)
+                if (newStatus == OrderStatus.DELIVERED) {
                     viewingOrder = null
-                } catch (e: IllegalStateException) {
-                    viewModel.showMessage(e.message ?: "لا يمكن تحديث حالة الطلب")
-                } catch (e: Exception) {
-                    viewModel.showMessage("حدث خطأ في تحديث الطلب: ${e.message}")
+                    deliverDialogOrder = order
+                } else {
+                    try {
+                        viewModel.updateOrderStatus(order.id, newStatus)
+                        viewingOrder = null
+                    } catch (e: IllegalStateException) {
+                        viewModel.showMessage(e.message ?: "لا يمكن تحديث حالة الطلب")
+                    } catch (e: Exception) {
+                        viewModel.showMessage("حدث خطأ في تحديث الطلب: ${e.message}")
+                    }
                 }
             },
             onOpenWaybill = {
                 viewingOrder = null
                 shipmentDialogOrder = order
+            },
+            onRequestDeliver = {
+                viewingOrder = null
+                deliverDialogOrder = order
+            },
+            onRequestCancel = {
+                viewingOrder = null
+                cancelDialogOrder = order
             }
         )
     }
@@ -537,6 +559,45 @@ fun OrdersScreen(
             order = latestOrder,
             viewModel = viewModel,
             onDismiss = { shipmentDialogOrder = null }
+        )
+    }
+
+    deliverDialogOrder?.let { targetOrder ->
+        val latestOrder = filteredOrders.firstOrNull { it.id == targetOrder.id } ?: targetOrder
+        OrderDeliverDialog(
+            order = latestOrder,
+            accounts = accounts,
+            currency = currency,
+            onDismiss = { deliverDialogOrder = null },
+            onConfirm = { deliveryAccountId, actualShippingCost, shippingExpenseAccountId ->
+                viewModel.updateOrderStatus(
+                    orderId = latestOrder.id,
+                    newStatus = OrderStatus.DELIVERED,
+                    deliveryAccountId = deliveryAccountId,
+                    actualShippingCost = actualShippingCost,
+                    shippingExpenseAccountId = shippingExpenseAccountId,
+                    onComplete = { deliverDialogOrder = null }
+                )
+            }
+        )
+    }
+
+    cancelDialogOrder?.let { targetOrder ->
+        val latestOrder = filteredOrders.firstOrNull { it.id == targetOrder.id } ?: targetOrder
+        CancelOrderWithDepositDialog(
+            order = latestOrder,
+            accounts = accounts,
+            currency = currency,
+            onDismiss = { cancelDialogOrder = null },
+            onConfirm = { action, refundAccountId ->
+                viewModel.updateOrderStatus(
+                    orderId = latestOrder.id,
+                    newStatus = OrderStatus.CANCELLED,
+                    cancelDepositAction = action,
+                    cancelRefundAccountId = refundAccountId,
+                    onComplete = { cancelDialogOrder = null }
+                )
+            }
         )
     }
 }
@@ -675,6 +736,23 @@ fun OrderRowCard(
                             modifier = Modifier.testTag("order_card_discount_${order.id}")
                         )
                     }
+                    if (order.depositAmount > 0.005) {
+                        val depLabel = orderDepositStatusLabel(order) ?: "مسجل"
+                        Text(
+                            text = "عربون: ${formatCurrencyAmount(order.depositAmount)} $currency ($depLabel)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFF2E7D32),
+                            modifier = Modifier.testTag("order_card_deposit_${order.id}")
+                        )
+                    }
+                    if (order.actualShippingCost != null && order.actualShippingCost > 0.005) {
+                        Text(
+                            text = "شحن فعلي: ${formatCurrencyAmount(order.actualShippingCost)} $currency",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.testTag("order_card_actual_shipping_${order.id}")
+                        )
+                    }
                 }
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -811,7 +889,8 @@ fun CreateOrderDialog(
     initialItems: List<OrderItemEntity> = emptyList(),
     initialMaterials: Map<String, List<CustomJobMaterialInput>> = emptyMap(),
     productThumbMap: Map<String, String> = emptyMap(),
-    mediaStorage: com.example.util.media.MediaStorage? = null
+    mediaStorage: com.example.util.media.MediaStorage? = null,
+    accounts: List<AccountEntity> = emptyList()
 ) {
     val isEditMode = editingOrder != null
     fun formatEditableAmount(amount: Double): String {
@@ -842,6 +921,14 @@ fun CreateOrderDialog(
     }
     var shippingCostInput by remember(editingOrder?.id) {
         mutableStateOf(editingOrder?.let { formatEditableAmount(it.shippingCost).ifBlank { "0" } } ?: "0")
+    }
+    var depositAmountInput by remember(editingOrder?.id) {
+        mutableStateOf("")
+    }
+    var selectedDepositAccountId by remember(editingOrder?.id, accounts) {
+        mutableStateOf(
+            accounts.firstOrNull { it.isDefault }?.id ?: accounts.firstOrNull()?.id
+        )
     }
     var orderDiscountInput by remember(editingOrder?.id) {
         mutableStateOf(editingOrder?.let { formatEditableAmount(it.discount) } ?: "")
@@ -901,6 +988,31 @@ fun CreateOrderDialog(
     val shipping = orderSummary.shippingCost
     val effectiveOrderDiscount = orderSummary.orderDiscountAmount
     val grandTotal = orderSummary.finalAmount
+    val parsedDepositValue: Double? = when {
+        isEditMode -> 0.0
+        depositAmountInput.isBlank() -> 0.0
+        else -> com.example.util.UnitPolicy.parseStrictPaymentAmountOrNull(depositAmountInput)
+    }
+    val existingRecordedDeposit = if (isEditMode && editingOrder != null && editingOrder.depositAmount > 0.005) {
+        com.example.util.round2(editingOrder.depositAmount)
+    } else 0.0
+    val depositError: String? = when {
+        isEditMode && existingRecordedDeposit > 0.0 && grandTotal < existingRecordedDeposit - 0.005 ->
+            "لا يمكن خفض إجمالي الطلب أقل من العربون المسجل (${formatCurrencyAmount(existingRecordedDeposit)} $currency)"
+        !isEditMode && depositAmountInput.isNotBlank() && parsedDepositValue == null ->
+            "صيغة العربون غير صالحة (بدون فواصل آلاف مثل 1,000)"
+        !isEditMode && parsedDepositValue != null && parsedDepositValue < 0.0 ->
+            "قيمة العربون لا يمكن أن تكون سالبة"
+        !isEditMode && parsedDepositValue != null && parsedDepositValue > grandTotal + 0.005 ->
+            "العربون أكبر من إجمالي الطلب"
+        !isEditMode && parsedDepositValue != null && parsedDepositValue > 0.0 && selectedDepositAccountId.isNullOrBlank() ->
+            "يرجى اختيار الحساب الذي استُلم فيه العربون"
+        else -> null
+    }
+    val isDepositValid = depositError == null
+    val effectiveDepositAmount = if (!isEditMode && parsedDepositValue != null && parsedDepositValue > 0.0) {
+        com.example.util.round2(parsedDepositValue)
+    } else 0.0
 
     // Stable idempotent orderId per attempt (or fixed existing order.id in edit mode)
     val attemptFingerprint = remember(
@@ -911,6 +1023,8 @@ fun CreateOrderDialog(
         selectedSource,
         selectedPaymentMethod,
         shippingCostInput,
+        depositAmountInput,
+        selectedDepositAccountId,
         effectiveRawOrderDiscount,
         orderDiscountMode,
         notes,
@@ -924,6 +1038,8 @@ fun CreateOrderDialog(
             selectedSource,
             selectedPaymentMethod,
             shippingCostInput,
+            depositAmountInput,
+            selectedDepositAccountId.orEmpty(),
             effectiveRawOrderDiscount,
             orderDiscountMode.name,
             notes,
@@ -1609,6 +1725,76 @@ fun CreateOrderDialog(
                     }
 
                     item {
+                        if (isEditMode && existingRecordedDeposit > 0.0) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = Color(0xFFE8F5E9),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("order_edit_deposit_readonly")
+                            ) {
+                                Text(
+                                    text = "عربون مسجل بالخزينة: ${formatCurrencyAmount(existingRecordedDeposit)} $currency (${orderDepositStatusLabel(editingOrder!!) ?: "مستلم"})",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color(0xFF1B5E20),
+                                    modifier = Modifier.padding(10.dp)
+                                )
+                            }
+                        } else if (!isEditMode) {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                OutlinedTextField(
+                                    value = depositAmountInput,
+                                    onValueChange = { depositAmountInput = it },
+                                    label = { Text("عربون / دفعة مقدمة ($currency) — اختياري") },
+                                    supportingText = {
+                                        Text(
+                                            text = depositError ?: "يُسجَّل في الخزينة فوراً ويُخصم تلقائياً عند التسليم.",
+                                            color = if (depositError != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    },
+                                    isError = depositError != null,
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    modifier = Modifier.fillMaxWidth().testTag("order_deposit_input"),
+                                    singleLine = true
+                                )
+                                if (effectiveDepositAmount > 0.0) {
+                                    if (accounts.isNotEmpty()) {
+                                        Text(
+                                            text = "حساب استلام العربون:",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            items(accounts, key = { "dep_${it.id}" }) { acc ->
+                                                FilterChip(
+                                                    selected = selectedDepositAccountId == acc.id,
+                                                    onClick = { selectedDepositAccountId = acc.id },
+                                                    label = { Text("${acc.name} (${orderAccountTypeShortLabel(acc.type)})", fontSize = 11.sp) },
+                                                    modifier = Modifier.testTag("order_deposit_account_${acc.id}")
+                                                )
+                                            }
+                                        }
+                                    } else {
+                                        Text(
+                                            text = "لا توجد حسابات خزينة مسجلة لاستلام العربون.",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.error
+                                        )
+                                    }
+                                    val remAtDelivery = com.example.util.round2((grandTotal - effectiveDepositAmount).coerceAtLeast(0.0))
+                                    Text(
+                                        text = "المتبقي عند الاستلام: ${formatCurrencyAmount(remAtDelivery)} $currency",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color(0xFF2E7D32),
+                                        modifier = Modifier.testTag("order_remaining_after_deposit")
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    item {
                         OutlinedTextField(
                             value = notes,
                             onValueChange = { notes = it },
@@ -1656,7 +1842,7 @@ fun CreateOrderDialog(
                     ) { Text("إلغاء") }
                     Button(
                         onClick = {
-                            if (isSaving || !orderSummary.isValid) return@Button
+                            if (isSaving || !orderSummary.isValid || !isDepositValid) return@Button
                             if (customerName.isNotBlank()) {
                                 val matchedUnreliable = if (selectedCustomer?.isUnreliable == true) {
                                     selectedCustomer
@@ -1676,7 +1862,14 @@ fun CreateOrderDialog(
                                     warningUnreliableCustomer = matchedUnreliable
                                     return@Button
                                 }
-                                val pStatus = if (selectedPaymentMethod == "مدفوع مسبقاً") "PAID" else "UNPAID"
+                                val pStatus = when {
+                                    editingOrder != null && editingOrder.depositAmount > 0.005 ->
+                                        if (editingOrder.depositAmount >= grandTotal - 0.005) "PAID" else "PARTIAL"
+                                    effectiveDepositAmount > 0.0 ->
+                                        if (effectiveDepositAmount >= grandTotal - 0.005) "PAID" else "PARTIAL"
+                                    selectedPaymentMethod == "مدفوع مسبقاً" -> "PAID"
+                                    else -> "UNPAID"
+                                }
                                 val trimmedNotes = notes.trim()
                                 val finalNotes = if (merchantDiscountAppliedPct != null && effectiveOrderDiscount > 0.0) {
                                     val tag = "خصم تاجر مقترح ${formatCurrencyAmount(merchantDiscountAppliedPct!!)}%"
@@ -1713,7 +1906,9 @@ fun CreateOrderDialog(
                                         finalAmount = grandTotal,
                                         paymentMethod = selectedPaymentMethod,
                                         paymentStatus = pStatus,
-                                        notes = finalNotes
+                                        notes = finalNotes,
+                                        depositAmount = effectiveDepositAmount,
+                                        depositAccountId = if (effectiveDepositAmount > 0.0) selectedDepositAccountId else null
                                     )
                                 }
                                 if (onConfirmWithMaterials != null) {
@@ -1723,7 +1918,7 @@ fun CreateOrderDialog(
                                 }
                             }
                         },
-                        enabled = !isSaving && customerName.isNotBlank() && orderItems.isNotEmpty() && orderSummary.isValid,
+                        enabled = !isSaving && customerName.isNotBlank() && orderItems.isNotEmpty() && orderSummary.isValid && isDepositValid,
                         modifier = Modifier.weight(1.5f).testTag("save_order_button")
                     ) {
                         if (isSaving) {
@@ -1785,10 +1980,17 @@ fun CreateOrderDialog(
             actionDescription = if (isEditMode) "تعديل طلب أونلاين (${selectedPaymentMethod})" else "إنشاء طلب أونلاين (${selectedPaymentMethod})",
             isProcessing = isSaving,
             onProceed = {
-                if (isSaving || !orderSummary.isValid) return@UnreliableCustomerWarningDialog
+                if (isSaving || !orderSummary.isValid || !isDepositValid) return@UnreliableCustomerWarningDialog
                 warningUnreliableCustomer = null
                 onProceedUnreliable(unreliableCust)
-                val pStatus = if (selectedPaymentMethod == "مدفوع مسبقاً") "PAID" else "UNPAID"
+                val pStatus = when {
+                    editingOrder != null && editingOrder.depositAmount > 0.005 ->
+                        if (editingOrder.depositAmount >= grandTotal - 0.005) "PAID" else "PARTIAL"
+                    effectiveDepositAmount > 0.0 ->
+                        if (effectiveDepositAmount >= grandTotal - 0.005) "PAID" else "PARTIAL"
+                    selectedPaymentMethod == "مدفوع مسبقاً" -> "PAID"
+                    else -> "UNPAID"
+                }
                 val trimmedNotesU = notes.trim()
                 val finalNotesU = if (merchantDiscountAppliedPct != null && effectiveOrderDiscount > 0.0) {
                     val tag = "خصم تاجر مقترح ${formatCurrencyAmount(merchantDiscountAppliedPct!!)}%"
@@ -1825,7 +2027,9 @@ fun CreateOrderDialog(
                         finalAmount = grandTotal,
                         paymentMethod = selectedPaymentMethod,
                         paymentStatus = pStatus,
-                        notes = finalNotesU
+                        notes = finalNotesU,
+                        depositAmount = effectiveDepositAmount,
+                        depositAccountId = if (effectiveDepositAmount > 0.0) selectedDepositAccountId else null
                     )
                 }
                 if (onConfirmWithMaterials != null) {
@@ -2330,7 +2534,9 @@ fun OrderDetailsDialog(
     viewModel: MainViewModel,
     onDismiss: () -> Unit,
     onUpdateStatus: (OrderStatus) -> Unit,
-    onOpenWaybill: (() -> Unit)? = null
+    onOpenWaybill: (() -> Unit)? = null,
+    onRequestDeliver: (() -> Unit)? = null,
+    onRequestCancel: (() -> Unit)? = null
 ) {
     var items by remember { mutableStateOf<List<OrderItemEntity>>(emptyList()) }
     var deductedMaterials by remember { mutableStateOf<List<SaleItemMaterialEntity>>(emptyList()) }
@@ -2373,7 +2579,7 @@ fun OrderDetailsDialog(
                     }
                 }
                 Text("العنوان: ${order.address.ifBlank { "غير محدد" }}", style = MaterialTheme.typography.bodySmall)
-                Text("المصدر: ${order.source} • الحالة: ${order.status} • الدفع: ${order.paymentMethod} (${if (order.paymentStatus == "PAID") "مدفوع" else "غير مدفوع"})", style = MaterialTheme.typography.bodySmall)
+                Text("المصدر: ${order.source} • الحالة: ${order.status} • الدفع: ${order.paymentMethod} (${orderPaymentStatusLabel(order.paymentStatus)})", style = MaterialTheme.typography.bodySmall)
 
                 Spacer(modifier = Modifier.height(10.dp))
                 Divider()
@@ -2546,6 +2752,30 @@ fun OrderDetailsDialog(
                             modifier = Modifier.testTag("order_details_final_amount")
                         )
                     }
+                    if (order.depositAmount > 0.005) {
+                        val depStatus = orderDepositStatusLabel(order) ?: "مسجل"
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("العربون ($depStatus):", style = MaterialTheme.typography.bodySmall, color = Color(0xFF2E7D32))
+                            Text(
+                                "%.2f %s".format(order.depositAmount, currency),
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFF2E7D32),
+                                modifier = Modifier.testTag("order_details_deposit_amount")
+                            )
+                        }
+                    }
+                    if (order.actualShippingCost != null && order.actualShippingCost > 0.005) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("تكلفة الشحن الفعلية (مصروف):", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(
+                                "%.2f %s".format(order.actualShippingCost, currency),
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.testTag("order_details_actual_shipping")
+                            )
+                        }
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(10.dp))
@@ -2589,18 +2819,27 @@ fun OrderDetailsDialog(
                             Text("شحن", fontSize = 11.sp)
                         }
                         Button(
-                            onClick = { onUpdateStatus(OrderStatus.DELIVERED) },
+                            onClick = {
+                                if (onRequestDeliver != null) onRequestDeliver()
+                                else onUpdateStatus(OrderStatus.DELIVERED)
+                            },
                             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32)),
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier.weight(1f).testTag("order_details_deliver_button")
                         ) {
                             Text("تسليم", fontSize = 11.sp)
                         }
                     }
                     Spacer(modifier = Modifier.height(6.dp))
                     OutlinedButton(
-                        onClick = { showCancelOrderDialog = true },
+                        onClick = {
+                            if (orderHasUnresolvedDeposit(order) && onRequestCancel != null) {
+                                onRequestCancel()
+                            } else {
+                                showCancelOrderDialog = true
+                            }
+                        },
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.fillMaxWidth().testTag("order_details_cancel_button")
                     ) {
                         Icon(Icons.Default.Cancel, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))

@@ -141,8 +141,12 @@ interface ProductDao {
     @Update
     suspend fun updateProducts(products: List<ProductEntity>)
 
-    @Query("UPDATE products SET currentStock = currentStock + :delta WHERE id = :productId")
-    suspend fun adjustStock(productId: String, delta: Double)
+    @Query("UPDATE products SET currentStock = CASE WHEN ROUND(currentStock + :delta, :scale) = 0.0 THEN 0.0 ELSE ROUND(currentStock + :delta, :scale) END WHERE id = :productId")
+    suspend fun adjustStock(
+        productId: String,
+        delta: Double,
+        scale: Int = com.example.util.UnitPolicy.QTY_SCALE
+    )
 
     @Query("UPDATE products SET currentStock = :newStock WHERE id = :productId")
     suspend fun setStock(productId: String, newStock: Double)

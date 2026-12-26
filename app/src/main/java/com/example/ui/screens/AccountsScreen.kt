@@ -170,6 +170,7 @@ fun AccountCard(account: AccountEntity, currency: String) {
                             when (account.type) {
                                 AccountType.BANK.name -> Color(0xFF1565C0).copy(alpha = 0.12f)
                                 AccountType.WALLET.name -> Color(0xFFE65100).copy(alpha = 0.12f)
+                                AccountType.SHIPPING_COMPANY.name -> Color(0xFF6A1B9A).copy(alpha = 0.12f)
                                 else -> Color(0xFF2E7D32).copy(alpha = 0.12f)
                             },
                             RoundedCornerShape(12.dp)
@@ -180,12 +181,14 @@ fun AccountCard(account: AccountEntity, currency: String) {
                         imageVector = when (account.type) {
                             AccountType.BANK.name -> Icons.Default.AccountBalance
                             AccountType.WALLET.name -> Icons.Default.PhoneAndroid
+                            AccountType.SHIPPING_COMPANY.name -> Icons.Default.LocalShipping
                             else -> Icons.Default.Payments
                         },
                         contentDescription = null,
                         tint = when (account.type) {
                             AccountType.BANK.name -> Color(0xFF1565C0)
                             AccountType.WALLET.name -> Color(0xFFE65100)
+                            AccountType.SHIPPING_COMPANY.name -> Color(0xFF6A1B9A)
                             else -> Color(0xFF2E7D32)
                         }
                     )
@@ -197,6 +200,7 @@ fun AccountCard(account: AccountEntity, currency: String) {
                         text = when (account.type) {
                             AccountType.BANK.name -> "حساب بنكي"
                             AccountType.WALLET.name -> "محفظة إلكترونية"
+                            AccountType.SHIPPING_COMPANY.name -> "مع شركة الشحن"
                             else -> "خزينة كاش"
                         },
                         style = MaterialTheme.typography.bodySmall,
@@ -238,7 +242,7 @@ fun AddAccountDialog(
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
-                    label = { Text("اسم الحساب (مثلاً: بنك مصر، فودافون كاش، خزينة 2)") },
+                    label = { Text("اسم الحساب (مثلاً: بنك مصر، فودافون كاش، شركة شحن)") },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true
                 )
@@ -246,22 +250,39 @@ fun AddAccountDialog(
                 Spacer(modifier = Modifier.height(10.dp))
 
                 Text("نوع الحساب:", style = MaterialTheme.typography.labelMedium)
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    FilterChip(
-                        selected = selectedType == AccountType.CASH_DRAWER.name,
-                        onClick = { selectedType = AccountType.CASH_DRAWER.name },
-                        label = { Text("خزينة") }
-                    )
-                    FilterChip(
-                        selected = selectedType == AccountType.BANK.name,
-                        onClick = { selectedType = AccountType.BANK.name },
-                        label = { Text("بنك") }
-                    )
-                    FilterChip(
-                        selected = selectedType == AccountType.WALLET.name,
-                        onClick = { selectedType = AccountType.WALLET.name },
-                        label = { Text("محفظة") }
-                    )
+                androidx.compose.foundation.lazy.LazyRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    item {
+                        FilterChip(
+                            selected = selectedType == AccountType.CASH_DRAWER.name,
+                            onClick = { selectedType = AccountType.CASH_DRAWER.name },
+                            label = { Text("خزينة") }
+                        )
+                    }
+                    item {
+                        FilterChip(
+                            selected = selectedType == AccountType.BANK.name,
+                            onClick = { selectedType = AccountType.BANK.name },
+                            label = { Text("بنك") }
+                        )
+                    }
+                    item {
+                        FilterChip(
+                            selected = selectedType == AccountType.WALLET.name,
+                            onClick = { selectedType = AccountType.WALLET.name },
+                            label = { Text("محفظة") }
+                        )
+                    }
+                    item {
+                        FilterChip(
+                            selected = selectedType == AccountType.SHIPPING_COMPANY.name,
+                            onClick = { selectedType = AccountType.SHIPPING_COMPANY.name },
+                            label = { Text("شركة شحن") },
+                            modifier = Modifier.testTag("account_type_shipping_company")
+                        )
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(10.dp))

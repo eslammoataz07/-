@@ -63,6 +63,7 @@ fun ProductsScreen(
     val settings by viewModel.storeSettings.collectAsStateWithLifecycle()
     val cloudSyncState by viewModel.cloudSyncManager.state.collectAsStateWithLifecycle()
     val excelUiState by viewModel.productExcelState.collectAsStateWithLifecycle()
+    val isProductSaving by viewModel.isProductSaving.collectAsStateWithLifecycle()
     val pendingProductIds = cloudSyncState.pendingRowIdsByTable[com.example.cloud.SyncTableRegistry.TABLE_PRODUCTS].orEmpty()
     val currency = settings?.currencySymbol ?: "ج.م"
     val mediaEnabled = settings?.mediaEnabled == true
@@ -162,14 +163,17 @@ fun ProductsScreen(
                                 "MATERIAL" -> ItemType.MATERIAL.name
                                 else -> ItemType.PRODUCT.name
                             }
-                            productToEdit = ProductEntity(
-                                sku = "SKU-${(100..999).random()}",
-                                barcode = System.currentTimeMillis().toString().takeLast(10),
-                                itemType = defaultType,
-                                unit = if (defaultType == ItemType.MATERIAL.name) "ورقة" else "قطعة"
-                            )
-                            isNewProduct = true
-                            showProductDialog = true
+                            coroutineScope.launch {
+                                val nextSku = viewModel.generateUniqueSku()
+                                productToEdit = ProductEntity(
+                                    sku = nextSku,
+                                    barcode = System.currentTimeMillis().toString().takeLast(10),
+                                    itemType = defaultType,
+                                    unit = if (defaultType == ItemType.MATERIAL.name) "ورقة" else "قطعة"
+                                )
+                                isNewProduct = true
+                                showProductDialog = true
+                            }
                         },
                         containerColor = MaterialTheme.colorScheme.primary,
                         contentColor = MaterialTheme.colorScheme.onPrimary,
@@ -544,13 +548,16 @@ fun ProductsScreen(
                                 "MATERIAL" -> ItemType.MATERIAL.name
                                 else -> ItemType.PRODUCT.name
                             }
-                            productToEdit = ProductEntity(
-                                sku = "SKU-${(100..999).random()}",
-                                itemType = defaultType,
-                                unit = if (defaultType == ItemType.MATERIAL.name) "ورقة" else "قطعة"
-                            )
-                            isNewProduct = true
-                            showProductDialog = true
+                            coroutineScope.launch {
+                                val nextSku = viewModel.generateUniqueSku()
+                                productToEdit = ProductEntity(
+                                    sku = nextSku,
+                                    itemType = defaultType,
+                                    unit = if (defaultType == ItemType.MATERIAL.name) "ورقة" else "قطعة"
+                                )
+                                isNewProduct = true
+                                showProductDialog = true
+                            }
                         }
                     } else null
                 )
@@ -639,11 +646,26 @@ fun ProductsScreen(
             isNew = isNewProduct,
             currency = currency,
             viewModel = viewModel,
+            canAdjustInventory = canAdjustInventory,
+            isSaving = isProductSaving,
             onDismiss = { showProductDialog = false },
             onSaveWithRecipe = { updatedProduct, recipeList ->
-                viewModel.saveProductWithRecipe(updatedProduct, recipeList, isNewProduct) {
-                    showProductDialog = false
-                }
+                viewModel.saveProductWithRecipe(
+                    product = updatedProduct,
+                    recipe = recipeList,
+                    isNew = isNewProduct,
+                    onSuccess = { showProductDialog = false }
+                )
+            },
+            onSaveWithStockMeta = { updatedProduct, recipeList, expectedStock, stockEdited ->
+                viewModel.saveProductWithRecipe(
+                    product = updatedProduct,
+                    recipe = recipeList,
+                    isNew = isNewProduct,
+                    onSuccess = { showProductDialog = false },
+                    expectedCurrentStock = expectedStock,
+                    stockEdited = stockEdited
+                )
             }
         )
     }
@@ -1461,8 +1483,11 @@ fun ProductFormDialog(
     isNew: Boolean,
     currency: String,
     viewModel: MainViewModel,
+    canAdjustInventory: Boolean = true,
+    isSaving: Boolean = false,
     onDismiss: () -> Unit,
-    onSaveWithRecipe: (ProductEntity, List<ServiceRecipeItemEntity>) -> Unit
+    onSaveWithRecipe: (ProductEntity, List<ServiceRecipeItemEntity>) -> Unit,
+    onSaveWithStockMeta: ((ProductEntity, List<ServiceRecipeItemEntity>, expectedStock: Double?, stockEdited: Boolean) -> Unit)? = null
 ) {
     var itemType by remember { mutableStateOf(product.itemType) }
     var name by remember { mutableStateOf(product.name) }
@@ -1472,11 +1497,15 @@ fun ProductFormDialog(
     var buyPrice by remember { mutableStateOf(if (product.buyPrice > 0) product.buyPrice.toString() else "") }
     var sellPrice by remember { mutableStateOf(if (product.sellPrice > 0) product.sellPrice.toString() else "") }
     var wholesalePrice by remember { mutableStateOf(if (product.wholesalePrice > 0) product.wholesalePrice.toString() else "") }
-    var currentStock by remember {
+    val initialStockSnapshot = remember(product.id) { com.example.util.UnitPolicy.roundQty(product.currentStock) }
+    var stockTouched by remember(product.id) { mutableStateOf(false) }
+    var currentStock by remember(product.id) {
         mutableStateOf(
-            if (product.currentStock > 0) com.example.util.UnitPolicy.formatQty(product.currentStock)
-            else if (isNew && itemType != ItemType.SERVICE.name) "10"
-            else "0"
+            if (isNew && itemType != ItemType.SERVICE.name) {
+                if (product.currentStock != 0.0) com.example.util.UnitPolicy.formatQty(product.currentStock) else ""
+            } else {
+                com.example.util.UnitPolicy.formatQty(product.currentStock)
+            }
         )
     }
     var minStock by remember { mutableStateOf(com.example.util.UnitPolicy.formatQty(product.minStock)) }
@@ -1540,11 +1569,15 @@ fun ProductFormDialog(
         "صيغة سعر الجملة غير صالحة"
     } else null
 
-    val parsedCurrentStock = if (itemType == ItemType.SERVICE.name) 0.0
-        else com.example.util.UnitPolicy.parseQtyOrNull(currentStock.ifBlank { "0" }, allowDecimals = allowDecimalQty)
+    val stockFieldEnabled = isNew || canAdjustInventory
+    val parsedCurrentStock = when {
+        itemType == ItemType.SERVICE.name -> 0.0
+        !isNew && !stockTouched -> initialStockSnapshot
+        else -> com.example.util.UnitPolicy.parseQtyOrNull(currentStock.ifBlank { "0" }, allowDecimals = allowDecimalQty)
+    }
     val parsedMinStock = if (itemType == ItemType.SERVICE.name) 0.0
         else com.example.util.UnitPolicy.parseQtyOrNull(minStock.ifBlank { "5" }, allowDecimals = allowDecimalQty)
-    val stockValidationError = if (itemType != ItemType.SERVICE.name && currentStock.isNotBlank() && parsedCurrentStock == null) {
+    val stockValidationError = if (itemType != ItemType.SERVICE.name && (isNew || stockTouched) && currentStock.isNotBlank() && parsedCurrentStock == null) {
         if (allowDecimalQty) "صيغة الكمية غير صالحة" else "الوحدة لا تقبل الكسور — فعّل الكسور أو أدخل رقماً صحيحاً"
     } else null
     val minStockValidationError = if (itemType != ItemType.SERVICE.name && minStock.isNotBlank() && parsedMinStock == null) {
@@ -1842,13 +1875,20 @@ fun ProductFormDialog(
                                 )
                                 OutlinedTextField(
                                     value = currentStock,
-                                    onValueChange = { currentStock = com.example.util.UnitPolicy.sanitizeDecimalFieldInput(it, allowDecimalQty) },
+                                    onValueChange = {
+                                        if (stockFieldEnabled) {
+                                            stockTouched = true
+                                            currentStock = com.example.util.UnitPolicy.normalizeDecimalInput(it)
+                                        }
+                                    },
+                                    enabled = stockFieldEnabled,
                                     label = { Text("الكمية المتوفرة بالمخزن *") },
                                     keyboardOptions = KeyboardOptions(
                                         keyboardType = if (allowDecimalQty) KeyboardType.Decimal else KeyboardType.Number
                                     ),
                                     isError = stockValidationError != null,
-                                    supportingText = stockValidationError?.let { err -> { Text(err) } },
+                                    supportingText = stockValidationError?.let { err -> { Text(err) } }
+                                        ?: if (!stockFieldEnabled) ({ Text("يتطلب صلاحية تعديل المخزون") }) else null,
                                     modifier = Modifier.weight(1f).testTag("product_current_stock_input"),
                                     singleLine = true
                                 )
@@ -1858,7 +1898,7 @@ fun ProductFormDialog(
                         item {
                             OutlinedTextField(
                                 value = minStock,
-                                onValueChange = { minStock = com.example.util.UnitPolicy.sanitizeDecimalFieldInput(it, allowDecimalQty) },
+                                onValueChange = { minStock = com.example.util.UnitPolicy.normalizeDecimalInput(it) },
                                 label = { Text("حد التنبيه عند نقص المخزون ($unit)") },
                                 keyboardOptions = KeyboardOptions(
                                     keyboardType = if (allowDecimalQty) KeyboardType.Decimal else KeyboardType.Number
@@ -1929,13 +1969,20 @@ fun ProductFormDialog(
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedTextField(
                                     value = currentStock,
-                                    onValueChange = { currentStock = com.example.util.UnitPolicy.sanitizeDecimalFieldInput(it, allowDecimalQty) },
+                                    onValueChange = {
+                                        if (stockFieldEnabled) {
+                                            stockTouched = true
+                                            currentStock = com.example.util.UnitPolicy.normalizeDecimalInput(it)
+                                        }
+                                    },
+                                    enabled = stockFieldEnabled,
                                     label = { Text("الكمية بالمخزن *") },
                                     keyboardOptions = KeyboardOptions(
                                         keyboardType = if (allowDecimalQty) KeyboardType.Decimal else KeyboardType.Number
                                     ),
                                     isError = stockValidationError != null,
-                                    supportingText = stockValidationError?.let { err -> { Text(err) } },
+                                    supportingText = stockValidationError?.let { err -> { Text(err) } }
+                                        ?: if (!stockFieldEnabled) ({ Text("يتطلب صلاحية تعديل المخزون") }) else null,
                                     modifier = Modifier.weight(1f).testTag("product_current_stock_input"),
                                     singleLine = true
                                 )
@@ -2076,7 +2123,7 @@ fun ProductFormDialog(
                                     )
                                     OutlinedTextField(
                                         value = minStock,
-                                        onValueChange = { minStock = com.example.util.UnitPolicy.sanitizeDecimalFieldInput(it, allowDecimalQty) },
+                                        onValueChange = { minStock = com.example.util.UnitPolicy.normalizeDecimalInput(it) },
                                         label = { Text("حد التنبيه عند النفاد") },
                                         keyboardOptions = KeyboardOptions(
                                             keyboardType = if (allowDecimalQty) KeyboardType.Decimal else KeyboardType.Number
@@ -2100,20 +2147,20 @@ fun ProductFormDialog(
                     }
                     Button(
                         onClick = {
-                            if (name.isBlank()) return@Button
+                            if (isSaving || name.isBlank()) return@Button
                             if (stockValidationError != null || minStockValidationError != null || buyPriceError != null || sellPriceError != null || wholesalePriceError != null) return@Button
                             val costPrice = if (itemType == ItemType.SERVICE.name) calculatedRecipeCost else (parsedBuyPrice ?: 0.0)
                             val finalUnit = unit.trim().ifBlank { if (itemType == ItemType.MATERIAL.name) "ورقة" else "قطعة" }
                             val finalAllowDecimal = if (itemType == ItemType.SERVICE.name) false else allowDecimalQty
                             val updated = product.copy(
                                 name = name.trim(),
-                                sku = sku.trim().ifBlank { "SKU-${(100..999).random()}" },
+                                sku = sku.trim().ifBlank { if (!isNew) product.sku else "" },
                                 barcode = barcode.trim(),
                                 categoryId = selectedCategoryId,
                                 buyPrice = costPrice,
                                 sellPrice = if (itemType == ItemType.MATERIAL.name) 0.0 else (parsedSellPrice ?: 0.0),
                                 wholesalePrice = if (itemType == ItemType.PRODUCT.name) (parsedWholesalePrice ?: 0.0) else 0.0,
-                                currentStock = if (itemType == ItemType.SERVICE.name) 0.0 else (parsedCurrentStock ?: product.currentStock),
+                                currentStock = if (itemType == ItemType.SERVICE.name) 0.0 else (parsedCurrentStock ?: initialStockSnapshot),
                                 minStock = if (itemType == ItemType.SERVICE.name) 0.0 else (parsedMinStock ?: 5.0),
                                 unit = finalUnit,
                                 allowDecimalQty = finalAllowDecimal,
@@ -2121,12 +2168,32 @@ fun ProductFormDialog(
                                 description = description.trim(),
                                 recipeNotes = if (itemType == ItemType.SERVICE.name && recipeList.isNotEmpty()) "${recipeList.size} خامات مستخدمة" else ""
                             )
-                            onSaveWithRecipe(updated, recipeList)
+                            val metaCallback = onSaveWithStockMeta
+                            if (metaCallback != null) {
+                                metaCallback(
+                                    updated,
+                                    recipeList,
+                                    if (isNew) null else initialStockSnapshot,
+                                    !isNew && stockTouched && itemType != ItemType.SERVICE.name
+                                )
+                            } else {
+                                onSaveWithRecipe(updated, recipeList)
+                            }
                         },
-                        enabled = name.isNotBlank() && stockValidationError == null && minStockValidationError == null && buyPriceError == null && sellPriceError == null && wholesalePriceError == null,
+                        enabled = !isSaving && name.isNotBlank() && stockValidationError == null && minStockValidationError == null && buyPriceError == null && sellPriceError == null && wholesalePriceError == null,
                         modifier = Modifier.weight(2f).testTag("save_product_button")
                     ) {
-                        Text(if (isNew) "حفظ الصنف" else "تحديث الصنف")
+                        if (isSaving) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("جاري الحفظ...")
+                        } else {
+                            Text(if (isNew) "حفظ الصنف" else "تحديث الصنف")
+                        }
                     }
                 }
             }

@@ -206,7 +206,7 @@ internal object BackupStreamingCodec {
         tableName = "expenses",
         columns = listOf(
             s("id"), s("category"), d("amount"), s("accountId"), s("accountName"),
-            s("notes"), ns("receiptUri"), s("userId"), l("date")
+            s("notes"), ns("receiptUri"), s("userId"), l("date"), ns("orderId")
         )
     )
 
@@ -273,7 +273,10 @@ internal object BackupStreamingCodec {
             s("source", "WhatsApp"), s("status", OrderStatus.NEW.name),
             d("itemsTotal"), d("shippingCost"), d("discount"), d("finalAmount"),
             s("paymentMethod", "عند الاستلام"), s("paymentStatus", "UNPAID"),
-            s("notes"), ns("saleId"), l("createdAt"), nl("deliveredAt"), l("updatedAt")
+            s("notes"), ns("saleId"), l("createdAt"), nl("deliveredAt"), l("updatedAt"),
+            d("depositAmount", 0.0), ns("depositAccountId"), ns("depositTxId"),
+            s("depositResolution", ""), nd("actualShippingCost"),
+            ns("shippingExpenseId"), ns("deliveryAccountId")
         )
     )
 

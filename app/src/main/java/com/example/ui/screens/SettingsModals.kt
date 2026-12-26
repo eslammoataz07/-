@@ -253,6 +253,28 @@ private fun ResetOperationalDataDialog(
                     )
                 }
 
+                val wipeContext = LocalContext.current
+                val wipeApp = wipeContext.applicationContext as? com.example.MatgariApp
+                val isSyncLinked = remember(viewModel, wipeApp) {
+                    viewModel.cloudSyncManager.isCloudLinkActive() ||
+                        wipeApp?.lanSyncPrefs?.isPairedToHub == true ||
+                        wipeApp?.lanSyncPrefs?.hubModeEnabled == true
+                }
+                if (isSyncLinked) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        modifier = Modifier.fillMaxWidth().testTag("reset_local_only_sync_notice")
+                    ) {
+                        Text(
+                            text = "ملاحظة المزامنة: هذا المسح يتم على هذا الجهاز فقط، والأجهزة الأخرى ستحتفظ ببياناتها.",
+                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
+
                 Text(
                     text = "• سيتم حذف: المنتجات، العملاء، الموردين، الفواتير، المبيعات، المشتريات، المصروفات، وحركات المخزون.\n• لن يتم حذف: حساب الأدمن وبيانات تسجيل الدخول أو إعدادات النظام.",
                     style = MaterialTheme.typography.bodySmall,

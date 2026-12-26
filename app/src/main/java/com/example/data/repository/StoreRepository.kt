@@ -930,16 +930,19 @@ class StoreRepository(
     ) = db.withTransaction {
         val actor = requireAuthorizedActor(currentUser, Permissions.PRODUCTS_EDIT, "إضافة صنف")
         val existingProducts = db.productDao().getAllProductsList()
-        val autoSkuRegex = Regex("^SKU-\\d{3,}$")
-        val product = if (
-            newProduct.sku.trim().matches(autoSkuRegex) &&
-            existingProducts.any { it.id != newProduct.id && DuplicateGuard.normalizeCode(it.sku) == DuplicateGuard.normalizeCode(newProduct.sku) }
-        ) {
-            var candidateSku: String
-            do {
-                candidateSku = "SKU-${(1000..99999).random()}"
-            } while (existingProducts.any { it.id != newProduct.id && DuplicateGuard.normalizeCode(it.sku) == DuplicateGuard.normalizeCode(candidateSku) })
-            newProduct.copy(sku = candidateSku)
+        val trimmedSku = newProduct.sku.trim()
+        val isAutoSku = trimmedSku.matches(AUTO_SKU_REGEX)
+        val skuCollides = trimmedSku.isNotEmpty() && existingProducts.any {
+            it.id != newProduct.id && DuplicateGuard.normalizeCode(it.sku) == DuplicateGuard.normalizeCode(trimmedSku)
+        }
+        val product = if (trimmedSku.isEmpty() || (isAutoSku && skuCollides)) {
+            newProduct.copy(
+                sku = generateUniqueSku(
+                    existingProducts = existingProducts,
+                    deviceIndex = currentDeviceIndex(),
+                    excludeProductId = newProduct.id
+                )
+            )
         } else {
             newProduct
         }
@@ -989,15 +992,43 @@ class StoreRepository(
     suspend fun updateProductWithRecipe(
         product: ProductEntity,
         recipe: List<ServiceRecipeItemEntity>,
-        currentUser: UserEntity?
+        currentUser: UserEntity?,
+        expectedCurrentStock: Double? = null,
+        stockEdited: Boolean? = null
     ) = db.withTransaction {
         val actor = requireAuthorizedActor(currentUser, Permissions.PRODUCTS_EDIT, "تعديل صنف")
         val existingProducts = db.productDao().getAllProductsList()
         val existingSelf = existingProducts.firstOrNull { it.id == product.id }
+        val requestedStock = UnitPolicy.roundQty(product.currentStock)
+        val effectiveStock = if (existingSelf != null && product.itemType != ItemType.SERVICE.name) {
+            val dbStock = UnitPolicy.roundQty(existingSelf.currentStock)
+            if (stockEdited == false) {
+                dbStock
+            } else {
+                val stockDelta = UnitPolicy.roundQty(requestedStock - dbStock)
+                val attemptedChangeFromExpected = expectedCurrentStock != null &&
+                    abs(UnitPolicy.roundQty(requestedStock - UnitPolicy.roundQty(expectedCurrentStock))) > UnitPolicy.QTY_EPSILON
+                val attemptedChangeFromDb = abs(stockDelta) > UnitPolicy.QTY_EPSILON
+                if (attemptedChangeFromExpected || attemptedChangeFromDb) {
+                    requireAuthorizedActor(currentUser, Permissions.INVENTORY_ADJUST, "تعديل رصيد المخزون")
+                }
+                if (stockEdited == true && expectedCurrentStock != null) {
+                    val expectedRounded = UnitPolicy.roundQty(expectedCurrentStock)
+                    if (abs(UnitPolicy.roundQty(dbStock - expectedRounded)) > UnitPolicy.QTY_EPSILON) {
+                        throw IllegalStateException(
+                            "تغيّر رصيد المخزون أثناء التعديل. الرصيد الحالي في قاعدة البيانات هو ${UnitPolicy.formatQty(dbStock)} ${existingSelf.unit} (كان ${UnitPolicy.formatQty(expectedRounded)}). يرجى إعادة فتح الصنف والمحاولة مرة أخرى."
+                        )
+                    }
+                }
+                requestedStock
+            }
+        } else {
+            requestedStock
+        }
         val normalizedProduct = product.copy(
             minStock = UnitPolicy.roundQty(product.minStock),
             maxStock = UnitPolicy.roundQty(product.maxStock),
-            currentStock = UnitPolicy.roundQty(product.currentStock)
+            currentStock = effectiveStock
         )
         val isDeactivatingOnly = !normalizedProduct.isActive && (
             existingSelf == null ||
@@ -2537,8 +2568,22 @@ class StoreRepository(
     suspend fun updateOrderStatus(
         orderId: String,
         newStatus: OrderStatus,
-        currentUser: UserEntity?
-    ) = ordersDelegate.updateOrderStatus(orderId, newStatus, currentUser)
+        currentUser: UserEntity?,
+        deliveryAccountId: String? = null,
+        actualShippingCost: Double? = null,
+        shippingExpenseAccountId: String? = null,
+        cancelDepositAction: OrderDepositCancelAction? = null,
+        cancelRefundAccountId: String? = null
+    ) = ordersDelegate.updateOrderStatus(
+        orderId = orderId,
+        newStatus = newStatus,
+        currentUser = currentUser,
+        deliveryAccountId = deliveryAccountId,
+        actualShippingCost = actualShippingCost,
+        shippingExpenseAccountId = shippingExpenseAccountId,
+        cancelDepositAction = cancelDepositAction,
+        cancelRefundAccountId = cancelRefundAccountId
+    )
 
     suspend fun getShipmentForOrder(orderId: String): ShipmentEntity? =
         ordersDelegate.getShipmentForOrder(orderId)
@@ -2819,7 +2864,6 @@ class StoreRepository(
                 db.syncDao().deleteStateByPrefix(com.example.cloud.SyncLocalApplier.ORIGIN_META_PREFIX)
                 db.syncDao().deleteStateByPrefix(com.example.cloud.SyncLocalApplier.RENUM_SALE_PREFIX)
                 db.syncDao().deleteStateByPrefix(com.example.cloud.SyncLocalApplier.RENUM_RET_REF_PREFIX)
-                db.syncDao().putStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ, 0L)
                 db.syncDao().putStateLong(SyncStateEntity.KEY_LOCAL_OUTBOX_UPLOADED_SEQ, 0L)
             }
         } finally {
@@ -3137,6 +3181,61 @@ class StoreRepository(
         db.damagedStockDao().getWriteOffSummaryByReasonSync(startTime, endTime)
     suspend fun getDamagedWriteOffByProduct(startTime: Long, endTime: Long) =
         db.damagedStockDao().getWriteOffSummaryByProductSync(startTime, endTime)
+
+    suspend fun generateUniqueSku(excludeProductId: String? = null): String {
+        val existingProducts = db.productDao().getAllProductsList()
+        return generateUniqueSku(
+            existingProducts = existingProducts,
+            deviceIndex = currentDeviceIndex(),
+            excludeProductId = excludeProductId
+        )
+    }
+
+    companion object {
+        private const val INITIAL_AUTO_SKU_BASE = 1000L
+        val AUTO_SKU_REGEX = Regex("^SKU-(?:D\\d{1,2}-)?\\d{3,}$")
+        private val DEVICE0_SKU_SEQ_REGEX = Regex("^sku-(\\d+)$")
+
+        fun generateUniqueSku(
+            existingProducts: List<ProductEntity>,
+            deviceIndex: Int,
+            excludeProductId: String? = null
+        ): String {
+            val idx = deviceIndex.coerceIn(
+                com.example.util.InvoiceNumbering.MIN_DEVICE_INDEX,
+                com.example.util.InvoiceNumbering.MAX_DEVICE_INDEX
+            )
+            val prefix = if (idx == 0) "SKU-" else "SKU-D$idx-"
+            val seqRegex = if (idx == 0) {
+                DEVICE0_SKU_SEQ_REGEX
+            } else {
+                Regex("^sku-d$idx-(\\d+)$")
+            }
+
+            val occupiedNormalized = HashSet<String>(existingProducts.size)
+            var maxSeq = INITIAL_AUTO_SKU_BASE
+            for (existing in existingProducts) {
+                if (excludeProductId != null && existing.id == excludeProductId) continue
+                val norm = DuplicateGuard.normalizeCode(existing.sku)
+                if (norm.isEmpty()) continue
+                occupiedNormalized.add(norm)
+                val match = seqRegex.matchEntire(norm)
+                val parsed = match?.groupValues?.get(1)?.toLongOrNull()
+                if (parsed != null && parsed in (INITIAL_AUTO_SKU_BASE + 1) until Long.MAX_VALUE && parsed > maxSeq) {
+                    maxSeq = parsed
+                }
+            }
+
+            var candidateSeq = maxSeq + 1L
+            while (true) {
+                val candidate = "$prefix$candidateSeq"
+                if (DuplicateGuard.normalizeCode(candidate) !in occupiedNormalized) {
+                    return candidate
+                }
+                candidateSeq++
+            }
+        }
+    }
 }
 
 data class DuplicateBarcodeGroup(

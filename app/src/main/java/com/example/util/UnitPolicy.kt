@@ -149,4 +149,68 @@ object UnitPolicy {
         if (parsed.isNaN() || parsed.isInfinite() || parsed < 0.0) return null
         return parsed
     }
+
+    /**
+     * يحلّل المبلغ الموقّع (موجب أو سالب أو صفر) مع تطبيع الأرقام العربية/الفارسية والفاصلة العشرية،
+     * أو يرجع null إذا كان النص فارغاً أو غير صالح أو غير منتهٍ، بدون تحويل الإدخال الخاطئ إلى صفر.
+     */
+    fun parseSignedAmountOrNull(raw: String): Double? {
+        val normalized = normalizeDecimalInput(raw).replace('−', '-')
+        if (normalized.isEmpty()) return null
+        val sign = when {
+            normalized.startsWith("-") -> "-"
+            normalized.startsWith("+") -> "+"
+            else -> ""
+        }
+        val body = if (sign.isNotEmpty()) normalized.substring(1) else normalized
+        if (body.isEmpty()) return null
+        val candidate = if (body.startsWith(".")) "${sign}0$body" else "$sign$body"
+        if (!Regex("^[+-]?[0-9]+(\\.[0-9]+)?$").matches(candidate)) return null
+        val parsed = candidate.toDoubleOrNull() ?: return null
+        if (parsed.isNaN() || parsed.isInfinite()) return null
+        return round2(parsed)
+    }
+
+    /**
+     * يحلّل مبلغ الدفع بدقة صارمة: يقبل الأرقام العربية/الفارسية والفاصلة العشرية الواضحة،
+     * ويرفض القيم الفارغة أو الصيغ الملتبسة مثل 1,000 أو ١،٠٠٠ أو ١٬٠٠٠ أو المزج بين الفاصلة والنقطة،
+     * دون افتراض صفر أو كامل المبلغ.
+     */
+    fun parseStrictPaymentAmountOrNull(raw: String): Double? {
+        if (raw.isEmpty()) return null
+        val sb = StringBuilder(raw.length)
+        for (ch in raw) {
+            when (ch) {
+                in '٠'..'٩' -> sb.append(('0'.code + (ch.code - '٠'.code)).toChar())
+                in '۰'..'۹' -> sb.append(('0'.code + (ch.code - '۰'.code)).toChar())
+                '\u200E', '\u200F', '\u202A', '\u202B', '\u202C', '\u202D', '\u202E', '\u061C' -> Unit
+                else -> sb.append(ch)
+            }
+        }
+        val cleaned = sb.toString().trim()
+        if (cleaned.isEmpty()) return null
+        // Reject Arabic thousands separator or any internal whitespace
+        if (cleaned.contains('٬') || cleaned.any { it.isWhitespace() }) return null
+
+        val hasDot = cleaned.contains('.') || cleaned.contains('٫')
+        val hasComma = cleaned.contains(',') || cleaned.contains('،')
+        // Reject mixed separators (e.g. 1,250.50 or 1.250,50)
+        if (hasDot && hasComma) return null
+        // Reject multiple commas or ambiguous thousands-like comma grouping (e.g. 1,000 / 12,345 / 1,000,000 / ١،٠٠٠)
+        if (hasComma) {
+            val commaCount = cleaned.count { it == ',' || it == '،' }
+            if (commaCount > 1) return null
+            if (Regex("[,،][0-9]{3}(?:[^0-9]|$)").containsMatchIn(cleaned)) return null
+        }
+
+        val normalized = cleaned
+            .replace('٫', '.')
+            .replace('،', '.')
+            .replace(',', '.')
+        val candidate = if (normalized.startsWith(".")) "0$normalized" else normalized
+        if (!Regex("^[0-9]+(\\.[0-9]+)?$").matches(candidate)) return null
+        val parsed = candidate.toDoubleOrNull() ?: return null
+        if (parsed.isNaN() || parsed.isInfinite() || parsed < 0.0) return null
+        return round2(parsed)
+    }
 }

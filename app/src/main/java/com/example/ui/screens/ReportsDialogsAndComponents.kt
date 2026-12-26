@@ -43,8 +43,13 @@ fun CashAuditDialog(
     onDismiss: () -> Unit
 ) {
     var actualCashInput by remember { mutableStateOf("") }
-    val actualCash = actualCashInput.toDoubleOrNull()
-    val difference = if (actualCash != null) actualCash - expectedCash else null
+    val actualCash = com.example.util.UnitPolicy.parseNonNegativeAmountOrNull(
+        normalizeArabicDigits(actualCashInput)
+    )?.let { com.example.util.round2(it) }
+    val actualCashError = if (actualCashInput.isNotBlank() && actualCash == null) {
+        "صيغة المبلغ غير صالحة"
+    } else null
+    val difference = if (actualCash != null) com.example.util.round2(actualCash - com.example.util.round2(expectedCash)) else null
 
     Dialog(onDismissRequest = onDismiss) {
         Surface(
@@ -111,6 +116,8 @@ fun CashAuditDialog(
                     onValueChange = { actualCashInput = it },
                     label = { Text("الموجود فعلياً بالدرج / الخزينة ($currency) *") },
                     placeholder = { Text("مثال: 3200") },
+                    isError = actualCashError != null,
+                    supportingText = actualCashError?.let { err -> { Text(err) } },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     modifier = Modifier.fillMaxWidth().testTag("actual_cash_input"),
                     singleLine = true,
@@ -203,8 +210,16 @@ fun AddPersonalTransactionDialog(
     var selectedAccountId by remember { mutableStateOf(accounts.firstOrNull { it.isDefault }?.id ?: accounts.firstOrNull()?.id ?: "acc_cash") }
     var selectedDate by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
-    val amount = amountInput.toDoubleOrNull()
-    val isValid = amount != null && amount > 0
+    val amount = com.example.util.UnitPolicy.parseNonNegativeAmountOrNull(
+        normalizeArabicDigits(amountInput)
+    )?.let { com.example.util.round2(it) }
+    val amountError = when {
+        amountInput.isBlank() -> null
+        amount == null -> "صيغة المبلغ غير صالحة"
+        amount <= 0.0 -> "المبلغ يجب أن يكون أكبر من الصفر"
+        else -> null
+    }
+    val isValid = amount != null && amount > 0.0
     val dateFormat = remember { SimpleDateFormat("yyyy/MM/dd", Locale.getDefault()) }
 
     Dialog(onDismissRequest = onDismiss) {
@@ -273,6 +288,8 @@ fun AddPersonalTransactionDialog(
                     onValueChange = { amountInput = it },
                     label = { Text("المبلغ ($currency) *") },
                     placeholder = { Text("مثال: 500") },
+                    isError = amountError != null,
+                    supportingText = amountError?.let { err -> { Text(err) } },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     modifier = Modifier.fillMaxWidth().testTag("personal_tx_amount_input"),
                     singleLine = true,
@@ -349,8 +366,9 @@ fun AddPersonalTransactionDialog(
 
                     Button(
                         onClick = {
-                            if (isValid) {
-                                onConfirm(selectedType, amount!!, selectedAccountId, notesInput.trim(), selectedDate)
+                            val validAmount = amount ?: return@Button
+                            if (validAmount > 0.0) {
+                                onConfirm(selectedType, validAmount, selectedAccountId, notesInput.trim(), selectedDate)
                             }
                         },
                         enabled = isValid,

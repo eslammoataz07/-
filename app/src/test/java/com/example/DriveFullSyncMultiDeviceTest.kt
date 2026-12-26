@@ -1069,4 +1069,115 @@ class DriveFullSyncMultiDeviceTest {
         assertEquals(CloudStoreMeta.CURRENT_PROTOCOL_VERSION, resetOutcome.storeMeta.protocolVersion)
         assertTrue(mgrA.state.value.isLinkedActive)
     }
+
+    @Test
+    fun scenario15_deviceA_uploadsMultipleSegments_localWipe_thenNewSale_deviceBReceivesNewSaleAndSeqIncreases() = runBlocking {
+        val (devA, devB, admin) = setupBaseStoreAndJoinTwoEqualPeers()
+
+        // Device A uploads 3 separate segments and Device B receives them
+        for (i in 1..3) {
+            nowMs += 1_000L
+            val saleId = "sale_pre_wipe_$i"
+            devA.repo.createSale(
+                sale = SaleEntity(
+                    id = saleId,
+                    invoiceNumber = 2000L + i,
+                    totalAmount = 150.0,
+                    finalAmount = 150.0,
+                    paidAmount = 150.0,
+                    paidAtSale = 150.0,
+                    remainingAmount = 0.0,
+                    accountId = "acc_cash",
+                    paymentMethod = "نقدي",
+                    userId = admin.id,
+                    createdAt = nowMs
+                ),
+                items = listOf(
+                    SaleItemEntity(
+                        id = "si_pre_wipe_$i",
+                        saleId = saleId,
+                        productId = "prod_1",
+                        productName = "شاحن سريع 65W",
+                        quantity = 1.0,
+                        unitPrice = 150.0,
+                        buyCost = 100.0,
+                        subtotal = 150.0
+                    )
+                ),
+                currentUser = admin
+            )
+            devA.engine.syncNow(token).getOrThrow()
+        }
+
+        devB.engine.syncNow(token).getOrThrow()
+        assertEquals(3, devB.db.saleDao().getAllSales().first().size)
+
+        val seqBeforeWipe = devA.db.syncDao().getStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ)
+        assertTrue("Expected at least 3 uploaded segments before wipe (got $seqBeforeWipe)", seqBeforeWipe >= 3L)
+
+        // Device A performs local wipe -> segment sequence MUST NOT reset to 0
+        nowMs += 1_000L
+        devA.repo.clearOperationalData(admin)
+        assertEquals(0, devA.db.saleDao().getAllSales().first().size)
+        assertEquals(
+            "KEY_LOCAL_SEGMENT_SEQ must never be reset on local wipe",
+            seqBeforeWipe,
+            devA.db.syncDao().getStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ)
+        )
+
+        // Device A creates a new sale after local wipe and syncs
+        nowMs += 1_000L
+        devA.db.productDao().insertProduct(
+            ProductEntity(
+                id = "prod_post_wipe",
+                name = "منتج بعد المسح",
+                buyPrice = 20.0,
+                sellPrice = 50.0,
+                currentStock = 5.0
+            )
+        )
+        devA.repo.createSale(
+            sale = SaleEntity(
+                id = "sale_post_wipe_1",
+                invoiceNumber = 3001L,
+                totalAmount = 50.0,
+                finalAmount = 50.0,
+                paidAmount = 50.0,
+                paidAtSale = 50.0,
+                remainingAmount = 0.0,
+                accountId = "acc_cash",
+                paymentMethod = "نقدي",
+                userId = admin.id,
+                createdAt = nowMs
+            ),
+            items = listOf(
+                SaleItemEntity(
+                    id = "si_post_wipe_1",
+                    saleId = "sale_post_wipe_1",
+                    productId = "prod_post_wipe",
+                    productName = "منتج بعد المسح",
+                    quantity = 1.0,
+                    unitPrice = 50.0,
+                    buyCost = 20.0,
+                    subtotal = 50.0
+                )
+            ),
+            currentUser = admin
+        )
+        devA.engine.syncNow(token).getOrThrow()
+
+        val seqAfterWipe = devA.db.syncDao().getStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ)
+        assertTrue(
+            "KEY_LOCAL_SEGMENT_SEQ must strictly increase after post-wipe upload (before=$seqBeforeWipe, after=$seqAfterWipe)",
+            seqAfterWipe > seqBeforeWipe
+        )
+
+        // Device B MUST receive the new sale AND retain all 3 prior sales
+        devB.engine.syncNow(token).getOrThrow()
+        assertNotNull("Device B must receive post-wipe sale from Device A", devB.db.saleDao().getSaleById("sale_post_wipe_1"))
+        assertNotNull("Device B must retain pre-wipe sale 1", devB.db.saleDao().getSaleById("sale_pre_wipe_1"))
+        assertNotNull("Device B must retain pre-wipe sale 2", devB.db.saleDao().getSaleById("sale_pre_wipe_2"))
+        assertNotNull("Device B must retain pre-wipe sale 3", devB.db.saleDao().getSaleById("sale_pre_wipe_3"))
+        assertEquals(4, devB.db.saleDao().getAllSales().first().size)
+    }
 }

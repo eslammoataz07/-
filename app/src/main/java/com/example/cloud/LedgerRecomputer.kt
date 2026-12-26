@@ -952,6 +952,13 @@ class LedgerRecomputer(private val db: AppDatabase) {
             var effectivePaymentStatus = order.paymentStatus
             var effectiveDeliveredAt = order.deliveredAt
             var effectiveSaleId = order.saleId
+            var effectiveDepositAmount = order.depositAmount
+            var effectiveDepositAccountId = order.depositAccountId
+            var effectiveDepositTxId = order.depositTxId
+            var effectiveDepositResolution = order.depositResolution
+            var effectiveActualShippingCost = order.actualShippingCost
+            var effectiveShippingExpenseId = order.shippingExpenseId
+            var effectiveDeliveryAccountId = order.deliveryAccountId
 
             val nonNewStatusEvents = statusEvents.filter { ev ->
                 runCatching { JSONObject(ev.payloadJson).optString("status") }.getOrNull() != OrderStatus.NEW.name
@@ -968,6 +975,34 @@ class LedgerRecomputer(private val db: AppDatabase) {
                     effectiveSaleId = if (payload.has("saleId") && !payload.isNull("saleId")) {
                         payload.optString("saleId").takeIf { it.isNotBlank() }
                     } else effectiveSaleId
+                    if (payload.has("depositAmount") && !payload.isNull("depositAmount")) {
+                        effectiveDepositAmount = payload.optDouble("depositAmount", effectiveDepositAmount)
+                            .takeIf { !it.isNaN() && !it.isInfinite() } ?: effectiveDepositAmount
+                    }
+                    if (payload.has("depositAccountId")) {
+                        effectiveDepositAccountId = if (payload.isNull("depositAccountId")) null
+                            else payload.optString("depositAccountId").takeIf { it.isNotBlank() }
+                    }
+                    if (payload.has("depositTxId")) {
+                        effectiveDepositTxId = if (payload.isNull("depositTxId")) null
+                            else payload.optString("depositTxId").takeIf { it.isNotBlank() }
+                    }
+                    if (payload.has("depositResolution") && !payload.isNull("depositResolution")) {
+                        val res = payload.optString("depositResolution", effectiveDepositResolution)
+                        if (res.isNotBlank()) effectiveDepositResolution = res
+                    }
+                    if (payload.has("actualShippingCost")) {
+                        effectiveActualShippingCost = if (payload.isNull("actualShippingCost")) effectiveActualShippingCost
+                            else payload.optDouble("actualShippingCost").takeIf { !it.isNaN() && !it.isInfinite() }
+                    }
+                    if (payload.has("shippingExpenseId")) {
+                        effectiveShippingExpenseId = if (payload.isNull("shippingExpenseId")) effectiveShippingExpenseId
+                            else payload.optString("shippingExpenseId").takeIf { it.isNotBlank() }
+                    }
+                    if (payload.has("deliveryAccountId")) {
+                        effectiveDeliveryAccountId = if (payload.isNull("deliveryAccountId")) effectiveDeliveryAccountId
+                            else payload.optString("deliveryAccountId").takeIf { it.isNotBlank() }
+                    }
                 }
             }
 
@@ -1122,8 +1157,27 @@ class LedgerRecomputer(private val db: AppDatabase) {
 
             if (latestStatus != null) {
                 sqliteDb.execSQL(
-                    "UPDATE orders SET status = ?, paymentStatus = ?, deliveredAt = ?, saleId = ? WHERE id = ?",
-                    arrayOf<Any?>(effectiveStatus, effectivePaymentStatus, effectiveDeliveredAt, effectiveSaleId, orderId)
+                    """
+                    UPDATE orders
+                    SET status = ?, paymentStatus = ?, deliveredAt = ?, saleId = ?,
+                        depositAmount = ?, depositAccountId = ?, depositTxId = ?, depositResolution = ?,
+                        actualShippingCost = ?, shippingExpenseId = ?, deliveryAccountId = ?
+                    WHERE id = ?
+                    """.trimIndent(),
+                    arrayOf<Any?>(
+                        effectiveStatus,
+                        effectivePaymentStatus,
+                        effectiveDeliveredAt,
+                        effectiveSaleId,
+                        effectiveDepositAmount,
+                        effectiveDepositAccountId,
+                        effectiveDepositTxId,
+                        effectiveDepositResolution,
+                        effectiveActualShippingCost,
+                        effectiveShippingExpenseId,
+                        effectiveDeliveryAccountId,
+                        orderId
+                    )
                 )
                 ordersUpdated++
             }

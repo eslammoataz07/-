@@ -556,6 +556,18 @@ fun SupplierFormDialog(
     var address by remember { mutableStateOf(supplier.address) }
     var initialBalance by remember { mutableStateOf(if (supplier.balance != 0.0) supplier.balance.toString() else "0") }
 
+    val parsedOpeningBalance = if (!isNew) {
+        round2(supplier.balance)
+    } else {
+        com.example.util.UnitPolicy.parseNonNegativeAmountOrNull(
+            normalizeArabicDigits(initialBalance)
+        )?.let { round2(it) }
+    }
+    val openingBalanceError = if (isNew && parsedOpeningBalance == null) {
+        if (initialBalance.isBlank()) "يرجى إدخال الرصيد الافتتاحي أو 0"
+        else "صيغة الرصيد الافتتاحي غير صالحة"
+    } else null
+
     Dialog(onDismissRequest = onDismiss) {
         Surface(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth().dialogMaxWidth()) {
             Column(modifier = Modifier.padding(18.dp)) {
@@ -607,8 +619,10 @@ fun SupplierFormDialog(
                         value = initialBalance,
                         onValueChange = { initialBalance = it },
                         label = { Text("رصيد افتتاحي مستحق للمورد") },
+                        isError = openingBalanceError != null,
+                        supportingText = openingBalanceError?.let { err -> { Text(err) } },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().testTag("supplier_opening_balance_input"),
                         singleLine = true
                     )
                 }
@@ -620,17 +634,18 @@ fun SupplierFormDialog(
                     Button(
                         onClick = {
                             if (name.isBlank()) return@Button
+                            val finalBalance = if (isNew) parsedOpeningBalance ?: return@Button else supplier.balance
                             onSave(
                                 supplier.copy(
                                     name = name.trim(),
                                     phone = phone.trim(),
                                     address = address.trim(),
-                                    balance = initialBalance.toDoubleOrNull() ?: supplier.balance
+                                    balance = finalBalance
                                 )
                             )
                         },
-                        enabled = name.isNotBlank(),
-                        modifier = Modifier.weight(1.5f)
+                        enabled = name.isNotBlank() && (!isNew || parsedOpeningBalance != null),
+                        modifier = Modifier.weight(1.5f).testTag("save_supplier_button")
                     ) {
                         Text("حفظ البيانات")
                     }

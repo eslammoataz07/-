@@ -50,8 +50,24 @@ fun CustomJobDialog(
     var usedMaterials by remember { mutableStateOf<List<CustomJobMaterialInput>>(emptyList()) }
     var showAddMaterialDialog by remember { mutableStateOf(false) }
 
-    val quantity = quantityInput.toDoubleOrNull() ?: 1.0
-    val unitPrice = unitPriceInput.toDoubleOrNull() ?: 0.0
+    val parsedQuantity = com.example.util.UnitPolicy.parseQtyOrNull(quantityInput, allowDecimals = true)
+    val parsedUnitPrice = com.example.util.UnitPolicy.parseNonNegativeAmountOrNull(unitPriceInput)
+    val quantityError = when {
+        quantityInput.isBlank() -> "يرجى إدخال الكمية"
+        parsedQuantity == null -> "صيغة الكمية غير صالحة"
+        parsedQuantity <= 0.0 -> "الكمية يجب أن تكون أكبر من الصفر"
+        else -> null
+    }
+    val unitPriceError = when {
+        unitPriceInput.isBlank() -> "يرجى إدخال السعر"
+        parsedUnitPrice == null -> "صيغة السعر غير صالحة"
+        parsedUnitPrice <= 0.0 -> "السعر يجب أن يكون أكبر من الصفر"
+        else -> null
+    }
+    val isQtyValid = parsedQuantity != null && parsedQuantity > 0.0
+    val isPriceValid = parsedUnitPrice != null && parsedUnitPrice > 0.0
+    val quantity = parsedQuantity ?: 0.0
+    val unitPrice = parsedUnitPrice ?: 0.0
     val totalMaterialsCost = remember(usedMaterials) { usedMaterials.sumOf { it.totalCost } }
     val totalRevenue = quantity * unitPrice
     val profit = totalRevenue - totalMaterialsCost
@@ -103,14 +119,18 @@ fun CustomJobDialog(
                                 value = quantityInput,
                                 onValueChange = { quantityInput = it },
                                 label = { Text("الكمية *") },
+                                isError = quantityInput.isNotBlank() && !isQtyValid,
+                                supportingText = quantityError?.let { err -> { Text(err) } },
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                                modifier = Modifier.weight(1f),
+                                modifier = Modifier.weight(1f).testTag("custom_job_quantity_input"),
                                 singleLine = true
                             )
                             OutlinedTextField(
                                 value = unitPriceInput,
                                 onValueChange = { unitPriceInput = it },
                                 label = { Text("سعر البيع للوحدة ($currency) *") },
+                                isError = unitPriceInput.isNotBlank() && !isPriceValid,
+                                supportingText = unitPriceError?.let { err -> { Text(err) } },
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                 modifier = Modifier.weight(1.5f).testTag("custom_job_price_input"),
                                 singleLine = true
@@ -264,10 +284,12 @@ fun CustomJobDialog(
                     }
                     Button(
                         onClick = {
-                            if (title.isBlank() || unitPrice <= 0) return@Button
-                            onAddJob(title.trim(), description.trim(), quantity, unitPrice, usedMaterials, notes.trim())
+                            val finalQty = parsedQuantity ?: return@Button
+                            val finalPrice = parsedUnitPrice ?: return@Button
+                            if (title.isBlank() || finalQty <= 0.0 || finalPrice <= 0.0) return@Button
+                            onAddJob(title.trim(), description.trim(), finalQty, finalPrice, usedMaterials, notes.trim())
                         },
-                        enabled = title.isNotBlank() && unitPrice > 0,
+                        enabled = title.isNotBlank() && isQtyValid && isPriceValid,
                         modifier = Modifier.weight(1.8f).testTag("confirm_add_custom_job")
                     ) {
                         Text("إضافة إلى الفاتورة")

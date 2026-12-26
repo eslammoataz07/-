@@ -240,6 +240,16 @@ class MainViewModel @JvmOverloads constructor(
     val isApprovingInventoryCount: StateFlow<Boolean> = _isApprovingInventoryCount.asStateFlow()
     private var inventoryDraftSaveJob: kotlinx.coroutines.Job? = null
 
+    // Product & Customer save concurrency guards
+    private val _isProductSaving = MutableStateFlow(false)
+    val isProductSaving: StateFlow<Boolean> = _isProductSaving.asStateFlow()
+
+    private val _isCustomerSaving = MutableStateFlow(false)
+    val isCustomerSaving: StateFlow<Boolean> = _isCustomerSaving.asStateFlow()
+
+    private val _isCustomerActionSaving = MutableStateFlow(false)
+    val isCustomerActionSaving: StateFlow<Boolean> = _isCustomerActionSaving.asStateFlow()
+
     val activeInventoryDraft: StateFlow<InventoryCountDraftEntity?> = repository.getActiveInventoryDraftFlow()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
@@ -1610,13 +1620,19 @@ class MainViewModel @JvmOverloads constructor(
     }
 
     fun updatePurchaseCartItem(productId: String, qty: Double, buyPrice: Double) {
+        if (qty.isNaN() || qty.isInfinite()) return
         if (qty <= 0) {
             _purchaseCart.value = _purchaseCart.value.filterNot { it.product.id == productId }
             invalidatePurchaseAttemptId()
             return
         }
+        if (buyPrice.isNaN() || buyPrice.isInfinite() || buyPrice < 0.0) return
+        val normalizedPrice = if (buyPrice == 0.0) 0.0 else buyPrice
         _purchaseCart.value = _purchaseCart.value.map {
-            if (it.product.id == productId) it.copy(quantity = com.example.util.UnitPolicy.roundQty(qty), unitBuyPrice = buyPrice) else it
+            if (it.product.id == productId) it.copy(
+                quantity = com.example.util.UnitPolicy.roundQty(qty),
+                unitBuyPrice = normalizedPrice
+            ) else it
         }
         invalidatePurchaseAttemptId()
     }
@@ -1702,12 +1718,19 @@ class MainViewModel @JvmOverloads constructor(
         saveProductWithRecipe(product, emptyList(), isNew, onSuccess)
     }
 
+    suspend fun generateUniqueSku(excludeProductId: String? = null): String {
+        return repository.generateUniqueSku(excludeProductId)
+    }
+
     fun saveProductWithRecipe(
         product: ProductEntity,
         recipe: List<ServiceRecipeItemEntity>,
         isNew: Boolean,
-        onSuccess: () -> Unit
+        onSuccess: () -> Unit,
+        expectedCurrentStock: Double? = null,
+        stockEdited: Boolean? = null
     ) {
+        if (!_isProductSaving.compareAndSet(false, true)) return
         viewModelScope.launch {
             try {
                 val typeAr = ItemType.fromString(product.itemType).getArabicName()
@@ -1715,7 +1738,13 @@ class MainViewModel @JvmOverloads constructor(
                     repository.insertProductWithRecipe(product, recipe, currentUser.value)
                     showMessage("تم إضافة $typeAr ${product.name} بنجاح")
                 } else {
-                    repository.updateProductWithRecipe(product, recipe, currentUser.value)
+                    repository.updateProductWithRecipe(
+                        product = product,
+                        recipe = recipe,
+                        currentUser = currentUser.value,
+                        expectedCurrentStock = expectedCurrentStock,
+                        stockEdited = stockEdited
+                    )
                     showMessage("تم تحديث بيانات $typeAr ${product.name}")
                 }
                 onSuccess()
@@ -1723,6 +1752,8 @@ class MainViewModel @JvmOverloads constructor(
                 showMessage(e.message ?: "الصنف مسجل من قبل")
             } catch (e: Exception) {
                 showMessage("حدث خطأ في حفظ الصنف: ${e.message}")
+            } finally {
+                _isProductSaving.value = false
             }
         }
     }
@@ -1743,7 +1774,7 @@ class MainViewModel @JvmOverloads constructor(
         viewModelScope.launch {
             try {
                 val updated = product.copy(isActive = !product.isActive)
-                repository.updateProduct(updated, currentUser.value)
+                repository.updateProductWithRecipe(updated, emptyList(), currentUser.value, stockEdited = false)
                 showMessage(if (updated.isActive) "تم إعادة تفعيل المنتج ${product.name}" else "تم تعطيل المنتج ${product.name}")
             } catch (e: Exception) {
                 showMessage("حدث خطأ: ${e.message}")
@@ -1826,7 +1857,7 @@ class MainViewModel @JvmOverloads constructor(
             try {
                 if (repository.productHasHistory(product.id)) {
                     val updated = product.copy(isActive = false)
-                    repository.updateProduct(updated, currentUser.value)
+                    repository.updateProductWithRecipe(updated, emptyList(), currentUser.value, stockEdited = false)
                     showMessage("لا يمكن حذف هذا الصنف لوجود حركات سابقة أو خامات مرتبطة به. تم تعطيله بدلاً من الحذف.")
                     return@launch
                 }
@@ -1865,6 +1896,7 @@ class MainViewModel @JvmOverloads constructor(
 
     // Customer Management
     fun saveCustomer(customer: CustomerEntity, onSuccess: () -> Unit) {
+        if (!_isCustomerSaving.compareAndSet(false, true)) return
         viewModelScope.launch {
             try {
                 val existing = repository.getCustomerById(customer.id)
@@ -1879,11 +1911,14 @@ class MainViewModel @JvmOverloads constructor(
                 showMessage(e.message ?: "العميل مسجل من قبل")
             } catch (e: Exception) {
                 showMessage("حدث خطأ في حفظ العميل: ${e.message}")
+            } finally {
+                _isCustomerSaving.value = false
             }
         }
     }
 
     fun saveCustomerWithCallback(customer: CustomerEntity, onSaved: (CustomerEntity) -> Unit) {
+        if (!_isCustomerSaving.compareAndSet(false, true)) return
         viewModelScope.launch {
             try {
                 repository.insertCustomer(customer, currentUser.value)
@@ -1893,6 +1928,8 @@ class MainViewModel @JvmOverloads constructor(
                 showMessage(e.message ?: "العميل مسجل من قبل")
             } catch (e: Exception) {
                 showMessage("حدث خطأ في حفظ العميل: ${e.message}")
+            } finally {
+                _isCustomerSaving.value = false
             }
         }
     }
@@ -1927,6 +1964,7 @@ class MainViewModel @JvmOverloads constructor(
         targetSaleId: String? = null,
         onReceipt: (com.example.data.repository.CustomerPaymentReceipt) -> Unit = {}
     ) {
+        if (!_isCustomerActionSaving.compareAndSet(false, true)) return
         viewModelScope.launch {
             try {
                 val receipt = repository.recordCustomerPaymentWithReceipt(
@@ -1943,6 +1981,8 @@ class MainViewModel @JvmOverloads constructor(
                 onReceipt(receipt)
             } catch (e: Exception) {
                 showMessage("حدث خطأ في تسجيل الدفعة: ${e.message}")
+            } finally {
+                _isCustomerActionSaving.value = false
             }
         }
     }
@@ -2021,6 +2061,7 @@ class MainViewModel @JvmOverloads constructor(
     fun getAllOpenCreditSalesForAging() = repository.getAllOpenCreditSalesForAging()
 
     fun payoutCustomerCredit(customerId: String, amount: Double, accountId: String, notes: String, onSuccess: () -> Unit = {}) {
+        if (!_isCustomerActionSaving.compareAndSet(false, true)) return
         viewModelScope.launch {
             try {
                 repository.payoutCustomerCredit(customerId, amount, accountId, notes, currentUser.value)
@@ -2028,11 +2069,14 @@ class MainViewModel @JvmOverloads constructor(
                 onSuccess()
             } catch (e: Exception) {
                 showMessage("حدث خطأ أثناء صرف الرصيد: ${e.message}")
+            } finally {
+                _isCustomerActionSaving.value = false
             }
         }
     }
 
     fun adjustCustomerBalance(customerId: String, newBalance: Double, reason: String, onSuccess: () -> Unit = {}) {
+        if (!_isCustomerActionSaving.compareAndSet(false, true)) return
         viewModelScope.launch {
             try {
                 repository.adjustCustomerBalance(customerId, newBalance, reason, currentUser.value)
@@ -2040,6 +2084,8 @@ class MainViewModel @JvmOverloads constructor(
                 onSuccess()
             } catch (e: Exception) {
                 showMessage("حدث خطأ في تعديل الرصيد: ${e.message}")
+            } finally {
+                _isCustomerActionSaving.value = false
             }
         }
     }
@@ -3741,11 +3787,30 @@ class MainViewModel @JvmOverloads constructor(
         }
     }
 
-    fun updateOrderStatus(orderId: String, newStatus: OrderStatus) {
+    fun updateOrderStatus(
+        orderId: String,
+        newStatus: OrderStatus,
+        deliveryAccountId: String? = null,
+        actualShippingCost: Double? = null,
+        shippingExpenseAccountId: String? = null,
+        cancelDepositAction: OrderDepositCancelAction? = null,
+        cancelRefundAccountId: String? = null,
+        onComplete: (() -> Unit)? = null
+    ) {
         viewModelScope.launch {
             try {
-                repository.updateOrderStatus(orderId, newStatus, currentUser.value)
+                repository.updateOrderStatus(
+                    orderId = orderId,
+                    newStatus = newStatus,
+                    currentUser = currentUser.value,
+                    deliveryAccountId = deliveryAccountId,
+                    actualShippingCost = actualShippingCost,
+                    shippingExpenseAccountId = shippingExpenseAccountId,
+                    cancelDepositAction = cancelDepositAction,
+                    cancelRefundAccountId = cancelRefundAccountId
+                )
                 showMessage("تم تحديث حالة الطلب")
+                onComplete?.invoke()
             } catch (e: IllegalStateException) {
                 showMessage(e.message ?: "لا يمكن تحديث حالة الطلب")
             } catch (e: Exception) {

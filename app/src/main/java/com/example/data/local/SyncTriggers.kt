@@ -397,17 +397,26 @@ object SyncTriggers {
                 )
             }
 
-            // تحديث حالة طلب أونلاين -> حدث ORDER_STATUS
+            // تحديث حالة أو تسوية طلب أونلاين -> حدث ORDER_STATUS
             if (tableExists(db, "orders")) {
                 db.execSQL(
                     """
                     CREATE TRIGGER IF NOT EXISTS `trg_sync_ev_order_status`
-                    AFTER UPDATE OF `status`, `paymentStatus`, `deliveredAt`, `saleId` ON `orders`
+                    AFTER UPDATE OF `status`, `paymentStatus`, `deliveredAt`, `saleId`,
+                        `depositAmount`, `depositAccountId`, `depositTxId`, `depositResolution`,
+                        `actualShippingCost`, `shippingExpenseId`, `deliveryAccountId` ON `orders`
                     WHEN $NOT_APPLYING_REMOTE AND (
                         NEW.`status` IS NOT OLD.`status` OR
                         NEW.`paymentStatus` IS NOT OLD.`paymentStatus` OR
                         NEW.`deliveredAt` IS NOT OLD.`deliveredAt` OR
-                        NEW.`saleId` IS NOT OLD.`saleId`
+                        NEW.`saleId` IS NOT OLD.`saleId` OR
+                        NEW.`depositAmount` IS NOT OLD.`depositAmount` OR
+                        NEW.`depositAccountId` IS NOT OLD.`depositAccountId` OR
+                        NEW.`depositTxId` IS NOT OLD.`depositTxId` OR
+                        NEW.`depositResolution` IS NOT OLD.`depositResolution` OR
+                        NEW.`actualShippingCost` IS NOT OLD.`actualShippingCost` OR
+                        NEW.`shippingExpenseId` IS NOT OLD.`shippingExpenseId` OR
+                        NEW.`deliveryAccountId` IS NOT OLD.`deliveryAccountId`
                     )
                     BEGIN
                         INSERT INTO `sync_events` (`id`, `eventType`, `targetId`, `payloadJson`, `hlc`, `deviceId`, `createdAt`)
@@ -419,6 +428,13 @@ object SyncTriggers {
                                 '","paymentStatus":"' || replace(COALESCE(NEW.`paymentStatus`, ''), '"', '') ||
                                 '","deliveredAt":' || COALESCE(CAST(NEW.`deliveredAt` AS TEXT), 'null') ||
                                 ',"saleId":' || CASE WHEN NEW.`saleId` IS NULL THEN 'null' ELSE '"' || replace(NEW.`saleId`, '"', '') || '"' END ||
+                                ',"depositAmount":' || COALESCE(CAST(NEW.`depositAmount` AS TEXT), '0.0') ||
+                                ',"depositAccountId":' || CASE WHEN NEW.`depositAccountId` IS NULL THEN 'null' ELSE '"' || replace(NEW.`depositAccountId`, '"', '') || '"' END ||
+                                ',"depositTxId":' || CASE WHEN NEW.`depositTxId` IS NULL THEN 'null' ELSE '"' || replace(NEW.`depositTxId`, '"', '') || '"' END ||
+                                ',"depositResolution":"' || replace(COALESCE(NEW.`depositResolution`, ''), '"', '') || '"' ||
+                                ',"actualShippingCost":' || COALESCE(CAST(NEW.`actualShippingCost` AS TEXT), 'null') ||
+                                ',"shippingExpenseId":' || CASE WHEN NEW.`shippingExpenseId` IS NULL THEN 'null' ELSE '"' || replace(NEW.`shippingExpenseId`, '"', '') || '"' END ||
+                                ',"deliveryAccountId":' || CASE WHEN NEW.`deliveryAccountId` IS NULL THEN 'null' ELSE '"' || replace(NEW.`deliveryAccountId`, '"', '') || '"' END ||
                                 '}',
                             '',
                             $DEVICE_ID_EXPR,

@@ -226,6 +226,7 @@ fun CustomerPickerDialog(
     customers: List<CustomerEntity>,
     forDeferredPayment: Boolean = false,
     canManageCustomers: Boolean = true,
+    isCustomerSaving: Boolean = false,
     onSelect: (CustomerEntity?) -> Unit,
     onAddNewCustomer: ((CustomerEntity) -> Unit)? = null,
     onDismiss: () -> Unit
@@ -405,6 +406,7 @@ fun CustomerPickerDialog(
         QuickAddCustomerDialog(
             existingCustomers = customers,
             canManageCustomers = canManageCustomers,
+            isSaving = isCustomerSaving,
             onDismiss = { showAddDialog = false },
             onSaveAndSelect = { newCust ->
                 showAddDialog = false
@@ -418,6 +420,7 @@ fun CustomerPickerDialog(
 fun QuickAddCustomerDialog(
     existingCustomers: List<CustomerEntity>,
     canManageCustomers: Boolean = true,
+    isSaving: Boolean = false,
     onDismiss: () -> Unit,
     onSaveAndSelect: (CustomerEntity) -> Unit
 ) {
@@ -432,7 +435,29 @@ fun QuickAddCustomerDialog(
     var duplicateCustomer by remember { mutableStateOf<CustomerEntity?>(null) }
     var showDuplicateAlert by remember { mutableStateOf(false) }
 
+    val parsedInitialBalance = if (initialBalance.isBlank()) {
+        0.0
+    } else {
+        com.example.util.UnitPolicy.parseSignedAmountOrNull(initialBalance)
+    }
+    val initialBalanceError = if (initialBalance.isNotBlank() && parsedInitialBalance == null) {
+        "صيغة الرصيد غير صالحة"
+    } else null
+
+    val parsedCreditLimit = if (creditLimit.isBlank()) {
+        0.0
+    } else {
+        com.example.util.UnitPolicy.parseNonNegativeAmountOrNull(creditLimit)
+    }
+    val creditLimitError = if (creditLimit.isNotBlank() && parsedCreditLimit == null) {
+        "صيغة الحد الائتماني غير صالحة"
+    } else null
+    val hasNumericError = initialBalanceError != null || creditLimitError != null
+
     fun proceedSave(forceNew: Boolean = false) {
+        if (isSaving || hasNumericError) return
+        val finalBalance = parsedInitialBalance ?: return
+        val finalCreditLimit = parsedCreditLimit ?: return
         val trimmedPhone = phone.trim()
         if (!forceNew && trimmedPhone.isNotBlank()) {
             val targetNorm = com.example.util.PhoneNumberFormatter.normalizeForMatching(trimmedPhone)
@@ -455,8 +480,8 @@ fun QuickAddCustomerDialog(
             whatsapp = trimmedPhone,
             address = address.trim(),
             notes = notes.trim(),
-            balance = initialBalance.toDoubleOrNull() ?: 0.0,
-            creditLimit = creditLimit.toDoubleOrNull() ?: 5000.0,
+            balance = finalBalance,
+            creditLimit = finalCreditLimit,
             customerType = effectiveType,
             defaultPriceTier = com.example.data.model.CustomerType.defaultPriceTierFor(effectiveType).name,
             isActive = true
@@ -553,16 +578,23 @@ fun QuickAddCustomerDialog(
                                 value = initialBalance,
                                 onValueChange = { initialBalance = it },
                                 label = { Text("رصيد افتتاحي (عليه)") },
+                                isError = initialBalanceError != null,
+                                supportingText = initialBalanceError?.let { err -> { Text(err) } },
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                modifier = Modifier.weight(1f),
+                                modifier = Modifier.weight(1f).testTag("quick_customer_initial_balance_input"),
                                 singleLine = true
                             )
                             OutlinedTextField(
                                 value = creditLimit,
                                 onValueChange = { creditLimit = it },
                                 label = { Text("حد الائتمان") },
+                                placeholder = { Text("0 (بدون حد)") },
+                                isError = creditLimitError != null,
+                                supportingText = {
+                                    Text(creditLimitError ?: "اتركها فارغة أو 0 = بدون حد ائتماني")
+                                },
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                modifier = Modifier.weight(1f),
+                                modifier = Modifier.weight(1f).testTag("quick_customer_credit_limit_input"),
                                 singleLine = true
                             )
                         }
@@ -577,12 +609,22 @@ fun QuickAddCustomerDialog(
                     }
                     Button(
                         onClick = { proceedSave(false) },
-                        enabled = name.isNotBlank(),
+                        enabled = name.isNotBlank() && !hasNumericError && !isSaving,
                         modifier = Modifier.weight(1.5f).testTag("save_quick_customer_btn")
                     ) {
-                        Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("حفظ واختيار العميل", fontWeight = FontWeight.Bold)
+                        if (isSaving) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("جاري الحفظ...", fontWeight = FontWeight.Bold)
+                        } else {
+                            Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("حفظ واختيار العميل", fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
             }
