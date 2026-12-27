@@ -1,5 +1,6 @@
 package com.example.cloud.lan
 
+import com.example.cloud.CloudStoreMeta
 import com.example.cloud.SyncLogLine
 import org.json.JSONArray
 import org.json.JSONObject
@@ -133,11 +134,13 @@ data class LanRequest(
     val ackedHubSeq: Long = 0L,
     val snapshotOffset: Int = 0,
     val maxItems: Int = DEFAULT_PULL_LIMIT,
-    val items: List<LanLogItem> = emptyList()
+    val items: List<LanLogItem> = emptyList(),
+    val protocolVersion: Int = CloudStoreMeta.CURRENT_PROTOCOL_VERSION
 ) {
     fun toJson(): String = JSONObject().apply {
         put("cmd", command.wireName)
         put("devId", deviceId)
+        put("protoVer", protocolVersion)
         if (deviceName.isNotBlank()) put("devName", deviceName)
         if (authToken.isNotBlank()) put("auth", authToken)
         if (pairingToken.isNotBlank()) put("pairTok", pairingToken)
@@ -182,7 +185,8 @@ data class LanRequest(
                 ackedHubSeq = obj.optLong("acked", 0L),
                 snapshotOffset = obj.optInt("snapOff", 0).coerceAtLeast(0),
                 maxItems = obj.optInt("limit", DEFAULT_PULL_LIMIT).coerceIn(1, 2000),
-                items = items
+                items = items,
+                protocolVersion = obj.optInt("protoVer", 0).coerceAtLeast(0)
             )
         }.getOrNull()
     }
@@ -240,10 +244,12 @@ data class LanResponse(
     val snapshotId: String = "",
     val hasMore: Boolean = false,
     val items: List<LanLogItem> = emptyList(),
-    val deviceIndexMap: Map<String, Int> = emptyMap()
+    val deviceIndexMap: Map<String, Int> = emptyMap(),
+    val protocolVersion: Int = CloudStoreMeta.CURRENT_PROTOCOL_VERSION
 ) {
     fun toJson(): String = JSONObject().apply {
         put("ok", ok)
+        put("protoVer", protocolVersion)
         if (!errorCode.isNullOrBlank()) put("err", errorCode)
         if (!errorMessageAr.isNullOrBlank()) put("msg", errorMessageAr)
         if (hubDeviceId.isNotBlank()) put("hubId", hubDeviceId)
@@ -288,9 +294,19 @@ data class LanResponse(
         const val ERR_INTERNAL = "INTERNAL_ERROR"
         const val ERR_SNAPSHOT_REQUIRED = "SNAPSHOT_REQUIRED"
         const val ERR_SNAPSHOT_CHANGED = "SNAPSHOT_CHANGED"
+        const val ERR_UNSUPPORTED_PROTOCOL_VERSION = "UNSUPPORTED_PROTOCOL_VERSION"
 
-        fun error(code: String, messageAr: String): LanResponse =
-            LanResponse(ok = false, errorCode = code, errorMessageAr = messageAr)
+        fun error(
+            code: String,
+            messageAr: String,
+            protocolVersion: Int = CloudStoreMeta.CURRENT_PROTOCOL_VERSION
+        ): LanResponse =
+            LanResponse(
+                ok = false,
+                errorCode = code,
+                errorMessageAr = messageAr,
+                protocolVersion = protocolVersion
+            )
 
         fun fromJson(raw: String): LanResponse? = runCatching {
             val obj = JSONObject(raw)
@@ -339,7 +355,8 @@ data class LanResponse(
                 snapshotId = obj.optString("snapId", ""),
                 hasMore = obj.optBoolean("more", false),
                 items = items,
-                deviceIndexMap = idxMap
+                deviceIndexMap = idxMap,
+                protocolVersion = obj.optInt("protoVer", 0).coerceAtLeast(0)
             )
         }.getOrNull()
     }

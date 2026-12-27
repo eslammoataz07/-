@@ -61,6 +61,7 @@ internal class StoreSalesReturnsDelegate(
                 val updated = db.productDao().getProductById(item.productId)
                 db.stockMovementDao().insertMovement(
                     StockMovementEntity(
+                        id = "sm_void_sale_${sale.id}_${item.id}",
                         productId = item.productId,
                         productName = item.productName,
                         type = StockMovementType.ADJUSTMENT_INCREASE.name,
@@ -83,6 +84,7 @@ internal class StoreSalesReturnsDelegate(
             val updatedMat = db.productDao().getProductById(mat.materialId)
             db.stockMovementDao().insertMovement(
                 StockMovementEntity(
+                    id = "sm_void_sale_${sale.id}_mat_${mat.id}",
                     productId = mat.materialId,
                     productName = mat.materialName,
                     type = StockMovementType.ADJUSTMENT_INCREASE.name,
@@ -109,6 +111,7 @@ internal class StoreSalesReturnsDelegate(
                     )
                     db.accountDao().insertTransaction(
                         FinancialTransactionEntity(
+                            id = "tx_void_sale_${sale.id}_${paymentTx.id}",
                             accountId = paymentTx.accountId,
                             type = TransactionType.ADJUSTMENT.name,
                             amount = -txAmount,
@@ -127,6 +130,7 @@ internal class StoreSalesReturnsDelegate(
             val fallbackMethod = com.example.util.SplitPaymentCalculator.cleanSingleMethodLabel(sale.paymentMethod, "نقدي")
             db.accountDao().insertTransaction(
                 FinancialTransactionEntity(
+                    id = "tx_void_sale_${sale.id}_fallback",
                     accountId = sale.accountId,
                     type = TransactionType.ADJUSTMENT.name,
                     amount = -originalPaidAtSale,
@@ -150,7 +154,8 @@ internal class StoreSalesReturnsDelegate(
                 refId = sale.id,
                 refNumber = "VOID-INV-${sale.invoiceNumber}",
                 userId = currentUser?.id ?: "",
-                notes = "عكس مديونية إلغاء فاتورة #${sale.invoiceNumber}"
+                notes = "عكس مديونية إلغاء فاتورة #${sale.invoiceNumber}",
+                id = "cl_void_sale_${sale.id}"
             )
         }
 
@@ -227,6 +232,7 @@ internal class StoreSalesReturnsDelegate(
             }
             db.stockMovementDao().insertMovement(
                 StockMovementEntity(
+                    id = "sm_void_po_${purchase.id}_${item.id}",
                     productId = item.productId,
                     productName = item.productName,
                     type = StockMovementType.ADJUSTMENT_DECREASE.name,
@@ -257,8 +263,14 @@ internal class StoreSalesReturnsDelegate(
             db.accountDao().adjustAccountBalance(targetAccountId, paidToReverse)
             val poMethod = purchasePaymentTx?.paymentMethod?.takeIf { it.isNotBlank() }
                 ?: com.example.util.SplitPaymentCalculator.cleanSingleMethodLabel(purchase.paymentMethod, "نقدي")
+            val voidPoTxId = if (purchasePaymentTx != null) {
+                "tx_void_po_${purchase.id}_${purchasePaymentTx.id}"
+            } else {
+                "tx_void_po_${purchase.id}_fallback"
+            }
             db.accountDao().insertTransaction(
                 FinancialTransactionEntity(
+                    id = voidPoTxId,
                     accountId = targetAccountId,
                     type = TransactionType.ADJUSTMENT.name,
                     amount = paidToReverse,
@@ -288,7 +300,8 @@ internal class StoreSalesReturnsDelegate(
                     refId = purchase.id,
                     refNumber = "VOID-PO-${purchase.invoiceNumber}",
                     userId = currentUser?.id ?: "",
-                    notes = "عكس مديونية إلغاء فاتورة شراء #${purchase.invoiceNumber} - $reason"
+                    notes = "عكس مديونية إلغاء فاتورة شراء #${purchase.invoiceNumber} - $reason",
+                    id = "sl_void_po_${purchase.id}"
                 )
             }
         }

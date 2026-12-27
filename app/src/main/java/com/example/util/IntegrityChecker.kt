@@ -10,6 +10,7 @@ import com.example.data.model.StockMovementEntity
 import com.example.data.model.StockMovementType
 import com.example.data.model.SupplierLedgerEntryEntity
 import com.example.data.model.SupplierLedgerType
+import com.example.data.model.SyncConflictEntity
 import com.example.data.model.TransactionType
 import com.example.data.model.UserEntity
 import kotlinx.coroutines.Dispatchers
@@ -34,6 +35,17 @@ data class IntegrityDiscrepancy(
     val storedValue: Double,
     val movementsSum: Double,
     val difference: Double
+)
+
+data class DuplicateVoidRecord(
+    val tableName: String,
+    val referenceId: String,
+    val referenceNumber: String,
+    val productId: String? = null,
+    val productName: String? = null,
+    val actualCount: Int,
+    val expectedCount: Int,
+    val isPurchase: Boolean
 )
 
 /**
@@ -350,6 +362,269 @@ class IntegrityChecker(private val db: AppDatabase) {
             }
         }
         appliedCount
+    }
+
+    /**
+     * فحص قراءة فقط (Read-only) لرصد حركات الإلغاء القديمة المكررة قبل المعرّفات الثابتة.
+     * لا يحذف أو يعدّل أي سجل مالي أو مخزني تلقائياً.
+     */
+    suspend fun detectDuplicateVoidRecords(): List<DuplicateVoidRecord> = withContext(Dispatchers.IO) {
+        queryDuplicateVoidRecords()
+    }
+
+    private fun queryDuplicateVoidRecords(): List<DuplicateVoidRecord> {
+        val sqliteDb = db.openHelper.readableDatabase
+        val results = mutableListOf<DuplicateVoidRecord>()
+
+        // 1. stock_movements for VOID-INV-* (compare against sale_items + sale_item_materials count)
+        sqliteDb.query(
+            """
+            SELECT m.referenceId,
+                   m.productId,
+                   MAX(m.productName),
+                   m.referenceNumber,
+                   COUNT(*) AS actualCount,
+                   (
+                       SELECT COUNT(*) FROM sale_items si
+                       WHERE si.saleId = m.referenceId
+                         AND si.productId = m.productId
+                         AND si.itemType IN ('PRODUCT', 'MATERIAL')
+                   ) + (
+                       SELECT COUNT(*) FROM sale_item_materials sim
+                       WHERE sim.saleId = m.referenceId
+                         AND sim.materialId = m.productId
+                   ) AS expectedCount
+            FROM stock_movements m
+            WHERE m.referenceId IS NOT NULL
+              AND m.referenceId != ''
+              AND m.type = 'ADJUSTMENT_INCREASE'
+              AND m.referenceNumber LIKE 'VOID-INV-%'
+            GROUP BY m.referenceId, m.productId, m.referenceNumber
+            HAVING COUNT(*) > CASE WHEN expectedCount > 0 THEN expectedCount ELSE 1 END
+            ORDER BY m.referenceNumber ASC
+            """.trimIndent()
+        ).use { c ->
+            while (c.moveToNext()) {
+                val expected = c.getInt(5).let { if (it > 0) it else 1 }
+                results.add(
+                    DuplicateVoidRecord(
+                        tableName = "stock_movements",
+                        referenceId = c.getString(0),
+                        productId = c.getString(1),
+                        productName = c.getString(2),
+                        referenceNumber = c.getString(3),
+                        actualCount = c.getInt(4),
+                        expectedCount = expected,
+                        isPurchase = false
+                    )
+                )
+            }
+        }
+
+        // 2. stock_movements for VOID-PO-* (compare against purchase_items count)
+        sqliteDb.query(
+            """
+            SELECT m.referenceId,
+                   m.productId,
+                   MAX(m.productName),
+                   m.referenceNumber,
+                   COUNT(*) AS actualCount,
+                   (
+                       SELECT COUNT(*) FROM purchase_items pi
+                       WHERE pi.purchaseId = m.referenceId
+                         AND pi.productId = m.productId
+                   ) AS expectedCount
+            FROM stock_movements m
+            WHERE m.referenceId IS NOT NULL
+              AND m.referenceId != ''
+              AND m.type = 'ADJUSTMENT_DECREASE'
+              AND m.referenceNumber LIKE 'VOID-PO-%'
+            GROUP BY m.referenceId, m.productId, m.referenceNumber
+            HAVING COUNT(*) > CASE WHEN expectedCount > 0 THEN expectedCount ELSE 1 END
+            ORDER BY m.referenceNumber ASC
+            """.trimIndent()
+        ).use { c ->
+            while (c.moveToNext()) {
+                val expected = c.getInt(5).let { if (it > 0) it else 1 }
+                results.add(
+                    DuplicateVoidRecord(
+                        tableName = "stock_movements",
+                        referenceId = c.getString(0),
+                        productId = c.getString(1),
+                        productName = c.getString(2),
+                        referenceNumber = c.getString(3),
+                        actualCount = c.getInt(4),
+                        expectedCount = expected,
+                        isPurchase = true
+                    )
+                )
+            }
+        }
+
+        // 3. financial_transactions for VOID-INV-* (supports split SALE_PAYMENT)
+        sqliteDb.query(
+            """
+            SELECT t.referenceId,
+                   t.referenceNumber,
+                   COUNT(*) AS actualCount,
+                   (
+                       SELECT COUNT(*) FROM financial_transactions pt
+                       WHERE pt.referenceId = t.referenceId
+                         AND pt.type = 'SALE_PAYMENT'
+                   ) AS payCount
+            FROM financial_transactions t
+            WHERE t.referenceId IS NOT NULL
+              AND t.referenceId != ''
+              AND t.type = 'ADJUSTMENT'
+              AND t.category = 'إلغاء مبيعات'
+              AND t.referenceNumber LIKE 'VOID-INV-%'
+            GROUP BY t.referenceId, t.referenceNumber
+            HAVING COUNT(*) > CASE WHEN payCount > 0 THEN payCount ELSE 1 END
+            ORDER BY t.referenceNumber ASC
+            """.trimIndent()
+        ).use { c ->
+            while (c.moveToNext()) {
+                val expected = c.getInt(3).let { if (it > 0) it else 1 }
+                results.add(
+                    DuplicateVoidRecord(
+                        tableName = "financial_transactions",
+                        referenceId = c.getString(0),
+                        referenceNumber = c.getString(1),
+                        actualCount = c.getInt(2),
+                        expectedCount = expected,
+                        isPurchase = false
+                    )
+                )
+            }
+        }
+
+        // 4. financial_transactions for VOID-PO-*
+        sqliteDb.query(
+            """
+            SELECT t.referenceId,
+                   t.referenceNumber,
+                   COUNT(*) AS actualCount
+            FROM financial_transactions t
+            WHERE t.referenceId IS NOT NULL
+              AND t.referenceId != ''
+              AND t.type = 'ADJUSTMENT'
+              AND t.category = 'إلغاء مشتريات'
+              AND t.referenceNumber LIKE 'VOID-PO-%'
+            GROUP BY t.referenceId, t.referenceNumber
+            HAVING COUNT(*) > 1
+            ORDER BY t.referenceNumber ASC
+            """.trimIndent()
+        ).use { c ->
+            while (c.moveToNext()) {
+                results.add(
+                    DuplicateVoidRecord(
+                        tableName = "financial_transactions",
+                        referenceId = c.getString(0),
+                        referenceNumber = c.getString(1),
+                        actualCount = c.getInt(2),
+                        expectedCount = 1,
+                        isPurchase = true
+                    )
+                )
+            }
+        }
+
+        // 5. customer_ledger VOID entries for VOID-INV-*
+        sqliteDb.query(
+            """
+            SELECT l.refId,
+                   l.refNumber,
+                   COUNT(*) AS actualCount
+            FROM customer_ledger l
+            WHERE l.refId IS NOT NULL
+              AND l.refId != ''
+              AND l.type = 'VOID'
+              AND l.refNumber LIKE 'VOID-INV-%'
+            GROUP BY l.refId, l.refNumber
+            HAVING COUNT(*) > 1
+            ORDER BY l.refNumber ASC
+            """.trimIndent()
+        ).use { c ->
+            while (c.moveToNext()) {
+                results.add(
+                    DuplicateVoidRecord(
+                        tableName = "customer_ledger",
+                        referenceId = c.getString(0),
+                        referenceNumber = c.getString(1),
+                        actualCount = c.getInt(2),
+                        expectedCount = 1,
+                        isPurchase = false
+                    )
+                )
+            }
+        }
+
+        // 6. supplier_ledger VOID entries for VOID-PO-*
+        sqliteDb.query(
+            """
+            SELECT l.refId,
+                   l.refNumber,
+                   COUNT(*) AS actualCount
+            FROM supplier_ledger l
+            WHERE l.refId IS NOT NULL
+              AND l.refId != ''
+              AND l.type = 'VOID'
+              AND l.refNumber LIKE 'VOID-PO-%'
+            GROUP BY l.refId, l.refNumber
+            HAVING COUNT(*) > 1
+            ORDER BY l.refNumber ASC
+            """.trimIndent()
+        ).use { c ->
+            while (c.moveToNext()) {
+                results.add(
+                    DuplicateVoidRecord(
+                        tableName = "supplier_ledger",
+                        referenceId = c.getString(0),
+                        referenceNumber = c.getString(1),
+                        actualCount = c.getInt(2),
+                        expectedCount = 1,
+                        isPurchase = true
+                    )
+                )
+            }
+        }
+
+        return results
+    }
+
+    /**
+     * يسجّل أي حركات إلغاء قديمة مكررة كتنبيه ظاهر للمدير في sync_conflicts
+     * دون حذف أو تعديل أي بيانات تلقائياً. لا يعيد فتح تعارض تم حله يدوياً.
+     */
+    suspend fun recordDuplicateVoidConflicts(now: Long = System.currentTimeMillis()): Int {
+        val duplicates = queryDuplicateVoidRecords()
+        if (duplicates.isEmpty()) return 0
+        for (d in duplicates) {
+            val tableLabel = when (d.tableName) {
+                "stock_movements" -> "حركات المخزون"
+                "financial_transactions" -> "حركات الخزينة"
+                "customer_ledger" -> "كشف حساب العميل"
+                "supplier_ledger" -> "كشف حساب المورد"
+                else -> d.tableName
+            }
+            val docLabel = if (d.isPurchase) "فاتورة شراء" else "فاتورة بيع"
+            val itemPart = if (!d.productName.isNullOrBlank()) " للصنف «${d.productName}»" else ""
+            val suffix = if (d.productId != null) ":${d.productId}" else ""
+            val conflictId = "${SyncConflictEntity.TYPE_DUPLICATE_VOID_RECORDS}:${d.tableName}:${d.referenceId}$suffix"
+            db.syncDao().insertConflictIgnore(
+                SyncConflictEntity(
+                    id = conflictId,
+                    type = SyncConflictEntity.TYPE_DUPLICATE_VOID_RECORDS,
+                    entityType = if (d.isPurchase) "purchases" else "sales",
+                    entityId = d.referenceId,
+                    titleAr = "حركات إلغاء مكررة في $tableLabel (${d.referenceNumber})",
+                    detailsAr = "وُجدت ${d.actualCount} حركات إلغاء في $tableLabel$itemPart لـ $docLabel (${d.referenceNumber}) بدلاً من ${d.expectedCount} (غالباً من بيانات قديمة قبل التحديث). لم يتم حذف أو تعديل أي سجل تلقائياً — يرجى مراجعة الرصيد يدوياً.",
+                    createdAt = now,
+                    resolved = false
+                )
+            )
+        }
+        return duplicates.size
     }
 
     companion object {

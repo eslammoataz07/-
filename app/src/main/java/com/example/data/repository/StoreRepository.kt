@@ -1178,7 +1178,8 @@ class StoreRepository(
         refNumber: String = "",
         userId: String = "",
         notes: String = "",
-        date: Long = System.currentTimeMillis()
+        date: Long = System.currentTimeMillis(),
+        id: String = UUID.randomUUID().toString()
     ): SupplierLedgerEntryEntity {
         val supplier = db.supplierDao().getSupplierById(supplierId)
             ?: throw IllegalArgumentException("المورد غير موجود")
@@ -1186,6 +1187,7 @@ class StoreRepository(
         val roundedCredit = round2(credit)
         val newBalance = round2(supplier.balance + roundedDebit - roundedCredit)
         val entry = SupplierLedgerEntryEntity(
+            id = id,
             supplierId = supplierId,
             date = date,
             type = type,
@@ -2584,6 +2586,11 @@ class StoreRepository(
         cancelDepositAction = cancelDepositAction,
         cancelRefundAccountId = cancelRefundAccountId
     )
+
+    suspend fun recordOrderCancelDeliverCorrection(
+        orderId: String,
+        currentUser: UserEntity?
+    ): String = ordersDelegate.recordOrderCancelDeliverCorrection(orderId, currentUser)
 
     suspend fun getShipmentForOrder(orderId: String): ShipmentEntity? =
         ordersDelegate.getShipmentForOrder(orderId)

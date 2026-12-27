@@ -3819,6 +3819,26 @@ class MainViewModel @JvmOverloads constructor(
         }
     }
 
+    fun recordOrderCancelDeliverCorrection(
+        orderId: String,
+        onComplete: (() -> Unit)? = null
+    ) {
+        viewModelScope.launch {
+            try {
+                val summary = repository.recordOrderCancelDeliverCorrection(orderId, currentUser.value)
+                cloudSyncManager.refreshLocalSyncStats()
+                showMessage(summary)
+                onComplete?.invoke()
+            } catch (e: SecurityException) {
+                showMessage(e.message ?: "تسجيل قيد التصحيح متاح للمدير فقط")
+            } catch (e: IllegalStateException) {
+                showMessage(e.message ?: "لا يمكن تسجيل قيد التصحيح")
+            } catch (e: Exception) {
+                showMessage("حدث خطأ أثناء تسجيل قيد التصحيح: ${e.message}")
+            }
+        }
+    }
+
     suspend fun getOrderItems(orderId: String): List<OrderItemEntity> {
         return repository.getOrderItems(orderId)
     }

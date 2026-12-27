@@ -120,6 +120,17 @@ fun presentSyncConflict(conflict: SyncConflictEntity): ConflictPresentation {
             isCritical = true
         )
 
+        SyncConflictEntity.TYPE_SALE_OVER_RETURN_CONFLICT -> ConflictPresentation(
+            titleAr = fallbackTitle,
+            whatHappenedAr = details.ifBlank {
+                "مجموع الكميات المرتجعة لأحد بنود فاتورة البيع تجاوز الكمية المباعة بعد دمج مرتجعات أكثر من جهاز."
+            },
+            suggestionAr = "لم يتم حذف أي مرتجع تلقائياً. راجع الفاتورة الأصلية وفواتير المرتجع والمبلغ الزائد مع العميل يدوياً.",
+            actionLabelAr = "مراجعة الفواتير",
+            actionTarget = ConflictActionTarget.SALES,
+            isCritical = true
+        )
+
         SyncConflictEntity.TYPE_PURCHASE_VOID_RETURN_CONFLICT,
         SyncConflictEntity.TYPE_PURCHASE_OVER_RETURN_CONFLICT -> ConflictPresentation(
             titleAr = fallbackTitle,
@@ -129,6 +140,42 @@ fun presentSyncConflict(conflict: SyncConflictEntity): ConflictPresentation {
             suggestionAr = "افتح شاشة المشتريات وراجع الكميات والمبالغ مع المورد يدوياً.",
             actionLabelAr = "فتح المشتريات",
             actionTarget = ConflictActionTarget.PURCHASES,
+            isCritical = true
+        )
+
+        SyncConflictEntity.TYPE_DUPLICATE_VOID_RECORDS -> {
+            val isPurchase = conflict.entityType == "purchases"
+            ConflictPresentation(
+                titleAr = fallbackTitle,
+                whatHappenedAr = details.ifBlank {
+                    "وُجدت حركات إلغاء مكررة لنفس الفاتورة (غالباً من بيانات قديمة قبل التحديث)."
+                },
+                suggestionAr = "لم يتم حذف أو تعديل أي حركة تلقائياً. راجع الفاتورة وحركات المخزون والخزينة/الحساب ثم عدّل الفرق يدوياً عند التأكد.",
+                actionLabelAr = if (isPurchase) "فتح المشتريات" else "مراجعة الفواتير",
+                actionTarget = if (isPurchase) ConflictActionTarget.PURCHASES else ConflictActionTarget.SALES,
+                isCritical = true
+            )
+        }
+
+        SyncConflictEntity.TYPE_ORDER_DUPLICATE_DELIVERY -> ConflictPresentation(
+            titleAr = fallbackTitle,
+            whatHappenedAr = details.ifBlank {
+                "تم تسليم نفس الطلب من جهازين أثناء العمل دون اتصال. تم اعتماد التسليم الأقدم (رقم الفاتورة والحساب المستلم) بشكل موحّد على كل الأجهزة ومنع خصم المخزون أو تحصيل المبلغ مرتين."
+            },
+            suggestionAr = "راجع الطلب والفاتورة والحساب المستلم للتأكد من صحة التسوية المالية مع العميل أو شركة الشحن.",
+            actionLabelAr = "فتح الطلبات",
+            actionTarget = ConflictActionTarget.ORDERS,
+            isCritical = true
+        )
+
+        SyncConflictEntity.TYPE_ORDER_CANCEL_DELIVER_CONFLICT -> ConflictPresentation(
+            titleAr = fallbackTitle,
+            whatHappenedAr = details.ifBlank {
+                "حدث إلغاء وتسليم لنفس الطلب من جهازين مختلفين أثناء العمل دون اتصال. تم اعتماد التسليم لوجود فاتورة فعلية."
+            },
+            suggestionAr = "لم يتم حذف أي حركة تلقائياً. اضغط «تسجيل قيد تصحيح» لعكس رد العربون النقدي أو تحويله كرصيد للعميل بعد المراجعة.",
+            actionLabelAr = "فتح الطلبات",
+            actionTarget = ConflictActionTarget.ORDERS,
             isCritical = true
         )
 
@@ -231,6 +278,8 @@ fun SyncConflictsScreen(
     onNavigateToTarget: (ConflictActionTarget) -> Unit = {}
 ) {
     val cloudManager = viewModel.cloudSyncManager
+    val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
+    val isAdmin = currentUser?.role == com.example.data.model.UserRole.ADMIN.name
     val scope = rememberCoroutineScope()
     val allConflicts by remember(cloudManager, cloudManager.syncEngine) {
         cloudManager.allConflictsFlow
@@ -354,6 +403,12 @@ fun SyncConflictsScreen(
                 SyncConflictCard(
                     conflict = conflict,
                     presentation = presentation,
+                    showCorrectionButton = isAdmin &&
+                        !conflict.resolved &&
+                        conflict.type == SyncConflictEntity.TYPE_ORDER_CANCEL_DELIVER_CONFLICT,
+                    onCorrectionClick = {
+                        viewModel.recordOrderCancelDeliverCorrection(conflict.entityId)
+                    },
                     onActionClick = {
                         if (presentation.actionTarget != ConflictActionTarget.NONE) {
                             onNavigateToTarget(presentation.actionTarget)
@@ -372,6 +427,8 @@ fun SyncConflictsScreen(
 private fun SyncConflictCard(
     conflict: SyncConflictEntity,
     presentation: ConflictPresentation,
+    showCorrectionButton: Boolean = false,
+    onCorrectionClick: () -> Unit = {},
     onActionClick: () -> Unit,
     onMarkReviewed: () -> Unit
 ) {
@@ -468,6 +525,23 @@ private fun SyncConflictCard(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurface
                     )
+                }
+            }
+
+            // Optional admin correction action for cancel-vs-deliver conflicts
+            if (showCorrectionButton) {
+                Button(
+                    onClick = onCorrectionClick,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("conflict_correction_btn_${conflict.id}")
+                ) {
+                    Text("تسجيل قيد تصحيح", fontWeight = FontWeight.Bold)
                 }
             }
 

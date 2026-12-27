@@ -125,6 +125,9 @@ class SyncEngine(
         return if (maxRemote > maxSupportedProtocolVersion) maxRemote else null
     }
 
+    private fun isLegacyForThisEngine(meta: CloudStoreMeta): Boolean =
+        meta.protocolVersion < maxSupportedProtocolVersion
+
     private fun requireSupportedProtocol(
         meta: CloudStoreMeta,
         remoteStates: List<RemoteDeviceState> = emptyList()
@@ -155,7 +158,7 @@ class SyncEngine(
                     remoteProtocolVersion = unsupported,
                     supportedProtocolVersion = maxSupportedProtocolVersion
                 )
-                meta.isLegacyProtocol -> RemoteStoreInspection.LegacyStore(meta)
+                isLegacyForThisEngine(meta) -> RemoteStoreInspection.LegacyStore(meta)
                 else -> RemoteStoreInspection.ActiveStore(meta)
             }
         }
@@ -206,7 +209,7 @@ class SyncEngine(
                 retryWithBackoff { transport.downloadFile(accessToken, existingMetaFile.id) }
             )
             requireSupportedProtocol(existingMeta)
-            if (existingMeta.isLegacyProtocol) {
+            if (isLegacyForThisEngine(existingMeta)) {
                 throw IllegalStateException("LEGACY_PROTOCOL_STORE")
             }
             throw IllegalStateException("STORE_ALREADY_EXISTS")
@@ -350,7 +353,7 @@ class SyncEngine(
                     retryWithBackoff { transport.downloadFile(accessToken, metaFile.id) }
                 )
                 requireSupportedProtocol(meta)
-                if (meta.isLegacyProtocol) {
+                if (isLegacyForThisEngine(meta)) {
                     throw IllegalStateException("LEGACY_PROTOCOL_STORE")
                 }
 
@@ -653,7 +656,7 @@ class SyncEngine(
                     ?: throw IllegalStateException("CLOUD_DATA_DELETED")
                 val meta = DriveProtocolCodec.decodeStoreMeta(retryWithBackoff { transport.downloadFile(accessToken, metaFile.id) })
                 requireSupportedProtocol(meta)
-                if (meta.isLegacyProtocol) throw IllegalStateException("LEGACY_PROTOCOL_STORE")
+                if (isLegacyForThisEngine(meta)) throw IllegalStateException("LEGACY_PROTOCOL_STORE")
 
                 val myDeviceId = deviceIdProvider()
                 val newSalt = SyncCrypto.generateSalt()
@@ -779,7 +782,7 @@ class SyncEngine(
                     retryWithBackoff { transport.downloadFile(accessToken, metaFile.id) }
                 )
                 requireSupportedProtocol(meta)
-                if (meta.isLegacyProtocol) {
+                if (isLegacyForThisEngine(meta)) {
                     throw IllegalStateException("LEGACY_PROTOCOL_STORE")
                 }
 
@@ -970,7 +973,7 @@ class SyncEngine(
                     appVersion = st.appVersion.ifBlank { existing?.appVersion ?: "1.0" },
                     appVersionCode = if (st.appVersionCode > 0) st.appVersionCode else (existing?.appVersionCode ?: 0),
                     dbVersion = if (st.dbVersion > 0) st.dbVersion else (existing?.dbVersion ?: 0),
-                    protocolVersion = maxOf(st.protocolVersion, existing?.protocolVersion ?: CloudStoreMeta.CURRENT_PROTOCOL_VERSION),
+                    protocolVersion = maxOf(st.protocolVersion, existing?.protocolVersion ?: st.protocolVersion),
                     registeredAt = effectiveRegAt,
                     lastSeenAt = maxOf(st.lastSeenAt, existing?.lastSeenAt ?: 0L)
                 )
@@ -1346,6 +1349,24 @@ class SyncEngine(
                         SyncTableRegistry.TABLE_ORDER_SHIPMENTS -> {
                             val originTs = payload.optLong("updatedAt", item.createdAt).takeIf { it > 0L } ?: item.createdAt
                             resolveOrRecordLocalOriginHlc(item.tableName, item.entityId, originTs, myDeviceId)
+                        }
+                        SyncTableRegistry.TABLE_FINANCIAL_TRANSACTIONS -> {
+                            if (item.entityId.startsWith("tx_ord_del_") || item.entityId.startsWith("tx_ord_ship_")) {
+                                val originTs = payload.optLong("date", item.createdAt).takeIf { it > 0L } ?: item.createdAt
+                                resolveOrRecordLocalOriginHlc(item.tableName, item.entityId, originTs, myDeviceId)
+                            } else null
+                        }
+                        SyncTableRegistry.TABLE_EXPENSES -> {
+                            if (item.entityId.startsWith("exp_ord_ship_")) {
+                                val originTs = payload.optLong("date", item.createdAt).takeIf { it > 0L } ?: item.createdAt
+                                resolveOrRecordLocalOriginHlc(item.tableName, item.entityId, originTs, myDeviceId)
+                            } else null
+                        }
+                        SyncTableRegistry.TABLE_CUSTOMER_LEDGER -> {
+                            if (item.entityId.startsWith("cl_ord_del_")) {
+                                val originTs = payload.optLong("date", item.createdAt).takeIf { it > 0L } ?: item.createdAt
+                                resolveOrRecordLocalOriginHlc(item.tableName, item.entityId, originTs, myDeviceId)
+                            } else null
                         }
                         else -> null
                     }

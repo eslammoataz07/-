@@ -620,6 +620,52 @@ class LedgerRecomputer(private val db: AppDatabase) {
                 saleReturns.isEmpty() -> SaleStatus.COMPLETED.name
                 else -> {
                     val allReturnedItems = db.returnDao().getReturnedItemsForInvoice(sale.id)
+                    val returnById = saleReturns.associateBy { it.id }
+                    for (sItem in saleItems) {
+                        val matchingReturns = allReturnedItems.filter {
+                            it.saleItemId == sItem.id || (it.saleItemId.isBlank() && it.productId == sItem.productId)
+                        }
+                        val totalRetQty = com.example.util.UnitPolicy.roundQty(matchingReturns.sumOf { it.quantity })
+                        if (totalRetQty > sItem.quantity + 0.0001) {
+                            val excessQty = com.example.util.UnitPolicy.roundQty(totalRetQty - sItem.quantity)
+                            val totalRetAmount = com.example.util.sumMoney(
+                                matchingReturns.map { ri ->
+                                    if (ri.subtotal > 0.0) ri.subtotal else com.example.util.calcLineGross(ri.unitPrice, ri.quantity)
+                                }
+                            )
+                            val soldAmount = if (sItem.subtotal > 0.0) {
+                                round2(sItem.subtotal)
+                            } else {
+                                com.example.util.calcLineGross(sItem.unitPrice, sItem.quantity)
+                            }
+                            val excessAmount = round2(totalRetAmount - soldAmount).let {
+                                if (it > 0.0) it else com.example.util.calcLineGross(sItem.unitPrice, excessQty)
+                            }
+                            val involvedReturnLabels = matchingReturns
+                                .mapNotNull { returnById[it.returnId]?.returnNumber }
+                                .distinct()
+                                .sorted()
+                                .joinToString("، ") { "#$it" }
+                                .ifBlank { "${saleReturns.size} مرتجع" }
+                            val excessAmountText = IntegrityChecker.formatNum(excessAmount, false)
+                            val retQtyText = IntegrityChecker.formatNum(totalRetQty, true)
+                            val soldQtyText = IntegrityChecker.formatNum(sItem.quantity, true)
+                            val excessQtyText = IntegrityChecker.formatNum(excessQty, true)
+                            db.syncDao().insertConflictIgnore(
+                                SyncConflictEntity(
+                                    id = "${SyncConflictEntity.TYPE_SALE_OVER_RETURN_CONFLICT}:${sItem.id}",
+                                    type = SyncConflictEntity.TYPE_SALE_OVER_RETURN_CONFLICT,
+                                    entityType = SyncTableRegistry.TABLE_SALES,
+                                    entityId = sale.id,
+                                    titleAr = "تعارض مرتجع زائد بفاتورة بيع #${sale.invoiceNumber}",
+                                    detailsAr = "مجموع الكميات المرتجعة للصنف «${sItem.productName}» ($retQtyText) تجاوز الكمية المباعة ($soldQtyText) بزيادة $excessQtyText (مبلغ زائد: $excessAmountText ج.م) في الفاتورة #${sale.invoiceNumber} والمرتجعات ($involvedReturnLabels) بسبب مرتجعات متزامنة دون اتصال. تم الاحتفاظ بجميع المرتجعات دون حذف.",
+                                    createdAt = now,
+                                    resolved = false
+                                )
+                            )
+                            conflictsDetected++
+                        }
+                    }
                     val isFullyReturned = saleItems.isNotEmpty() && saleItems.all { sItem ->
                         val retQty = allReturnedItems.filter {
                             it.saleItemId == sItem.id || (it.saleItemId.isBlank() && it.productId == sItem.productId)
@@ -963,7 +1009,31 @@ class LedgerRecomputer(private val db: AppDatabase) {
             val nonNewStatusEvents = statusEvents.filter { ev ->
                 runCatching { JSONObject(ev.payloadJson).optString("status") }.getOrNull() != OrderStatus.NEW.name
             }
-            val latestStatus = latestByHlc(nonNewStatusEvents) ?: latestByHlc(statusEvents)
+            val deliveredStatusEvents = statusEvents.filter { ev ->
+                runCatching { JSONObject(ev.payloadJson).optString("status") }.getOrNull() == OrderStatus.DELIVERED.name
+            }
+            val cancelledStatusEvents = statusEvents.filter { ev ->
+                runCatching { JSONObject(ev.payloadJson).optString("status") }.getOrNull() == OrderStatus.CANCELLED.name
+            }
+            val hasCompetingDeliveries = deliveredStatusEvents.size > 1
+            val deliveredComparator = Comparator<SyncEventEntity> { a, b ->
+                val delA = runCatching {
+                    JSONObject(a.payloadJson).takeIf { it.has("deliveredAt") && !it.isNull("deliveredAt") }?.optLong("deliveredAt")
+                }.getOrNull() ?: Long.MAX_VALUE
+                val delB = runCatching {
+                    JSONObject(b.payloadJson).takeIf { it.has("deliveredAt") && !it.isNull("deliveredAt") }?.optLong("deliveredAt")
+                }.getOrNull() ?: Long.MAX_VALUE
+                val dCmp = delA.compareTo(delB)
+                if (dCmp != 0) dCmp else {
+                    val devCmp = a.deviceId.orEmpty().compareTo(b.deviceId.orEmpty())
+                    if (devCmp != 0) devCmp else a.id.compareTo(b.id)
+                }
+            }
+            val latestStatus = if (deliveredStatusEvents.isNotEmpty()) {
+                deliveredStatusEvents.minWithOrNull(deliveredComparator)
+            } else {
+                latestByHlc(nonNewStatusEvents) ?: latestByHlc(statusEvents)
+            }
             if (latestStatus != null) {
                 runCatching {
                     val payload = JSONObject(latestStatus.payloadJson)
@@ -992,17 +1062,84 @@ class LedgerRecomputer(private val db: AppDatabase) {
                         if (res.isNotBlank()) effectiveDepositResolution = res
                     }
                     if (payload.has("actualShippingCost")) {
-                        effectiveActualShippingCost = if (payload.isNull("actualShippingCost")) effectiveActualShippingCost
-                            else payload.optDouble("actualShippingCost").takeIf { !it.isNaN() && !it.isInfinite() }
+                        effectiveActualShippingCost = if (payload.isNull("actualShippingCost")) {
+                            if (hasCompetingDeliveries) null else effectiveActualShippingCost
+                        } else payload.optDouble("actualShippingCost").takeIf { !it.isNaN() && !it.isInfinite() }
                     }
                     if (payload.has("shippingExpenseId")) {
-                        effectiveShippingExpenseId = if (payload.isNull("shippingExpenseId")) effectiveShippingExpenseId
-                            else payload.optString("shippingExpenseId").takeIf { it.isNotBlank() }
+                        effectiveShippingExpenseId = if (payload.isNull("shippingExpenseId")) {
+                            if (hasCompetingDeliveries) null else effectiveShippingExpenseId
+                        } else payload.optString("shippingExpenseId").takeIf { it.isNotBlank() }
                     }
                     if (payload.has("deliveryAccountId")) {
-                        effectiveDeliveryAccountId = if (payload.isNull("deliveryAccountId")) effectiveDeliveryAccountId
-                            else payload.optString("deliveryAccountId").takeIf { it.isNotBlank() }
+                        effectiveDeliveryAccountId = if (payload.isNull("deliveryAccountId")) {
+                            if (hasCompetingDeliveries) null else effectiveDeliveryAccountId
+                        } else payload.optString("deliveryAccountId").takeIf { it.isNotBlank() }
                     }
+                }
+            }
+
+            // Conflict: both DELIVERED (with actual invoice) and CANCELLED occurred on different devices.
+            // DELIVERED wins deterministically above; log conflict with refunded/credited deposit details for admin correction.
+            if (deliveredStatusEvents.isNotEmpty() && cancelledStatusEvents.isNotEmpty()) {
+                val conflictId = "${SyncConflictEntity.TYPE_ORDER_CANCEL_DELIVER_CONFLICT}:$orderId"
+                val existingConflict = db.syncDao().getConflictById(conflictId)
+                if (existingConflict == null || !existingConflict.resolved) {
+                    val refundTx = db.accountDao().getTransactionById("tx_ord_dep_ref_$orderId")
+                    val creditEntry = db.customerLedgerDao()
+                        .getEntriesByRefNumber("ORD-${order.orderNumber}")
+                        .firstOrNull { it.id == "cl_ord_dep_cr_$orderId" }
+                        ?: order.customerId?.takeIf { it.isNotBlank() }?.let { cid ->
+                            db.customerLedgerDao().getLedgerForCustomerSync(cid)
+                                .firstOrNull { it.id == "cl_ord_dep_cr_$orderId" }
+                        }
+                    val orderNumLabel = com.example.util.InvoiceNumbering.format(order.orderNumber)
+                    val winSaleNum = effectiveSaleId
+                        ?.let { db.saleDao().getSaleById(it)?.invoiceNumber }
+                        ?.let { " (فاتورة #${com.example.util.InvoiceNumbering.format(it)})" }
+                        .orEmpty()
+                    val cancelPayload = latestByHlc(cancelledStatusEvents)?.let {
+                        runCatching { JSONObject(it.payloadJson) }.getOrNull()
+                    }
+                    val cancelDepRes = cancelPayload?.optString("depositResolution").orEmpty()
+                    val cancelDepAmt = round2(
+                        (cancelPayload?.optDouble("depositAmount", 0.0) ?: 0.0)
+                            .takeIf { !it.isNaN() && !it.isInfinite() && it > 0.0 }
+                            ?: effectiveDepositAmount.coerceAtLeast(0.0)
+                    )
+                    val depositDetail = when {
+                        refundTx != null -> {
+                            val accName = db.accountDao().getAccountById(refundTx.accountId)?.name ?: refundTx.accountId
+                            val amtText = IntegrityChecker.formatNum(round2(refundTx.amount), false)
+                            "تم رد عربون نقداً بقيمة $amtText ج.م من حساب «$accName» أثناء الإلغاء على الجهاز الآخر."
+                        }
+                        creditEntry != null -> {
+                            val amtText = IntegrityChecker.formatNum(round2(creditEntry.credit), false)
+                            "تم تحويل عربون بقيمة $amtText ج.م كرصيد للعميل أثناء الإلغاء على الجهاز الآخر."
+                        }
+                        cancelDepRes == "REFUNDED" && cancelDepAmt > 0.0 -> {
+                            val amtText = IntegrityChecker.formatNum(cancelDepAmt, false)
+                            "بحسب حدث الإلغاء تم رد عربون نقداً بقيمة $amtText ج.م على الجهاز الآخر."
+                        }
+                        cancelDepRes == "CREDITED" && cancelDepAmt > 0.0 -> {
+                            val amtText = IntegrityChecker.formatNum(cancelDepAmt, false)
+                            "بحسب حدث الإلغاء تم تحويل عربون بقيمة $amtText ج.م كرصيد للعميل على الجهاز الآخر."
+                        }
+                        else -> "لم يُرصد رد عربون أو تحويل رصيد مسجل على هذا الطلب."
+                    }
+                    db.syncDao().upsertConflict(
+                        SyncConflictEntity(
+                            id = conflictId,
+                            type = SyncConflictEntity.TYPE_ORDER_CANCEL_DELIVER_CONFLICT,
+                            entityType = SyncTableRegistry.TABLE_ORDERS,
+                            entityId = orderId,
+                            titleAr = "تعارض إلغاء وتسليم للطلب #$orderNumLabel",
+                            detailsAr = "حدث إلغاء وتسليم لنفس الطلب #$orderNumLabel من جهازين مختلفين. تم اعتماد التسليم$winSaleNum لوجود فاتورة فعلية. $depositDetail لم يتم حذف أي حركة تلقائياً — يمكن للمدير الضغط على «تسجيل قيد تصحيح».",
+                            createdAt = now,
+                            resolved = false
+                        )
+                    )
+                    conflictsDetected++
                 }
             }
 
@@ -1237,6 +1374,9 @@ class LedgerRecomputer(private val db: AppDatabase) {
                 }
             }
         }
+
+        val dupVoidCount = IntegrityChecker(db).recordDuplicateVoidConflicts(now)
+        conflictsDetected += dupVoidCount
 
         return RecomputationReport(
             productsUpdated = productsUpdated,

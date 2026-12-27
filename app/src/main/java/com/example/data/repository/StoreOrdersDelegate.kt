@@ -918,8 +918,24 @@ internal class StoreOrdersDelegate(
 
         // When order is marked as DELIVERED, automatically convert to Sale if not already done
         if (newStatus == OrderStatus.DELIVERED && linkedSaleId == null) {
+            val deterministicSaleId = "sale_ord_${order.id}"
+            val existingDetSale = db.saleDao().getSaleById(deterministicSaleId)
+            if (existingDetSale != null) {
+                db.orderDao().updateOrder(
+                    order.copy(
+                        status = OrderStatus.DELIVERED.name,
+                        saleId = existingDetSale.id,
+                        deliveredAt = order.deliveredAt ?: existingDetSale.createdAt,
+                        deliveryAccountId = order.deliveryAccountId ?: existingDetSale.accountId
+                    )
+                )
+                return@withTransaction
+            }
+
             val items = db.orderDao().getItemsForOrderSync(orderId)
             val orderMaterials = db.orderItemMaterialDao().getMaterialsForOrder(orderId)
+            val orderMaterialEntitiesByOrderItemId: Map<String, List<OrderItemMaterialEntity>> =
+                orderMaterials.groupBy { it.orderItemId }
             val materialsByOrderItemId: Map<String, List<CustomJobMaterialInput>> =
                 orderMaterials.groupBy { it.orderItemId }.mapValues { (_, list) ->
                     list.map { m ->
@@ -1087,6 +1103,12 @@ internal class StoreOrdersDelegate(
             val saleTotalDiscount = round2(itemsLineDiscountSum + roundedOrderDiscount)
 
             val saleCreatedAt = System.currentTimeMillis()
+            val localDeviceId = db.syncDao().getStateValue(SyncStateEntity.KEY_DEVICE_ID)
+                ?.takeIf { it.isNotBlank() } ?: "local"
+            val deliveryHlc = com.example.cloud.HybridLogicalClock(localDeviceId).also { h ->
+                h.restore(db.syncDao().getStateValue(SyncStateEntity.KEY_HLC_LAST))
+            }.tick().encode()
+            db.syncDao().putState(SyncStateEntity(SyncStateEntity.KEY_HLC_LAST, deliveryHlc))
             val computedDueDate = com.example.util.CustomerAccountUtils.computeDueDate(
                 createdAt = saleCreatedAt,
                 creditDays = targetCustomerEntity?.creditDays ?: 0,
@@ -1095,6 +1117,7 @@ internal class StoreOrdersDelegate(
             val deviceIdx = repo.currentDeviceIndex()
             val nextInv = repo.allocateNextFreeSaleNumber(deviceIdx)
             val sale = SaleEntity(
+                id = deterministicSaleId,
                 invoiceNumber = nextInv,
                 customerId = targetCustomerId,
                 customerName = order.customerName,
@@ -1122,6 +1145,12 @@ internal class StoreOrdersDelegate(
             if (insertedOrderSaleRow == -1L) {
                 throw IllegalStateException("تعذر حفظ فاتورة الطلب بسبب تضارب رقم الفاتورة، يرجى المحاولة مرة أخرى")
             }
+            db.syncDao().putState(
+                SyncStateEntity(
+                    key = "${com.example.cloud.SyncLocalApplier.ORIGIN_META_PREFIX}${com.example.cloud.SyncTableRegistry.TABLE_SALES}:$deterministicSaleId",
+                    value = "$deliveryHlc|$localDeviceId"
+                )
+            )
 
             val materialsToInsert = mutableListOf<SaleItemMaterialEntity>()
             val saleItems = items.map { item ->
@@ -1144,6 +1173,7 @@ internal class StoreOrdersDelegate(
                             val remStock = com.example.util.UnitPolicy.roundQty(updatedMat?.currentStock ?: 0.0)
                             db.stockMovementDao().insertMovement(
                                 StockMovementEntity(
+                                    id = "sm_ord_${order.id}_${item.id}_${r.id}",
                                     productId = r.materialId,
                                     productName = r.materialName,
                                     type = StockMovementType.SALE.name,
@@ -1152,7 +1182,8 @@ internal class StoreOrdersDelegate(
                                     referenceId = sale.id,
                                     referenceNumber = "ORD-${order.orderNumber}",
                                     notes = "استهلاك مواد تنفيذ لطلب #${order.orderNumber}",
-                                    userId = currentUser?.id ?: ""
+                                    userId = currentUser?.id ?: "",
+                                    date = saleCreatedAt
                                 )
                             )
                             val matUnitCost = updatedMat?.buyPrice ?: 0.0
@@ -1160,6 +1191,7 @@ internal class StoreOrdersDelegate(
                             recipeCost = round2(recipeCost + c)
                             materialsToInsert.add(
                                 SaleItemMaterialEntity(
+                                    id = "sim_ord_${order.id}_${item.id}_${r.id}",
                                     saleId = sale.id,
                                     saleItemId = item.id,
                                     materialId = r.materialId,
@@ -1179,6 +1211,7 @@ internal class StoreOrdersDelegate(
                         val updated = db.productDao().getProductById(item.productId)
                         db.stockMovementDao().insertMovement(
                             StockMovementEntity(
+                                id = "sm_ord_${order.id}_${item.id}",
                                 productId = item.productId,
                                 productName = item.productName,
                                 type = StockMovementType.SALE.name,
@@ -1187,7 +1220,8 @@ internal class StoreOrdersDelegate(
                                 referenceId = sale.id,
                                 referenceNumber = "ORD-${order.orderNumber}",
                                 notes = "تسليم طلب #${order.orderNumber}",
-                                userId = currentUser?.id ?: ""
+                                userId = currentUser?.id ?: "",
+                                date = saleCreatedAt
                             )
                         )
                     }
@@ -1197,6 +1231,7 @@ internal class StoreOrdersDelegate(
                         val updated = db.productDao().getProductById(item.productId)
                         db.stockMovementDao().insertMovement(
                             StockMovementEntity(
+                                id = "sm_ord_${order.id}_${item.id}",
                                 productId = item.productId,
                                 productName = item.productName,
                                 type = StockMovementType.SALE.name,
@@ -1205,13 +1240,14 @@ internal class StoreOrdersDelegate(
                                 referenceId = sale.id,
                                 referenceNumber = "ORD-${order.orderNumber}",
                                 notes = "تسليم طلب #${order.orderNumber}",
-                                userId = currentUser?.id ?: ""
+                                userId = currentUser?.id ?: "",
+                                date = saleCreatedAt
                             )
                         )
                         unitCost = updated?.buyPrice ?: item.buyCost ?: prod?.buyPrice ?: 0.0
                     }
                     ItemType.CUSTOM_JOB.name -> {
-                        val specified = materialsByOrderItemId[item.id] ?: emptyList()
+                        val specified = orderMaterialEntitiesByOrderItemId[item.id] ?: emptyList()
                         var totalMaterialCost = 0.0
                         for (mat in specified) {
                             val consumed = com.example.util.UnitPolicy.roundQty(mat.quantity)
@@ -1220,6 +1256,7 @@ internal class StoreOrdersDelegate(
                             val remStock = com.example.util.UnitPolicy.roundQty(updatedMat?.currentStock ?: 0.0)
                             db.stockMovementDao().insertMovement(
                                 StockMovementEntity(
+                                    id = "sm_ord_${order.id}_${item.id}_${mat.id}",
                                     productId = mat.materialId,
                                     productName = mat.materialName,
                                     type = StockMovementType.SALE.name,
@@ -1228,7 +1265,8 @@ internal class StoreOrdersDelegate(
                                     referenceId = sale.id,
                                     referenceNumber = "ORD-${order.orderNumber}",
                                     notes = "استهلاك خامات لشغل مخصص: ${item.productName} (طلب #${order.orderNumber})",
-                                    userId = currentUser?.id ?: ""
+                                    userId = currentUser?.id ?: "",
+                                    date = saleCreatedAt
                                 )
                             )
                             val matUnitCost = if (mat.unitCost > 0) mat.unitCost else (updatedMat?.buyPrice ?: 0.0)
@@ -1236,6 +1274,7 @@ internal class StoreOrdersDelegate(
                             totalMaterialCost = round2(totalMaterialCost + cost)
                             materialsToInsert.add(
                                 SaleItemMaterialEntity(
+                                    id = "sim_ord_${order.id}_${item.id}_${mat.id}",
                                     saleId = sale.id,
                                     saleItemId = item.id,
                                     materialId = mat.materialId,
@@ -1304,6 +1343,12 @@ internal class StoreOrdersDelegate(
                             date = saleCreatedAt
                         )
                     )
+                    db.syncDao().putState(
+                        SyncStateEntity(
+                            key = "${com.example.cloud.SyncLocalApplier.ORIGIN_META_PREFIX}${com.example.cloud.SyncTableRegistry.TABLE_FINANCIAL_TRANSACTIONS}:$deliveryTxId",
+                            value = "$deliveryHlc|$localDeviceId"
+                        )
+                    )
                 }
                 updatedDeliveryAccountId = selectedDeliveryAcc.id
             }
@@ -1332,6 +1377,12 @@ internal class StoreOrdersDelegate(
                             orderId = order.id
                         )
                     )
+                    db.syncDao().putState(
+                        SyncStateEntity(
+                            key = "${com.example.cloud.SyncLocalApplier.ORIGIN_META_PREFIX}${com.example.cloud.SyncTableRegistry.TABLE_EXPENSES}:$expId",
+                            value = "$deliveryHlc|$localDeviceId"
+                        )
+                    )
                 }
                 if (db.accountDao().getTransactionById(shipTxId) == null) {
                     db.accountDao().adjustAccountBalance(selectedShippingExpenseAcc.id, -roundedActualShipping)
@@ -1349,6 +1400,12 @@ internal class StoreOrdersDelegate(
                             date = saleCreatedAt
                         )
                     )
+                    db.syncDao().putState(
+                        SyncStateEntity(
+                            key = "${com.example.cloud.SyncLocalApplier.ORIGIN_META_PREFIX}${com.example.cloud.SyncTableRegistry.TABLE_FINANCIAL_TRANSACTIONS}:$shipTxId",
+                            value = "$deliveryHlc|$localDeviceId"
+                        )
+                    )
                 }
                 updatedActualShippingCost = roundedActualShipping
                 updatedShippingExpenseId = expId
@@ -1356,23 +1413,41 @@ internal class StoreOrdersDelegate(
 
             // If customer exists and remaining > 0, post Customer Debt into Customer Ledger
             if (targetCustomerId != null && roundedOrderRemaining > 0) {
-                repo.postCustomerEntry(
-                    customerId = targetCustomerId,
-                    type = CustomerLedgerType.SALE.name,
-                    debit = roundedOrderRemaining,
-                    credit = 0.0,
-                    refId = sale.id,
-                    refNumber = "INV-$nextInv",
-                    userId = currentUser?.id ?: "",
-                    notes = if (hasRecordedDeposit) {
-                        "فاتورة بيع لطلب آجل #${order.orderNumber} (بعد خصم عربون $appliedDeposit ج.م)"
-                    } else {
-                        "فاتورة بيع لطلب آجل #${order.orderNumber}"
-                    }
-                )
+                val clId = "cl_ord_del_${order.id}"
+                val existingCl = db.customerLedgerDao().getLedgerForCustomerSync(targetCustomerId).any { it.id == clId }
+                if (!existingCl) {
+                    repo.postCustomerEntry(
+                        customerId = targetCustomerId,
+                        type = CustomerLedgerType.SALE.name,
+                        debit = roundedOrderRemaining,
+                        credit = 0.0,
+                        refId = sale.id,
+                        refNumber = "INV-$nextInv",
+                        userId = currentUser?.id ?: "",
+                        notes = if (hasRecordedDeposit) {
+                            "فاتورة بيع لطلب آجل #${order.orderNumber} (بعد خصم عربون $appliedDeposit ج.م)"
+                        } else {
+                            "فاتورة بيع لطلب آجل #${order.orderNumber}"
+                        },
+                        date = saleCreatedAt,
+                        id = clId
+                    )
+                    db.syncDao().putState(
+                        SyncStateEntity(
+                            key = "${com.example.cloud.SyncLocalApplier.ORIGIN_META_PREFIX}${com.example.cloud.SyncTableRegistry.TABLE_CUSTOMER_LEDGER}:$clId",
+                            value = "$deliveryHlc|$localDeviceId"
+                        )
+                    )
+                }
             }
 
             linkedSaleId = sale.id
+        }
+
+        val effectiveDeliveredAt = if (newStatus == OrderStatus.DELIVERED && linkedSaleId != null) {
+            db.saleDao().getSaleById(linkedSaleId)?.createdAt ?: System.currentTimeMillis()
+        } else {
+            order.deliveredAt
         }
 
         val updatedOrder = order.copy(
@@ -1380,7 +1455,7 @@ internal class StoreOrdersDelegate(
             status = newStatus.name,
             paymentStatus = orderPaymentStatus,
             saleId = linkedSaleId,
-            deliveredAt = if (newStatus == OrderStatus.DELIVERED) System.currentTimeMillis() else order.deliveredAt,
+            deliveredAt = effectiveDeliveredAt,
             depositResolution = updatedDepositResolution,
             actualShippingCost = updatedActualShippingCost,
             shippingExpenseId = updatedShippingExpenseId,
@@ -1492,5 +1567,102 @@ internal class StoreOrdersDelegate(
         }
         val now = System.currentTimeMillis()
         db.shipmentDao().incrementPrintedCount(orderId, now)
+    }
+
+    /**
+     * يسجّل قيد تصحيح حتمي (موحّد المعرّف) لعكس رد العربون النقدي أو تحويله إلى رصيد عميل
+     * عندما يفوز حدث التسليم (لوجود فاتورة فعلية) على حدث إلغاء متزامن من جهاز آخر.
+     * متاح للمدير فقط ولا يحذف أي حركة أصلية.
+     */
+    suspend fun recordOrderCancelDeliverCorrection(
+        orderId: String,
+        currentUser: UserEntity?
+    ): String = db.withTransaction {
+        val actor = repo.requireAuthorizedActor(
+            currentUser,
+            Permissions.ORDERS_MANAGE,
+            "تسجيل قيد تصحيح لتعارض إلغاء وتسليم طلب"
+        )
+        if (actor.role != UserRole.ADMIN.name) {
+            throw SecurityException("تسجيل قيد التصحيح متاح للمدير فقط")
+        }
+        val order = db.orderDao().getOrderById(orderId)
+            ?: throw IllegalStateException("الطلب غير موجود")
+        val orderNumLabel = com.example.util.InvoiceNumbering.format(order.orderNumber)
+        val refundTx = db.accountDao().getTransactionById("tx_ord_dep_ref_$orderId")
+        val creditEntry = db.customerLedgerDao()
+            .getEntriesByRefNumber("ORD-${order.orderNumber}")
+            .firstOrNull { it.id == "cl_ord_dep_cr_$orderId" }
+            ?: order.customerId?.takeIf { it.isNotBlank() }?.let { cid ->
+                db.customerLedgerDao().getLedgerForCustomerSync(cid)
+                    .firstOrNull { it.id == "cl_ord_dep_cr_$orderId" }
+            }
+
+        val actionsTaken = mutableListOf<String>()
+
+        if (refundTx != null) {
+            val corrTxId = "tx_ord_dep_ref_corr_$orderId"
+            val corrAmount = round2(refundTx.amount)
+            if (corrAmount > 0.0 && db.accountDao().getTransactionById(corrTxId) == null) {
+                db.accountDao().adjustAccountBalance(refundTx.accountId, corrAmount)
+                db.accountDao().insertTransaction(
+                    FinancialTransactionEntity(
+                        id = corrTxId,
+                        accountId = refundTx.accountId,
+                        type = TransactionType.ADJUSTMENT.name,
+                        amount = corrAmount,
+                        referenceId = order.id,
+                        referenceNumber = "CORR-ORD-${order.orderNumber}",
+                        category = "تصحيح تعارض إلغاء وتسليم",
+                        paymentMethod = "تصحيح",
+                        notes = "قيد تصحيح لعكس رد عربون طلب #$orderNumLabel بعد اعتماد التسليم",
+                        userId = actor.id
+                    )
+                )
+                val accName = db.accountDao().getAccountById(refundTx.accountId)?.name ?: refundTx.accountId
+                actionsTaken.add("إعادة مبلغ ${com.example.util.IntegrityChecker.formatNum(corrAmount, false)} ج.م إلى حساب «$accName»")
+            }
+        }
+
+        if (creditEntry != null) {
+            val corrClId = "cl_ord_dep_cr_corr_$orderId"
+            val corrAmount = round2(creditEntry.credit)
+            val alreadyExists = db.customerLedgerDao()
+                .getLedgerForCustomerSync(creditEntry.customerId)
+                .any { it.id == corrClId }
+            if (corrAmount > 0.0 && !alreadyExists) {
+                repo.postCustomerEntry(
+                    customerId = creditEntry.customerId,
+                    type = CustomerLedgerType.ADJUSTMENT.name,
+                    debit = corrAmount,
+                    credit = 0.0,
+                    refId = order.id,
+                    refNumber = "CORR-ORD-${order.orderNumber}",
+                    userId = actor.id,
+                    notes = "قيد تصحيح لعكس تحويل عربون طلب #$orderNumLabel إلى رصيد بعد اعتماد التسليم",
+                    id = corrClId
+                )
+                actionsTaken.add("عكس رصيد عميل بقيمة ${com.example.util.IntegrityChecker.formatNum(corrAmount, false)} ج.م")
+            }
+        }
+
+        val conflictId = "${SyncConflictEntity.TYPE_ORDER_CANCEL_DELIVER_CONFLICT}:$orderId"
+        db.syncDao().resolveConflict(conflictId)
+
+        val summary = if (actionsTaken.isNotEmpty()) {
+            "تم تسجيل قيد تصحيح للطلب #$orderNumLabel: ${actionsTaken.joinToString(" • ")}"
+        } else {
+            "تمت مراجعة تعارض الطلب #$orderNumLabel (لا يوجد قيد تصحيح جديد مطلوب)"
+        }
+
+        db.auditLogDao().insertLog(
+            AuditLogEntity(
+                userId = actor.id,
+                userName = actor.fullName,
+                action = "تصحيح تعارض إلغاء وتسليم طلب",
+                details = summary
+            )
+        )
+        summary
     }
 }

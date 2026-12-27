@@ -2,6 +2,7 @@ package com.example.cloud.lan
 
 import androidx.room.withTransaction
 import com.example.cloud.AffectedEntities
+import com.example.cloud.CloudStoreMeta
 import com.example.cloud.HlcTimestamp
 import com.example.cloud.HybridLogicalClock
 import com.example.cloud.LedgerRecomputer
@@ -74,7 +75,8 @@ class LanSyncCoordinator(
         Result.failure(IOException("لا توجد خدمة نسخ احتياطي مهيأة على هذا الجهاز"))
     },
     private val clock: () -> Long = { System.currentTimeMillis() },
-    private val batchSize: Int = DEFAULT_BATCH_SIZE
+    private val batchSize: Int = DEFAULT_BATCH_SIZE,
+    private val protocolVersion: Int = CloudStoreMeta.CURRENT_PROTOCOL_VERSION
 ) : LanDriveSyncBridge {
 
     val applier = SyncLocalApplier(
@@ -501,8 +503,50 @@ class LanSyncCoordinator(
     // 3. Hub Request Handlers (called by LanTlsServer or direct test harness)
     // =========================================================================
 
+    private fun checkIncomingRequestProtocol(request: LanRequest): LanResponse? {
+        if (request.protocolVersion == protocolVersion) return null
+        val msg = if (request.protocolVersion < protocolVersion) {
+            MSG_UPDATE_PEER_REQUIRED_AR
+        } else {
+            MSG_UPDATE_HUB_REQUIRED_AR
+        }
+        return LanResponse(
+            ok = false,
+            errorCode = LanResponse.ERR_UNSUPPORTED_PROTOCOL_VERSION,
+            errorMessageAr = msg,
+            hubDeviceId = deviceIdProvider(),
+            hubDeviceName = deviceNameProvider(),
+            protocolVersion = protocolVersion
+        )
+    }
+
+    private fun checkResponseProtocol(resp: LanResponse): Pair<String, String>? {
+        if (resp.errorCode == LanResponse.ERR_UNSUPPORTED_PROTOCOL_VERSION) {
+            val msg = when {
+                resp.protocolVersion > protocolVersion -> MSG_UPDATE_THIS_DEVICE_AR
+                !resp.errorMessageAr.isNullOrBlank() -> resp.errorMessageAr
+                else -> MSG_UPDATE_THIS_DEVICE_AR
+            }
+            return LanResponse.ERR_UNSUPPORTED_PROTOCOL_VERSION to msg
+        }
+        if (resp.protocolVersion != protocolVersion) {
+            val msg = if (resp.protocolVersion > protocolVersion) {
+                MSG_UPDATE_THIS_DEVICE_AR
+            } else {
+                MSG_UPDATE_HUB_REQUIRED_AR
+            }
+            return LanResponse.ERR_UNSUPPORTED_PROTOCOL_VERSION to msg
+        }
+        return null
+    }
+
+    private fun hubError(code: String, messageAr: String): LanResponse =
+        LanResponse.error(code, messageAr, protocolVersion)
+
     suspend fun handleHubRequest(request: LanRequest): LanResponse = withContext(Dispatchers.IO) {
         try {
+            val versionErr = checkIncomingRequestProtocol(request)
+            if (versionErr != null) return@withContext versionErr
             when (request.command) {
                 LanCommand.PAIR -> handlePair(request)
                 LanCommand.SNAPSHOT -> handleSnapshot(request)
@@ -512,7 +556,7 @@ class LanSyncCoordinator(
                 LanCommand.STATUS -> handleStatus(request)
             }
         } catch (t: Throwable) {
-            LanResponse.error(
+            hubError(
                 LanResponse.ERR_INTERNAL,
                 "خطأ داخلي في الجهاز الرئيسي: ${t.message ?: "غير معروف"}"
             )
@@ -522,25 +566,25 @@ class LanSyncCoordinator(
     private suspend fun handlePair(request: LanRequest): LanResponse = mutex.withLock {
         val myDeviceId = deviceIdProvider()
         if (request.deviceId.isBlank() || request.deviceId == myDeviceId) {
-            return@withLock LanResponse.error(LanResponse.ERR_BAD_REQUEST, "معرّف الجهاز غير صالح")
+            return@withLock hubError(LanResponse.ERR_BAD_REQUEST, "معرّف الجهاز غير صالح")
         }
 
         val pairOutcome = pairingManager.consumeTokenWithRole(request.pairingToken)
         when (pairOutcome.result) {
             PairingTokenResult.ACCEPTED -> Unit
             PairingTokenResult.EXPIRED ->
-                return@withLock LanResponse.error(LanResponse.ERR_PAIRING_EXPIRED, "انتهت صلاحية رمز الربط، أنشئ رمزاً جديداً")
+                return@withLock hubError(LanResponse.ERR_PAIRING_EXPIRED, "انتهت صلاحية رمز الربط، أنشئ رمزاً جديداً")
             PairingTokenResult.LOCKED_OUT ->
-                return@withLock LanResponse.error(LanResponse.ERR_PAIRING_LOCKED, "تم إقفال الربط مؤقتاً بعد محاولات خاطئة متكررة")
+                return@withLock hubError(LanResponse.ERR_PAIRING_LOCKED, "تم إقفال الربط مؤقتاً بعد محاولات خاطئة متكررة")
             PairingTokenResult.NO_ACTIVE_SESSION,
             PairingTokenResult.INVALID_TOKEN ->
-                return@withLock LanResponse.error(LanResponse.ERR_PAIRING_INVALID, "رمز الربط غير صحيح أو سبق استخدامه")
+                return@withLock hubError(LanResponse.ERR_PAIRING_INVALID, "رمز الربط غير صحيح أو سبق استخدامه")
         }
 
         val dao = db.lanSyncDao()
         val existingPeer = dao.getPeerById(request.deviceId)
         val assignedIndex = allocateDeviceIndexLocked(request.deviceId, existingPeer)
-            ?: return@withLock LanResponse.error(
+            ?: return@withLock hubError(
                 LanResponse.ERR_NO_FREE_INDEX,
                 "لا توجد أرقام أجهزة متاحة (الحد الأقصى 36 جهازاً)"
             )
@@ -575,22 +619,23 @@ class LanSyncCoordinator(
             deviceRole = assignedRole.name,
             peerToken = newPeerToken,
             hubMaxSeq = dao.getMaxLanSeq(),
-            deviceIndexMap = buildDeviceIndexMapLocked()
+            deviceIndexMap = buildDeviceIndexMapLocked(),
+            protocolVersion = protocolVersion
         )
     }
 
     private suspend fun authenticatePeerLocked(request: LanRequest): Pair<LanPeerEntity?, LanResponse?> {
         if (request.deviceId.isBlank() || request.authToken.isBlank()) {
-            return null to LanResponse.error(LanResponse.ERR_UNAUTHORIZED, "هذا الجهاز غير مربوط بالجهاز الرئيسي")
+            return null to hubError(LanResponse.ERR_UNAUTHORIZED, "هذا الجهاز غير مربوط بالجهاز الرئيسي")
         }
         val peer = db.lanSyncDao().getPeerById(request.deviceId)
-            ?: return null to LanResponse.error(LanResponse.ERR_UNAUTHORIZED, "هذا الجهاز غير مربوط بالجهاز الرئيسي")
+            ?: return null to hubError(LanResponse.ERR_UNAUTHORIZED, "هذا الجهاز غير مربوط بالجهاز الرئيسي")
         if (peer.revoked) {
-            return null to LanResponse.error(LanResponse.ERR_REVOKED, "تم إلغاء ربط هذا الجهاز من الجهاز الرئيسي")
+            return null to hubError(LanResponse.ERR_REVOKED, "تم إلغاء ربط هذا الجهاز من الجهاز الرئيسي")
         }
         val presentedHash = LanTlsIdentity.sha256Hex(request.authToken)
         if (!LanTlsIdentity.constantTimeEquals(presentedHash, peer.tokenHash)) {
-            return null to LanResponse.error(LanResponse.ERR_UNAUTHORIZED, "بيانات مصادقة الجهاز غير صحيحة")
+            return null to hubError(LanResponse.ERR_UNAUTHORIZED, "بيانات مصادقة الجهاز غير صحيحة")
         }
         db.lanSyncDao().touchPeerLastSeen(peer.deviceId, clock())
         return peer to null
@@ -657,7 +702,8 @@ class LanSyncCoordinator(
             snapshotId = snapshot.snapshotId,
             hasMore = hasMore,
             items = page,
-            deviceIndexMap = snapshot.deviceIndexMap
+            deviceIndexMap = snapshot.deviceIndexMap,
+            protocolVersion = protocolVersion
         )
     }
 
@@ -837,7 +883,8 @@ class LanSyncCoordinator(
             rejectedCount = rejectedLineCount,
             rejectedSummaryAr = rejSummary,
             rejectedOps = rejectedSummaries,
-            deviceIndexMap = devIndexMap
+            deviceIndexMap = devIndexMap,
+            protocolVersion = protocolVersion
         )
     }
 
@@ -960,7 +1007,8 @@ class LanSyncCoordinator(
             hubMaxSeq = dao.getMaxLanSeq(),
             hasMore = hasMore,
             items = items,
-            deviceIndexMap = buildDeviceIndexMapLocked()
+            deviceIndexMap = buildDeviceIndexMapLocked(),
+            protocolVersion = protocolVersion
         )
     }
 
@@ -979,7 +1027,8 @@ class LanSyncCoordinator(
             hubDeviceId = deviceIdProvider(),
             hubDeviceName = deviceNameProvider(),
             ackedHubSeq = maxOf(peer.lastAckedHubSeq, clampedAck),
-            hubMaxSeq = hubMax
+            hubMaxSeq = hubMax,
+            protocolVersion = protocolVersion
         )
     }
 
@@ -999,7 +1048,8 @@ class LanSyncCoordinator(
             receivedPeerSeq = peer.lastReceivedPeerSeq,
             ackedHubSeq = peer.lastAckedHubSeq,
             hubMaxSeq = dao.getMaxLanSeq(),
-            deviceIndexMap = buildDeviceIndexMapLocked()
+            deviceIndexMap = buildDeviceIndexMapLocked(),
+            protocolVersion = protocolVersion
         )
     }
 
@@ -1059,7 +1109,8 @@ class LanSyncCoordinator(
             command = LanCommand.PAIR,
             deviceId = deviceIdProvider(),
             deviceName = deviceNameProvider(),
-            pairingToken = payload.pairingToken
+            pairingToken = payload.pairingToken,
+            protocolVersion = protocolVersion
         )
         val resp = try {
             transport.send(req)
@@ -1067,6 +1118,15 @@ class LanSyncCoordinator(
             val msg = "تعذّر الاتصال الآمن بالجهاز الرئيسي: ${e.message ?: "فشل TLS أو الشبكة"}"
             prefs.lastErrorAr = msg
             return@withContext LanSyncCycleResult(ok = false, errorCode = "CONNECT_FAILED", messageAr = msg)
+        }
+
+        val verMismatch = checkResponseProtocol(resp)
+        if (verMismatch != null) {
+            val (errCode, msg) = verMismatch
+            prefs.lastErrorAr = msg
+            prefs.lastSyncStatusAr = msg
+            _runtimeStatus.value = _runtimeStatus.value.copy(lastErrorAr = msg)
+            return@withContext LanSyncCycleResult(ok = false, errorCode = errCode, messageAr = msg)
         }
 
         if (!resp.ok || resp.peerToken.isNullOrBlank() || resp.assignedDeviceIndex !in 1..InvoiceNumbering.MAX_DEVICE_INDEX) {
@@ -1170,9 +1230,23 @@ class LanSyncCoordinator(
                         deviceName = myDeviceName,
                         authToken = peerToken,
                         snapshotOffset = offset,
-                        maxItems = batchSize
+                        maxItems = batchSize,
+                        protocolVersion = protocolVersion
                     )
                 )
+                val verMismatch = checkResponseProtocol(resp)
+                if (verMismatch != null) {
+                    val (errCode, msg) = verMismatch
+                    prefs.lastErrorAr = msg
+                    prefs.lastSyncStatusAr = msg
+                    _runtimeStatus.value = _runtimeStatus.value.copy(lastErrorAr = msg)
+                    return@withContext LanSnapshotResult(
+                        ok = false,
+                        backupPath = backupPath,
+                        errorCode = errCode,
+                        messageAr = msg
+                    )
+                }
                 if (!resp.ok) {
                     val msg = resp.errorMessageAr ?: "تعذّر سحب اللقطة الكاملة من الجهاز الرئيسي"
                     prefs.lastErrorAr = msg
@@ -1233,7 +1307,8 @@ class LanSyncCoordinator(
                         deviceId = myDeviceId,
                         deviceName = myDeviceName,
                         authToken = peerToken,
-                        ackedHubSeq = snapshotHubMaxSeq
+                        ackedHubSeq = snapshotHubMaxSeq,
+                        protocolVersion = protocolVersion
                     )
                 )
             }
@@ -1328,9 +1403,24 @@ class LanSyncCoordinator(
                         authToken = peerToken,
                         actingUserId = myUserId,
                         batchSeq = batchMaxSeq,
-                        items = items
+                        items = items,
+                        protocolVersion = protocolVersion
                     )
                 )
+                val pushVerMismatch = checkResponseProtocol(pushResp)
+                if (pushVerMismatch != null) {
+                    val (errCode, msg) = pushVerMismatch
+                    prefs.lastErrorAr = msg
+                    prefs.lastSyncStatusAr = msg
+                    _runtimeStatus.value = _runtimeStatus.value.copy(isSyncing = false, lastErrorAr = msg)
+                    return@withContext LanSyncCycleResult(
+                        ok = false,
+                        pushedCount = totalPushed,
+                        pulledCount = totalPulled,
+                        errorCode = errCode,
+                        messageAr = msg
+                    )
+                }
                 if (!pushResp.ok) {
                     val msg = pushResp.errorMessageAr ?: "رفض الجهاز الرئيسي استلام التغييرات"
                     prefs.lastErrorAr = msg
@@ -1384,9 +1474,24 @@ class LanSyncCoordinator(
                         deviceName = myDeviceName,
                         authToken = peerToken,
                         sinceHubSeq = prefs.lastLocalHubAckedSeq,
-                        maxItems = batchSize
+                        maxItems = batchSize,
+                        protocolVersion = protocolVersion
                     )
                 )
+                val pullVerMismatch = checkResponseProtocol(pullResp)
+                if (pullVerMismatch != null) {
+                    val (errCode, msg) = pullVerMismatch
+                    prefs.lastErrorAr = msg
+                    prefs.lastSyncStatusAr = msg
+                    _runtimeStatus.value = _runtimeStatus.value.copy(isSyncing = false, lastErrorAr = msg)
+                    return@withContext LanSyncCycleResult(
+                        ok = false,
+                        pushedCount = totalPushed,
+                        pulledCount = totalPulled,
+                        errorCode = errCode,
+                        messageAr = msg
+                    )
+                }
                 if (!pullResp.ok) {
                     val msg = pullResp.errorMessageAr ?: "تعذّر سحب التغييرات من الجهاز الرئيسي"
                     prefs.lastErrorAr = msg
@@ -1437,9 +1542,24 @@ class LanSyncCoordinator(
                         deviceId = myDeviceId,
                         deviceName = myDeviceName,
                         authToken = peerToken,
-                        ackedHubSeq = batchMaxHubSeq
+                        ackedHubSeq = batchMaxHubSeq,
+                        protocolVersion = protocolVersion
                     )
                 )
+                val ackVerMismatch = checkResponseProtocol(ackResp)
+                if (ackVerMismatch != null) {
+                    val (errCode, msg) = ackVerMismatch
+                    prefs.lastErrorAr = msg
+                    prefs.lastSyncStatusAr = msg
+                    _runtimeStatus.value = _runtimeStatus.value.copy(isSyncing = false, lastErrorAr = msg)
+                    return@withContext LanSyncCycleResult(
+                        ok = false,
+                        pushedCount = totalPushed,
+                        pulledCount = totalPulled,
+                        errorCode = errCode,
+                        messageAr = msg
+                    )
+                }
                 if (!ackResp.ok) {
                     val msg = ackResp.errorMessageAr ?: "فشل تأكيد استلام الدفعة لدى الجهاز الرئيسي"
                     prefs.lastErrorAr = msg
@@ -1592,6 +1712,12 @@ class LanSyncCoordinator(
     companion object {
         const val DEFAULT_BATCH_SIZE = 250
         const val SNAPSHOT_CACHE_TTL_MS = 5 * 60 * 1000L
+        const val MSG_UPDATE_PEER_REQUIRED_AR =
+            "حدّث التطبيق — هذا الجهاز يستخدم إصداراً أقدم من بروتوكول المزامنة المحلية. تم إيقاف المزامنة لحماية بياناتك."
+        const val MSG_UPDATE_HUB_REQUIRED_AR =
+            "حدّث التطبيق على الجهاز الرئيسي — الجهاز الآخر يستخدم إصداراً أحدث من بروتوكول المزامنة المحلية. تم إيقاف المزامنة لحماية بياناتك."
+        const val MSG_UPDATE_THIS_DEVICE_AR =
+            "حدّث التطبيق — الجهاز الرئيسي يستخدم إصداراً أحدث من بروتوكول المزامنة المحلية. تم إيقاف المزامنة لحماية بياناتك."
 
         fun localEventKey(
             deviceId: String,

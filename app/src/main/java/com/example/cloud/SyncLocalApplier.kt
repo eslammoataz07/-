@@ -931,8 +931,42 @@ class SyncLocalApplier(
             }
 
             SyncTableRegistry.TABLE_FINANCIAL_TRANSACTIONS -> {
-                if (queryFinancialTransactionById(line.id) != null) return SingleLineOutcome(false)
+                val existing = queryFinancialTransactionById(line.id)
+                val isOrderDeliveryTx = line.id.startsWith("tx_ord_del_") || line.id.startsWith("tx_ord_ship_")
                 val raw = FullSyncCodec.decodeFinancialTransaction(payload)
+                val incomingMeta = if (isOrderDeliveryTx) resolveIncomingOriginMeta(line, raw.date) else null
+                if (existing != null) {
+                    if (!isOrderDeliveryTx || incomingMeta == null) return SingleLineOutcome(false)
+                    val existingMeta = resolveLocalOriginMeta(
+                        SyncTableRegistry.TABLE_FINANCIAL_TRANSACTIONS,
+                        existing.id,
+                        existing.date
+                    )
+                    val cmp = compareOrigin(incomingMeta, raw.id, existingMeta, existing.id)
+                    if (incomingMeta.deviceId == existingMeta.deviceId || cmp >= 0) {
+                        return SingleLineOutcome(false)
+                    }
+                    val resolvedPaymentMethod = raw.paymentMethod.ifBlank {
+                        when (raw.type) {
+                            TransactionType.SALE_PAYMENT.name -> {
+                                val saleMethod = raw.referenceId?.let { db.saleDao().getSaleById(it)?.paymentMethod }.orEmpty()
+                                com.example.util.SplitPaymentCalculator.resolveTransactionPaymentMethod("", raw.notes, saleMethod)
+                            }
+                            else -> ""
+                        }
+                    }
+                    val decoded = raw.copy(
+                        paymentMethod = resolvedPaymentMethod,
+                        referenceNumber = rewriteRenumberedRef(raw.referenceId, raw.referenceNumber)
+                    )
+                    db.accountDao().insertTransaction(decoded)
+                    recordOriginMeta(SyncTableRegistry.TABLE_FINANCIAL_TRANSACTIONS, decoded.id, incomingMeta)
+                    affected.accountIds.add(existing.accountId)
+                    affected.accountIds.add(decoded.accountId)
+                    existing.targetAccountId?.let { affected.accountIds.add(it) }
+                    decoded.targetAccountId?.let { affected.accountIds.add(it) }
+                    return SingleLineOutcome(true)
+                }
                 val resolvedPaymentMethod = raw.paymentMethod.ifBlank {
                     when (raw.type) {
                         TransactionType.SALE_PAYMENT.name -> {
@@ -951,20 +985,57 @@ class SyncLocalApplier(
                     referenceNumber = rewriteRenumberedRef(raw.referenceId, raw.referenceNumber)
                 )
                 db.accountDao().insertTransaction(decoded)
+                if (incomingMeta != null) {
+                    recordOriginMeta(SyncTableRegistry.TABLE_FINANCIAL_TRANSACTIONS, decoded.id, incomingMeta)
+                }
                 affected.accountIds.add(decoded.accountId)
                 decoded.targetAccountId?.let { affected.accountIds.add(it) }
+                if (line.id.startsWith("tx_ord_dep_ref_")) {
+                    decoded.referenceId?.takeIf { it.isNotBlank() }?.let { affected.orderIds.add(it) }
+                }
                 SingleLineOutcome(true)
             }
 
             SyncTableRegistry.TABLE_CUSTOMER_LEDGER -> {
-                if (queryCustomerLedgerById(line.id) != null) return SingleLineOutcome(false)
+                val existing = queryCustomerLedgerById(line.id)
+                val isOrderDeliveryLedger = line.id.startsWith("cl_ord_del_")
                 val raw = FullSyncCodec.decodeCustomerLedger(payload)
+                val incomingMeta = if (isOrderDeliveryLedger) resolveIncomingOriginMeta(line, raw.date) else null
+                if (existing != null) {
+                    if (!isOrderDeliveryLedger || incomingMeta == null) return SingleLineOutcome(false)
+                    val existingMeta = resolveLocalOriginMeta(
+                        SyncTableRegistry.TABLE_CUSTOMER_LEDGER,
+                        existing.id,
+                        existing.date
+                    )
+                    val cmp = compareOrigin(incomingMeta, raw.id, existingMeta, existing.id)
+                    if (incomingMeta.deviceId == existingMeta.deviceId || cmp >= 0) {
+                        return SingleLineOutcome(false)
+                    }
+                    val linkedSale = raw.refId?.let { db.saleDao().getSaleById(it) }
+                    val decoded = raw.copy(
+                        refNumber = linkedSale?.let { "INV-${it.invoiceNumber}" } ?: rewriteRenumberedRef(raw.refId, raw.refNumber)
+                    )
+                    db.customerLedgerDao().insertEntry(decoded)
+                    recordOriginMeta(SyncTableRegistry.TABLE_CUSTOMER_LEDGER, decoded.id, incomingMeta)
+                    affected.customerIds.add(existing.customerId)
+                    affected.customerIds.add(decoded.customerId)
+                    decoded.refId?.let { affected.saleIds.add(it) }
+                    return SingleLineOutcome(true)
+                }
+                val linkedSale = if (isOrderDeliveryLedger) raw.refId?.let { db.saleDao().getSaleById(it) } else null
                 val decoded = raw.copy(
-                    refNumber = rewriteRenumberedRef(raw.refId, raw.refNumber)
+                    refNumber = linkedSale?.let { "INV-${it.invoiceNumber}" } ?: rewriteRenumberedRef(raw.refId, raw.refNumber)
                 )
                 db.customerLedgerDao().insertEntry(decoded)
+                if (incomingMeta != null) {
+                    recordOriginMeta(SyncTableRegistry.TABLE_CUSTOMER_LEDGER, decoded.id, incomingMeta)
+                }
                 affected.customerIds.add(decoded.customerId)
                 decoded.refId?.let { affected.saleIds.add(it) }
+                if (line.id.startsWith("cl_ord_dep_cr_")) {
+                    decoded.refId?.takeIf { it.isNotBlank() }?.let { affected.orderIds.add(it) }
+                }
                 SingleLineOutcome(true)
             }
 
@@ -981,9 +1052,31 @@ class SyncLocalApplier(
             }
 
             SyncTableRegistry.TABLE_EXPENSES -> {
-                if (queryExpenseById(line.id) != null) return SingleLineOutcome(false)
+                val existing = queryExpenseById(line.id)
+                val isOrderShipExpense = line.id.startsWith("exp_ord_ship_")
                 val decoded = FullSyncCodec.decodeExpense(payload)
+                val incomingMeta = if (isOrderShipExpense) resolveIncomingOriginMeta(line, decoded.date) else null
+                if (existing != null) {
+                    if (!isOrderShipExpense || incomingMeta == null) return SingleLineOutcome(false)
+                    val existingMeta = resolveLocalOriginMeta(
+                        SyncTableRegistry.TABLE_EXPENSES,
+                        existing.id,
+                        existing.date
+                    )
+                    val cmp = compareOrigin(incomingMeta, decoded.id, existingMeta, existing.id)
+                    if (incomingMeta.deviceId == existingMeta.deviceId || cmp >= 0) {
+                        return SingleLineOutcome(false)
+                    }
+                    db.expenseDao().insertExpense(decoded)
+                    recordOriginMeta(SyncTableRegistry.TABLE_EXPENSES, decoded.id, incomingMeta)
+                    if (existing.accountId.isNotBlank()) affected.accountIds.add(existing.accountId)
+                    if (decoded.accountId.isNotBlank()) affected.accountIds.add(decoded.accountId)
+                    return SingleLineOutcome(true)
+                }
                 db.expenseDao().insertExpense(decoded)
+                if (incomingMeta != null) {
+                    recordOriginMeta(SyncTableRegistry.TABLE_EXPENSES, decoded.id, incomingMeta)
+                }
                 if (decoded.accountId.isNotBlank()) affected.accountIds.add(decoded.accountId)
                 SingleLineOutcome(true)
             }
@@ -1247,9 +1340,19 @@ class SyncLocalApplier(
         affected: AffectedEntities,
         deviceIndexByDeviceId: Map<String, Int>
     ): SingleLineOutcome {
-        if (db.saleDao().getSaleById(line.id) != null) return SingleLineOutcome(false)
+        val existingById = db.saleDao().getSaleById(line.id)
         val decoded = FullSyncCodec.decodeSale(payload)
         val incomingMeta = resolveIncomingOriginMeta(line, decoded.createdAt)
+        if (existingById != null) {
+            if (!decoded.id.startsWith("sale_ord_")) return SingleLineOutcome(false)
+            return resolveDuplicateOrderDeliverySale(
+                existingById = existingById,
+                incoming = decoded,
+                incomingMeta = incomingMeta,
+                affected = affected,
+                deviceIndexByDeviceId = deviceIndexByDeviceId
+            )
+        }
         val colliding = db.saleDao().getSaleByInvoiceNumber(decoded.invoiceNumber)
 
         if (colliding == null) {
@@ -1332,6 +1435,101 @@ class SyncLocalApplier(
             affected.saleIds.add(renumbered.id)
             renumbered.customerId?.let { affected.customerIds.add(it) }
             renumbered.accountId?.let { affected.accountIds.add(it) }
+        }
+        return SingleLineOutcome(true)
+    }
+
+    private suspend fun resolveDuplicateOrderDeliverySale(
+        existingById: SaleEntity,
+        incoming: SaleEntity,
+        incomingMeta: OriginMeta,
+        affected: AffectedEntities,
+        deviceIndexByDeviceId: Map<String, Int>
+    ): SingleLineOutcome {
+        val existingMeta = resolveLocalOriginMeta(
+            SyncTableRegistry.TABLE_SALES,
+            existingById.id,
+            existingById.createdAt
+        )
+        val cmp = compareOrigin(incomingMeta, incoming.id, existingMeta, existingById.id)
+        if (incomingMeta.deviceId == existingMeta.deviceId || cmp == 0) {
+            return SingleLineOutcome(false)
+        }
+
+        val orderId = incoming.id.removePrefix("sale_ord_")
+        val winner = if (cmp < 0) incoming else existingById
+        val loser = if (cmp < 0) existingById else incoming
+        val winnerMeta = if (cmp < 0) incomingMeta else existingMeta
+        val orderNumLabel = db.orderDao().getOrderById(orderId)?.orderNumber?.let { InvoiceNumbering.format(it) } ?: orderId
+        val winnerInvLabel = InvoiceNumbering.format(winner.invoiceNumber)
+        val loserInvLabel = InvoiceNumbering.format(loser.invoiceNumber)
+        val winnerAccName = winner.accountId?.let { db.accountDao().getAccountById(it)?.name ?: it } ?: "آجل/غير محدد"
+        val loserAccName = loser.accountId?.let { db.accountDao().getAccountById(it)?.name ?: it } ?: "آجل/غير محدد"
+
+        db.syncDao().insertConflictIgnore(
+            SyncConflictEntity(
+                id = "${SyncConflictEntity.TYPE_ORDER_DUPLICATE_DELIVERY}:$orderId",
+                type = SyncConflictEntity.TYPE_ORDER_DUPLICATE_DELIVERY,
+                entityType = SyncTableRegistry.TABLE_ORDERS,
+                entityId = orderId,
+                titleAr = "تعارض تسليم مكرر للطلب #$orderNumLabel",
+                detailsAr = "تم تسليم نفس الطلب من جهازين أثناء العمل دون اتصال. تم اعتماد التسليم الأقدم بالترتيب الزمني (فاتورة #$winnerInvLabel — الحساب المستلم: $winnerAccName) وتجاهل التسليم الآخر (فاتورة #$loserInvLabel — الحساب: $loserAccName) دون تكرار خصم المخزون أو التحصيل.",
+                createdAt = maxOf(existingById.createdAt, incoming.createdAt),
+                resolved = false
+            )
+        )
+
+        affected.orderIds.add(orderId)
+        affected.saleIds.add(existingById.id)
+        existingById.accountId?.let { affected.accountIds.add(it) }
+        incoming.accountId?.let { affected.accountIds.add(it) }
+        existingById.customerId?.let { affected.customerIds.add(it) }
+        incoming.customerId?.let { affected.customerIds.add(it) }
+
+        if (cmp > 0) {
+            recordOriginMeta(SyncTableRegistry.TABLE_SALES, existingById.id, existingMeta)
+            return SingleLineOutcome(false)
+        }
+
+        // Incoming older delivery wins: check rare invoiceNumber collision against a DIFFERENT sale ID
+        var finalWinner = incoming
+        val otherWithSameInv = db.saleDao().getSaleByInvoiceNumber(incoming.invoiceNumber)
+        if (otherWithSameInv != null && otherWithSameInv.id != incoming.id) {
+            val otherMeta = resolveLocalOriginMeta(
+                SyncTableRegistry.TABLE_SALES,
+                otherWithSameInv.id,
+                otherWithSameInv.createdAt
+            )
+            val otherCmp = compareOrigin(incomingMeta, incoming.id, otherMeta, otherWithSameInv.id)
+            if (otherCmp < 0) {
+                val newNum = allocateDeterministicReplacementNumber(
+                    originalNumber = otherWithSameInv.invoiceNumber,
+                    loserDeviceId = otherMeta.deviceId,
+                    deviceIndexByDeviceId = deviceIndexByDeviceId,
+                    isOccupied = { db.saleDao().getSaleByInvoiceNumber(it) != null }
+                )
+                db.saleDao().updateSaleInvoiceNumber(otherWithSameInv.id, newNum)
+                updateSaleNumberReferences(otherWithSameInv.id, otherWithSameInv.invoiceNumber, newNum)
+                affected.saleIds.add(otherWithSameInv.id)
+            } else {
+                val newNum = allocateDeterministicReplacementNumber(
+                    originalNumber = incoming.invoiceNumber,
+                    loserDeviceId = incomingMeta.deviceId,
+                    deviceIndexByDeviceId = deviceIndexByDeviceId,
+                    isOccupied = { db.saleDao().getSaleByInvoiceNumber(it) != null }
+                )
+                finalWinner = incoming.copy(invoiceNumber = newNum)
+            }
+        }
+
+        db.saleDao().updateSale(finalWinner)
+        recordOriginMeta(SyncTableRegistry.TABLE_SALES, finalWinner.id, winnerMeta)
+
+        // Keep linked deterministic customer ledger entry refNumber aligned with winning invoiceNumber
+        val clId = "cl_ord_del_$orderId"
+        val existingCl = queryCustomerLedgerById(clId)
+        if (existingCl != null && existingCl.refNumber != "INV-${finalWinner.invoiceNumber}") {
+            db.customerLedgerDao().insertEntry(existingCl.copy(refNumber = "INV-${finalWinner.invoiceNumber}"))
         }
         return SingleLineOutcome(true)
     }
@@ -1958,7 +2156,7 @@ class SyncLocalApplier(
     }
 
     private fun queryExpenseById(id: String): ExpenseEntity? {
-        db.openHelper.readableDatabase.query("SELECT id, category, amount, accountId, accountName, notes, receiptUri, userId, date FROM expenses WHERE id = ? LIMIT 1", arrayOf(id)).use { c ->
+        db.openHelper.readableDatabase.query("SELECT id, category, amount, accountId, accountName, notes, receiptUri, userId, date, orderId FROM expenses WHERE id = ? LIMIT 1", arrayOf(id)).use { c ->
             if (!c.moveToFirst()) return null
             return ExpenseEntity(
                 id = c.getString(0),
@@ -1969,7 +2167,8 @@ class SyncLocalApplier(
                 notes = c.getString(5),
                 receiptUri = if (c.isNull(6)) null else c.getString(6),
                 userId = c.getString(7),
-                date = c.getLong(8)
+                date = c.getLong(8),
+                orderId = if (c.isNull(9)) null else c.getString(9)
             )
         }
     }

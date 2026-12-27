@@ -1046,6 +1046,9 @@ class CloudSyncManager(
         return try {
             val list = engine.recomputer.verifyConsistency()
             val now = clock()
+            val dupVoidCount = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                com.example.util.IntegrityChecker(engine.db).recordDuplicateVoidConflicts(now)
+            }
             prefs.lastConsistencyCheckMillis = now
             prefs.lastConsistencyCheckIssueCount = list.size
             _state.update {
@@ -1054,10 +1057,15 @@ class CloudSyncManager(
                     lastConsistencyCheckMillis = now,
                     lastConsistencyCheckIssueCount = list.size,
                     isCheckingConsistency = false,
-                    infoMessageAr = if (list.isEmpty()) {
-                        "فحص الاتساق مكتمل: كل الأرصدة والمخزون متطابقة تماماً."
-                    } else {
-                        "فحص الاتساق رصد ${list.size} فرق في الأرصدة أو المخزون."
+                    infoMessageAr = when {
+                        list.isEmpty() && dupVoidCount == 0 ->
+                            "فحص الاتساق مكتمل: كل الأرصدة والمخزون متطابقة تماماً."
+                        list.isEmpty() && dupVoidCount > 0 ->
+                            "الأرصدة متطابقة، لكن تم رصد $dupVoidCount حركة إلغاء قديمة مكررة في تعارضات المزامنة للمراجعة (لم يُحذف شيء تلقائياً)."
+                        dupVoidCount > 0 ->
+                            "فحص الاتساق رصد ${list.size} فرق في الأرصدة/المخزون و$dupVoidCount حركة إلغاء قديمة مكررة للمراجعة."
+                        else ->
+                            "فحص الاتساق رصد ${list.size} فرق في الأرصدة أو المخزون."
                     }
                 )
             }
