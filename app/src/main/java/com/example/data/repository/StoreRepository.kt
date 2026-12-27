@@ -1703,8 +1703,14 @@ class StoreRepository(
     suspend fun getSupplierLedgerSync(supplierId: String) = db.supplierLedgerDao().getLedgerForSupplierSync(supplierId)
 
     // Sales, Purchases, Returns & Void Operations (delegated to StoreSalesReturnsDelegate)
-    suspend fun voidSale(saleId: String, reason: String, currentUser: UserEntity?): String =
-        salesReturnsDelegate.voidSale(saleId, reason, currentUser)
+    suspend fun voidSale(
+        saleId: String,
+        reason: String,
+        currentUser: UserEntity?,
+        depositAction: OrderDepositCancelAction = OrderDepositCancelAction.REFUND_CASH,
+        depositRefundAccountId: String? = null
+    ): String =
+        salesReturnsDelegate.voidSale(saleId, reason, currentUser, depositAction, depositRefundAccountId)
 
     suspend fun voidPurchase(purchaseId: String, reason: String, currentUser: UserEntity?) =
         salesReturnsDelegate.voidPurchase(purchaseId, reason, currentUser)

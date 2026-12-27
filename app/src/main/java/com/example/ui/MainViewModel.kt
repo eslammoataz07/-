@@ -1806,10 +1806,16 @@ class MainViewModel @JvmOverloads constructor(
         }
     }
 
-    fun voidSale(saleId: String, reason: String = "طلب المستخدم", onSuccess: () -> Unit = {}) {
+    fun voidSale(
+        saleId: String,
+        reason: String = "طلب المستخدم",
+        depositAction: OrderDepositCancelAction = OrderDepositCancelAction.REFUND_CASH,
+        depositRefundAccountId: String? = null,
+        onSuccess: () -> Unit = {}
+    ) {
         viewModelScope.launch {
             try {
-                val msg = repository.voidSale(saleId, reason, currentUser.value)
+                val msg = repository.voidSale(saleId, reason, currentUser.value, depositAction, depositRefundAccountId)
                 showMessage(msg.ifBlank { "تم إلغاء الفاتورة وعكس المخزون والحسابات بنجاح" })
                 onSuccess()
             } catch (e: Exception) {

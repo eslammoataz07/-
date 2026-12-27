@@ -88,7 +88,8 @@ data class CloudStoreMeta(
     val keyVersion: Int = 1,
     val latestSnapshotFileId: String? = null,
     val latestSnapshotTime: Long = 0L,
-    val latestSnapshotHlc: String? = null
+    val latestSnapshotHlc: String? = null,
+    val removedDevices: Map<String, Long> = emptyMap()
 ) {
     val isLegacyProtocol: Boolean
         get() = protocolVersion < CURRENT_PROTOCOL_VERSION
@@ -240,6 +241,11 @@ fun translateAuthError(errorCodeOrMessage: String?): CloudAuthErrorTranslation {
         upper.contains("UNSUPPORTED_PROTOCOL_VERSION") -> CloudAuthErrorTranslation(
             code = "UNSUPPORTED_PROTOCOL_VERSION",
             messageAr = "حدّث التطبيق — يوجد جهاز آخر يستخدم إصداراً أحدث من بروتوكول المزامنة. أُوقفت المزامنة على هذا الجهاز لحماية بياناتك."
+        )
+
+        upper.contains("DEVICE_REMOVED_REJOIN_REQUIRED") -> CloudAuthErrorTranslation(
+            code = "DEVICE_REMOVED_REJOIN_REQUIRED",
+            messageAr = "تمت إزالة هذا الجهاز من المتجر بواسطة المدير. للعودة للمزامنة يلزم الانضمام من جديد بكلمة مرور المزامنة."
         )
 
         upper.contains("SAFETY_BACKUP_FAILED") -> CloudAuthErrorTranslation(

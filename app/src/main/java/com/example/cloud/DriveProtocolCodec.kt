@@ -146,6 +146,11 @@ object DriveProtocolCodec {
             put("latestSnapshotFileId", meta.latestSnapshotFileId ?: JSONObject.NULL)
             put("latestSnapshotTime", meta.latestSnapshotTime)
             put("latestSnapshotHlc", meta.latestSnapshotHlc ?: JSONObject.NULL)
+            val removedObj = JSONObject()
+            meta.removedDevices.forEach { (devId, removedAt) ->
+                removedObj.put(devId, removedAt)
+            }
+            put("removedDevices", removedObj)
         }
         return root.toString().toByteArray(Charsets.UTF_8)
     }
@@ -191,7 +196,16 @@ object DriveProtocolCodec {
             keyVersion = root.optInt("keyVersion", 1),
             latestSnapshotFileId = root.optString("latestSnapshotFileId", "").takeIf { it.isNotBlank() && it != "null" },
             latestSnapshotTime = root.optLong("latestSnapshotTime", 0L),
-            latestSnapshotHlc = root.optString("latestSnapshotHlc", "").takeIf { it.isNotBlank() && it != "null" }
+            latestSnapshotHlc = root.optString("latestSnapshotHlc", "").takeIf { it.isNotBlank() && it != "null" },
+            removedDevices = root.optJSONObject("removedDevices")?.let { obj ->
+                val map = LinkedHashMap<String, Long>()
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    if (k.isNotBlank()) map[k] = obj.optLong(k, 0L)
+                }
+                map
+            } ?: emptyMap()
         )
     }
 

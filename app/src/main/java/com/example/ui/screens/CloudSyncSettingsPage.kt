@@ -918,8 +918,13 @@ fun CloudSyncSettingsPage(
                         discrepancies = uiState.consistencyDiscrepancies,
                         isCheckingConsistency = uiState.isCheckingConsistency,
                         isSyncing = uiState.isSyncing,
+                        isAdmin = currentUser?.role == com.example.data.model.UserRole.ADMIN.name,
+                        isRemovingDevice = uiState.isRemovingDevice,
                         onRunConsistencyCheck = {
                             scope.launch { cloudManager.runConsistencyCheck() }
+                        },
+                        onRemoveDevice = { device ->
+                            scope.launch { cloudManager.removeDevice(device.deviceId, currentUser) }
                         }
                     )
                 }
@@ -1457,12 +1462,16 @@ internal fun SyncHealthDashboardCard(
     discrepancies: List<IntegrityDiscrepancy>,
     isCheckingConsistency: Boolean,
     isSyncing: Boolean,
-    onRunConsistencyCheck: () -> Unit
+    onRunConsistencyCheck: () -> Unit,
+    isAdmin: Boolean = false,
+    isRemovingDevice: Boolean = false,
+    onRemoveDevice: ((CloudDevice) -> Unit)? = null
 ) {
     val dateFormat = remember { SimpleDateFormat("yyyy/MM/dd hh:mm a", Locale.US) }
     val formatTs: (Long) -> String = { ts ->
         if (ts > 0L) dateFormat.format(Date(ts)) else "لم تتم بعد"
     }
+    var deviceToRemove by remember { mutableStateOf<CloudDevice?>(null) }
 
     val effectiveDevices = remember(devices, currentDeviceId, currentDeviceName, currentDeviceIndex, currentDeviceLastSyncMillis) {
         val list = devices.toMutableList()
@@ -1640,6 +1649,26 @@ internal fun SyncHealthDashboardCard(
                                         )
                                     }
                                 }
+                                if (isAdmin && !isSelf && onRemoveDevice != null) {
+                                    TextButton(
+                                        onClick = { deviceToRemove = device },
+                                        enabled = !isRemovingDevice && !isSyncing,
+                                        colors = ButtonDefaults.textButtonColors(
+                                            contentColor = MaterialTheme.colorScheme.error
+                                        ),
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("sync_remove_device_btn_${device.deviceId}")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.DeleteOutline,
+                                            contentDescription = "إزالة جهاز ${device.name}",
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("إزالة جهاز", style = MaterialTheme.typography.labelMedium)
+                                    }
+                                }
                             }
                         }
                     }
@@ -1720,6 +1749,57 @@ internal fun SyncHealthDashboardCard(
                 modifier = Modifier.testTag("cloud_sync_version_info")
             )
         }
+    }
+
+    deviceToRemove?.let { target ->
+        AlertDialog(
+            onDismissRequest = { if (!isRemovingDevice) deviceToRemove = null },
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.WarningAmber,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error
+                )
+            },
+            title = {
+                Text(
+                    text = "إزالة جهاز «${target.name}»؟",
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    text = "سيتم إزالة هذا الجهاز من قائمة أجهزة المتجر ومن شرط تنظيف السجلات القديمة حتى لا يوقف باقي الأجهزة. إذا عاد الجهاز لاحقاً سيلزمه الانضمام من جديد بكلمة مرور المزامنة. لن تُحذف أي بيانات تجارية محلية."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        deviceToRemove = null
+                        onRemoveDevice?.invoke(target)
+                    },
+                    enabled = !isRemovingDevice,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    ),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("sync_confirm_remove_device_btn")
+                ) {
+                    Text("إزالة الجهاز", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { deviceToRemove = null },
+                    enabled = !isRemovingDevice,
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
+                    Text("إلغاء")
+                }
+            }
+        )
     }
 }
 

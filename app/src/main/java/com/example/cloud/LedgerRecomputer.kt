@@ -1029,7 +1029,10 @@ class LedgerRecomputer(private val db: AppDatabase) {
                     if (devCmp != 0) devCmp else a.id.compareTo(b.id)
                 }
             }
-            val latestStatus = if (deliveredStatusEvents.isNotEmpty()) {
+            val linkedSaleVoided = (order.saleId ?: statusEvents.firstNotNullOfOrNull { ev ->
+                runCatching { JSONObject(ev.payloadJson).optString("saleId").takeIf(String::isNotBlank) }.getOrNull()
+            })?.let { it in voidedSaleIds } == true
+            val latestStatus = if (deliveredStatusEvents.isNotEmpty() && !linkedSaleVoided) {
                 deliveredStatusEvents.minWithOrNull(deliveredComparator)
             } else {
                 latestByHlc(nonNewStatusEvents) ?: latestByHlc(statusEvents)
@@ -1079,9 +1082,9 @@ class LedgerRecomputer(private val db: AppDatabase) {
                 }
             }
 
-            // Conflict: both DELIVERED (with actual invoice) and CANCELLED occurred on different devices.
+            // Conflict: both DELIVERED (with active actual invoice) and CANCELLED occurred on different devices.
             // DELIVERED wins deterministically above; log conflict with refunded/credited deposit details for admin correction.
-            if (deliveredStatusEvents.isNotEmpty() && cancelledStatusEvents.isNotEmpty()) {
+            if (deliveredStatusEvents.isNotEmpty() && cancelledStatusEvents.isNotEmpty() && !linkedSaleVoided) {
                 val conflictId = "${SyncConflictEntity.TYPE_ORDER_CANCEL_DELIVER_CONFLICT}:$orderId"
                 val existingConflict = db.syncDao().getConflictById(conflictId)
                 if (existingConflict == null || !existingConflict.resolved) {

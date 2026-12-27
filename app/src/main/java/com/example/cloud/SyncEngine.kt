@@ -26,6 +26,8 @@ data class SyncCycleReport(
     val segmentsUploaded: Int = 0,
     val segmentsDownloaded: Int = 0,
     val corruptFilesSkipped: Int = 0,
+    val failedLinesCount: Int = 0,
+    val corruptSegmentWarningAr: String? = null,
     val snapshotCreated: Boolean = false,
     val segmentsGarbageCollected: Int = 0,
     val clockSkewWarningAr: String? = null,
@@ -369,10 +371,13 @@ class SyncEngine(
                 val snapshotLines: List<SyncLogLine> = if (!snapId.isNullOrBlank()) {
                     val snapBytes = retryWithBackoff { transport.downloadFile(accessToken, snapId) }
                     val decrypted = SyncCrypto.decryptEnvelope(derivedKey, snapBytes, expectedKeyVersion = meta.keyVersion)
-                    String(decrypted.plaintext, Charsets.UTF_8)
-                        .lineSequence()
-                        .mapNotNull { SyncLogLine.fromJsonLine(it) }
-                        .toList()
+                    val snapFileName = DriveProtocolCodec.snapshotFileName(meta.latestSnapshotTime)
+                    val parsedSnap = parseLinesLogged(decrypted.plaintext, snapFileName)
+                    if (parsedSnap.failedLineCount > 0) {
+                        val msg = recordCorruptSegmentAlert(snapFileName, parsedSnap.failedLineCount)
+                        throw IllegalStateException("CORRUPT_SEGMENT: $msg")
+                    }
+                    parsedSnap.lines
                 } else {
                     emptyList()
                 }
@@ -419,7 +424,8 @@ class SyncEngine(
                     metaFileId = metaFile.id,
                     currentMeta = meta,
                     keyBytes = derivedKey,
-                    now = now
+                    now = now,
+                    allowRejoinIfRemoved = true
                 )
                 meta = registration.updatedMeta
                 val myIndex = registration.assignedDeviceIndex
@@ -481,6 +487,9 @@ class SyncEngine(
                         report = SyncCycleReport(
                             pulledRecords = applyRes.appliedCount,
                             segmentsDownloaded = deltaBatch.segmentsDownloaded + if (!snapId.isNullOrBlank()) 1 else 0,
+                            corruptFilesSkipped = deltaBatch.corruptFilesSkipped,
+                            failedLinesCount = deltaBatch.failedLinesCount,
+                            corruptSegmentWarningAr = deltaBatch.corruptSegmentWarningAr,
                             clockSkewWarningAr = deltaBatch.clockSkewWarningAr,
                             currentUserInvalidated = applyRes.currentUserInvalidated,
                             deviceIndexAssigned = myIndex,
@@ -659,6 +668,9 @@ class SyncEngine(
                 if (isLegacyForThisEngine(meta)) throw IllegalStateException("LEGACY_PROTOCOL_STORE")
 
                 val myDeviceId = deviceIdProvider()
+                if (myDeviceId in meta.removedDevices) {
+                    throw SecurityException("DEVICE_REMOVED_REJOIN_REQUIRED")
+                }
                 val newSalt = SyncCrypto.generateSalt()
                 val newKey = SyncCrypto.deriveKey(validPass, newSalt)
                 val newVerifier = SyncCrypto.createVerifier(newKey)
@@ -747,12 +759,14 @@ class SyncEngine(
                 if (!snapId.isNullOrBlank()) {
                     val snapBytes = retryWithBackoff { transport.downloadFile(accessToken, snapId) }
                     val decrypted = SyncCrypto.decryptEnvelope(derived, snapBytes, expectedKeyVersion = meta.keyVersion)
-                    val lines = String(decrypted.plaintext, Charsets.UTF_8)
-                        .lineSequence()
-                        .mapNotNull { SyncLogLine.fromJsonLine(it) }
-                        .toList()
+                    val snapFileName = DriveProtocolCodec.snapshotFileName(meta.latestSnapshotTime)
+                    val parsedSnap = parseLinesLogged(decrypted.plaintext, snapFileName)
+                    if (parsedSnap.failedLineCount > 0) {
+                        val msg = recordCorruptSegmentAlert(snapFileName, parsedSnap.failedLineCount)
+                        throw IllegalStateException("CORRUPT_SEGMENT: $msg")
+                    }
                     applier.applyLinesChunked(
-                        lines = lines,
+                        lines = parsedSnap.lines,
                         isSnapshot = true,
                         deviceIndexByDeviceId = meta.devices.associate { it.deviceId to it.deviceIndex }
                     )
@@ -787,6 +801,9 @@ class SyncEngine(
                 }
 
                 val myDeviceId = deviceIdProvider()
+                if (myDeviceId in meta.removedDevices) {
+                    throw SecurityException("DEVICE_REMOVED_REJOIN_REQUIRED")
+                }
                 db.syncDao().setDeviceId(myDeviceId)
 
                 val keyBytes = keyStore.loadKey()
@@ -822,6 +839,9 @@ class SyncEngine(
                 if (pullRes.segmentsDownloaded > 0) {
                     val refreshedMetaBytes = retryWithBackoff { transport.downloadFile(accessToken, metaFile.id) }
                     val refreshedMeta = DriveProtocolCodec.decodeStoreMeta(refreshedMetaBytes)
+                    if (myDeviceId in refreshedMeta.removedDevices) {
+                        throw SecurityException("DEVICE_REMOVED_REJOIN_REQUIRED")
+                    }
                     val postPullReg = registerPeerAndResolveDeviceIndex(
                         accessToken = accessToken,
                         metaFileId = metaFile.id,
@@ -885,6 +905,8 @@ class SyncEngine(
                     segmentsUploaded = pushRes.segmentsUploaded,
                     segmentsDownloaded = pullRes.segmentsDownloaded,
                     corruptFilesSkipped = pullRes.corruptFilesSkipped,
+                    failedLinesCount = pullRes.failedLinesCount,
+                    corruptSegmentWarningAr = pullRes.corruptSegmentWarningAr,
                     snapshotCreated = snapshotCreated,
                     segmentsGarbageCollected = gcCount,
                     clockSkewWarningAr = pullRes.clockSkewWarningAr,
@@ -908,6 +930,9 @@ class SyncEngine(
                     ?: throw IllegalStateException("CLOUD_DATA_DELETED")
                 val meta = DriveProtocolCodec.decodeStoreMeta(retryWithBackoff { transport.downloadFile(accessToken, metaFile.id) })
                 requireSupportedProtocol(meta)
+                if (deviceIdProvider() in meta.removedDevices) {
+                    throw SecurityException("DEVICE_REMOVED_REJOIN_REQUIRED")
+                }
                 val keyBytes = keyStore.loadKey() ?: throw SecurityException("SYNC_PASSWORD_INVALID")
                 recomputer.ensureOpeningMovementsForPrimary(actor)
                 val outcome = createSnapshotAndSafeGc(accessToken, metaFile.id, meta, keyBytes)
@@ -936,20 +961,102 @@ class SyncEngine(
      * 2) يرتّب جميع الأجهزة حتمياً وفق `(registeredAt, deviceId)`.
      * 3) إذا اشترك جهازان في نفس `deviceIndex`، يحتفظ الأقدم بفهرسه، ويحصل الجهاز الأحدث تلقائياً على أصغر فهرس فارغ (0..35).
      */
+    /**
+     * إزالة جهاز من المتجر (للمدير فقط):
+     * - يخرجه من قائمة `devices` حتى لا يعود شرطاً لتنظيف السجلات القديمة (GC).
+     * - يضيفه إلى `removedDevices` حتى لا يُعاد تسجيله صامتاً عند عودته، ويلزمه الانضمام من جديد.
+     * - يحاول حذف ملف حالته `device_<id>.json` دون المساس بسجلاته التاريخية أو البيانات المحلية.
+     */
+    suspend fun removeDevice(
+        accessToken: String,
+        targetDeviceId: String,
+        actor: UserEntity? = null
+    ): Result<CloudStoreMeta> = withContext(Dispatchers.IO) {
+        syncMutex.withLock {
+            runCatching {
+                requireNotPausedForRestore()
+                if (actor != null && actor.role != com.example.data.model.UserRole.ADMIN.name) {
+                    throw SecurityException("إزالة الأجهزة متاحة للمدير فقط")
+                }
+                val trimmedTarget = targetDeviceId.trim()
+                if (trimmedTarget.isBlank()) {
+                    throw IllegalArgumentException("معرّف الجهاز غير صالح")
+                }
+                val myDeviceId = deviceIdProvider()
+                if (trimmedTarget == myDeviceId) {
+                    throw IllegalArgumentException("لا يمكن إزالة هذا الجهاز من هنا — استخدم «فك الربط من هذا الجهاز»")
+                }
+                val metaFile = findFileByExactName(accessToken, DriveProtocolCodec.STORE_META_FILE_NAME)
+                    ?: throw IllegalStateException("CLOUD_DATA_DELETED")
+                val meta = DriveProtocolCodec.decodeStoreMeta(
+                    retryWithBackoff { transport.downloadFile(accessToken, metaFile.id) }
+                )
+                requireSupportedProtocol(meta)
+                if (myDeviceId in meta.removedDevices) {
+                    throw SecurityException("DEVICE_REMOVED_REJOIN_REQUIRED")
+                }
+                val removedDev = meta.findDevice(trimmedTarget)
+                val updatedRemoved = LinkedHashMap(meta.removedDevices)
+                updatedRemoved[trimmedTarget] = clock()
+                val updatedMeta = meta.copy(
+                    devices = meta.devices.filterNot { it.deviceId == trimmedTarget },
+                    removedDevices = updatedRemoved
+                )
+                retryWithBackoff {
+                    transport.uploadFile(
+                        accessToken = accessToken,
+                        name = DriveProtocolCodec.STORE_META_FILE_NAME,
+                        mimeType = DriveProtocolCodec.MIME_JSON,
+                        bytes = DriveProtocolCodec.encodeStoreMeta(updatedMeta),
+                        existingFileId = metaFile.id
+                    )
+                }
+                runCatching {
+                    val stateFile = findFileByExactName(
+                        accessToken,
+                        DriveProtocolCodec.deviceStateFileName(trimmedTarget)
+                    )
+                    if (stateFile != null) {
+                        retryWithBackoff { transport.deleteFile(accessToken, stateFile.id) }
+                    }
+                }
+                val devLabel = removedDev?.name?.takeIf { it.isNotBlank() } ?: trimmedTarget
+                logStore?.append(
+                    table = "devices",
+                    operation = "remove_device",
+                    result = "تمت إزالة الجهاز «$devLabel» ($trimmedTarget) من قائمة الأجهزة وشرط التنظيف"
+                )
+                updatedMeta
+            }
+        }
+    }
+
     private suspend fun registerPeerAndResolveDeviceIndex(
         accessToken: String,
         metaFileId: String,
         currentMeta: CloudStoreMeta,
         keyBytes: ByteArray,
-        now: Long
+        now: Long,
+        allowRejoinIfRemoved: Boolean = false
     ): PeerRegistrationResult {
         val myDeviceId = deviceIdProvider()
         val myDeviceName = deviceNameProvider()
 
-        // 1) Merge peer registry from store_meta.json + all decrypted device_*.json files
+        if (!allowRejoinIfRemoved && myDeviceId in currentMeta.removedDevices) {
+            throw SecurityException("DEVICE_REMOVED_REJOIN_REQUIRED")
+        }
+        val effectiveRemoved = if (allowRejoinIfRemoved && myDeviceId in currentMeta.removedDevices) {
+            LinkedHashMap(currentMeta.removedDevices).apply { remove(myDeviceId) }
+        } else {
+            currentMeta.removedDevices
+        }
+
+        // 1) Merge peer registry from store_meta.json + all decrypted device_*.json files (excluding removedDevices)
         val peerMap = LinkedHashMap<String, CloudDevice>()
         for (dev in currentMeta.devices) {
-            peerMap[dev.deviceId] = dev
+            if (dev.deviceId !in effectiveRemoved) {
+                peerMap[dev.deviceId] = dev
+            }
         }
 
         val stateFiles = listAllFilesWithPrefix(accessToken, DriveProtocolCodec.DEVICE_STATE_PREFIX)
@@ -959,6 +1066,7 @@ class SyncEngine(
                 val bytes = retryWithBackoff { transport.downloadFile(accessToken, file.id) }
                 val dec = SyncCrypto.decryptEnvelope(keyBytes, bytes, expectedKeyVersion = currentMeta.keyVersion)
                 val st = DriveProtocolCodec.decodeRemoteDeviceState(dec.plaintext)
+                if (st.deviceId in effectiveRemoved) return@runCatching
                 decodedRemoteStates.add(st)
                 val existing = peerMap[st.deviceId]
                 val effectiveRegAt = when {
@@ -983,11 +1091,12 @@ class SyncEngine(
         // Stop immediately before touching Drive or local DB if any peer runs a newer unsupported protocol
         requireSupportedProtocol(currentMeta, decodedRemoteStates)
 
-        val existingMe = peerMap[myDeviceId]
+        val wasRemovedAndRejoining = allowRejoinIfRemoved && myDeviceId in currentMeta.removedDevices
+        val existingMe = if (wasRemovedAndRejoining) null else peerMap[myDeviceId]
         val localRegAt = registeredAtProvider()
         val myRegisteredAt = when {
             existingMe != null && existingMe.registeredAt > 0L -> existingMe.registeredAt
-            localRegAt > 0L -> localRegAt
+            !wasRemovedAndRejoining && localRegAt > 0L -> localRegAt
             else -> now
         }
         onRegisteredAtAssigned(myRegisteredAt)
@@ -1018,14 +1127,18 @@ class SyncEngine(
 
         onDeviceIndexAssigned(finalIndex)
 
-        val metaChanged = currentMeta.devices.map {
-            listOf(it.deviceId, it.deviceIndex, it.registeredAt, it.appVersion, it.appVersionCode, it.dbVersion, it.protocolVersion)
-        } != resolvedList.map {
-            listOf(it.deviceId, it.deviceIndex, it.registeredAt, it.appVersion, it.appVersionCode, it.dbVersion, it.protocolVersion)
-        }
+        val metaChanged = currentMeta.removedDevices != effectiveRemoved ||
+            currentMeta.devices.map {
+                listOf(it.deviceId, it.deviceIndex, it.registeredAt, it.appVersion, it.appVersionCode, it.dbVersion, it.protocolVersion)
+            } != resolvedList.map {
+                listOf(it.deviceId, it.deviceIndex, it.registeredAt, it.appVersion, it.appVersionCode, it.dbVersion, it.protocolVersion)
+            }
 
         val updatedMeta = if (metaChanged) {
-            val nextMeta = currentMeta.copy(devices = resolvedList)
+            val nextMeta = currentMeta.copy(
+                devices = resolvedList,
+                removedDevices = effectiveRemoved
+            )
             retryWithBackoff {
                 transport.uploadFile(
                     accessToken = accessToken,
@@ -1055,10 +1168,67 @@ class SyncEngine(
         val pulledRecords: Int,
         val segmentsDownloaded: Int,
         val corruptFilesSkipped: Int,
+        val failedLinesCount: Int,
+        val corruptSegmentWarningAr: String?,
         val clockSkewWarningAr: String?,
         val currentUserInvalidated: Boolean,
         val safetyBackupPath: String? = null
     )
+
+    private data class ParsedLinesResult(
+        val lines: List<SyncLogLine>,
+        val failedLineCount: Int,
+        val firstError: String? = null
+    )
+
+    private fun parseLinesLogged(plaintext: ByteArray, fileName: String): ParsedLinesResult {
+        val lines = ArrayList<SyncLogLine>()
+        var failedCount = 0
+        var firstErr: String? = null
+        String(plaintext, Charsets.UTF_8).lineSequence().forEachIndexed { idx, rawLine ->
+            val trimmed = rawLine.trim()
+            if (trimmed.isEmpty()) return@forEachIndexed
+            try {
+                val parsed = SyncLogLine.fromJsonLine(trimmed)
+                    ?: throw IllegalArgumentException("سطر فارغ بعد التحليل")
+                if (parsed.table.isBlank() || parsed.id.isBlank()) {
+                    throw IllegalArgumentException("حقل table أو id فارغ")
+                }
+                lines.add(parsed)
+            } catch (e: Throwable) {
+                failedCount++
+                val errMsg = e.message?.take(120) ?: e::class.java.simpleName
+                if (firstErr == null) firstErr = "سطر ${idx + 1}: $errMsg"
+                logStore?.append(
+                    table = "sync_segment",
+                    operation = "line_parse_failed",
+                    result = "فشل قراءة السطر ${idx + 1} في الملف $fileName ($errMsg)"
+                )
+            }
+        }
+        return ParsedLinesResult(
+            lines = lines,
+            failedLineCount = failedCount,
+            firstError = firstErr
+        )
+    }
+
+    private suspend fun recordCorruptSegmentAlert(fileName: String, failedLineCount: Int): String {
+        val msg = "تعذّر قراءة $failedLineCount سطر في ملف المزامنة ($fileName). لم يُعتَبر الملف مستلماً بالكامل ولم تُعدّل بياناتك المحلية. راجع سجل المزامنة أو أعد المحاولة."
+        db.syncDao().upsertConflict(
+            SyncConflictEntity(
+                id = "${SyncConflictEntity.TYPE_CORRUPT_SYNC_SEGMENT}:$fileName",
+                type = SyncConflictEntity.TYPE_CORRUPT_SYNC_SEGMENT,
+                entityType = "sync_segment",
+                entityId = fileName,
+                titleAr = "فشل قراءة أسطر في ملف مزامنة",
+                detailsAr = msg,
+                createdAt = clock(),
+                resolved = false
+            )
+        )
+        return msg
+    }
 
     private data class PreparedPullSegment(
         val file: DriveSyncFile,
@@ -1090,6 +1260,9 @@ class SyncEngine(
         val segments: List<SourcedSyncSegment>,
         val maxSeqByDevice: Map<String, Long>,
         val segmentsDownloaded: Int,
+        val corruptFilesSkipped: Int,
+        val failedLinesCount: Int,
+        val corruptSegmentWarningAr: String?,
         val clockSkewWarningAr: String?
     )
 
@@ -1110,9 +1283,14 @@ class SyncEngine(
 
         val segments = ArrayList<SourcedSyncSegment>()
         val maxSeqByDevice = LinkedHashMap<String, Long>()
+        val blockedDevices = mutableSetOf<String>()
         var downloadedCount = 0
+        var corruptFilesSkipped = 0
+        var failedLinesCount = 0
+        var corruptWarningMsg: String? = null
 
         for ((file, remoteDevId, seq) in candidates) {
+            if (remoteDevId in blockedDevices) continue
             val rawBytes = retryWithBackoff { transport.downloadFile(accessToken, file.id) }
             val decrypted = try {
                 SyncCrypto.decryptEnvelope(keyBytes, rawBytes, expectedKeyVersion = meta.keyVersion)
@@ -1127,11 +1305,15 @@ class SyncEngine(
                 maxSeqByDevice[remoteDevId] = maxOf(maxSeqByDevice[remoteDevId] ?: 0L, seq)
                 continue
             }
-            val parsedLines = String(decrypted.plaintext, Charsets.UTF_8)
-                .lineSequence()
-                .mapNotNull { SyncLogLine.fromJsonLine(it) }
-                .toList()
-            segments.add(SourcedSyncSegment(fileName = file.name, lines = parsedLines))
+            val parsedResult = parseLinesLogged(decrypted.plaintext, file.name)
+            if (parsedResult.failedLineCount > 0) {
+                corruptFilesSkipped++
+                failedLinesCount += parsedResult.failedLineCount
+                blockedDevices.add(remoteDevId)
+                corruptWarningMsg = recordCorruptSegmentAlert(file.name, parsedResult.failedLineCount)
+                continue
+            }
+            segments.add(SourcedSyncSegment(fileName = file.name, lines = parsedResult.lines))
             maxSeqByDevice[remoteDevId] = maxOf(maxSeqByDevice[remoteDevId] ?: 0L, seq)
             downloadedCount++
         }
@@ -1140,6 +1322,9 @@ class SyncEngine(
             segments = segments,
             maxSeqByDevice = maxSeqByDevice,
             segmentsDownloaded = downloadedCount,
+            corruptFilesSkipped = corruptFilesSkipped,
+            failedLinesCount = failedLinesCount,
+            corruptSegmentWarningAr = corruptWarningMsg,
             clockSkewWarningAr = null
         )
     }
@@ -1166,6 +1351,8 @@ class SyncEngine(
         var totalPulled = 0
         var downloadedCount = 0
         var corruptCount = 0
+        var failedLinesCount = 0
+        var corruptWarningMsg: String? = null
         var clockSkewMsg: String? = null
         var userInvalidated = false
         val totalAffected = AffectedEntities()
@@ -1205,12 +1392,16 @@ class SyncEngine(
                 continue
             }
 
-            val lines = String(decrypted.plaintext, Charsets.UTF_8)
-                .lineSequence()
-                .mapNotNull { SyncLogLine.fromJsonLine(it) }
-                .toList()
+            val parsedResult = parseLinesLogged(decrypted.plaintext, file.name)
+            if (parsedResult.failedLineCount > 0) {
+                corruptCount++
+                failedLinesCount += parsedResult.failedLineCount
+                blockedDevices.add(remoteDevId)
+                corruptWarningMsg = recordCorruptSegmentAlert(file.name, parsedResult.failedLineCount)
+                continue
+            }
 
-            preparedSegments.add(PreparedPullSegment(file, remoteDevId, seq, lines))
+            preparedSegments.add(PreparedPullSegment(file, remoteDevId, seq, parsedResult.lines))
         }
 
         // Phase 2: If this batch contains a large number of DELETE operations, create & verify a local safety backup FIRST.
@@ -1276,6 +1467,7 @@ class SyncEngine(
             totalAffected.orderIds.addAll(applyRes.affected.orderIds)
 
             setAppliedSeqForDevice(seg.remoteDevId, seg.seq)
+            db.syncDao().resolveConflict("${SyncConflictEntity.TYPE_CORRUPT_SYNC_SEGMENT}:${seg.file.name}")
             lanBridge?.onRemoteLinesPulledFromDrive(seg.remoteDevId, seg.seq, seg.lines)
             downloadedCount++
         }
@@ -1288,6 +1480,8 @@ class SyncEngine(
             pulledRecords = totalPulled,
             segmentsDownloaded = downloadedCount,
             corruptFilesSkipped = corruptCount,
+            failedLinesCount = failedLinesCount,
+            corruptSegmentWarningAr = corruptWarningMsg,
             clockSkewWarningAr = clockSkewMsg,
             currentUserInvalidated = userInvalidated,
             safetyBackupPath = safetyBackupPath
@@ -1525,9 +1719,9 @@ class SyncEngine(
             )
         }
 
-        // Safe Garbage Collection: delete old log_<dev>_<seq>.msync ONLY if ALL peer devices
+        // Safe Garbage Collection: delete old log_<dev>_<seq>.msync ONLY if ALL active (non-removed) peer devices
         // (other than <dev>) have confirmed lastAppliedSeqByDevice[<dev>] >= <seq>.
-        val allPeers = updatedMeta.devices
+        val allPeers = updatedMeta.devices.filterNot { it.deviceId in updatedMeta.removedDevices }
         val deviceStates = mutableMapOf<String, RemoteDeviceState>()
         for (dev in allPeers) {
             val stateFile = findFileByExactName(accessToken, DriveProtocolCodec.deviceStateFileName(dev.deviceId)) ?: continue

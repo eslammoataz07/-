@@ -64,6 +64,7 @@ data class CloudSyncUiState(
     val lastSyncTimestampMillis: Long = 0L,
     val isLoading: Boolean = false,
     val isSyncing: Boolean = false,
+    val isRemovingDevice: Boolean = false,
     val syncProgress: SyncProgress? = null,
     val isOnline: Boolean = true,
     val isWifiConnected: Boolean = true,
@@ -684,6 +685,44 @@ class CloudSyncManager(
     suspend fun signOutAndUnlink(): Result<Unit> = unlinkThisDevice()
 
     /**
+     * إزالة جهاز آخر من قائمة الأجهزة (للمدير فقط):
+     * يخرجه من شرط التنظيف (GC) ويلزمه الانضمام من جديد إذا عاد لاحقاً.
+     */
+    suspend fun removeDevice(targetDeviceId: String, actor: UserEntity?): Result<CloudStoreMeta> {
+        if (actor?.role != com.example.data.model.UserRole.ADMIN.name) {
+            val err = SecurityException("إزالة الأجهزة متاحة للمدير فقط")
+            recordFailure(err)
+            return Result.failure(err)
+        }
+        val engine = syncEngine ?: return Result.failure(IllegalStateException("SYNC_ENGINE_NOT_READY"))
+        val token = obtainAccessToken(allowInteractive = true)
+            ?: return Result.failure(IllegalStateException("REAUTH_REQUIRED"))
+        _state.update { it.copy(isRemovingDevice = true, errorCode = null, errorMessageAr = null, infoMessageAr = null) }
+        val res = engine.removeDevice(
+            accessToken = token,
+            targetDeviceId = targetDeviceId,
+            actor = actor
+        )
+        return if (res.isSuccess) {
+            val updatedMeta = res.getOrThrow()
+            _state.update {
+                it.copy(
+                    isRemovingDevice = false,
+                    storeMeta = updatedMeta,
+                    remoteInspection = RemoteStoreInspection.ActiveStore(updatedMeta),
+                    devices = updatedMeta.devices,
+                    infoMessageAr = "تمت إزالة الجهاز من المزامنة وإخراجه من شرط التنظيف. لو عاد لاحقاً سيلزمه الانضمام من جديد."
+                )
+            }
+            Result.success(updatedMeta)
+        } else {
+            _state.update { it.copy(isRemovingDevice = false) }
+            recordFailure(res.exceptionOrNull())
+            res
+        }
+    }
+
+    /**
      * حذف بيانات المزامنة من Google Drive فقط ثم فك ربط هذا الجهاز (البيانات المحلية تبقى كما هي).
      * تتوقف باقي الأجهزة المرتبطة تلقائياً برسالة «تم حذف بيانات المزامنة من Google Drive».
      */
@@ -868,6 +907,10 @@ class CloudSyncManager(
             clearAuthFailureStateAndCancelNotification()
 
             val safetyNote = report.safetyBackupPath?.let { "\nتم حفظ نسخة أمان محلية تلقائياً في:\n$it" }.orEmpty()
+            val corruptWarn = report.corruptSegmentWarningAr?.takeIf { it.isNotBlank() }
+                ?: if (report.failedLinesCount > 0 || report.corruptFilesSkipped > 0) {
+                    "تعذّر قراءة بعض أسطر ملفات المزامنة (${report.corruptFilesSkipped} ملف). لم تُعتَبر مستلمة بالكامل — راجع سجل المزامنة أو التعارضات."
+                } else null
             _state.update {
                 it.copy(
                     storeMeta = meta ?: it.storeMeta,
@@ -887,9 +930,12 @@ class CloudSyncManager(
                     needsSyncPasswordRotation = false,
                     lastSafetyBackupPath = report.safetyBackupPath ?: it.lastSafetyBackupPath,
                     lastSyncTimestampMillis = now,
-                    lastSyncLabelAr = formatSyncTimeLabel(now, prefs.lastSyncStatus),
+                    lastSyncLabelAr = formatSyncTimeLabel(now, if (corruptWarn != null) "تحذير: ملف غير مكتمل" else prefs.lastSyncStatus),
                     clockSkewWarningAr = report.clockSkewWarningAr,
+                    errorCode = if (corruptWarn != null) "CORRUPT_SEGMENT" else it.errorCode,
+                    errorMessageAr = corruptWarn ?: it.errorMessageAr,
                     infoMessageAr = when {
+                        corruptWarn != null -> null
                         report.safetyBackupPath != null ->
                             "اكتملت المزامنة (رفع ${report.pushedRecords} / سحب ${report.pulledRecords}).$safetyNote"
                         manual ->
@@ -905,12 +951,36 @@ class CloudSyncManager(
             val msg = err?.message.orEmpty().uppercase()
             if (msg.contains("CLOUD_DATA_DELETED") || msg.contains("STORE_DELETED_FROM_DRIVE")) {
                 handleCloudDataDeletedOnDrive()
+            } else if (msg.contains("DEVICE_REMOVED_REJOIN_REQUIRED")) {
+                handleDeviceRemovedFromStore()
             } else if (msg.contains("SYNC_KEY_ROTATED")) {
                 _state.update { it.copy(needsSyncPasswordRotation = true) }
             }
             recordFailure(err)
             Result.failure(err ?: IllegalStateException("SYNC_FAILED"))
         }
+    }
+
+    private fun handleDeviceRemovedFromStore() {
+        debounceSyncJob?.cancel()
+        stopForegroundSync()
+        keyStore.clear()
+        prefs.autoSyncEnabled = false
+        prefs.linkedStoreId = null
+        prefs.lastErrorCode = "DEVICE_REMOVED_REJOIN_REQUIRED"
+        prefs.lastErrorArabic = "تمت إزالة هذا الجهاز من المتجر بواسطة المدير. للعودة للمزامنة يلزم الانضمام من جديد بكلمة مرور المزامنة."
+        updatePeriodicSyncSchedule()
+        _state.update {
+            it.copy(
+                isCurrentDeviceRegistered = false,
+                autoSyncEnabled = false,
+                isSyncing = false,
+                syncProgress = null,
+                errorCode = "DEVICE_REMOVED_REJOIN_REQUIRED",
+                errorMessageAr = prefs.lastErrorArabic
+            )
+        }
+        logStore.append("devices", "device_removed_self", "تمت إزالة هذا الجهاز من المتجر — أُوقفت المزامنة حتى إعادة الانضمام")
     }
 
     private fun handleCloudDataDeletedOnDrive() {
@@ -989,7 +1059,11 @@ class CloudSyncManager(
                 }
                 is RemoteStoreInspection.ActiveStore -> {
                     val meta = insp.meta
-                    val myEntry = meta.findDevice(deviceIdentity.deviceId)
+                    val wasRemoved = deviceIdentity.deviceId in meta.removedDevices
+                    if (wasRemoved) {
+                        handleDeviceRemovedFromStore()
+                    }
+                    val myEntry = if (wasRemoved) null else meta.findDevice(deviceIdentity.deviceId)
                     if (myEntry != null) {
                         deviceIdentity.deviceIndex = myEntry.deviceIndex
                     }

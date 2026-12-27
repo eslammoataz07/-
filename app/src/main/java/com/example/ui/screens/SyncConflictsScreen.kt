@@ -256,6 +256,17 @@ fun presentSyncConflict(conflict: SyncConflictEntity): ConflictPresentation {
             isCritical = false
         )
 
+        SyncConflictEntity.TYPE_CORRUPT_SYNC_SEGMENT -> ConflictPresentation(
+            titleAr = fallbackTitle,
+            whatHappenedAr = details.ifBlank {
+                "فشل قراءة سطر أو أكثر داخل ملف مزامنة، ولم يُعتَبر الملف مستلماً بالكامل."
+            },
+            suggestionAr = "تم تسجيل الخطأ في سجل المزامنة ولم يُحذف أي شيء محلياً. أعد المحاولة لاحقاً أو شارك سجل المزامنة للدعم الفني.",
+            actionLabelAr = null,
+            actionTarget = ConflictActionTarget.NONE,
+            isCritical = true
+        )
+
         else -> ConflictPresentation(
             titleAr = fallbackTitle,
             whatHappenedAr = details.ifBlank { "تم اكتشاف اختلاف بين بيانات الأجهزة أثناء المزامنة." },

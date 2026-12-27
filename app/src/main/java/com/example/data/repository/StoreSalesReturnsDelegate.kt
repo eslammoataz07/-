@@ -22,13 +22,50 @@ internal class StoreSalesReturnsDelegate(
     private val repo: StoreRepository
 ) {
     // Void Sale (إلغاء فاتورة البيع مع عكس المخزون والأموال)
-    suspend fun voidSale(saleId: String, reason: String, currentUser: UserEntity?): String = db.withTransaction {
+    suspend fun voidSale(
+        saleId: String,
+        reason: String,
+        currentUser: UserEntity?,
+        depositAction: OrderDepositCancelAction = OrderDepositCancelAction.REFUND_CASH,
+        depositRefundAccountId: String? = null
+    ): String = db.withTransaction {
         repo.requireAuthorizedActor(currentUser, Permissions.SALES_VOID, "إلغاء فاتورة بيع")
         val sale = db.saleDao().getSaleById(saleId) ?: return@withTransaction ""
         if (sale.status == SaleStatus.VOIDED.name) return@withTransaction ""
         if (sale.status != SaleStatus.COMPLETED.name || sale.returnedAmount > 0.0) {
             throw IllegalStateException("لا يمكن إلغاء فاتورة تم عمل مرتجع لها جزئياً أو كلياً")
         }
+
+        val linkedOrder = db.orderDao().getOrderBySaleId(sale.id)
+        val appliedDepositAmount = if (
+            linkedOrder != null &&
+            linkedOrder.depositResolution == "APPLIED" &&
+            !linkedOrder.depositTxId.isNullOrBlank() &&
+            round2(linkedOrder.depositAmount.coerceAtLeast(0.0)) > 0.0
+        ) {
+            round2(linkedOrder.depositAmount.coerceAtLeast(0.0))
+        } else {
+            0.0
+        }
+        val hasAppliedOrderDeposit = linkedOrder != null && appliedDepositAmount > 0.0
+
+        val depositRefundAccount = if (hasAppliedOrderDeposit && depositAction == OrderDepositCancelAction.REFUND_CASH) {
+            val targetAccId = depositRefundAccountId?.trim()?.takeIf { it.isNotEmpty() }
+                ?: linkedOrder!!.depositAccountId?.trim()?.takeIf { it.isNotEmpty() }
+                ?: sale.accountId?.trim()?.takeIf { it.isNotEmpty() }
+                ?: throw IllegalArgumentException("يرجى اختيار الحساب الذي سيتم رد العربون منه")
+            db.accountDao().getAccountById(targetAccId)
+                ?: throw IllegalArgumentException("حساب رد العربون غير موجود")
+        } else null
+
+        val depositCreditCustomerId = if (hasAppliedOrderDeposit && depositAction == OrderDepositCancelAction.CUSTOMER_CREDIT) {
+            val custId = linkedOrder!!.customerId?.trim()?.takeIf { it.isNotEmpty() }
+                ?: sale.customerId?.trim()?.takeIf { it.isNotEmpty() }
+                ?: throw IllegalStateException("لا يمكن تحويل العربون كرصيد للعميل لأن الطلب غير مرتبط بعميل مسجل")
+            db.customerDao().getCustomerById(custId)
+                ?: throw IllegalStateException("العميل المرتبط بالطلب غير موجود لتحويل العربون لرصيده")
+            custId
+        } else null
 
         val saleLedgerEntry = if (!sale.customerId.isNullOrBlank()) {
             db.customerLedgerDao().getLedgerForCustomerSync(sale.customerId)
@@ -48,7 +85,7 @@ internal class StoreSalesReturnsDelegate(
         }
 
         val salePaymentTxs = db.accountDao().getTransactionsByReference(TransactionType.SALE_PAYMENT.name, sale.id)
-        if (salePaymentTxs.isEmpty() && originalPaidAtSale > 0.0 && sale.accountId.isNullOrBlank()) {
+        if (salePaymentTxs.isEmpty() && !hasAppliedOrderDeposit && originalPaidAtSale > 0.0 && sale.accountId.isNullOrBlank()) {
             throw IllegalArgumentException("لا يمكن إلغاء فاتورة مدفوعة بدون تحديد الخزينة أو الحساب المرتبط بها")
         }
 
@@ -125,7 +162,7 @@ internal class StoreSalesReturnsDelegate(
                     )
                 }
             }
-        } else if (originalPaidAtSale > 0.0 && !sale.accountId.isNullOrBlank()) {
+        } else if (!hasAppliedOrderDeposit && originalPaidAtSale > 0.0 && !sale.accountId.isNullOrBlank()) {
             db.accountDao().adjustAccountBalance(sale.accountId, -originalPaidAtSale)
             val fallbackMethod = com.example.util.SplitPaymentCalculator.cleanSingleMethodLabel(sale.paymentMethod, "نقدي")
             db.accountDao().insertTransaction(
@@ -142,6 +179,62 @@ internal class StoreSalesReturnsDelegate(
                     userId = currentUser?.id ?: ""
                 )
             )
+        }
+
+        // 2b. Reverse or convert APPLIED deposit on linked order (deterministic IDs match order cancellation)
+        var orderDepositSummary = ""
+        var updatedOrderDepositResolution = linkedOrder?.depositResolution.orEmpty()
+        var updatedOrderPaymentStatus = linkedOrder?.paymentStatus.orEmpty()
+        if (hasAppliedOrderDeposit && linkedOrder != null) {
+            when (depositAction) {
+                OrderDepositCancelAction.REFUND_CASH -> {
+                    val refundAcc = depositRefundAccount!!
+                    val refundTxId = "tx_ord_dep_ref_${linkedOrder.id}"
+                    if (db.accountDao().getTransactionById(refundTxId) == null) {
+                        db.accountDao().adjustAccountBalance(refundAcc.id, -appliedDepositAmount)
+                        db.accountDao().insertTransaction(
+                            FinancialTransactionEntity(
+                                id = refundTxId,
+                                accountId = refundAcc.id,
+                                type = TransactionType.SALE_RETURN_REFUND.name,
+                                amount = appliedDepositAmount,
+                                referenceId = linkedOrder.id,
+                                referenceNumber = "VOID-INV-${sale.invoiceNumber}",
+                                category = "رد عربون لإلغاء فاتورة طلب",
+                                paymentMethod = "رد عربون",
+                                notes = "رد عربون طلب #${linkedOrder.orderNumber} لإلغاء فاتورة #${sale.invoiceNumber} - $reason",
+                                userId = currentUser?.id ?: ""
+                            )
+                        )
+                    }
+                    updatedOrderDepositResolution = "REFUNDED"
+                    updatedOrderPaymentStatus = "REFUNDED"
+                    orderDepositSummary = "تم رد العربون ($appliedDepositAmount ج.م) من حساب «${refundAcc.name}»"
+                }
+                OrderDepositCancelAction.CUSTOMER_CREDIT -> {
+                    val custId = depositCreditCustomerId!!
+                    val creditEntryId = "cl_ord_dep_cr_${linkedOrder.id}"
+                    val existingCredit = db.customerLedgerDao()
+                        .getLedgerForCustomerSync(custId)
+                        .any { it.id == creditEntryId }
+                    if (!existingCredit) {
+                        repo.postCustomerEntry(
+                            customerId = custId,
+                            type = CustomerLedgerType.RETURN_CREDIT.name,
+                            debit = 0.0,
+                            credit = appliedDepositAmount,
+                            refId = linkedOrder.id,
+                            refNumber = "VOID-INV-${sale.invoiceNumber}",
+                            userId = currentUser?.id ?: "",
+                            notes = "تحويل عربون طلب #${linkedOrder.orderNumber} إلى رصيد للعميل لإلغاء فاتورة #${sale.invoiceNumber} - $reason",
+                            id = creditEntryId
+                        )
+                    }
+                    updatedOrderDepositResolution = "CREDITED"
+                    updatedOrderPaymentStatus = "CREDITED"
+                    orderDepositSummary = "تم تحويل العربون ($appliedDepositAmount ج.م) إلى رصيد للعميل"
+                }
+            }
         }
 
         // 3. Reverse customer debt via ledger (original debt at sale; subsequent payments remain as credit)
@@ -162,11 +255,28 @@ internal class StoreSalesReturnsDelegate(
         // 4. Mark sale as VOIDED
         db.saleDao().updateSale(sale.copy(status = SaleStatus.VOIDED.name, notes = "${sale.notes} [ملغاة: $reason]"))
 
+        // 4b. Update linked order status & deposit resolution
+        if (linkedOrder != null) {
+            db.orderDao().updateOrder(
+                linkedOrder.copy(
+                    status = OrderStatus.CANCELLED.name,
+                    paymentStatus = updatedOrderPaymentStatus.ifBlank { linkedOrder.paymentStatus },
+                    depositResolution = updatedOrderDepositResolution,
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+        }
+
         val paidAfterSale = round2(maxOf(0.0, sale.paidAmount - originalPaidAtSale))
-        val resultMessage = if (paidAfterSale > 0.0) {
+        val baseMessage = if (paidAfterSale > 0.0) {
             "تم الإلغاء، وما سدده العميل بعد البيع ($paidAfterSale) أصبح رصيداً دائناً له"
         } else {
             "تم إلغاء الفاتورة وعكس المخزون والحسابات بنجاح"
+        }
+        val resultMessage = if (orderDepositSummary.isNotBlank()) {
+            "$baseMessage • $orderDepositSummary"
+        } else {
+            baseMessage
         }
 
         // 5. Audit log
@@ -176,7 +286,7 @@ internal class StoreSalesReturnsDelegate(
                 userName = currentUser?.fullName ?: "النظام",
                 action = "إلغاء فاتورة بيع",
                 details = "إلغاء فاتورة #${sale.invoiceNumber} بقيمة ${sale.finalAmount} ج.م - السبب: $reason" +
-                        if (paidAfterSale > 0.0) " - $resultMessage" else ""
+                        if (paidAfterSale > 0.0 || orderDepositSummary.isNotBlank()) " - $resultMessage" else ""
             )
         )
 
