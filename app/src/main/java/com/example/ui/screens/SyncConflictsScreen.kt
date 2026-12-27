@@ -190,6 +190,17 @@ fun presentSyncConflict(conflict: SyncConflictEntity): ConflictPresentation {
             isCritical = true
         )
 
+        SyncConflictEntity.TYPE_FALSE_DUP_DELIVERY_REVERSAL -> ConflictPresentation(
+            titleAr = fallbackTitle,
+            whatHappenedAr = details.ifBlank {
+                "وُجدت قيود عكسية خاطئة (_rev_) لنفس الطلب رغم عدم وجود دليل فعلي على تسليم مكرر (بسبب الانضمام من لقطة قديمة بدون originHlc)."
+            },
+            suggestionAr = "لم يتم حذف أي حركة أو قيد. اضغط «تصحيح القيود العكسية الخاطئة» لتسجيل قيود تصحيح حتمية (_rev_corr_) واستعادة الأرصدة الصحيحة.",
+            actionLabelAr = "فتح الطلبات",
+            actionTarget = ConflictActionTarget.ORDERS,
+            isCritical = true
+        )
+
         SyncConflictEntity.TYPE_ORDER_EDIT_STATUS_CONFLICT,
         SyncConflictEntity.TYPE_ORDER_CONCURRENT_EDIT,
         SyncConflictEntity.TYPE_SHIPMENT_CONFLICT -> ConflictPresentation(
@@ -447,6 +458,12 @@ fun SyncConflictsScreen(
                     onSkipCorruptClick = {
                         corruptSegmentToSkip = conflict
                     },
+                    showFixFalseRevButton = isAdmin &&
+                        !conflict.resolved &&
+                        conflict.type == SyncConflictEntity.TYPE_FALSE_DUP_DELIVERY_REVERSAL,
+                    onFixFalseRevClick = {
+                        viewModel.correctFalseDuplicateDeliveryReversals(conflict.entityId)
+                    },
                     onActionClick = {
                         if (presentation.actionTarget != ConflictActionTarget.NONE) {
                             onNavigateToTarget(presentation.actionTarget)
@@ -523,6 +540,8 @@ private fun SyncConflictCard(
     onKeepCustomerCreditClick: () -> Unit = {},
     showSkipCorruptButton: Boolean = false,
     onSkipCorruptClick: () -> Unit = {},
+    showFixFalseRevButton: Boolean = false,
+    onFixFalseRevClick: () -> Unit = {},
     onActionClick: () -> Unit,
     onMarkReviewed: () -> Unit
 ) {
@@ -677,6 +696,23 @@ private fun SyncConflictCard(
                         .testTag("conflict_skip_corrupt_btn_${conflict.id}")
                 ) {
                     Text("تخطي الملف التالف", fontWeight = FontWeight.Bold)
+                }
+            }
+
+            // Optional admin correction button for legacy false duplicate-delivery _rev_ entries
+            if (showFixFalseRevButton) {
+                Button(
+                    onClick = onFixFalseRevClick,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("conflict_fix_false_rev_btn_${conflict.id}")
+                ) {
+                    Text("تصحيح القيود العكسية الخاطئة", fontWeight = FontWeight.Bold)
                 }
             }
 

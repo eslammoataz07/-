@@ -330,11 +330,21 @@ class SyncLocalApplier(
                     }
                 SyncTableRegistry.TABLE_FINANCIAL_TRANSACTIONS ->
                     db.accountDao().getAllTransactions().first().forEach {
-                        lines.add(SyncLogLine(spec.tableName, it.id, "UPSERT", hlc, deviceId, it.date, FullSyncCodec.encodeFinancialTransaction(it)))
+                        if (isOrderDeliveryTxId(it.id)) {
+                            val (oHlc, oDev) = loadOriginMetaForExport(SyncTableRegistry.TABLE_FINANCIAL_TRANSACTIONS, it.id, it.date, deviceId)
+                            lines.add(SyncLogLine(spec.tableName, it.id, "UPSERT", hlc, oDev, it.date, FullSyncCodec.encodeFinancialTransaction(it), originHlc = oHlc))
+                        } else {
+                            lines.add(SyncLogLine(spec.tableName, it.id, "UPSERT", hlc, deviceId, it.date, FullSyncCodec.encodeFinancialTransaction(it)))
+                        }
                     }
                 SyncTableRegistry.TABLE_CUSTOMER_LEDGER ->
                     db.customerLedgerDao().getAllEntriesSync().forEach {
-                        lines.add(SyncLogLine(spec.tableName, it.id, "UPSERT", hlc, deviceId, it.date, FullSyncCodec.encodeCustomerLedger(it)))
+                        if (isOrderDeliveryLedgerId(it.id)) {
+                            val (oHlc, oDev) = loadOriginMetaForExport(SyncTableRegistry.TABLE_CUSTOMER_LEDGER, it.id, it.date, deviceId)
+                            lines.add(SyncLogLine(spec.tableName, it.id, "UPSERT", hlc, oDev, it.date, FullSyncCodec.encodeCustomerLedger(it), originHlc = oHlc))
+                        } else {
+                            lines.add(SyncLogLine(spec.tableName, it.id, "UPSERT", hlc, deviceId, it.date, FullSyncCodec.encodeCustomerLedger(it)))
+                        }
                     }
                 SyncTableRegistry.TABLE_SUPPLIER_LEDGER ->
                     db.supplierLedgerDao().getAllEntriesSync().forEach {
@@ -342,7 +352,12 @@ class SyncLocalApplier(
                     }
                 SyncTableRegistry.TABLE_EXPENSES ->
                     db.expenseDao().getAllExpenses().first().forEach {
-                        lines.add(SyncLogLine(spec.tableName, it.id, "UPSERT", hlc, deviceId, it.date, FullSyncCodec.encodeExpense(it)))
+                        if (isOrderShipExpenseId(it.id)) {
+                            val (oHlc, oDev) = loadOriginMetaForExport(SyncTableRegistry.TABLE_EXPENSES, it.id, it.date, deviceId)
+                            lines.add(SyncLogLine(spec.tableName, it.id, "UPSERT", hlc, oDev, it.date, FullSyncCodec.encodeExpense(it), originHlc = oHlc))
+                        } else {
+                            lines.add(SyncLogLine(spec.tableName, it.id, "UPSERT", hlc, deviceId, it.date, FullSyncCodec.encodeExpense(it)))
+                        }
                     }
                 SyncTableRegistry.TABLE_INCOMES ->
                     db.incomeDao().getAllIncomes().first().forEach {
@@ -932,7 +947,7 @@ class SyncLocalApplier(
 
             SyncTableRegistry.TABLE_FINANCIAL_TRANSACTIONS -> {
                 val existing = queryFinancialTransactionById(line.id)
-                val isOrderDeliveryTx = line.id.startsWith("tx_ord_del_") || line.id.startsWith("tx_ord_ship_")
+                val isOrderDeliveryTx = isOrderDeliveryTxId(line.id)
                 val raw = FullSyncCodec.decodeFinancialTransaction(payload)
                 val incomingMeta = if (isOrderDeliveryTx) resolveIncomingOriginMeta(line, raw.date) else null
                 if (existing != null) {
@@ -990,12 +1005,20 @@ class SyncLocalApplier(
                 }
                 affected.accountIds.add(decoded.accountId)
                 decoded.targetAccountId?.let { affected.accountIds.add(it) }
-                if (line.id.startsWith("tx_ord_dep_ref_")) {
+                if (isOrderDepositRefundTxId(line.id)) {
                     val ordId = decoded.referenceId?.takeIf { it.isNotBlank() }
                         ?: line.id.removePrefix("tx_ord_dep_ref_").takeIf { it.isNotBlank() }
                     ordId?.let { affected.orderIds.add(it) }
+                } else if (line.id.startsWith("tx_ord_del_rev_corr_")) {
+                    line.id.removePrefix("tx_ord_del_rev_corr_").takeIf { it.isNotBlank() }?.let { affected.orderIds.add(it) }
+                } else if (line.id.startsWith("tx_ord_del_rev_")) {
+                    line.id.removePrefix("tx_ord_del_rev_").takeIf { it.isNotBlank() }?.let { affected.orderIds.add(it) }
                 } else if (line.id.startsWith("tx_ord_del_")) {
                     line.id.removePrefix("tx_ord_del_").takeIf { it.isNotBlank() }?.let { affected.orderIds.add(it) }
+                } else if (line.id.startsWith("tx_ord_ship_rev_corr_")) {
+                    line.id.removePrefix("tx_ord_ship_rev_corr_").takeIf { it.isNotBlank() }?.let { affected.orderIds.add(it) }
+                } else if (line.id.startsWith("tx_ord_ship_rev_")) {
+                    line.id.removePrefix("tx_ord_ship_rev_").takeIf { it.isNotBlank() }?.let { affected.orderIds.add(it) }
                 } else if (line.id.startsWith("tx_ord_ship_")) {
                     line.id.removePrefix("tx_ord_ship_").takeIf { it.isNotBlank() }?.let { affected.orderIds.add(it) }
                 }
@@ -1004,7 +1027,7 @@ class SyncLocalApplier(
 
             SyncTableRegistry.TABLE_CUSTOMER_LEDGER -> {
                 val existing = queryCustomerLedgerById(line.id)
-                val isOrderDeliveryLedger = line.id.startsWith("cl_ord_del_")
+                val isOrderDeliveryLedger = isOrderDeliveryLedgerId(line.id)
                 val raw = FullSyncCodec.decodeCustomerLedger(payload)
                 val incomingMeta = if (isOrderDeliveryLedger) resolveIncomingOriginMeta(line, raw.date) else null
                 if (existing != null) {
@@ -1039,10 +1062,14 @@ class SyncLocalApplier(
                 }
                 affected.customerIds.add(decoded.customerId)
                 decoded.refId?.let { affected.saleIds.add(it) }
-                if (line.id.startsWith("cl_ord_dep_cr_")) {
+                if (isOrderDepositCreditLedgerId(line.id)) {
                     val ordId = decoded.refId?.takeIf { it.isNotBlank() }
                         ?: line.id.removePrefix("cl_ord_dep_cr_").takeIf { it.isNotBlank() }
                     ordId?.let { affected.orderIds.add(it) }
+                } else if (line.id.startsWith("cl_ord_del_rev_corr_")) {
+                    line.id.removePrefix("cl_ord_del_rev_corr_").takeIf { it.isNotBlank() }?.let { affected.orderIds.add(it) }
+                } else if (line.id.startsWith("cl_ord_del_rev_")) {
+                    line.id.removePrefix("cl_ord_del_rev_").takeIf { it.isNotBlank() }?.let { affected.orderIds.add(it) }
                 } else if (line.id.startsWith("cl_ord_del_")) {
                     line.id.removePrefix("cl_ord_del_").takeIf { it.isNotBlank() }?.let { affected.orderIds.add(it) }
                 }
@@ -1063,7 +1090,7 @@ class SyncLocalApplier(
 
             SyncTableRegistry.TABLE_EXPENSES -> {
                 val existing = queryExpenseById(line.id)
-                val isOrderShipExpense = line.id.startsWith("exp_ord_ship_")
+                val isOrderShipExpense = isOrderShipExpenseId(line.id)
                 val decoded = FullSyncCodec.decodeExpense(payload)
                 val incomingMeta = if (isOrderShipExpense) resolveIncomingOriginMeta(line, decoded.date) else null
                 if (existing != null) {
@@ -1088,7 +1115,15 @@ class SyncLocalApplier(
                     recordOriginMeta(SyncTableRegistry.TABLE_EXPENSES, decoded.id, incomingMeta)
                 }
                 if (decoded.accountId.isNotBlank()) affected.accountIds.add(decoded.accountId)
-                if (line.id.startsWith("exp_ord_ship_")) {
+                if (line.id.startsWith("exp_ord_ship_rev_corr_")) {
+                    val ordId = decoded.orderId?.takeIf { it.isNotBlank() }
+                        ?: line.id.removePrefix("exp_ord_ship_rev_corr_").takeIf { it.isNotBlank() }
+                    ordId?.let { affected.orderIds.add(it) }
+                } else if (line.id.startsWith("exp_ord_ship_rev_")) {
+                    val ordId = decoded.orderId?.takeIf { it.isNotBlank() }
+                        ?: line.id.removePrefix("exp_ord_ship_rev_").takeIf { it.isNotBlank() }
+                    ordId?.let { affected.orderIds.add(it) }
+                } else if (isOrderShipExpense) {
                     val ordId = decoded.orderId?.takeIf { it.isNotBlank() }
                         ?: line.id.removePrefix("exp_ord_ship_").takeIf { it.isNotBlank() }
                     ordId?.let { affected.orderIds.add(it) }
@@ -2327,5 +2362,21 @@ class SyncLocalApplier(
         const val ORIGIN_META_PREFIX = "meta_"
         const val RENUM_SALE_PREFIX = "renum_sales:"
         const val RENUM_RET_REF_PREFIX = "renum_ret_ref:"
+
+        fun isOrderDeliveryTxId(id: String): Boolean =
+            (id.startsWith("tx_ord_del_") && !id.startsWith("tx_ord_del_rev_")) ||
+                (id.startsWith("tx_ord_ship_") && !id.startsWith("tx_ord_ship_rev_"))
+
+        fun isOrderDeliveryLedgerId(id: String): Boolean =
+            id.startsWith("cl_ord_del_") && !id.startsWith("cl_ord_del_rev_")
+
+        fun isOrderShipExpenseId(id: String): Boolean =
+            id.startsWith("exp_ord_ship_") && !id.startsWith("exp_ord_ship_rev_")
+
+        fun isOrderDepositRefundTxId(id: String): Boolean =
+            id.startsWith("tx_ord_dep_ref_") && !id.startsWith("tx_ord_dep_ref_corr_")
+
+        fun isOrderDepositCreditLedgerId(id: String): Boolean =
+            id.startsWith("cl_ord_dep_cr_") && !id.startsWith("cl_ord_dep_cr_corr_")
     }
 }

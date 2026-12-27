@@ -1780,4 +1780,163 @@ internal class StoreOrdersDelegate(
         )
         summary
     }
+
+    /**
+     * تصحيح القيود العكسية الخاطئة (`_rev_`) التي نتجت عن الانضمام من لقطة قديمة بدون `originHlc`.
+     * لا يحذف أي حركة أو قيد — يسجل قيود تصحيح حتمية (`_rev_corr_`) تعيد الأرصدة والمصروفات لوضعها الصحيح.
+     */
+    suspend fun correctFalseDuplicateDeliveryReversals(
+        orderId: String,
+        currentUser: UserEntity?
+    ): String = db.withTransaction {
+        val actor = repo.requireAuthorizedActor(
+            currentUser,
+            Permissions.ORDERS_MANAGE,
+            "تصحيح قيود عكسية خاطئة لتسليم طلب"
+        )
+        if (actor.role != UserRole.ADMIN.name) {
+            throw SecurityException("تصحيح القيود العكسية الخاطئة متاح للمدير فقط")
+        }
+        val order = db.orderDao().getOrderById(orderId)
+        val orderNumLabel = order?.orderNumber?.let { com.example.util.InvoiceNumbering.format(it) } ?: orderId
+        val refNum = order?.let { "CORR-REV-ORD-${it.orderNumber}" } ?: "CORR-REV-$orderId"
+
+        val hasDupMeta = !db.syncDao().getStateValue("dup_ord_del_meta:$orderId").isNullOrBlank()
+        val deliveredDevices = db.syncDao()
+            .getEventsForTarget(orderId, SyncEventEntity.TYPE_ORDER_STATUS)
+            .filter { ev ->
+                runCatching { org.json.JSONObject(ev.payloadJson).optString("status") }.getOrNull() == OrderStatus.DELIVERED.name
+            }
+            .mapNotNull { it.deviceId?.takeIf { d -> d.isNotBlank() } }
+            .toSet()
+        if (hasDupMeta || deliveredDevices.size > 1) {
+            throw IllegalStateException("يوجد دليل فعلي على تسليم مكرر للطلب #$orderNumLabel — لا يمكن إلغاء القيود العكسية تلقائياً")
+        }
+
+        val notes = mutableListOf<String>()
+
+        // 1) Reverse false tx_ord_del_rev_ (which had -amt) with +amt
+        val delTxRev = db.accountDao().getTransactionById("tx_ord_del_rev_$orderId")
+        val delTxCorrId = "tx_ord_del_rev_corr_$orderId"
+        if (delTxRev != null && db.accountDao().getTransactionById(delTxCorrId) == null) {
+            val corrAmt = round2(-delTxRev.amount)
+            if (kotlin.math.abs(corrAmt) > 0.0) {
+                db.accountDao().adjustAccountBalance(delTxRev.accountId, corrAmt)
+                db.accountDao().insertTransaction(
+                    FinancialTransactionEntity(
+                        id = delTxCorrId,
+                        accountId = delTxRev.accountId,
+                        type = TransactionType.ADJUSTMENT.name,
+                        amount = corrAmt,
+                        referenceId = delTxRev.referenceId ?: orderId,
+                        referenceNumber = refNum,
+                        category = "تصحيح قيد عكسي خاطئ",
+                        paymentMethod = "تصحيح",
+                        notes = "تصحيح عكس تحصيل خاطئ للطلب #$orderNumLabel (انضمام من لقطة بدون originHlc)",
+                        userId = actor.id,
+                        date = delTxRev.date
+                    )
+                )
+                val accName = db.accountDao().getAccountById(delTxRev.accountId)?.name ?: delTxRev.accountId
+                val amtText = com.example.util.IntegrityChecker.formatNum(kotlin.math.abs(corrAmt), false)
+                notes.add("إعادة تحصيل $amtText ج.م إلى حساب «$accName»")
+            }
+        }
+
+        // 2) Reverse false cl_ord_del_rev_ (which had credit = amt) with debit = amt
+        val delClRev = db.customerLedgerDao().getAllEntriesSync().firstOrNull { it.id == "cl_ord_del_rev_$orderId" }
+        val delClCorrId = "cl_ord_del_rev_corr_$orderId"
+        if (delClRev != null && db.customerLedgerDao().getAllEntriesSync().none { it.id == delClCorrId }) {
+            val corrAmt = round2(delClRev.credit - delClRev.debit)
+            if (corrAmt > 0.0) {
+                repo.postCustomerEntry(
+                    customerId = delClRev.customerId,
+                    type = CustomerLedgerType.ADJUSTMENT.name,
+                    debit = corrAmt,
+                    credit = 0.0,
+                    refId = delClRev.refId ?: orderId,
+                    refNumber = refNum,
+                    userId = actor.id,
+                    notes = "تصحيح عكس مديونية عميل خاطئ للطلب #$orderNumLabel (انضمام من لقطة بدون originHlc)",
+                    date = delClRev.date,
+                    id = delClCorrId
+                )
+                val amtText = com.example.util.IntegrityChecker.formatNum(corrAmt, false)
+                notes.add("إعادة مديونية العميل $amtText ج.م")
+            }
+        }
+
+        // 3) Reverse false tx_ord_ship_rev_ (which had +amt) with -amt
+        val shipTxRev = db.accountDao().getTransactionById("tx_ord_ship_rev_$orderId")
+        val shipTxCorrId = "tx_ord_ship_rev_corr_$orderId"
+        if (shipTxRev != null && db.accountDao().getTransactionById(shipTxCorrId) == null) {
+            val corrAmt = round2(-shipTxRev.amount)
+            if (kotlin.math.abs(corrAmt) > 0.0) {
+                db.accountDao().adjustAccountBalance(shipTxRev.accountId, corrAmt)
+                db.accountDao().insertTransaction(
+                    FinancialTransactionEntity(
+                        id = shipTxCorrId,
+                        accountId = shipTxRev.accountId,
+                        type = TransactionType.ADJUSTMENT.name,
+                        amount = corrAmt,
+                        referenceId = orderId,
+                        referenceNumber = refNum,
+                        category = "تصحيح قيد عكسي خاطئ",
+                        paymentMethod = "تصحيح",
+                        notes = "تصحيح عكس مصروف شحن خاطئ للطلب #$orderNumLabel (انضمام من لقطة بدون originHlc)",
+                        userId = actor.id,
+                        date = shipTxRev.date
+                    )
+                )
+                val accName = db.accountDao().getAccountById(shipTxRev.accountId)?.name ?: shipTxRev.accountId
+                val amtText = com.example.util.IntegrityChecker.formatNum(kotlin.math.abs(corrAmt), false)
+                notes.add("إعادة خصم مصروف شحن $amtText ج.م من حساب «$accName»")
+            }
+        }
+
+        // 4) Reverse false exp_ord_ship_rev_ (which had -amt) with +amt
+        val shipExpRev = db.expenseDao().getExpenseById("exp_ord_ship_rev_$orderId")
+        val shipExpCorrId = "exp_ord_ship_rev_corr_$orderId"
+        if (shipExpRev != null && db.expenseDao().getExpenseById(shipExpCorrId) == null) {
+            val corrAmt = round2(-shipExpRev.amount)
+            if (kotlin.math.abs(corrAmt) > 0.0) {
+                db.expenseDao().insertExpense(
+                    ExpenseEntity(
+                        id = shipExpCorrId,
+                        category = shipExpRev.category,
+                        amount = corrAmt,
+                        accountId = shipExpRev.accountId,
+                        accountName = shipExpRev.accountName,
+                        notes = "تصحيح سجل مصروف شحن عكسي خاطئ للطلب #$orderNumLabel (انضمام من لقطة بدون originHlc)",
+                        userId = actor.id,
+                        date = shipExpRev.date,
+                        orderId = orderId
+                    )
+                )
+                if (shipTxRev == null) {
+                    val amtText = com.example.util.IntegrityChecker.formatNum(kotlin.math.abs(corrAmt), false)
+                    notes.add("إعادة تسجيل مصروف شحن $amtText ج.م")
+                }
+            }
+        }
+
+        db.syncDao().resolveConflict("${SyncConflictEntity.TYPE_FALSE_DUP_DELIVERY_REVERSAL}:$orderId")
+        db.syncDao().resolveConflict("${SyncConflictEntity.TYPE_ORDER_DUPLICATE_DELIVERY}:$orderId")
+
+        val summary = if (notes.isNotEmpty()) {
+            "تم تصحيح القيود العكسية الخاطئة للطلب #$orderNumLabel: ${notes.joinToString(" • ")}"
+        } else {
+            "القيود العكسية للطلب #$orderNumLabel مصححة مسبقاً"
+        }
+
+        db.auditLogDao().insertLog(
+            AuditLogEntity(
+                userId = actor.id,
+                userName = actor.fullName,
+                action = "تصحيح قيود عكسية خاطئة لتسليم طلب",
+                details = summary
+            )
+        )
+        summary
+    }
 }

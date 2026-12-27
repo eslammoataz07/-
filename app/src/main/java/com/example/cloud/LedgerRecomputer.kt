@@ -1477,9 +1477,97 @@ class LedgerRecomputer(private val db: AppDatabase) {
             val winnerSaleId = "sale_ord_$orderId"
             val winnerSale = db.saleDao().getSaleById(winnerSaleId)
             val dupMeta = dupMetaRaw?.let { runCatching { JSONObject(it) }.getOrNull() }
+
+            val delTxRevId = "tx_ord_del_rev_$orderId"
+            val delClRevId = "cl_ord_del_rev_$orderId"
+            val shipTxRevId = "tx_ord_ship_rev_$orderId"
+            val shipExpRevId = "exp_ord_ship_rev_$orderId"
+            val delTxRevCorrId = "tx_ord_del_rev_corr_$orderId"
+            val delClRevCorrId = "cl_ord_del_rev_corr_$orderId"
+            val shipTxRevCorrId = "tx_ord_ship_rev_corr_$orderId"
+            val shipExpRevCorrId = "exp_ord_ship_rev_corr_$orderId"
+
+            val deliveredEvents = db.syncDao()
+                .getEventsForTarget(orderId, SyncEventEntity.TYPE_ORDER_STATUS)
+                .filter { ev ->
+                    runCatching { JSONObject(ev.payloadJson).optString("status") }.getOrNull() == OrderStatus.DELIVERED.name
+                }
+            val deliveredDevices = deliveredEvents
+                .mapNotNull { it.deviceId?.takeIf { d -> d.isNotBlank() } }
+                .toSet()
+            val hasCompetingDeliveredEvents = deliveredDevices.size > 1
+            val hasRealDuplicateEvidence = !dupMetaRaw.isNullOrBlank() || hasCompetingDeliveredEvents
+
+            if (!hasRealDuplicateEvidence) {
+                // NEVER post _rev_ entries solely because inferred originDeviceId differs (e.g. legacy snapshots without originHlc).
+                // Instead, detect any pre-existing false _rev_ rows created by older app versions and surface them for admin correction.
+                val falseRevNotes = mutableListOf<String>()
+                val orderNumLabel = orderEntity?.orderNumber?.let { com.example.util.InvoiceNumbering.format(it) } ?: orderId
+
+                val existingDelTxRev = db.accountDao().getTransactionById(delTxRevId)
+                if (existingDelTxRev != null && db.accountDao().getTransactionById(delTxRevCorrId) == null) {
+                    val accName = db.accountDao().getAccountById(existingDelTxRev.accountId)?.name ?: existingDelTxRev.accountId
+                    val amt = IntegrityChecker.formatNum(round2(abs(existingDelTxRev.amount)), false)
+                    falseRevNotes.add("عكس تحصيل خاطئ ($amt ج.م في حساب «$accName»)")
+                    affected.accountIds.add(existingDelTxRev.accountId)
+                } else if (existingDelTxRev != null) {
+                    affected.accountIds.add(existingDelTxRev.accountId)
+                }
+
+                val existingDelClRev = queryCustomerLedgerRowById(delClRevId)
+                if (existingDelClRev != null && queryCustomerLedgerRowById(delClRevCorrId) == null) {
+                    val amt = IntegrityChecker.formatNum(round2(existingDelClRev.credit), false)
+                    falseRevNotes.add("عكس مديونية عميل خاطئ ($amt ج.م)")
+                    affected.customerIds.add(existingDelClRev.customerId)
+                } else if (existingDelClRev != null) {
+                    affected.customerIds.add(existingDelClRev.customerId)
+                }
+
+                val existingShipTxRev = db.accountDao().getTransactionById(shipTxRevId)
+                if (existingShipTxRev != null && db.accountDao().getTransactionById(shipTxRevCorrId) == null) {
+                    val accName = db.accountDao().getAccountById(existingShipTxRev.accountId)?.name ?: existingShipTxRev.accountId
+                    val amt = IntegrityChecker.formatNum(round2(abs(existingShipTxRev.amount)), false)
+                    falseRevNotes.add("عكس مصروف شحن خاطئ ($amt ج.م في حساب «$accName»)")
+                    affected.accountIds.add(existingShipTxRev.accountId)
+                } else if (existingShipTxRev != null) {
+                    affected.accountIds.add(existingShipTxRev.accountId)
+                }
+
+                val existingShipExpRev = db.expenseDao().getExpenseById(shipExpRevId)
+                if (existingShipExpRev != null && db.expenseDao().getExpenseById(shipExpRevCorrId) == null && existingShipTxRev == null) {
+                    val amt = IntegrityChecker.formatNum(round2(abs(existingShipExpRev.amount)), false)
+                    falseRevNotes.add("سجل مصروف شحن عكسي خاطئ ($amt ج.م)")
+                }
+
+                if (falseRevNotes.isNotEmpty()) {
+                    val falseConflictId = "${SyncConflictEntity.TYPE_FALSE_DUP_DELIVERY_REVERSAL}:$orderId"
+                    val existingFalse = db.syncDao().getConflictById(falseConflictId)
+                    db.syncDao().upsertConflict(
+                        SyncConflictEntity(
+                            id = falseConflictId,
+                            type = SyncConflictEntity.TYPE_FALSE_DUP_DELIVERY_REVERSAL,
+                            entityType = SyncTableRegistry.TABLE_ORDERS,
+                            entityId = orderId,
+                            titleAr = "قيود عكسية خاطئة لتسليم الطلب #$orderNumLabel",
+                            detailsAr = "وُجدت قيود عكسية (_rev_) للطلب #$orderNumLabel رغم عدم وجود دليل فعلي على تسليم مكرر (غالباً بسبب الانضمام من لقطة قديمة بدون originHlc): ${falseRevNotes.joinToString(" • ")}. لم يُحذف أي سجل — اضغط «تصحيح القيود العكسية الخاطئة» لتسجيل قيود تصحيح حتمية.",
+                            createdAt = existingFalse?.createdAt ?: now,
+                            resolved = existingFalse?.resolved ?: false
+                        )
+                    )
+                    if (existingFalse == null) conflictsDetected++
+                }
+                continue
+            }
+
             val winnerDeviceId = originDeviceIdOf(SyncTableRegistry.TABLE_SALES, winnerSaleId)
                 ?: dupMeta?.optString("winnerDeviceId")?.takeIf { it.isNotBlank() }
                 ?: continue
+
+            val losingDeviceIds = buildSet {
+                dupMeta?.optString("loserDeviceId")?.takeIf { it.isNotBlank() }?.let { add(it) }
+                addAll(deliveredDevices)
+                remove(winnerDeviceId)
+            }
 
             val delTxId = "tx_ord_del_$orderId"
             val delTx = db.accountDao().getTransactionById(delTxId)
@@ -1493,20 +1581,6 @@ class LedgerRecomputer(private val db: AppDatabase) {
             val shipExpId = "exp_ord_ship_$orderId"
             val shipExp = db.expenseDao().getExpenseById(shipExpId)
             val shipExpDev = originDeviceIdOf(SyncTableRegistry.TABLE_EXPENSES, shipExpId)
-
-            val hasForeignDeliveryMovement =
-                (delTx != null && delTxDev != null && delTxDev != winnerDeviceId) ||
-                    (delCl != null && delClDev != null && delClDev != winnerDeviceId) ||
-                    (shipTx != null && shipTxDev != null && shipTxDev != winnerDeviceId) ||
-                    (shipExp != null && shipExpDev != null && shipExpDev != winnerDeviceId)
-
-            val hasCompetingDeliveredEvents = db.syncDao()
-                .getEventsForTarget(orderId, SyncEventEntity.TYPE_ORDER_STATUS)
-                .count { ev ->
-                    runCatching { JSONObject(ev.payloadJson).optString("status") }.getOrNull() == OrderStatus.DELIVERED.name
-                } > 1
-
-            if (dupMetaRaw.isNullOrBlank() && existingDupConflict == null && !hasForeignDeliveryMovement && !hasCompetingDeliveredEvents) continue
 
             val orderNumLabel = dupMeta?.optString("orderNumLabel")?.takeIf { it.isNotBlank() }
                 ?: orderEntity?.orderNumber?.let { com.example.util.InvoiceNumbering.format(it) }
@@ -1524,8 +1598,7 @@ class LedgerRecomputer(private val db: AppDatabase) {
             val reversedNotes = mutableListOf<String>()
 
             // 1) Losing delivery cash collection (tx_ord_del_$orderId)
-            val delTxRevId = "tx_ord_del_rev_$orderId"
-            if (delTx != null && delTxDev != null && delTxDev != winnerDeviceId && round2(delTx.amount) > 0.0) {
+            if (delTx != null && delTxDev != null && delTxDev in losingDeviceIds && round2(delTx.amount) > 0.0) {
                 val amt = round2(delTx.amount)
                 if (db.accountDao().getTransactionById(delTxRevId) == null) {
                     db.accountDao().insertTransaction(
@@ -1557,8 +1630,7 @@ class LedgerRecomputer(private val db: AppDatabase) {
             }
 
             // 2) Losing delivery customer debt (cl_ord_del_$orderId)
-            val delClRevId = "cl_ord_del_rev_$orderId"
-            if (delCl != null && delClDev != null && delClDev != winnerDeviceId && round2(delCl.debit) > 0.0) {
+            if (delCl != null && delClDev != null && delClDev in losingDeviceIds && round2(delCl.debit) > 0.0) {
                 val amt = round2(delCl.debit)
                 if (queryCustomerLedgerRowById(delClRevId) == null) {
                     db.customerLedgerDao().insertEntry(
@@ -1588,8 +1660,7 @@ class LedgerRecomputer(private val db: AppDatabase) {
             }
 
             // 3) Losing delivery shipping expense transaction (tx_ord_ship_$orderId)
-            val shipTxRevId = "tx_ord_ship_rev_$orderId"
-            if (shipTx != null && shipTxDev != null && shipTxDev != winnerDeviceId && round2(shipTx.amount) > 0.0) {
+            if (shipTx != null && shipTxDev != null && shipTxDev in losingDeviceIds && round2(shipTx.amount) > 0.0) {
                 val amt = round2(shipTx.amount)
                 if (db.accountDao().getTransactionById(shipTxRevId) == null) {
                     db.accountDao().insertTransaction(
@@ -1621,8 +1692,7 @@ class LedgerRecomputer(private val db: AppDatabase) {
             }
 
             // 4) Losing delivery shipping expense record (exp_ord_ship_$orderId)
-            val shipExpRevId = "exp_ord_ship_rev_$orderId"
-            if (shipExp != null && shipExpDev != null && shipExpDev != winnerDeviceId && round2(shipExp.amount) > 0.0) {
+            if (shipExp != null && shipExpDev != null && shipExpDev in losingDeviceIds && round2(shipExp.amount) > 0.0) {
                 val amt = round2(shipExp.amount)
                 if (db.expenseDao().getExpenseById(shipExpRevId) == null) {
                     db.expenseDao().insertExpense(

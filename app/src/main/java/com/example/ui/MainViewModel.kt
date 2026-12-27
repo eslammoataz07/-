@@ -3870,6 +3870,29 @@ class MainViewModel @JvmOverloads constructor(
         }
     }
 
+    fun correctFalseDuplicateDeliveryReversals(
+        orderId: String,
+        onComplete: (() -> Unit)? = null
+    ) {
+        viewModelScope.launch {
+            try {
+                val summary = repository.correctFalseDuplicateDeliveryReversals(
+                    orderId = orderId,
+                    currentUser = currentUser.value
+                )
+                cloudSyncManager.refreshLocalSyncStats()
+                showMessage(summary)
+                onComplete?.invoke()
+            } catch (e: SecurityException) {
+                showMessage(e.message ?: "تصحيح القيود العكسية الخاطئة متاح للمدير فقط")
+            } catch (e: IllegalStateException) {
+                showMessage(e.message ?: "لا يمكن تصحيح القيود العكسية حالياً")
+            } catch (e: Exception) {
+                showMessage("حدث خطأ أثناء التصحيح: ${e.message}")
+            }
+        }
+    }
+
     fun skipCorruptSyncSegment(
         fileName: String,
         onComplete: (() -> Unit)? = null
