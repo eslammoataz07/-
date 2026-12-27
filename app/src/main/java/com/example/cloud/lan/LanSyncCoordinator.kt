@@ -287,29 +287,30 @@ class LanSyncCoordinator(
             val remoteHlc = HlcTimestamp.parse(line.hlc)
             if (remoteHlc != null) hlc.receive(remoteHlc)
         }
-        val applyRes = applier.applyLinesChunked(
+        val applyRes = applier.applySegmentAtomically(
             lines = acceptedPairs.map { it.second },
             isSnapshot = false,
             sourceFileName = null,
             deviceIndexByDeviceId = devIndexMap
-        )
-        if (!applyRes.affected.isEmpty()) {
-            recomputer.recomputeAffected(applyRes.affected)
-        }
-        val applyTime = clock()
-        for ((item, line) in acceptedPairs) {
-            dao.insertLogIgnore(
-                LanSyncLogEntity(
-                    eventKey = item.eventKey,
-                    originDeviceId = originPeer?.deviceId ?: item.originDeviceId,
-                    originSeq = item.originSeq,
-                    lineJson = line.toJsonLine(),
-                    driveRelayed = false,
-                    createdAt = applyTime
+        ) { batchRes ->
+            if (!batchRes.affected.isEmpty()) {
+                recomputer.recomputeAffectedInCurrentTransaction(batchRes.affected)
+            }
+            val applyTime = clock()
+            for ((item, line) in acceptedPairs) {
+                dao.insertLogIgnore(
+                    LanSyncLogEntity(
+                        eventKey = item.eventKey,
+                        originDeviceId = originPeer?.deviceId ?: item.originDeviceId,
+                        originSeq = item.originSeq,
+                        lineJson = line.toJsonLine(),
+                        driveRelayed = false,
+                        createdAt = applyTime
+                    )
                 )
-            )
+            }
+            db.syncDao().putState(SyncStateEntity(SyncStateEntity.KEY_HLC_LAST, hlc.current().encode()))
         }
-        db.syncDao().putState(SyncStateEntity(SyncStateEntity.KEY_HLC_LAST, hlc.current().encode()))
         if (applyRes.currentUserInvalidated) {
             onCurrentUserInvalidated?.invoke()
         }
@@ -829,40 +830,42 @@ class LanSyncCoordinator(
             }
         }
 
-        if (acceptedItems.isNotEmpty()) {
-            val applyRes = applier.applyLinesChunked(
-                lines = acceptedItems.map { it.second },
-                isSnapshot = false,
-                sourceFileName = null,
-                deviceIndexByDeviceId = devIndexMap
-            )
-            if (!applyRes.affected.isEmpty()) {
-                recomputer.recomputeAffected(applyRes.affected)
-            }
-            val applyTime = clock()
-            for ((item, line) in acceptedItems) {
-                dao.insertLogIgnore(
-                    LanSyncLogEntity(
-                        eventKey = item.eventKey,
-                        originDeviceId = peer.deviceId,
-                        originSeq = item.originSeq,
-                        lineJson = line.toJsonLine(),
-                        driveRelayed = false,
-                        createdAt = applyTime
-                    )
-                )
-            }
-            db.syncDao().putState(SyncStateEntity(SyncStateEntity.KEY_HLC_LAST, hlc.current().encode()))
-            if (applyRes.currentUserInvalidated) {
-                onCurrentUserInvalidated?.invoke()
-            }
-        }
-
         val maxBatchSeq = maxOf(
             request.batchSeq,
             request.items.maxOfOrNull { it.originSeq } ?: 0L
         )
-        if (maxBatchSeq > 0L) {
+        if (acceptedItems.isNotEmpty()) {
+            val applyRes = applier.applySegmentAtomically(
+                lines = acceptedItems.map { it.second },
+                isSnapshot = false,
+                sourceFileName = null,
+                deviceIndexByDeviceId = devIndexMap
+            ) { batchRes ->
+                if (!batchRes.affected.isEmpty()) {
+                    recomputer.recomputeAffectedInCurrentTransaction(batchRes.affected)
+                }
+                val applyTime = clock()
+                for ((item, line) in acceptedItems) {
+                    dao.insertLogIgnore(
+                        LanSyncLogEntity(
+                            eventKey = item.eventKey,
+                            originDeviceId = peer.deviceId,
+                            originSeq = item.originSeq,
+                            lineJson = line.toJsonLine(),
+                            driveRelayed = false,
+                            createdAt = applyTime
+                        )
+                    )
+                }
+                db.syncDao().putState(SyncStateEntity(SyncStateEntity.KEY_HLC_LAST, hlc.current().encode()))
+                if (maxBatchSeq > 0L) {
+                    dao.advancePeerReceivedSeq(peer.deviceId, maxBatchSeq, applyTime)
+                }
+            }
+            if (applyRes.currentUserInvalidated) {
+                onCurrentUserInvalidated?.invoke()
+            }
+        } else if (maxBatchSeq > 0L) {
             dao.advancePeerReceivedSeq(peer.deviceId, maxBatchSeq, clock())
         }
         val effectiveRecvSeq = maxOf(peer.lastReceivedPeerSeq, maxBatchSeq)
@@ -1504,7 +1507,6 @@ class LanSyncCoordinator(
                 }
 
                 val linesToApply = ArrayList<SyncLogLine>(pullResp.items.size)
-                val allAffected = AffectedEntities()
                 for (item in pullResp.items) {
                     val line = SyncLogLine.fromJsonLine(item.lineJson) ?: continue
                     if (SyncTableRegistry.BY_TABLE_NAME[line.table] == null) continue
@@ -1512,24 +1514,17 @@ class LanSyncCoordinator(
                 }
 
                 if (linesToApply.isNotEmpty()) {
-                    val applyRes = applier.applyLinesChunked(
+                    val applyRes = applier.applySegmentAtomically(
                         lines = linesToApply,
                         isSnapshot = false,
                         sourceFileName = null,
                         deviceIndexByDeviceId = pullResp.deviceIndexMap
-                    )
-                    totalPulled += applyRes.appliedCount
-                    allAffected.productIds.addAll(applyRes.affected.productIds)
-                    allAffected.customerIds.addAll(applyRes.affected.customerIds)
-                    allAffected.supplierIds.addAll(applyRes.affected.supplierIds)
-                    allAffected.accountIds.addAll(applyRes.affected.accountIds)
-                    allAffected.saleIds.addAll(applyRes.affected.saleIds)
-                    allAffected.purchaseIds.addAll(applyRes.affected.purchaseIds)
-                    allAffected.orderIds.addAll(applyRes.affected.orderIds)
-
-                    if (!allAffected.isEmpty()) {
-                        recomputer.recomputeAffected(allAffected)
+                    ) { batchRes ->
+                        if (!batchRes.affected.isEmpty()) {
+                            recomputer.recomputeAffectedInCurrentTransaction(batchRes.affected)
+                        }
                     }
+                    totalPulled += applyRes.appliedCount
                     if (applyRes.currentUserInvalidated) {
                         onCurrentUserInvalidated?.invoke()
                     }

@@ -130,6 +130,7 @@ class CloudSyncManager(
     private var lastForegroundTriggerMs: Long = 0L
     private val autoSyncLock = Any()
     private var activeAutoSyncJob: Job? = null
+    private var pendingResync: Boolean = false
     @Volatile
     private var sawNetworkLost: Boolean = false
 
@@ -1260,20 +1261,38 @@ class CloudSyncManager(
         }
     }
 
-    private fun requestCoalescedAutoSync(scope: CoroutineScope, enforceCooldown: Boolean): Boolean {
+    internal fun requestCoalescedAutoSync(scope: CoroutineScope, enforceCooldown: Boolean): Boolean {
         if (!isCloudLinkActive() || !prefs.autoSyncEnabled || prefs.requiresExplicitSyncConfirmation) return false
         val jobToStart: Job? = synchronized(autoSyncLock) {
-            if (activeAutoSyncJob?.isActive == true) return false
+            if (activeAutoSyncJob?.isActive == true) {
+                pendingResync = true
+                return true
+            }
             val now = clock()
             if (enforceCooldown && lastForegroundTriggerMs > 0L && (now - lastForegroundTriggerMs) < foregroundCooldownMs) {
                 return false
             }
             lastForegroundTriggerMs = now
+            pendingResync = false
             val job = scope.launch(Dispatchers.IO) {
                 try {
-                    syncNow(manual = false, allowInteractiveAuth = false)
+                    while (true) {
+                        syncNow(manual = false, allowInteractiveAuth = false)
+                        val runAnother = synchronized(autoSyncLock) {
+                            if (pendingResync && isCloudLinkActive() && prefs.autoSyncEnabled && !prefs.requiresExplicitSyncConfirmation) {
+                                pendingResync = false
+                                lastForegroundTriggerMs = clock()
+                                true
+                            } else {
+                                pendingResync = false
+                                false
+                            }
+                        }
+                        if (!runAnother) break
+                    }
                 } finally {
                     synchronized(autoSyncLock) {
+                        pendingResync = false
                         activeAutoSyncJob = null
                     }
                 }

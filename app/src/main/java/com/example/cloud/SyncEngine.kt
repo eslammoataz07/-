@@ -1,7 +1,6 @@
 package com.example.cloud
 
 import android.util.Base64
-import androidx.room.withTransaction
 import com.example.data.local.AppDatabase
 import com.example.data.model.SyncConflictEntity
 import com.example.data.model.SyncStateEntity
@@ -11,8 +10,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
-import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicBoolean
 
 data class SyncProgress(
@@ -1465,7 +1462,6 @@ class SyncEngine(
         keyBytes: ByteArray,
         createSafetyBackup: (suspend () -> String?)? = null
     ): PullOutcome {
-        resumePendingRecomputeIfNeeded()
         val myDeviceId = deviceIdProvider()
         val allLogFiles = listAllFilesWithPrefix(accessToken, DriveProtocolCodec.LOG_SEGMENT_PREFIX)
 
@@ -2024,22 +2020,6 @@ class SyncEngine(
         }
     }
 
-    private suspend fun resumePendingRecomputeIfNeeded() {
-        val raw = db.syncDao().getStateValue(KEY_PENDING_RECOMPUTE_AFFECTED) ?: return
-        val affected = decodeAffectedEntities(raw)
-        db.withTransaction {
-            db.syncDao().setApplyingRemote(true)
-            try {
-                if (!affected.isEmpty()) {
-                    recomputer.recomputeAffectedInCurrentTransaction(affected)
-                }
-                db.syncDao().deleteStateKey(KEY_PENDING_RECOMPUTE_AFFECTED)
-            } finally {
-                db.syncDao().setApplyingRemote(false)
-            }
-        }
-    }
-
     private suspend fun pruneOldSnapshotsKeepingLatest(
         accessToken: String,
         keepCount: Int = MAX_RETAINED_SNAPSHOTS,
@@ -2079,49 +2059,12 @@ class SyncEngine(
     companion object {
         const val KEY_APPLIED_SEQ_PREFIX = "applied_seq_"
         const val KEY_SEGMENTS_SINCE_SNAPSHOT = "segments_since_snapshot"
-        const val KEY_PENDING_RECOMPUTE_AFFECTED = "pending_recompute_affected"
         const val MAX_OUTBOX_BATCH_SIZE = 1000
         const val DEFAULT_SNAPSHOT_INTERVAL_SEGMENTS = 20
         const val MAX_RETAINED_SNAPSHOTS = 2
         const val DEFAULT_RETRY_BASE_DELAY_MS = 500L
         const val MAX_BACKOFF_ATTEMPTS = 4
         const val LARGE_DELETE_BATCH_THRESHOLD = 10
-
-        internal fun encodeAffectedEntities(affected: AffectedEntities): String {
-            fun Set<String>.toJsonArray(): JSONArray = JSONArray().apply { forEach { put(it) } }
-            return JSONObject().apply {
-                put("productIds", affected.productIds.toJsonArray())
-                put("customerIds", affected.customerIds.toJsonArray())
-                put("supplierIds", affected.supplierIds.toJsonArray())
-                put("accountIds", affected.accountIds.toJsonArray())
-                put("saleIds", affected.saleIds.toJsonArray())
-                put("purchaseIds", affected.purchaseIds.toJsonArray())
-                put("orderIds", affected.orderIds.toJsonArray())
-            }.toString()
-        }
-
-        internal fun decodeAffectedEntities(raw: String?): AffectedEntities {
-            val out = AffectedEntities()
-            if (raw.isNullOrBlank()) return out
-            runCatching {
-                val obj = JSONObject(raw)
-                fun readInto(key: String, target: MutableSet<String>) {
-                    val arr = obj.optJSONArray(key) ?: return
-                    for (i in 0 until arr.length()) {
-                        val id = arr.optString(i)
-                        if (id.isNotBlank()) target.add(id)
-                    }
-                }
-                readInto("productIds", out.productIds)
-                readInto("customerIds", out.customerIds)
-                readInto("supplierIds", out.supplierIds)
-                readInto("accountIds", out.accountIds)
-                readInto("saleIds", out.saleIds)
-                readInto("purchaseIds", out.purchaseIds)
-                readInto("orderIds", out.orderIds)
-            }
-            return out
-        }
 
         /**
          * دالة نقية حتمية لحل أي تصادم في `deviceIndex` (0..35) بين الأجهزة المتساوية:

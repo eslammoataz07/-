@@ -7,7 +7,14 @@ import com.example.cloud.*
 import com.example.data.local.AppDatabase
 import com.example.data.model.*
 import com.example.util.SecurityUtils
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
@@ -16,6 +23,8 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Tests for:
@@ -343,37 +352,116 @@ class SyncCrashSafetyAndSnapshotPruningTest {
     }
 
     @Test
-    fun pendingRecomputeMarker_resumesOnNextSync_evenWithNoNewSegments() = runBlocking {
-        val transport = InMemoryDriveSyncTransport(nowProvider = { nowMs })
-        val dbA = newDb()
-        val adminA = createAdmin(dbA)
-        val (prod, _, acc) = seedBasicStore(dbA)
+    fun localChangeDuringRunningSync_isQueuedAndPushedInExactlyOneFollowUpCycle_andStartupCooldownStillApplies() = runBlocking {
+        val baseTransport = InMemoryDriveSyncTransport(nowProvider = { nowMs })
+        val devIdentityA = DeviceIdentity(app)
+        val devIdA = devIdentityA.deviceId
+        val devStateFileNameA = DriveProtocolCodec.deviceStateFileName(devIdA)
 
-        val engA = newEngine(dbA, transport, newKeyStore("A"), newLogStore("A"), "dev_A", "جهاز A")
-        assertTrue(engA.createNewStore(token, storeId, "متجر", syncPassword, adminA).isSuccess)
+        val cycleCount = AtomicInteger(0)
+        val cycle1InFlight = CompletableDeferred<Unit>()
+        val releaseCycle1 = CompletableDeferred<Unit>()
+        val cycle2Finished = CompletableDeferred<Unit>()
+        val gateArmed = AtomicBoolean(false)
 
-        // Corrupt cached stock/balance without touching ledger movements, and leave a pending recompute marker
-        dbA.syncDao().setApplyingRemote(true)
-        try {
-            dbA.productDao().setStock(prod.id, 999.0)
-            dbA.accountDao().adjustAccountBalance(acc.id, -500.0)
-        } finally {
-            dbA.syncDao().setApplyingRemote(false)
+        val gatedTransport = object : DriveSyncTransport by baseTransport {
+            override suspend fun uploadFile(
+                accessToken: String,
+                name: String,
+                mimeType: String,
+                bytes: ByteArray,
+                existingFileId: String?,
+                appProperties: Map<String, String>
+            ): DriveSyncFile {
+                val uploaded = baseTransport.uploadFile(accessToken, name, mimeType, bytes, existingFileId, appProperties)
+                if (gateArmed.get() && name == devStateFileNameA) {
+                    val c = cycleCount.incrementAndGet()
+                    if (c == 1) {
+                        // Signal that Cycle 1 has already passed its push phase and is still running
+                        cycle1InFlight.complete(Unit)
+                        withTimeout(5_000L) { releaseCycle1.await() }
+                    } else if (c == 2) {
+                        cycle2Finished.complete(Unit)
+                    }
+                }
+                return uploaded
+            }
         }
-        val marker = SyncEngine.encodeAffectedEntities(
-            AffectedEntities(
-                productIds = mutableSetOf(prod.id),
-                accountIds = mutableSetOf(acc.id)
-            )
-        )
-        dbA.syncDao().putState(SyncStateEntity(SyncEngine.KEY_PENDING_RECOMPUTE_AFFECTED, marker))
 
-        // Sync with NO new segments on Drive must resume recompute & clear marker
-        val res = engA.syncNow(token)
-        assertTrue(res.isSuccess)
-        assertEquals(20.0, dbA.productDao().getProductById(prod.id)!!.currentStock, 0.001)
-        assertEquals(1000.0, dbA.accountDao().getAccountById(acc.id)!!.balance, 0.001)
-        assertNull(dbA.syncDao().getStateValue(SyncEngine.KEY_PENDING_RECOMPUTE_AFFECTED))
+        val dbA = newDb()
+        val dbB = newDb()
+        val adminA = createAdmin(dbA)
+        seedBasicStore(dbA)
+
+        val ksA = newKeyStore("A_resync")
+        val logA = newLogStore("A_resync")
+        val engA = newEngine(dbA, gatedTransport, ksA, logA, devIdA, "جهاز A")
+        val engB = newEngine(dbB, baseTransport, newKeyStore("B_resync"), newLogStore("B_resync"), "dev_B_resync", "جهاز B")
+
+        val fakeIdentity = FakeIdentityProvider(configured = true).apply {
+            setIdentityForTest(CloudIdentity(storeId, "owner@store.com"))
+        }
+        val prefsA = CloudSyncPrefs(app).apply {
+            clear()
+            autoSyncEnabled = true
+        }
+        val managerA = CloudSyncManager(
+            appContext = app,
+            identityProvider = fakeIdentity,
+            driveAuthProvider = FakeDriveAuthProvider(),
+            deviceIdentity = devIdentityA,
+            prefs = prefsA,
+            keyStore = ksA,
+            syncEngine = engA,
+            logStore = logA,
+            clock = { nowMs },
+            debounceDelayMs = 20L,
+            foregroundCooldownMs = 30_000L
+        )
+
+        assertTrue(managerA.createStoreWithPassword("متجر", syncPassword, adminA).isSuccess)
+        assertTrue(engB.connectToExistingStore(token, syncPassword).isSuccess)
+
+        val testScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            // Arm the gate right before starting Cycle 1
+            gateArmed.set(true)
+            nowMs += 60_000L
+            managerA.startForegroundSync(testScope)
+            withTimeout(5_000L) { cycle1InFlight.await() }
+
+            // Make a real local change while Cycle 1 is still running (after its push phase)
+            nowMs += 1_000L
+            dbA.categoryDao().insertCategory(CategoryEntity(id = "cat_during_sync", name = "مضاف أثناء المزامنة"))
+            managerA.onLocalMasterTableChanged(testScope)
+            delay(80L) // allow debounce to invoke requestCoalescedAutoSync while Cycle 1 is blocked
+
+            // Fire additional coalesced requests while Cycle 1 is still running — must still run EXACTLY ONE follow-up cycle
+            assertTrue(managerA.requestCoalescedAutoSync(testScope, enforceCooldown = false))
+            assertTrue(managerA.requestCoalescedAutoSync(testScope, enforceCooldown = false))
+
+            // Let Cycle 1 finish -> Cycle 2 should automatically run and push cat_during_sync
+            releaseCycle1.complete(Unit)
+            withTimeout(5_000L) { cycle2Finished.await() }
+            delay(150L) // ensure no extra 3rd cycle runs
+
+            assertEquals("Expected exactly 2 sync cycles (initial + 1 pendingResync)", 2, cycleCount.get())
+
+            // Device B pulls from Drive and MUST see the category created during Cycle 1
+            assertTrue(engB.syncNow(token).isSuccess)
+            val syncedCat = dbB.categoryDao().getCategoryById("cat_during_sync")
+            assertNotNull("Local change made during running sync must be pushed right after it", syncedCat)
+            assertEquals("مضاف أثناء المزامنة", syncedCat?.name)
+
+            // Startup cooldown must still block an immediate redundant trigger once idle
+            assertFalse(
+                "Startup cooldown should still suppress immediate redundant trigger when idle",
+                managerA.requestCoalescedAutoSync(testScope, enforceCooldown = true)
+            )
+        } finally {
+            managerA.stopForegroundSync()
+            testScope.cancel()
+        }
     }
 
     @Test
