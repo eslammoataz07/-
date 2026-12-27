@@ -295,6 +295,9 @@ class LedgerRecomputer(private val db: AppDatabase) {
             }
         }
 
+        // 0.5. Reconcile duplicate order delivery movements & detect double deposit refunds BEFORE customer/account recomputation
+        conflictsDetected += reconcileOrdersPrePass(sqliteDb, affected, now)
+
         // 1. Products currentStock & stock_movements.remainingStockAfter
         for (productId in affected.productIds) {
             val product = db.productDao().getProductById(productId) ?: continue
@@ -1391,6 +1394,281 @@ class LedgerRecomputer(private val db: AppDatabase) {
             ordersUpdated = ordersUpdated,
             conflictsDetected = conflictsDetected
         )
+    }
+
+    private suspend fun reconcileOrdersPrePass(
+        sqliteDb: androidx.sqlite.db.SupportSQLiteDatabase,
+        affected: AffectedEntities,
+        now: Long
+    ): Int {
+        var conflictsDetected = 0
+
+        suspend fun originDeviceIdOf(table: String, entityId: String): String? {
+            val stored = db.syncDao().getStateValue("${SyncLocalApplier.ORIGIN_META_PREFIX}$table:$entityId")
+            if (!stored.isNullOrBlank()) {
+                val sep = stored.indexOf('|')
+                if (sep > 0) {
+                    val hlcPart = stored.substring(0, sep)
+                    val devPart = stored.substring(sep + 1)
+                    val hlcDevice = HlcTimestamp.parse(hlcPart)?.deviceId?.takeIf { it.isNotBlank() }
+                    return hlcDevice ?: devPart.takeIf { it.isNotBlank() }
+                }
+            }
+            return null
+        }
+
+        fun queryCustomerLedgerRowById(entryId: String): CustomerLedgerEntryEntity? {
+            return sqliteDb.query(
+                "SELECT id, customerId, type, debit, credit, runningBalance, refId, refNumber, notes, userId, date FROM customer_ledger WHERE id = ? LIMIT 1",
+                arrayOf(entryId)
+            ).use { c ->
+                if (!c.moveToFirst()) null else CustomerLedgerEntryEntity(
+                    id = c.getString(0),
+                    customerId = c.getString(1),
+                    type = c.getString(2),
+                    debit = c.getDouble(3),
+                    credit = c.getDouble(4),
+                    runningBalance = c.getDouble(5),
+                    refId = if (c.isNull(6)) null else c.getString(6),
+                    refNumber = c.getString(7),
+                    notes = c.getString(8),
+                    userId = c.getString(9),
+                    date = c.getLong(10)
+                )
+            }
+        }
+
+        for (orderId in affected.orderIds) {
+            val orderEntity = db.orderDao().getOrderById(orderId)
+
+            // --- Task 3: Detect double deposit refund (both cash refund AND customer credit active for same order) ---
+            val depRefundTx = db.accountDao().getTransactionById("tx_ord_dep_ref_$orderId")
+            val depCreditEntry = queryCustomerLedgerRowById("cl_ord_dep_cr_$orderId")
+            if (depRefundTx != null && depCreditEntry != null) {
+                val txCorrExists = db.accountDao().getTransactionById("tx_ord_dep_ref_corr_$orderId") != null
+                val clCorrExists = queryCustomerLedgerRowById("cl_ord_dep_cr_corr_$orderId") != null
+                if (!txCorrExists && !clCorrExists) {
+                    val dblConflictId = "${SyncConflictEntity.TYPE_ORDER_DOUBLE_DEPOSIT_REFUND}:$orderId"
+                    val existingDbl = db.syncDao().getConflictById(dblConflictId)
+                    val orderNumLabel = orderEntity?.orderNumber?.let { com.example.util.InvoiceNumbering.format(it) } ?: orderId
+                    val accName = db.accountDao().getAccountById(depRefundTx.accountId)?.name ?: depRefundTx.accountId
+                    val refAmtText = IntegrityChecker.formatNum(round2(depRefundTx.amount), false)
+                    val crAmtText = IntegrityChecker.formatNum(round2(depCreditEntry.credit), false)
+                    db.syncDao().upsertConflict(
+                        SyncConflictEntity(
+                            id = dblConflictId,
+                            type = SyncConflictEntity.TYPE_ORDER_DOUBLE_DEPOSIT_REFUND,
+                            entityType = SyncTableRegistry.TABLE_ORDERS,
+                            entityId = orderId,
+                            titleAr = "تعارض رد عربون مزدوج للطلب #$orderNumLabel",
+                            detailsAr = "تم رد عربون الطلب #$orderNumLabel نقداً بمبلغ $refAmtText ج.م من حساب «$accName» وتحويل عربون بمبلغ $crAmtText ج.م كرصيد للعميل في نفس الوقت من جهازين مختلفين. اختر أيهما يبقى وسيتم تسجيل قيد عكسي حتمي للثاني دون حذف أي حركة.",
+                            createdAt = existingDbl?.createdAt ?: now,
+                            resolved = existingDbl?.resolved ?: false
+                        )
+                    )
+                    if (existingDbl == null) conflictsDetected++
+                }
+            }
+
+            // --- Task 2: Reconcile duplicate order delivery movements ---
+            val dupMetaRaw = db.syncDao().getStateValue("dup_ord_del_meta:$orderId")
+            val dupConflictId = "${SyncConflictEntity.TYPE_ORDER_DUPLICATE_DELIVERY}:$orderId"
+            val existingDupConflict = db.syncDao().getConflictById(dupConflictId)
+            val winnerSaleId = "sale_ord_$orderId"
+            val winnerSale = db.saleDao().getSaleById(winnerSaleId)
+            val dupMeta = dupMetaRaw?.let { runCatching { JSONObject(it) }.getOrNull() }
+            val winnerDeviceId = originDeviceIdOf(SyncTableRegistry.TABLE_SALES, winnerSaleId)
+                ?: dupMeta?.optString("winnerDeviceId")?.takeIf { it.isNotBlank() }
+                ?: continue
+
+            val delTxId = "tx_ord_del_$orderId"
+            val delTx = db.accountDao().getTransactionById(delTxId)
+            val delTxDev = originDeviceIdOf(SyncTableRegistry.TABLE_FINANCIAL_TRANSACTIONS, delTxId)
+            val delClId = "cl_ord_del_$orderId"
+            val delCl = queryCustomerLedgerRowById(delClId)
+            val delClDev = originDeviceIdOf(SyncTableRegistry.TABLE_CUSTOMER_LEDGER, delClId)
+            val shipTxId = "tx_ord_ship_$orderId"
+            val shipTx = db.accountDao().getTransactionById(shipTxId)
+            val shipTxDev = originDeviceIdOf(SyncTableRegistry.TABLE_FINANCIAL_TRANSACTIONS, shipTxId)
+            val shipExpId = "exp_ord_ship_$orderId"
+            val shipExp = db.expenseDao().getExpenseById(shipExpId)
+            val shipExpDev = originDeviceIdOf(SyncTableRegistry.TABLE_EXPENSES, shipExpId)
+
+            val hasForeignDeliveryMovement =
+                (delTx != null && delTxDev != null && delTxDev != winnerDeviceId) ||
+                    (delCl != null && delClDev != null && delClDev != winnerDeviceId) ||
+                    (shipTx != null && shipTxDev != null && shipTxDev != winnerDeviceId) ||
+                    (shipExp != null && shipExpDev != null && shipExpDev != winnerDeviceId)
+
+            val hasCompetingDeliveredEvents = db.syncDao()
+                .getEventsForTarget(orderId, SyncEventEntity.TYPE_ORDER_STATUS)
+                .count { ev ->
+                    runCatching { JSONObject(ev.payloadJson).optString("status") }.getOrNull() == OrderStatus.DELIVERED.name
+                } > 1
+
+            if (dupMetaRaw.isNullOrBlank() && existingDupConflict == null && !hasForeignDeliveryMovement && !hasCompetingDeliveredEvents) continue
+
+            val orderNumLabel = dupMeta?.optString("orderNumLabel")?.takeIf { it.isNotBlank() }
+                ?: orderEntity?.orderNumber?.let { com.example.util.InvoiceNumbering.format(it) }
+                ?: orderId
+            val winnerInvNum = winnerSale?.invoiceNumber ?: dupMeta?.optLong("winnerInvoiceNumber", 0L) ?: 0L
+            val winnerInvLabel = if (winnerInvNum > 0L) com.example.util.InvoiceNumbering.format(winnerInvNum) else winnerSaleId
+            val loserInvNum = dupMeta?.optLong("loserInvoiceNumber", 0L) ?: 0L
+            val loserInvLabel = if (loserInvNum > 0L) com.example.util.InvoiceNumbering.format(loserInvNum) else "—"
+            val winnerAccName = winnerSale?.accountId?.let { db.accountDao().getAccountById(it)?.name ?: it }
+                ?: dupMeta?.optString("winnerAccountName")?.takeIf { it.isNotBlank() }
+                ?: "آجل/غير محدد"
+            val loserAccName = dupMeta?.optString("loserAccountName")?.takeIf { it.isNotBlank() }
+                ?: "آجل/غير محدد"
+
+            val reversedNotes = mutableListOf<String>()
+
+            // 1) Losing delivery cash collection (tx_ord_del_$orderId)
+            val delTxRevId = "tx_ord_del_rev_$orderId"
+            if (delTx != null && delTxDev != null && delTxDev != winnerDeviceId && round2(delTx.amount) > 0.0) {
+                val amt = round2(delTx.amount)
+                if (db.accountDao().getTransactionById(delTxRevId) == null) {
+                    db.accountDao().insertTransaction(
+                        FinancialTransactionEntity(
+                            id = delTxRevId,
+                            accountId = delTx.accountId,
+                            type = TransactionType.ADJUSTMENT.name,
+                            amount = -amt,
+                            referenceId = winnerSaleId,
+                            referenceNumber = "INV-$winnerInvNum",
+                            category = "تصحيح تسليم مكرر",
+                            paymentMethod = delTx.paymentMethod.ifBlank { "تصحيح" },
+                            notes = "قيد عكسي لإلغاء تحصيل تسليم مكرر (خاسر) للطلب #$orderNumLabel",
+                            userId = delTx.userId,
+                            date = delTx.date
+                        )
+                    )
+                }
+                affected.accountIds.add(delTx.accountId)
+                val accName = db.accountDao().getAccountById(delTx.accountId)?.name ?: delTx.accountId
+                reversedNotes.add("عكس تحصيل التسليم الخاسر (${IntegrityChecker.formatNum(amt, false)} ج.م من حساب «$accName»)")
+            } else {
+                val revTx = db.accountDao().getTransactionById(delTxRevId)
+                if (revTx != null) {
+                    val accName = db.accountDao().getAccountById(revTx.accountId)?.name ?: revTx.accountId
+                    reversedNotes.add("عكس تحصيل التسليم الخاسر (${IntegrityChecker.formatNum(round2(abs(revTx.amount)), false)} ج.م من حساب «$accName»)")
+                    affected.accountIds.add(revTx.accountId)
+                }
+            }
+
+            // 2) Losing delivery customer debt (cl_ord_del_$orderId)
+            val delClRevId = "cl_ord_del_rev_$orderId"
+            if (delCl != null && delClDev != null && delClDev != winnerDeviceId && round2(delCl.debit) > 0.0) {
+                val amt = round2(delCl.debit)
+                if (queryCustomerLedgerRowById(delClRevId) == null) {
+                    db.customerLedgerDao().insertEntry(
+                        CustomerLedgerEntryEntity(
+                            id = delClRevId,
+                            customerId = delCl.customerId,
+                            type = CustomerLedgerType.ADJUSTMENT.name,
+                            debit = 0.0,
+                            credit = amt,
+                            runningBalance = 0.0,
+                            refId = winnerSaleId,
+                            refNumber = "INV-$winnerInvNum",
+                            notes = "قيد عكسي لإلغاء مديونية تسليم مكرر (خاسر) للطلب #$orderNumLabel",
+                            userId = delCl.userId,
+                            date = delCl.date
+                        )
+                    )
+                }
+                affected.customerIds.add(delCl.customerId)
+                reversedNotes.add("عكس مديونية العميل من التسليم الخاسر (${IntegrityChecker.formatNum(amt, false)} ج.م)")
+            } else {
+                val revCl = queryCustomerLedgerRowById(delClRevId)
+                if (revCl != null) {
+                    reversedNotes.add("عكس مديونية العميل من التسليم الخاسر (${IntegrityChecker.formatNum(round2(revCl.credit), false)} ج.م)")
+                    affected.customerIds.add(revCl.customerId)
+                }
+            }
+
+            // 3) Losing delivery shipping expense transaction (tx_ord_ship_$orderId)
+            val shipTxRevId = "tx_ord_ship_rev_$orderId"
+            if (shipTx != null && shipTxDev != null && shipTxDev != winnerDeviceId && round2(shipTx.amount) > 0.0) {
+                val amt = round2(shipTx.amount)
+                if (db.accountDao().getTransactionById(shipTxRevId) == null) {
+                    db.accountDao().insertTransaction(
+                        FinancialTransactionEntity(
+                            id = shipTxRevId,
+                            accountId = shipTx.accountId,
+                            type = TransactionType.ADJUSTMENT.name,
+                            amount = amt,
+                            referenceId = orderId,
+                            referenceNumber = "ORD-${orderEntity?.orderNumber ?: 0L}",
+                            category = "تصحيح تسليم مكرر",
+                            paymentMethod = shipTx.paymentMethod.ifBlank { "تصحيح" },
+                            notes = "قيد عكسي لإلغاء مصروف شحن تسليم مكرر (خاسر) للطلب #$orderNumLabel",
+                            userId = shipTx.userId,
+                            date = shipTx.date
+                        )
+                    )
+                }
+                affected.accountIds.add(shipTx.accountId)
+                val accName = db.accountDao().getAccountById(shipTx.accountId)?.name ?: shipTx.accountId
+                reversedNotes.add("عكس خصم مصروف شحن التسليم الخاسر (${IntegrityChecker.formatNum(amt, false)} ج.م إلى حساب «$accName»)")
+            } else {
+                val revShipTx = db.accountDao().getTransactionById(shipTxRevId)
+                if (revShipTx != null) {
+                    val accName = db.accountDao().getAccountById(revShipTx.accountId)?.name ?: revShipTx.accountId
+                    reversedNotes.add("عكس خصم مصروف شحن التسليم الخاسر (${IntegrityChecker.formatNum(round2(revShipTx.amount), false)} ج.م إلى حساب «$accName»)")
+                    affected.accountIds.add(revShipTx.accountId)
+                }
+            }
+
+            // 4) Losing delivery shipping expense record (exp_ord_ship_$orderId)
+            val shipExpRevId = "exp_ord_ship_rev_$orderId"
+            if (shipExp != null && shipExpDev != null && shipExpDev != winnerDeviceId && round2(shipExp.amount) > 0.0) {
+                val amt = round2(shipExp.amount)
+                if (db.expenseDao().getExpenseById(shipExpRevId) == null) {
+                    db.expenseDao().insertExpense(
+                        ExpenseEntity(
+                            id = shipExpRevId,
+                            category = shipExp.category,
+                            amount = -amt,
+                            accountId = shipExp.accountId,
+                            accountName = shipExp.accountName,
+                            notes = "قيد عكسي لمصروف شحن تسليم مكرر (خاسر) للطلب #$orderNumLabel",
+                            userId = shipExp.userId,
+                            date = shipExp.date,
+                            orderId = orderId
+                        )
+                    )
+                }
+                if (shipTx == null) {
+                    reversedNotes.add("عكس مصروف شحن التسليم الخاسر (${IntegrityChecker.formatNum(amt, false)} ج.م)")
+                }
+            } else if (db.expenseDao().getExpenseById(shipExpRevId) != null && shipTx == null) {
+                val revExp = db.expenseDao().getExpenseById(shipExpRevId)!!
+                reversedNotes.add("عكس مصروف شحن التسليم الخاسر (${IntegrityChecker.formatNum(round2(abs(revExp.amount)), false)} ج.م)")
+            }
+
+            val reversedSummary = if (reversedNotes.isNotEmpty()) {
+                " القيود العكسية المسجّلة: ${reversedNotes.joinToString(" • ")}."
+            } else {
+                " دون تكرار خصم المخزون أو التحصيل."
+            }
+            val baseDetails = "تم تسليم نفس الطلب من جهازين أثناء العمل دون اتصال. تم اعتماد التسليم الأقدم بالترتيب الزمني (فاتورة #$winnerInvLabel — الحساب المستلم: $winnerAccName) وتجاهل التسليم الآخر (فاتورة #$loserInvLabel — الحساب: $loserAccName).$reversedSummary"
+            db.syncDao().upsertConflict(
+                SyncConflictEntity(
+                    id = dupConflictId,
+                    type = SyncConflictEntity.TYPE_ORDER_DUPLICATE_DELIVERY,
+                    entityType = SyncTableRegistry.TABLE_ORDERS,
+                    entityId = orderId,
+                    titleAr = "تعارض تسليم مكرر للطلب #$orderNumLabel",
+                    detailsAr = baseDetails,
+                    createdAt = existingDupConflict?.createdAt ?: now,
+                    resolved = existingDupConflict?.resolved ?: false
+                )
+            )
+            if (existingDupConflict == null) conflictsDetected++
+        }
+
+        return conflictsDetected
     }
 
     private data class StockMoveRef(

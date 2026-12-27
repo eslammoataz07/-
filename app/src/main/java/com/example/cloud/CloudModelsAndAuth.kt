@@ -92,7 +92,7 @@ data class CloudStoreMeta(
     val removedDevices: Map<String, Long> = emptyMap()
 ) {
     val isLegacyProtocol: Boolean
-        get() = protocolVersion < CURRENT_PROTOCOL_VERSION
+        get() = protocolVersion < MIN_SUPPORTED_PROTOCOL_VERSION
 
     fun findDevice(deviceId: String): CloudDevice? =
         devices.firstOrNull { it.deviceId == deviceId }
@@ -109,6 +109,7 @@ data class CloudStoreMeta(
     }
 
     companion object {
+        const val MIN_SUPPORTED_PROTOCOL_VERSION = 3
         const val CURRENT_PROTOCOL_VERSION = 4
         const val CURRENT_SYNC_SCHEMA_VERSION = 3
     }

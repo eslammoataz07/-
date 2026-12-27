@@ -128,7 +128,10 @@ class SyncEngine(
     }
 
     private fun isLegacyForThisEngine(meta: CloudStoreMeta): Boolean =
-        meta.protocolVersion < maxSupportedProtocolVersion
+        meta.protocolVersion < minOf(CloudStoreMeta.MIN_SUPPORTED_PROTOCOL_VERSION, maxSupportedProtocolVersion)
+
+    private fun needsInPlaceProtocolUpgrade(meta: CloudStoreMeta): Boolean =
+        meta.protocolVersion in CloudStoreMeta.MIN_SUPPORTED_PROTOCOL_VERSION until maxSupportedProtocolVersion
 
     private fun requireSupportedProtocol(
         meta: CloudStoreMeta,
@@ -419,13 +422,15 @@ class SyncEngine(
                 val now = clock()
                 db.syncDao().setDeviceId(myDeviceId)
 
+                val joiningLegacyUpgradable = needsInPlaceProtocolUpgrade(meta)
                 val registration = registerPeerAndResolveDeviceIndex(
                     accessToken = accessToken,
                     metaFileId = metaFile.id,
                     currentMeta = meta,
                     keyBytes = derivedKey,
                     now = now,
-                    allowRejoinIfRemoved = true
+                    allowRejoinIfRemoved = true,
+                    deferMetaUpload = joiningLegacyUpgradable
                 )
                 meta = registration.updatedMeta
                 val myIndex = registration.assignedDeviceIndex
@@ -473,6 +478,24 @@ class SyncEngine(
                     uploadDeviceState(accessToken, derivedKey, meta.keyVersion, myState, existingStateFile?.id)
                     db.syncDao().putStateLong(KEY_SEGMENTS_SINCE_SNAPSHOT, 0L)
 
+                    if (joiningLegacyUpgradable && deltaBatch.corruptFilesSkipped == 0) {
+                        val oldVer = meta.protocolVersion
+                        val snapOutcome = createSnapshotAndSafeGc(
+                            accessToken = accessToken,
+                            metaFileId = metaFile.id,
+                            meta = meta,
+                            keyBytes = derivedKey,
+                            runSafeGc = false,
+                            targetProtocolVersion = maxSupportedProtocolVersion
+                        )
+                        meta = snapOutcome.updatedMeta
+                        logStore?.append(
+                            table = "all",
+                            operation = "protocol_upgrade",
+                            result = "تمت ترقية بروتوكول المتجر في مكانه من v$oldVer إلى v$maxSupportedProtocolVersion دون حذف أي ملف"
+                        )
+                    }
+
                     val startToken = retryWithBackoff { transport.getStartPageToken(accessToken) }
                     db.syncDao().putState(SyncStateEntity(SyncStateEntity.KEY_DRIVE_START_PAGE_TOKEN, startToken))
 
@@ -503,8 +526,11 @@ class SyncEngine(
                     recomputer.ensureOpeningMovementsForPrimary(actor)
 
                     // Delete old snapshots and log segments so other peers do not replay stale cloud data
-                    deleteFilesWithPrefix(accessToken, DriveProtocolCodec.SNAPSHOT_PREFIX)
-                    deleteFilesWithPrefix(accessToken, DriveProtocolCodec.LOG_SEGMENT_PREFIX)
+                    // (except during in-place protocol upgrade, where no file may be deleted)
+                    if (!joiningLegacyUpgradable) {
+                        deleteFilesWithPrefix(accessToken, DriveProtocolCodec.SNAPSHOT_PREFIX)
+                        deleteFilesWithPrefix(accessToken, DriveProtocolCodec.LOG_SEGMENT_PREFIX)
+                    }
 
                     val snapHlc = hlc.tick().encode()
                     db.syncDao().putState(SyncStateEntity(SyncStateEntity.KEY_HLC_LAST, snapHlc))
@@ -526,7 +552,9 @@ class SyncEngine(
                             bytes = snapEnc
                         )
                     }
+                    val oldVer = meta.protocolVersion
                     meta = meta.copy(
+                        protocolVersion = if (joiningLegacyUpgradable) maxSupportedProtocolVersion else meta.protocolVersion,
                         latestSnapshotFileId = newSnapFile.id,
                         latestSnapshotTime = now,
                         latestSnapshotHlc = snapHlc
@@ -538,6 +566,13 @@ class SyncEngine(
                             mimeType = DriveProtocolCodec.MIME_JSON,
                             bytes = DriveProtocolCodec.encodeStoreMeta(meta),
                             existingFileId = metaFile.id
+                        )
+                    }
+                    if (joiningLegacyUpgradable) {
+                        logStore?.append(
+                            table = "all",
+                            operation = "protocol_upgrade",
+                            result = "تمت ترقية بروتوكول المتجر في مكانه من v$oldVer إلى v$maxSupportedProtocolVersion دون حذف أي ملف"
                         )
                     }
 
@@ -698,6 +733,7 @@ class SyncEngine(
                 }
 
                 val updatedMeta = meta.copy(
+                    protocolVersion = maxOf(meta.protocolVersion, maxSupportedProtocolVersion),
                     encryptionSaltB64 = Base64.encodeToString(newSalt, Base64.NO_WRAP),
                     encryptionVerifierB64 = newVerifier,
                     keyVersion = newKeyVersion,
@@ -812,6 +848,14 @@ class SyncEngine(
                     throw SecurityException("SYNC_KEY_ROTATED")
                 }
 
+                val upgradingFromProtocol = if (needsInPlaceProtocolUpgrade(meta)) meta.protocolVersion else null
+                val upgradeSafetyBackupPath: String? = if (upgradingFromProtocol != null) {
+                    onProgress?.invoke(SyncProgress(phaseLabelAr = "حفظ نسخة أمان محلية قبل ترقية بروتوكول المزامنة...", completedSteps = 1, totalSteps = 5))
+                    requireVerifiedSafetyBackup("pre_protocol_upgrade_v${upgradingFromProtocol}_to_v$maxSupportedProtocolVersion", createSafetyBackup)
+                } else {
+                    null
+                }
+
                 val now = clock()
                 // Detect & deterministically resolve any concurrent deviceIndex collision (earlier registeredAt keeps index)
                 val registration = registerPeerAndResolveDeviceIndex(
@@ -819,7 +863,8 @@ class SyncEngine(
                     metaFileId = metaFile.id,
                     currentMeta = meta,
                     keyBytes = keyBytes,
-                    now = now
+                    now = now,
+                    deferMetaUpload = upgradingFromProtocol != null
                 )
                 meta = registration.updatedMeta
                 val myDeviceIndex = registration.assignedDeviceIndex
@@ -847,7 +892,8 @@ class SyncEngine(
                         metaFileId = metaFile.id,
                         currentMeta = refreshedMeta,
                         keyBytes = keyBytes,
-                        now = clock()
+                        now = clock(),
+                        deferMetaUpload = upgradingFromProtocol != null
                     )
                     meta = postPullReg.updatedMeta
                     effectiveDeviceIndex = postPullReg.assignedDeviceIndex
@@ -858,8 +904,9 @@ class SyncEngine(
                 onProgress?.invoke(SyncProgress(phaseLabelAr = "جاري رفع التغييرات المحلية المشفّرة...", completedSteps = 2, totalSteps = 4))
                 val pushRes = pushPendingOutboxInternal(accessToken, keyBytes, meta.keyVersion)
 
-                // C) Update encrypted device_<myDeviceId>.json
+                // C) Update encrypted device_<myDeviceId>.json (only bump state protocol once upgrade can proceed cleanly)
                 onProgress?.invoke(SyncProgress(phaseLabelAr = "تحديث حالة الجهاز على Google Drive...", completedSteps = 3, totalSteps = 4))
+                val upgradeBlockedByCorrupt = upgradingFromProtocol != null && pullRes.corruptFilesSkipped > 0
                 val myUploadedSeq = db.syncDao().getStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ, 0L)
                 val myState = RemoteDeviceState(
                     deviceId = myDeviceId,
@@ -868,7 +915,7 @@ class SyncEngine(
                     appVersion = appVersionProvider(),
                     appVersionCode = appVersionCodeProvider(),
                     dbVersion = dbVersionProvider(),
-                    protocolVersion = maxSupportedProtocolVersion,
+                    protocolVersion = if (upgradeBlockedByCorrupt) upgradingFromProtocol!! else maxSupportedProtocolVersion,
                     registeredAt = effectiveRegAt,
                     lastAppliedSeqByDevice = loadAppliedSeqMap(),
                     lastUploadedSeq = myUploadedSeq,
@@ -878,13 +925,40 @@ class SyncEngine(
                 val existingStateFile = findFileByExactName(accessToken, DriveProtocolCodec.deviceStateFileName(myDeviceId))
                 uploadDeviceState(accessToken, keyBytes, meta.keyVersion, myState, existingStateFile?.id)
 
-                // D) Periodic Snapshot & Safe Garbage Collection (any peer can safely compact once all peers confirmed)
+                // D) In-place protocol upgrade (snapshot WITHOUT deleting any file, then bump store_meta.protocolVersion)
+                //    OR periodic Snapshot & Safe Garbage Collection for already-upgraded stores.
                 var snapshotCreated = false
                 var gcCount = 0
                 val segsSinceSnap = db.syncDao().getStateLong(KEY_SEGMENTS_SINCE_SNAPSHOT, 0L) +
                     pullRes.segmentsDownloaded + pushRes.segmentsUploaded
                 db.syncDao().putStateLong(KEY_SEGMENTS_SINCE_SNAPSHOT, segsSinceSnap)
-                if (forceSnapshotAndGc || segsSinceSnap >= snapshotIntervalSegments) {
+                if (upgradingFromProtocol != null) {
+                    if (pullRes.corruptFilesSkipped == 0) {
+                        val snapOutcome = createSnapshotAndSafeGc(
+                            accessToken = accessToken,
+                            metaFileId = metaFile.id,
+                            meta = meta,
+                            keyBytes = keyBytes,
+                            runSafeGc = false,
+                            targetProtocolVersion = maxSupportedProtocolVersion
+                        )
+                        meta = snapOutcome.updatedMeta
+                        snapshotCreated = true
+                        gcCount = 0
+                        db.syncDao().putStateLong(KEY_SEGMENTS_SINCE_SNAPSHOT, 0L)
+                        logStore?.append(
+                            table = "all",
+                            operation = "protocol_upgrade",
+                            result = "تمت ترقية بروتوكول المتجر في مكانه من v$upgradingFromProtocol إلى v$maxSupportedProtocolVersion دون حذف أي ملف"
+                        )
+                    } else {
+                        logStore?.append(
+                            table = "all",
+                            operation = "protocol_upgrade_deferred",
+                            result = "تم تأجيل ترقية البروتوكول من v$upgradingFromProtocol إلى v$maxSupportedProtocolVersion لوجود ${pullRes.corruptFilesSkipped} ملف غير مكتمل"
+                        )
+                    }
+                } else if (forceSnapshotAndGc || segsSinceSnap >= snapshotIntervalSegments) {
                     val snapOutcome = createSnapshotAndSafeGc(accessToken, metaFile.id, meta, keyBytes)
                     meta = snapOutcome.updatedMeta
                     snapshotCreated = true
@@ -913,7 +987,7 @@ class SyncEngine(
                     currentUserInvalidated = pullRes.currentUserInvalidated,
                     deviceIndexAssigned = effectiveDeviceIndex,
                     storeMeta = meta,
-                    safetyBackupPath = pullRes.safetyBackupPath
+                    safetyBackupPath = pullRes.safetyBackupPath ?: upgradeSafetyBackupPath
                 )
             }
         }
@@ -1037,7 +1111,8 @@ class SyncEngine(
         currentMeta: CloudStoreMeta,
         keyBytes: ByteArray,
         now: Long,
-        allowRejoinIfRemoved: Boolean = false
+        allowRejoinIfRemoved: Boolean = false,
+        deferMetaUpload: Boolean = false
     ): PeerRegistrationResult {
         val myDeviceId = deviceIdProvider()
         val myDeviceName = deviceNameProvider()
@@ -1139,14 +1214,16 @@ class SyncEngine(
                 devices = resolvedList,
                 removedDevices = effectiveRemoved
             )
-            retryWithBackoff {
-                transport.uploadFile(
-                    accessToken = accessToken,
-                    name = DriveProtocolCodec.STORE_META_FILE_NAME,
-                    mimeType = DriveProtocolCodec.MIME_JSON,
-                    bytes = DriveProtocolCodec.encodeStoreMeta(nextMeta),
-                    existingFileId = metaFileId
-                )
+            if (!deferMetaUpload) {
+                retryWithBackoff {
+                    transport.uploadFile(
+                        accessToken = accessToken,
+                        name = DriveProtocolCodec.STORE_META_FILE_NAME,
+                        mimeType = DriveProtocolCodec.MIME_JSON,
+                        bytes = DriveProtocolCodec.encodeStoreMeta(nextMeta),
+                        existingFileId = metaFileId
+                    )
+                }
             }
             nextMeta
         } else {
@@ -1228,6 +1305,47 @@ class SyncEngine(
             )
         )
         return msg
+    }
+
+    /**
+     * تخطّي ملف مزامنة تالف بشكل دائم (للمدير فقط):
+     * يقدّم مؤشر applied_seq لهذا الجهاز لتخطي الملف المتعطل حتى تصل التغييرات الأحدث،
+     * ويسجّل العملية في سجل المزامنة وسجل التدقيق دون حذف أي بيانات محلية أو على Drive.
+     */
+    suspend fun skipCorruptSegment(
+        fileName: String,
+        actor: UserEntity? = null
+    ): Result<Long> = withContext(Dispatchers.IO) {
+        syncMutex.withLock {
+            runCatching {
+                if (actor != null && actor.role != com.example.data.model.UserRole.ADMIN.name) {
+                    throw SecurityException("تخطي الملف التالف متاح للمدير فقط")
+                }
+                val parsed = DriveProtocolCodec.parseLogSegmentName(fileName.trim())
+                    ?: throw IllegalArgumentException("اسم ملف المزامنة غير صالح: $fileName")
+                val previousSeq = getAppliedSeqForDevice(parsed.deviceId)
+                val newSeq = maxOf(previousSeq, parsed.seq)
+                setAppliedSeqForDevice(parsed.deviceId, newSeq)
+                db.syncDao().resolveConflict("${SyncConflictEntity.TYPE_CORRUPT_SYNC_SEGMENT}:${fileName.trim()}")
+                val actorName = actor?.fullName?.takeIf { it.isNotBlank() } ?: "المدير"
+                val detail = "تخطّى $actorName الملف التالف (${fileName.trim()}) وتقدّم مؤشر الجهاز ${parsed.deviceId} من $previousSeq إلى $newSeq — قد تكون هناك بيانات غير مستلمة من هذا الملف."
+                logStore?.append(
+                    table = "sync_segment",
+                    operation = "corrupt_segment_skipped_by_admin",
+                    result = detail
+                )
+                db.auditLogDao().insertLog(
+                    com.example.data.model.AuditLogEntity(
+                        userId = actor?.id.orEmpty(),
+                        userName = actorName,
+                        action = "تخطي ملف مزامنة تالف",
+                        details = detail,
+                        timestamp = clock()
+                    )
+                )
+                newSeq
+            }
+        }
     }
 
     private data class PreparedPullSegment(
@@ -1378,11 +1496,13 @@ class SyncEngine(
                 corruptCount++
                 blockedDevices.add(remoteDevId)
                 logStore?.append("all", "corrupt_segment_skipped", "تجاهل ملف غير مكتمل/تالف (${file.name}): ${e.message}")
+                corruptWarningMsg = recordCorruptSegmentAlert(file.name, 1)
                 continue
             } catch (e: DecryptionFailedException) {
                 corruptCount++
                 blockedDevices.add(remoteDevId)
                 logStore?.append("all", "corrupt_segment_skipped", "تعذر فك تشفير الملف (${file.name}) وستتم إعادة المحاولة لاحقاً")
+                corruptWarningMsg = recordCorruptSegmentAlert(file.name, 1)
                 continue
             }
 
@@ -1679,7 +1799,9 @@ class SyncEngine(
         accessToken: String,
         metaFileId: String,
         meta: CloudStoreMeta,
-        keyBytes: ByteArray
+        keyBytes: ByteArray,
+        runSafeGc: Boolean = true,
+        targetProtocolVersion: Int? = null
     ): SnapshotGcOutcome {
         val myDeviceId = deviceIdProvider()
         val now = clock()
@@ -1705,6 +1827,7 @@ class SyncEngine(
         }
 
         val updatedMeta = meta.copy(
+            protocolVersion = targetProtocolVersion ?: meta.protocolVersion,
             latestSnapshotFileId = snapFile.id,
             latestSnapshotTime = now,
             latestSnapshotHlc = snapHlc
@@ -1717,6 +1840,10 @@ class SyncEngine(
                 bytes = DriveProtocolCodec.encodeStoreMeta(updatedMeta),
                 existingFileId = metaFileId
             )
+        }
+
+        if (!runSafeGc) {
+            return SnapshotGcOutcome(updatedMeta = updatedMeta, deletedSegments = 0)
         }
 
         // Safe Garbage Collection: delete old log_<dev>_<seq>.msync ONLY if ALL active (non-removed) peer devices

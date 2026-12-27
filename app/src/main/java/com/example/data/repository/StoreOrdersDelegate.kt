@@ -1665,4 +1665,119 @@ internal class StoreOrdersDelegate(
         )
         summary
     }
+
+    /**
+     * يحسم تعارض رد العربون المزدوج (رد نقدي + تحويل رصيد عميل لنفس الطلب من جهازين مختلفين).
+     * يختار المدير أيهما يبقى، ويُسجَّل قيد عكسي حتمي للثاني دون حذف أي حركة أصلية.
+     */
+    suspend fun resolveDoubleDepositRefundConflict(
+        orderId: String,
+        keepRefundCash: Boolean,
+        currentUser: UserEntity?
+    ): String = db.withTransaction {
+        val actor = repo.requireAuthorizedActor(
+            currentUser,
+            Permissions.ORDERS_MANAGE,
+            "تسوية تعارض رد عربون مزدوج"
+        )
+        if (actor.role != UserRole.ADMIN.name) {
+            throw SecurityException("تسوية تعارض رد العربون المزدوج متاحة للمدير فقط")
+        }
+        val order = db.orderDao().getOrderById(orderId)
+            ?: throw IllegalStateException("الطلب غير موجود")
+        val orderNumLabel = com.example.util.InvoiceNumbering.format(order.orderNumber)
+        val refundTx = db.accountDao().getTransactionById("tx_ord_dep_ref_$orderId")
+            ?: throw IllegalStateException("لم يتم العثور على حركة الرد النقدي للعربون")
+        val creditEntry = db.customerLedgerDao()
+            .getEntriesByRefNumber("ORD-${order.orderNumber}")
+            .firstOrNull { it.id == "cl_ord_dep_cr_$orderId" }
+            ?: order.customerId?.takeIf { it.isNotBlank() }?.let { cid ->
+                db.customerLedgerDao().getLedgerForCustomerSync(cid)
+                    .firstOrNull { it.id == "cl_ord_dep_cr_$orderId" }
+            }
+            ?: throw IllegalStateException("لم يتم العثور على قيد تحويل العربون إلى رصيد عميل")
+
+        val corrTxId = "tx_ord_dep_ref_corr_$orderId"
+        val corrClId = "cl_ord_dep_cr_corr_$orderId"
+        val existingTxCorr = db.accountDao().getTransactionById(corrTxId) != null
+        val existingClCorr = db.customerLedgerDao()
+            .getLedgerForCustomerSync(creditEntry.customerId)
+            .any { it.id == corrClId }
+
+        if (existingTxCorr || existingClCorr) {
+            db.syncDao().resolveConflict("${SyncConflictEntity.TYPE_ORDER_DOUBLE_DEPOSIT_REFUND}:$orderId")
+            return@withTransaction "تم تسجيل قيد تصحيح مسبقاً للطلب #$orderNumLabel"
+        }
+
+        val summary: String
+        if (keepRefundCash) {
+            val corrAmount = round2(creditEntry.credit)
+            if (corrAmount > 0.0) {
+                repo.postCustomerEntry(
+                    customerId = creditEntry.customerId,
+                    type = CustomerLedgerType.ADJUSTMENT.name,
+                    debit = corrAmount,
+                    credit = 0.0,
+                    refId = order.id,
+                    refNumber = "CORR-DEP-ORD-${order.orderNumber}",
+                    userId = actor.id,
+                    notes = "قيد عكسي لإلغاء تحويل عربون طلب #$orderNumLabel إلى رصيد (تم الإبقاء على الرد النقدي)",
+                    id = corrClId
+                )
+            }
+            if (order.status != OrderStatus.DELIVERED.name) {
+                db.orderDao().updateOrder(
+                    order.copy(
+                        depositResolution = "REFUNDED",
+                        paymentStatus = "REFUNDED",
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+            }
+            val amtText = com.example.util.IntegrityChecker.formatNum(corrAmount, false)
+            summary = "تم الإبقاء على الرد النقدي للطلب #$orderNumLabel وعكس رصيد العميل بقيمة $amtText ج.م"
+        } else {
+            val corrAmount = round2(refundTx.amount)
+            if (corrAmount > 0.0) {
+                db.accountDao().adjustAccountBalance(refundTx.accountId, corrAmount)
+                db.accountDao().insertTransaction(
+                    FinancialTransactionEntity(
+                        id = corrTxId,
+                        accountId = refundTx.accountId,
+                        type = TransactionType.ADJUSTMENT.name,
+                        amount = corrAmount,
+                        referenceId = order.id,
+                        referenceNumber = "CORR-DEP-ORD-${order.orderNumber}",
+                        category = "تصحيح رد عربون مزدوج",
+                        paymentMethod = "تصحيح",
+                        notes = "قيد عكسي لإلغاء رد العربون النقدي للطلب #$orderNumLabel (تم الإبقاء على رصيد العميل)",
+                        userId = actor.id
+                    )
+                )
+            }
+            if (order.status != OrderStatus.DELIVERED.name) {
+                db.orderDao().updateOrder(
+                    order.copy(
+                        depositResolution = "CREDITED",
+                        paymentStatus = "CREDITED",
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+            }
+            val accName = db.accountDao().getAccountById(refundTx.accountId)?.name ?: refundTx.accountId
+            val amtText = com.example.util.IntegrityChecker.formatNum(corrAmount, false)
+            summary = "تم الإبقاء على رصيد العميل للطلب #$orderNumLabel وإعادة $amtText ج.م إلى حساب «$accName»"
+        }
+
+        db.syncDao().resolveConflict("${SyncConflictEntity.TYPE_ORDER_DOUBLE_DEPOSIT_REFUND}:$orderId")
+        db.auditLogDao().insertLog(
+            AuditLogEntity(
+                userId = actor.id,
+                userName = actor.fullName,
+                action = "تسوية تعارض رد عربون مزدوج",
+                details = summary
+            )
+        )
+        summary
+    }
 }

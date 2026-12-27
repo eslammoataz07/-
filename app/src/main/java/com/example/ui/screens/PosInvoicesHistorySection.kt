@@ -5,7 +5,9 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -133,15 +135,19 @@ fun InvoiceDetailsDialog(
     val context = LocalContext.current
     val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
     val canReturnSale = currentUser?.hasPermission(Permissions.SALES_RETURN) == true
+    val canVoidSale = currentUser?.hasPermission(Permissions.SALES_VOID) == true
     val canViewCost = currentUser?.hasPermission(Permissions.PRODUCTS_VIEW_COST) == true
     var items by remember { mutableStateOf<List<SaleItemEntity>>(emptyList()) }
     var materials by remember { mutableStateOf<List<SaleItemMaterialEntity>>(emptyList()) }
+    var linkedOrder by remember { mutableStateOf<OrderEntity?>(null) }
     var showReturnDialog by remember { mutableStateOf(false) }
+    var showVoidDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(sale.id) {
         val details = viewModel.getSaleDetails(sale.id)
         items = details.second
         materials = viewModel.getMaterialsForSale(sale.id)
+        linkedOrder = viewModel.getOrderBySaleId(sale.id)
     }
 
     Dialog(onDismissRequest = onDismiss) {
@@ -466,7 +472,13 @@ fun InvoiceDetailsDialog(
 
                 val failedPrintState by PrintCoordinator.failedPrintState.collectAsStateWithLifecycle()
 
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 220.dp)
+                        .verticalScroll(rememberScrollState())
+                ) {
                     ThermalPrintingProgressBanner()
                     if (failedPrintState != null) {
                         FailedPrintRetryBanner(
@@ -655,6 +667,24 @@ fun InvoiceDetailsDialog(
                             }
                         }
                     }
+
+                    if (sale.status == SaleStatus.COMPLETED.name && sale.returnedAmount <= 0.0 && canVoidSale) {
+                        Button(
+                            onClick = { showVoidDialog = true },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.error,
+                                contentColor = MaterialTheme.colorScheme.onError
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("invoice_void_button")
+                        ) {
+                            Icon(Icons.Default.Cancel, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("إلغاء الفاتورة", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
                 }
             }
         }
@@ -673,6 +703,205 @@ fun InvoiceDetailsDialog(
             }
         )
     }
+
+    if (showVoidDialog) {
+        VoidSaleConfirmDialog(
+            sale = sale,
+            linkedOrder = linkedOrder,
+            viewModel = viewModel,
+            currency = settings.currencySymbol,
+            onDismiss = { showVoidDialog = false },
+            onConfirmed = {
+                showVoidDialog = false
+                onDismiss()
+            }
+        )
+    }
+}
+
+@Composable
+private fun VoidSaleConfirmDialog(
+    sale: SaleEntity,
+    linkedOrder: OrderEntity?,
+    viewModel: MainViewModel,
+    currency: String,
+    onDismiss: () -> Unit,
+    onConfirmed: () -> Unit
+) {
+    val accounts by viewModel.accounts.collectAsStateWithLifecycle()
+    val hasAppliedDeposit = linkedOrder != null &&
+        linkedOrder.depositResolution == "APPLIED" &&
+        !linkedOrder.depositTxId.isNullOrBlank() &&
+        linkedOrder.depositAmount > 0.0
+    val hasCustomerForCredit = !linkedOrder?.customerId.isNullOrBlank() || !sale.customerId.isNullOrBlank()
+    var reason by remember { mutableStateOf("") }
+    var depositAction by remember { mutableStateOf(OrderDepositCancelAction.REFUND_CASH) }
+    var selectedAccountId by remember(accounts, linkedOrder, sale) {
+        mutableStateOf(
+            linkedOrder?.depositAccountId?.takeIf { id -> id.isNotBlank() && accounts.any { it.id == id } }
+                ?: sale.accountId?.takeIf { id -> id.isNotBlank() && accounts.any { it.id == id } }
+                ?: accounts.firstOrNull { it.isDefault }?.id
+                ?: accounts.firstOrNull()?.id
+        )
+    }
+    var accountMenuExpanded by remember { mutableStateOf(false) }
+    val selectedAccount = accounts.firstOrNull { it.id == selectedAccountId }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            Icon(
+                imageVector = Icons.Default.Cancel,
+                contentDescription = "إلغاء الفاتورة",
+                tint = MaterialTheme.colorScheme.error
+            )
+        },
+        title = {
+            Text(
+                text = "تأكيد إلغاء فاتورة #${com.example.util.InvoiceNumbering.format(sale.invoiceNumber)}",
+                fontWeight = FontWeight.Bold
+            )
+        },
+        text = {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.verticalScroll(rememberScrollState())
+            ) {
+                Text(
+                    text = "سيتم عكس حركة المخزون والمديونية والتحصيل المرتبطة بهذه الفاتورة دون حذف أي سجل تاريخي.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                OutlinedTextField(
+                    value = reason,
+                    onValueChange = { reason = it },
+                    label = { Text("سبب الإلغاء (اختياري)") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("void_sale_reason_input")
+                )
+                if (hasAppliedDeposit && linkedOrder != null) {
+                    val depAmtText = String.format(Locale.US, "%.2f %s", linkedOrder.depositAmount, currency)
+                    HorizontalDivider()
+                    Text(
+                        text = "الفاتورة مرتبطة بطلب عليه عربون ($depAmtText):",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold)
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clickable { depositAction = OrderDepositCancelAction.REFUND_CASH }
+                            .testTag("void_sale_deposit_refund_cash"),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        RadioButton(
+                            selected = depositAction == OrderDepositCancelAction.REFUND_CASH,
+                            onClick = { depositAction = OrderDepositCancelAction.REFUND_CASH }
+                        )
+                        Text("رد العربون نقداً", style = MaterialTheme.typography.bodyMedium)
+                    }
+                    if (depositAction == OrderDepositCancelAction.REFUND_CASH) {
+                        Box(modifier = Modifier.fillMaxWidth()) {
+                            OutlinedButton(
+                                onClick = { accountMenuExpanded = true },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("void_sale_deposit_account_selector")
+                            ) {
+                                Icon(Icons.Default.AccountBalanceWallet, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = selectedAccount?.name ?: "اختر حساب الرد",
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Icon(Icons.Default.ArrowDropDown, contentDescription = null)
+                            }
+                            DropdownMenu(
+                                expanded = accountMenuExpanded,
+                                onDismissRequest = { accountMenuExpanded = false }
+                            ) {
+                                accounts.forEach { acc ->
+                                    DropdownMenuItem(
+                                        text = { Text("${acc.name} (${String.format(Locale.US, "%.2f", acc.balance)} $currency)") },
+                                        onClick = {
+                                            selectedAccountId = acc.id
+                                            accountMenuExpanded = false
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clickable(enabled = hasCustomerForCredit) {
+                                depositAction = OrderDepositCancelAction.CUSTOMER_CREDIT
+                            }
+                            .testTag("void_sale_deposit_customer_credit"),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        RadioButton(
+                            selected = depositAction == OrderDepositCancelAction.CUSTOMER_CREDIT,
+                            onClick = { if (hasCustomerForCredit) depositAction = OrderDepositCancelAction.CUSTOMER_CREDIT },
+                            enabled = hasCustomerForCredit
+                        )
+                        Text(
+                            text = if (hasCustomerForCredit) {
+                                "تحويل العربون رصيداً للعميل"
+                            } else {
+                                "تحويل رصيد (غير متاح لعدم وجود عميل مسجّل)"
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (hasCustomerForCredit) {
+                                MaterialTheme.colorScheme.onSurface
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val effectiveReason = reason.trim().ifBlank { "طلب المستخدم" }
+                    viewModel.voidSale(
+                        saleId = sale.id,
+                        reason = effectiveReason,
+                        depositAction = depositAction,
+                        depositRefundAccountId = if (hasAppliedDeposit && depositAction == OrderDepositCancelAction.REFUND_CASH) {
+                            selectedAccountId
+                        } else null,
+                        onSuccess = onConfirmed
+                    )
+                },
+                enabled = !hasAppliedDeposit || depositAction == OrderDepositCancelAction.CUSTOMER_CREDIT || !selectedAccountId.isNullOrBlank(),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.error,
+                    contentColor = MaterialTheme.colorScheme.onError
+                ),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("void_sale_confirm_btn")
+            ) {
+                Text("تأكيد الإلغاء", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.heightIn(min = 48.dp)
+            ) {
+                Text("تراجع")
+            }
+        },
+        modifier = Modifier.testTag("void_sale_dialog")
+    )
 }
 
 @Composable

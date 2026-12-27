@@ -991,7 +991,13 @@ class SyncLocalApplier(
                 affected.accountIds.add(decoded.accountId)
                 decoded.targetAccountId?.let { affected.accountIds.add(it) }
                 if (line.id.startsWith("tx_ord_dep_ref_")) {
-                    decoded.referenceId?.takeIf { it.isNotBlank() }?.let { affected.orderIds.add(it) }
+                    val ordId = decoded.referenceId?.takeIf { it.isNotBlank() }
+                        ?: line.id.removePrefix("tx_ord_dep_ref_").takeIf { it.isNotBlank() }
+                    ordId?.let { affected.orderIds.add(it) }
+                } else if (line.id.startsWith("tx_ord_del_")) {
+                    line.id.removePrefix("tx_ord_del_").takeIf { it.isNotBlank() }?.let { affected.orderIds.add(it) }
+                } else if (line.id.startsWith("tx_ord_ship_")) {
+                    line.id.removePrefix("tx_ord_ship_").takeIf { it.isNotBlank() }?.let { affected.orderIds.add(it) }
                 }
                 SingleLineOutcome(true)
             }
@@ -1034,7 +1040,11 @@ class SyncLocalApplier(
                 affected.customerIds.add(decoded.customerId)
                 decoded.refId?.let { affected.saleIds.add(it) }
                 if (line.id.startsWith("cl_ord_dep_cr_")) {
-                    decoded.refId?.takeIf { it.isNotBlank() }?.let { affected.orderIds.add(it) }
+                    val ordId = decoded.refId?.takeIf { it.isNotBlank() }
+                        ?: line.id.removePrefix("cl_ord_dep_cr_").takeIf { it.isNotBlank() }
+                    ordId?.let { affected.orderIds.add(it) }
+                } else if (line.id.startsWith("cl_ord_del_")) {
+                    line.id.removePrefix("cl_ord_del_").takeIf { it.isNotBlank() }?.let { affected.orderIds.add(it) }
                 }
                 SingleLineOutcome(true)
             }
@@ -1078,6 +1088,11 @@ class SyncLocalApplier(
                     recordOriginMeta(SyncTableRegistry.TABLE_EXPENSES, decoded.id, incomingMeta)
                 }
                 if (decoded.accountId.isNotBlank()) affected.accountIds.add(decoded.accountId)
+                if (line.id.startsWith("exp_ord_ship_")) {
+                    val ordId = decoded.orderId?.takeIf { it.isNotBlank() }
+                        ?: line.id.removePrefix("exp_ord_ship_").takeIf { it.isNotBlank() }
+                    ordId?.let { affected.orderIds.add(it) }
+                }
                 SingleLineOutcome(true)
             }
 
@@ -1270,7 +1285,8 @@ class SyncLocalApplier(
                 HlcTimestamp.parse(line.hlc)
                     ?: HlcTimestamp(physicalMs = line.updatedAt.coerceAtLeast(0L), counter = 0, deviceId = line.deviceId)
             }
-        return OriginMeta(hlc = hlcTs, deviceId = line.deviceId)
+        val trueCreatorDeviceId = parsedOrigin?.deviceId?.takeIf { it.isNotBlank() } ?: line.deviceId
+        return OriginMeta(hlc = hlcTs, deviceId = trueCreatorDeviceId)
     }
 
     /**
@@ -1460,11 +1476,32 @@ class SyncLocalApplier(
         val winner = if (cmp < 0) incoming else existingById
         val loser = if (cmp < 0) existingById else incoming
         val winnerMeta = if (cmp < 0) incomingMeta else existingMeta
+        val loserMeta = if (cmp < 0) existingMeta else incomingMeta
         val orderNumLabel = db.orderDao().getOrderById(orderId)?.orderNumber?.let { InvoiceNumbering.format(it) } ?: orderId
         val winnerInvLabel = InvoiceNumbering.format(winner.invoiceNumber)
         val loserInvLabel = InvoiceNumbering.format(loser.invoiceNumber)
         val winnerAccName = winner.accountId?.let { db.accountDao().getAccountById(it)?.name ?: it } ?: "آجل/غير محدد"
         val loserAccName = loser.accountId?.let { db.accountDao().getAccountById(it)?.name ?: it } ?: "آجل/غير محدد"
+
+        val dupMetaJson = JSONObject().apply {
+            put("orderId", orderId)
+            put("orderNumLabel", orderNumLabel)
+            put("winnerDeviceId", winnerMeta.deviceId)
+            put("winnerHlc", winnerMeta.hlc.encode())
+            put("loserDeviceId", loserMeta.deviceId)
+            put("loserHlc", loserMeta.hlc.encode())
+            put("winnerSaleId", winner.id)
+            put("winnerInvoiceNumber", winner.invoiceNumber)
+            put("loserInvoiceNumber", loser.invoiceNumber)
+            put("winnerAccountName", winnerAccName)
+            put("loserAccountName", loserAccName)
+        }
+        db.syncDao().putState(
+            SyncStateEntity(
+                key = "dup_ord_del_meta:$orderId",
+                value = dupMetaJson.toString()
+            )
+        )
 
         db.syncDao().insertConflictIgnore(
             SyncConflictEntity(

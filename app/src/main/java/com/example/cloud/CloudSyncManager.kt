@@ -1114,6 +1114,27 @@ class CloudSyncManager(
         refreshLocalSyncStats()
     }
 
+    suspend fun skipCorruptSegment(fileName: String, actor: UserEntity?): Result<Long> {
+        if (actor?.role != com.example.data.model.UserRole.ADMIN.name) {
+            val err = SecurityException("تخطي الملف التالف متاح للمدير فقط")
+            recordFailure(err)
+            return Result.failure(err)
+        }
+        val engine = syncEngine ?: return Result.failure(IllegalStateException("SYNC_ENGINE_NOT_READY"))
+        val res = engine.skipCorruptSegment(fileName, actor)
+        if (res.isSuccess) {
+            _state.update {
+                it.copy(
+                    infoMessageAr = "تم تخطي الملف التالف ($fileName) وتقديم المؤشر وتسجيل العملية في السجل."
+                )
+            }
+            refreshLocalSyncStats()
+        } else {
+            recordFailure(res.exceptionOrNull())
+        }
+        return res
+    }
+
     suspend fun runConsistencyCheck(): List<IntegrityDiscrepancy> {
         val engine = syncEngine ?: return emptyList()
         _state.update { it.copy(isCheckingConsistency = true) }

@@ -3845,6 +3845,46 @@ class MainViewModel @JvmOverloads constructor(
         }
     }
 
+    fun resolveDoubleDepositRefundConflict(
+        orderId: String,
+        keepRefundCash: Boolean,
+        onComplete: (() -> Unit)? = null
+    ) {
+        viewModelScope.launch {
+            try {
+                val summary = repository.resolveDoubleDepositRefundConflict(
+                    orderId = orderId,
+                    keepRefundCash = keepRefundCash,
+                    currentUser = currentUser.value
+                )
+                cloudSyncManager.refreshLocalSyncStats()
+                showMessage(summary)
+                onComplete?.invoke()
+            } catch (e: SecurityException) {
+                showMessage(e.message ?: "تسوية تعارض رد العربون المزدوج متاحة للمدير فقط")
+            } catch (e: IllegalStateException) {
+                showMessage(e.message ?: "لا يمكن تسوية التعارض حالياً")
+            } catch (e: Exception) {
+                showMessage("حدث خطأ أثناء تسوية التعارض: ${e.message}")
+            }
+        }
+    }
+
+    fun skipCorruptSyncSegment(
+        fileName: String,
+        onComplete: (() -> Unit)? = null
+    ) {
+        viewModelScope.launch {
+            val res = cloudSyncManager.skipCorruptSegment(fileName, currentUser.value)
+            if (res.isSuccess) {
+                showMessage("تم تخطي الملف التالف ($fileName) وتقديم مؤشر المزامنة وتسجيل ذلك في السجل")
+                onComplete?.invoke()
+            } else {
+                showMessage("تعذّر تخطي الملف التالف: ${res.exceptionOrNull()?.message ?: "خطأ غير معروف"}")
+            }
+        }
+    }
+
     suspend fun getOrderItems(orderId: String): List<OrderItemEntity> {
         return repository.getOrderItems(orderId)
     }

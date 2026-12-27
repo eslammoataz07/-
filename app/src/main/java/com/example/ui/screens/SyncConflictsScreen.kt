@@ -179,6 +179,17 @@ fun presentSyncConflict(conflict: SyncConflictEntity): ConflictPresentation {
             isCritical = true
         )
 
+        SyncConflictEntity.TYPE_ORDER_DOUBLE_DEPOSIT_REFUND -> ConflictPresentation(
+            titleAr = fallbackTitle,
+            whatHappenedAr = details.ifBlank {
+                "تم رد العربون نقداً على جهاز وتحويله رصيداً للعميل على جهاز آخر لنفس الطلب، مما يعيده للعميل مرتين."
+            },
+            suggestionAr = "لم يتم حذف أي حركة تلقائياً. اختر أيهما يبقى وسيتم تسجيل قيد عكسي حتمي للثاني.",
+            actionLabelAr = "فتح الطلبات",
+            actionTarget = ConflictActionTarget.ORDERS,
+            isCritical = true
+        )
+
         SyncConflictEntity.TYPE_ORDER_EDIT_STATUS_CONFLICT,
         SyncConflictEntity.TYPE_ORDER_CONCURRENT_EDIT,
         SyncConflictEntity.TYPE_SHIPMENT_CONFLICT -> ConflictPresentation(
@@ -297,6 +308,7 @@ fun SyncConflictsScreen(
     }.collectAsStateWithLifecycle(initialValue = emptyList())
 
     var showResolved by remember { mutableStateOf(false) }
+    var corruptSegmentToSkip by remember { mutableStateOf<SyncConflictEntity?>(null) }
 
     val openCount = remember(allConflicts) { allConflicts.count { !it.resolved } }
     val visibleConflicts = remember(allConflicts, showResolved) {
@@ -420,6 +432,21 @@ fun SyncConflictsScreen(
                     onCorrectionClick = {
                         viewModel.recordOrderCancelDeliverCorrection(conflict.entityId)
                     },
+                    showDoubleDepositButtons = isAdmin &&
+                        !conflict.resolved &&
+                        conflict.type == SyncConflictEntity.TYPE_ORDER_DOUBLE_DEPOSIT_REFUND,
+                    onKeepRefundCashClick = {
+                        viewModel.resolveDoubleDepositRefundConflict(conflict.entityId, keepRefundCash = true)
+                    },
+                    onKeepCustomerCreditClick = {
+                        viewModel.resolveDoubleDepositRefundConflict(conflict.entityId, keepRefundCash = false)
+                    },
+                    showSkipCorruptButton = isAdmin &&
+                        !conflict.resolved &&
+                        conflict.type == SyncConflictEntity.TYPE_CORRUPT_SYNC_SEGMENT,
+                    onSkipCorruptClick = {
+                        corruptSegmentToSkip = conflict
+                    },
                     onActionClick = {
                         if (presentation.actionTarget != ConflictActionTarget.NONE) {
                             onNavigateToTarget(presentation.actionTarget)
@@ -432,6 +459,57 @@ fun SyncConflictsScreen(
             }
         }
     }
+
+    corruptSegmentToSkip?.let { targetConflict ->
+        AlertDialog(
+            onDismissRequest = { corruptSegmentToSkip = null },
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.WarningAmber,
+                    contentDescription = "تحذير",
+                    tint = MaterialTheme.colorScheme.error
+                )
+            },
+            title = {
+                Text(
+                    text = "تأكيد تخطي الملف التالف",
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    text = "تحذير: تخطي الملف (${targetConflict.entityId}) سيقدّم مؤشر المزامنة لهذا الجهاز لتتمكن من استلام تغييراته الأحدث.\n\nقد تكون هناك بيانات داخل هذا الملف لن تصل إلى هذا الجهاز وقد تضيع من هذه النسخة. لن يُحذف أي سجل محلي أو على Google Drive، وسيُسجّل هذا الإجراء في سجل المزامنة وسجل التدقيق."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val fileName = targetConflict.entityId
+                        corruptSegmentToSkip = null
+                        viewModel.skipCorruptSyncSegment(fileName)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    ),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("skip_corrupt_confirm_btn")
+                ) {
+                    Text("تأكيد التخطي", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { corruptSegmentToSkip = null },
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
+                    Text("إلغاء")
+                }
+            },
+            modifier = Modifier.testTag("skip_corrupt_confirm_dialog")
+        )
+    }
 }
 
 @Composable
@@ -440,6 +518,11 @@ private fun SyncConflictCard(
     presentation: ConflictPresentation,
     showCorrectionButton: Boolean = false,
     onCorrectionClick: () -> Unit = {},
+    showDoubleDepositButtons: Boolean = false,
+    onKeepRefundCashClick: () -> Unit = {},
+    onKeepCustomerCreditClick: () -> Unit = {},
+    showSkipCorruptButton: Boolean = false,
+    onSkipCorruptClick: () -> Unit = {},
     onActionClick: () -> Unit,
     onMarkReviewed: () -> Unit
 ) {
@@ -553,6 +636,47 @@ private fun SyncConflictCard(
                         .testTag("conflict_correction_btn_${conflict.id}")
                 ) {
                     Text("تسجيل قيد تصحيح", fontWeight = FontWeight.Bold)
+                }
+            }
+
+            // Optional admin choice buttons for double deposit refund conflicts
+            if (showDoubleDepositButtons) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = onKeepRefundCashClick,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("conflict_keep_cash_refund_${conflict.id}")
+                    ) {
+                        Text("الإبقاء على الرد النقدي وعكس الرصيد", fontWeight = FontWeight.Bold)
+                    }
+                    OutlinedButton(
+                        onClick = onKeepCustomerCreditClick,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("conflict_keep_customer_credit_${conflict.id}")
+                    ) {
+                        Text("الإبقاء على رصيد العميل وعكس النقدي", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+
+            // Optional admin skip button for permanently corrupt sync segments
+            if (showSkipCorruptButton) {
+                Button(
+                    onClick = onSkipCorruptClick,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("conflict_skip_corrupt_btn_${conflict.id}")
+                ) {
+                    Text("تخطي الملف التالف", fontWeight = FontWeight.Bold)
                 }
             }
 

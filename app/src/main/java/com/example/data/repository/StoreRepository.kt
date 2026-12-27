@@ -2598,6 +2598,12 @@ class StoreRepository(
         currentUser: UserEntity?
     ): String = ordersDelegate.recordOrderCancelDeliverCorrection(orderId, currentUser)
 
+    suspend fun resolveDoubleDepositRefundConflict(
+        orderId: String,
+        keepRefundCash: Boolean,
+        currentUser: UserEntity?
+    ): String = ordersDelegate.resolveDoubleDepositRefundConflict(orderId, keepRefundCash, currentUser)
+
     suspend fun getShipmentForOrder(orderId: String): ShipmentEntity? =
         ordersDelegate.getShipmentForOrder(orderId)
 
