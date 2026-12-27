@@ -128,6 +128,10 @@ class CloudSyncManager(
 
     @Volatile
     private var lastForegroundTriggerMs: Long = 0L
+    private val autoSyncLock = Any()
+    private var activeAutoSyncJob: Job? = null
+    @Volatile
+    private var sawNetworkLost: Boolean = false
 
     private val _state = MutableStateFlow(buildInitialState())
     val state: StateFlow<CloudSyncUiState> = _state.asStateFlow()
@@ -1252,25 +1256,43 @@ class CloudSyncManager(
         debounceSyncJob = scope.launch(Dispatchers.IO) {
             delay(debounceDelayMs)
             if (syncEngine?.isApplyingRemote == true || bulkOperationSuppressCount > 0) return@launch
-            syncNow(manual = false, allowInteractiveAuth = false)
+            requestCoalescedAutoSync(scope, enforceCooldown = false)
         }
+    }
+
+    private fun requestCoalescedAutoSync(scope: CoroutineScope, enforceCooldown: Boolean): Boolean {
+        if (!isCloudLinkActive() || !prefs.autoSyncEnabled || prefs.requiresExplicitSyncConfirmation) return false
+        val jobToStart: Job? = synchronized(autoSyncLock) {
+            if (activeAutoSyncJob?.isActive == true) return false
+            val now = clock()
+            if (enforceCooldown && lastForegroundTriggerMs > 0L && (now - lastForegroundTriggerMs) < foregroundCooldownMs) {
+                return false
+            }
+            lastForegroundTriggerMs = now
+            val job = scope.launch(Dispatchers.IO) {
+                try {
+                    syncNow(manual = false, allowInteractiveAuth = false)
+                } finally {
+                    synchronized(autoSyncLock) {
+                        activeAutoSyncJob = null
+                    }
+                }
+            }
+            activeAutoSyncJob = job
+            job
+        }
+        return jobToStart != null
     }
 
     fun startForegroundSync(scope: CoroutineScope) {
         if (!isCloudLinkActive() || !prefs.autoSyncEnabled || prefs.requiresExplicitSyncConfirmation) return
-        val now = clock()
-        if (now - lastForegroundTriggerMs >= foregroundCooldownMs) {
-            lastForegroundTriggerMs = now
-            scope.launch(Dispatchers.IO) {
-                syncNow(manual = false, allowInteractiveAuth = false)
-            }
-        }
+        requestCoalescedAutoSync(scope, enforceCooldown = true)
         foregroundPollingJob?.cancel()
         foregroundPollingJob = scope.launch(Dispatchers.IO) {
             while (true) {
                 delay(FOREGROUND_POLL_INTERVAL_MS)
                 if (isCloudLinkActive() && prefs.autoSyncEnabled && !prefs.requiresExplicitSyncConfirmation) {
-                    syncNow(manual = false, allowInteractiveAuth = false)
+                    requestCoalescedAutoSync(scope, enforceCooldown = false)
                 }
             }
         }
@@ -1282,9 +1304,13 @@ class CloudSyncManager(
     }
 
     suspend fun touchDeviceLastSeenIfDue() {
-        if (isCloudLinkActive() && prefs.autoSyncEnabled) {
-            refreshCloudStatus()
+        if (!isCloudLinkActive() || !prefs.autoSyncEnabled) return
+        val inFlightOrRecent = synchronized(autoSyncLock) {
+            activeAutoSyncJob?.isActive == true ||
+                (lastForegroundTriggerMs > 0L && (clock() - lastForegroundTriggerMs) < foregroundCooldownMs)
         }
+        if (inFlightOrRecent) return
+        refreshCloudStatus()
     }
 
     fun registerConnectivityCallback(scope: CoroutineScope) {
@@ -1295,14 +1321,15 @@ class CloudSyncManager(
                 override fun onAvailable(network: Network) {
                     val wifi = isWifiCurrentlyConnected()
                     _state.update { it.copy(isOnline = true, isWifiConnected = wifi) }
+                    val reconnectedAfterLoss = sawNetworkLost
+                    sawNetworkLost = false
                     if (isCloudLinkActive() && prefs.autoSyncEnabled && !prefs.requiresExplicitSyncConfirmation) {
-                        scope.launch(Dispatchers.IO) {
-                            syncNow(manual = false, allowInteractiveAuth = false)
-                        }
+                        requestCoalescedAutoSync(scope, enforceCooldown = !reconnectedAfterLoss)
                     }
                 }
 
                 override fun onLost(network: Network) {
+                    sawNetworkLost = true
                     _state.update { it.copy(isOnline = false, isWifiConnected = false) }
                 }
             }

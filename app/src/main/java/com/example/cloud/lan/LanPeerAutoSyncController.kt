@@ -49,6 +49,8 @@ class LanPeerAutoSyncController(
     private var pendingResyncRequested: Boolean = false
     @Volatile
     private var lastForegroundTriggerMs: Long = 0L
+    @Volatile
+    private var sawWifiLost: Boolean = false
 
     private fun isPeerAutoSyncEligible(): Boolean =
         prefs.isPairedToHub && !prefs.hubModeEnabled && !prefs.needsInitialSnapshot
@@ -117,11 +119,21 @@ class LanPeerAutoSyncController(
                 .build()
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    if (isPeerAutoSyncEligible()) {
-                        scope.launch(Dispatchers.IO) {
-                            triggerSyncOnce(rediscoverOnFailure = true)
-                        }
+                    val reconnectedAfterLoss = sawWifiLost
+                    sawWifiLost = false
+                    if (!isPeerAutoSyncEligible()) return
+                    val now = clock()
+                    val shouldSkipStartupDuplicate = !reconnectedAfterLoss &&
+                        (isSyncRunning || (lastForegroundTriggerMs > 0L && (now - lastForegroundTriggerMs) < foregroundCooldownMs))
+                    if (shouldSkipStartupDuplicate) return
+                    lastForegroundTriggerMs = now
+                    scope.launch(Dispatchers.IO) {
+                        triggerSyncOnce(rediscoverOnFailure = true)
                     }
+                }
+
+                override fun onLost(network: Network) {
+                    sawWifiLost = true
                 }
             }
             cm.registerNetworkCallback(request, cb)

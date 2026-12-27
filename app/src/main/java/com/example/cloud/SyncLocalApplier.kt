@@ -488,6 +488,69 @@ class SyncLocalApplier(
     }
 
     /**
+     * تطبيق سطور مقطع مزامنة واحد مع تشغيل خطوة ما بعد التطبيق (مثل إعادة حساب الأرصدة والمخزون
+     * وتقديم مؤشر `applied_seq_`) داخل معاملة Room واحدة ذرية.
+     * عند حدوث أي خطأ أو إغلاق مفاجئ للعملية قبل Commit، يُتراجع عن السطور والمؤشر والأرصدة معاً.
+     */
+    internal suspend fun applySegmentAtomically(
+        lines: List<SyncLogLine>,
+        isSnapshot: Boolean = false,
+        sourceFileName: String? = null,
+        deviceIndexByDeviceId: Map<String, Int> = emptyMap(),
+        inTransactionAfterApply: suspend (ApplyBatchResult) -> Unit
+    ): ApplyBatchResult = withContext(Dispatchers.IO) {
+        val fileSourceDeviceId: String? = if (isSnapshot || sourceFileName == null) {
+            null
+        } else {
+            DriveProtocolCodec.parseLogSegmentName(sourceFileName)?.deviceId
+                ?.takeIf { it.isNotBlank() }
+                ?: run {
+                    val emptyRes = ApplyBatchResult(appliedCount = 0, skippedCount = lines.size)
+                    db.withTransaction {
+                        inTransactionAfterApply(emptyRes)
+                    }
+                    return@withContext emptyRes
+                }
+        }
+
+        isApplyingRemote = true
+        try {
+            db.withTransaction {
+                db.syncDao().setApplyingRemote(true)
+                try {
+                    var totalApplied = 0
+                    var totalSkipped = 0
+                    var userInvalidated = false
+                    val affected = AffectedEntities()
+                    for (line in lines) {
+                        val outcome = applySingleLine(
+                            line = line,
+                            isSnapshot = isSnapshot,
+                            fileSourceDeviceId = fileSourceDeviceId,
+                            affected = affected,
+                            deviceIndexByDeviceId = deviceIndexByDeviceId
+                        )
+                        if (outcome.applied) totalApplied++ else totalSkipped++
+                        if (outcome.currentUserInvalidated) userInvalidated = true
+                    }
+                    val batchRes = ApplyBatchResult(
+                        appliedCount = totalApplied,
+                        skippedCount = totalSkipped,
+                        affected = affected,
+                        currentUserInvalidated = userInvalidated
+                    )
+                    inTransactionAfterApply(batchRes)
+                    batchRes
+                } finally {
+                    db.syncDao().setApplyingRemote(false)
+                }
+            }
+        } finally {
+            isApplyingRemote = false
+        }
+    }
+
+    /**
      * الاستبدال الذري الكامل للبيانات المحلية ببيانات السحابة عند الربط الأول (أو اختيار «استخدم بيانات السحابة»):
      * داخل معاملة Room واحدة:
      * 1) مسح بيانات المتجر المحلية (بما فيها المدير الافتراضي لتفادي أي تكرار في `admin_user`).

@@ -135,6 +135,10 @@ class MainActivity : FragmentActivity() {
                     }
                 }
             } else {
+                LaunchedEffect(matgariApp) {
+                    androidx.compose.runtime.withFrameNanos { }
+                    matgariApp?.onFirstScreenDisplayed()
+                }
                 MatgariRootApp(
                     viewModel = viewModel,
                     pendingDeepLinkScreen = pendingDeepLinkScreen,
@@ -325,9 +329,9 @@ fun MatgariRootApp(
                     val pendingPinChangeUser by viewModel.pendingPinChangeUser.collectAsStateWithLifecycle()
                     val settings by viewModel.storeSettings.collectAsStateWithLifecycle()
                     val users by viewModel.users.collectAsStateWithLifecycle()
-                    val products by viewModel.products.collectAsStateWithLifecycle()
-                    val customers by viewModel.customers.collectAsStateWithLifecycle()
-                    val suppliers by viewModel.suppliers.collectAsStateWithLifecycle()
+                    val lowStockCount by viewModel.lowStockAlertCount.collectAsStateWithLifecycle()
+                    val customerDebtsCount by viewModel.customerDebtsAlertCount.collectAsStateWithLifecycle()
+                    val supplierDebtsCount by viewModel.supplierDebtsAlertCount.collectAsStateWithLifecycle()
 
                     LaunchedEffect(appLockEnabled, currentUser?.id, isAuthReady) {
                         if (!isAuthReady || (!appLockEnabled && currentUser == null)) {
@@ -346,15 +350,6 @@ fun MatgariRootApp(
                         }
                     }
 
-                    val lowStockCount = remember(products) {
-                        products.count { it.isActive && it.itemType != ItemType.SERVICE.name && it.currentStock <= it.minStock }
-                    }
-                    val customerDebtsCount = remember(customers) {
-                        customers.count { it.isActive && it.balance > 0.0 }
-                    }
-                    val supplierDebtsCount = remember(suppliers) {
-                        suppliers.count { it.isActive && it.balance > 0.0 }
-                    }
                     val totalAlerts = lowStockCount + customerDebtsCount + supplierDebtsCount
 
                     val snackbarMessage by viewModel.snackbarMessage.collectAsStateWithLifecycle()
@@ -905,12 +900,18 @@ fun MatgariRootApp(
                         )
                     }
 
-                    // Simple Alerts Dialog
+                    // Simple Alerts Dialog (lazy-loads filtered alert lists only when open)
                     if (showSimpleAlertsDialog) {
+                        val alertProducts by remember(viewModel) { viewModel.observeLowStockAlertItems() }
+                            .collectAsStateWithLifecycle(initialValue = emptyList())
+                        val alertCustomers by remember(viewModel) { viewModel.observeCustomersWithDebtAlert() }
+                            .collectAsStateWithLifecycle(initialValue = emptyList())
+                        val alertSuppliers by remember(viewModel) { viewModel.observeSuppliersWithDebtAlert() }
+                            .collectAsStateWithLifecycle(initialValue = emptyList())
                         SimpleAlertsDialog(
-                            products = products,
-                            customers = customers,
-                            suppliers = suppliers,
+                            products = alertProducts,
+                            customers = alertCustomers,
+                            suppliers = alertSuppliers,
                             currency = settings?.currencySymbol ?: "ج.م",
                             onNavigateToProducts = {
                                 showSimpleAlertsDialog = false
@@ -1173,9 +1174,6 @@ fun GlobalSearchDialog(
 ) {
     var query by remember { mutableStateOf("") }
     val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
-    val products by viewModel.products.collectAsStateWithLifecycle()
-    val customers by viewModel.customers.collectAsStateWithLifecycle()
-    val suppliers by viewModel.suppliers.collectAsStateWithLifecycle()
     val settings by viewModel.storeSettings.collectAsStateWithLifecycle()
     val showThumbsInPos by viewModel.showThumbsInPos.collectAsStateWithLifecycle()
     val productThumbMap by viewModel.productThumbMap.collectAsStateWithLifecycle()
@@ -1189,20 +1187,23 @@ fun GlobalSearchDialog(
 
     val trimmedQuery = query.trim()
 
-    val matchedProducts = remember(products, query, canViewProducts) {
-        if (query.isBlank() || !canViewProducts) emptyList()
-        else products.filter { it.name.contains(query, ignoreCase = true) || it.sku.contains(query) || it.barcode.contains(query) }.take(5)
+    val matchedProductsFlow = remember(trimmedQuery, canViewProducts) {
+        if (trimmedQuery.isBlank() || !canViewProducts) kotlinx.coroutines.flow.flowOf(emptyList())
+        else viewModel.searchProductsLimited(trimmedQuery, 5)
     }
+    val matchedProducts by matchedProductsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
 
-    val matchedCustomers = remember(customers, query, canViewCustomers) {
-        if (query.isBlank() || !canViewCustomers) emptyList()
-        else customers.filter { it.name.contains(query, ignoreCase = true) || it.phone.contains(query) }.take(5)
+    val matchedCustomersFlow = remember(trimmedQuery, canViewCustomers) {
+        if (trimmedQuery.isBlank() || !canViewCustomers) kotlinx.coroutines.flow.flowOf(emptyList())
+        else viewModel.searchCustomersLimited(trimmedQuery, 5)
     }
+    val matchedCustomers by matchedCustomersFlow.collectAsStateWithLifecycle(initialValue = emptyList())
 
-    val matchedSuppliers = remember(suppliers, query, canViewSuppliers) {
-        if (query.isBlank() || !canViewSuppliers) emptyList()
-        else suppliers.filter { it.name.contains(query, ignoreCase = true) || it.phone.contains(query) }.take(5)
+    val matchedSuppliersFlow = remember(trimmedQuery, canViewSuppliers) {
+        if (trimmedQuery.isBlank() || !canViewSuppliers) kotlinx.coroutines.flow.flowOf(emptyList())
+        else viewModel.searchSuppliersLimited(trimmedQuery, 5)
     }
+    val matchedSuppliers by matchedSuppliersFlow.collectAsStateWithLifecycle(initialValue = emptyList())
 
     val matchedOrdersFlow = remember(trimmedQuery, canViewOrders) {
         if (trimmedQuery.isBlank() || !canViewOrders) kotlinx.coroutines.flow.flowOf(emptyList())

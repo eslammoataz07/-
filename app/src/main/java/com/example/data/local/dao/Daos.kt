@@ -129,6 +129,22 @@ interface ProductDao {
     """)
     fun searchProducts(query: String): Flow<List<ProductEntity>>
 
+    @Query("""
+        SELECT * FROM products 
+        WHERE name LIKE '%' || :query || '%' 
+           OR barcode LIKE '%' || :query || '%' 
+           OR sku LIKE '%' || :query || '%'
+        ORDER BY name ASC
+        LIMIT :limit
+    """)
+    fun searchProductsLimited(query: String, limit: Int): Flow<List<ProductEntity>>
+
+    @Query("SELECT COUNT(*) FROM products WHERE isActive = 1 AND itemType != 'SERVICE' AND currentStock <= minStock")
+    fun getLowStockAlertCount(): Flow<Int>
+
+    @Query("SELECT * FROM products WHERE isActive = 1 AND itemType != 'SERVICE' AND currentStock <= minStock ORDER BY currentStock ASC, name ASC")
+    fun getLowStockAlertItems(): Flow<List<ProductEntity>>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertProduct(product: ProductEntity)
 
@@ -253,6 +269,9 @@ interface ProductDao {
 
     @Query("UPDATE products SET barcode = :barcode, updatedAt = :updatedAt WHERE id = :productId")
     suspend fun updateProductBarcode(productId: String, barcode: String, updatedAt: Long)
+
+    @Query("SELECT EXISTS(SELECT 1 FROM products LIMIT 1)")
+    suspend fun hasAnyProduct(): Boolean
 }
 
 data class ProductImportLookup(
@@ -292,8 +311,17 @@ interface CustomerDao {
     @Query("SELECT * FROM customers WHERE name LIKE '%' || :query || '%' OR phone LIKE '%' || :query || '%'")
     fun searchCustomers(query: String): Flow<List<CustomerEntity>>
 
+    @Query("SELECT * FROM customers WHERE name LIKE '%' || :query || '%' OR phone LIKE '%' || :query || '%' ORDER BY name ASC LIMIT :limit")
+    fun searchCustomersLimited(query: String, limit: Int): Flow<List<CustomerEntity>>
+
     @Query("SELECT * FROM customers WHERE balance > 0 ORDER BY balance DESC")
     fun getCustomersWithDebt(): Flow<List<CustomerEntity>>
+
+    @Query("SELECT COUNT(*) FROM customers WHERE isActive = 1 AND balance > 0")
+    fun getActiveCustomersWithDebtCount(): Flow<Int>
+
+    @Query("SELECT * FROM customers WHERE isActive = 1 AND balance > 0 ORDER BY balance DESC")
+    fun getActiveCustomersWithDebt(): Flow<List<CustomerEntity>>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertCustomer(customer: CustomerEntity)
@@ -428,6 +456,9 @@ interface CustomerDao {
 
     @Query("UPDATE financial_transactions SET referenceId = :targetCustomerId WHERE referenceId = :sourceCustomerId AND type IN ('CUSTOMER_PAYMENT', 'CUSTOMER_CREDIT_PAYOUT', 'ADJUSTMENT')")
     suspend fun relinkTransactionsCustomer(sourceCustomerId: String, targetCustomerId: String)
+
+    @Query("SELECT EXISTS(SELECT 1 FROM customers LIMIT 1)")
+    suspend fun hasAnyCustomer(): Boolean
 }
 
 data class CustomerProfileAggregate(
@@ -484,6 +515,15 @@ interface SupplierDao {
 
     @Query("SELECT * FROM suppliers WHERE name LIKE '%' || :query || '%' OR phone LIKE '%' || :query || '%'")
     fun searchSuppliers(query: String): Flow<List<SupplierEntity>>
+
+    @Query("SELECT * FROM suppliers WHERE name LIKE '%' || :query || '%' OR phone LIKE '%' || :query || '%' ORDER BY name ASC LIMIT :limit")
+    fun searchSuppliersLimited(query: String, limit: Int): Flow<List<SupplierEntity>>
+
+    @Query("SELECT COUNT(*) FROM suppliers WHERE isActive = 1 AND balance > 0")
+    fun getActiveSuppliersWithDebtCount(): Flow<Int>
+
+    @Query("SELECT * FROM suppliers WHERE isActive = 1 AND balance > 0 ORDER BY balance DESC")
+    fun getActiveSuppliersWithDebt(): Flow<List<SupplierEntity>>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertSupplier(supplier: SupplierEntity)
@@ -542,6 +582,9 @@ interface SupplierDao {
 
     @Query("SELECT * FROM suppliers WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
     suspend fun getSuppliersPageAfterId(lastId: String, limit: Int): List<SupplierEntity>
+
+    @Query("SELECT EXISTS(SELECT 1 FROM suppliers LIMIT 1)")
+    suspend fun hasAnySupplier(): Boolean
 }
 
 data class SalesPeriodAggregate(
@@ -603,6 +646,9 @@ interface SaleDao {
 
     @Query("SELECT COUNT(*) FROM sales")
     fun getTotalSalesCountFlow(): Flow<Int>
+
+    @Query("SELECT EXISTS(SELECT 1 FROM sales LIMIT 1)")
+    suspend fun hasAnySale(): Boolean
 
     @Query("""
         SELECT sales.* FROM sales
@@ -1181,6 +1227,9 @@ interface PurchaseDao {
 
     @Query("SELECT COUNT(*) FROM purchases")
     fun getTotalPurchasesCountFlow(): Flow<Int>
+
+    @Query("SELECT EXISTS(SELECT 1 FROM purchases LIMIT 1)")
+    suspend fun hasAnyPurchase(): Boolean
 
     @Query("""
         SELECT purchases.* FROM purchases
@@ -1787,6 +1836,9 @@ interface ExpenseDao {
     @Query("SELECT COUNT(*) FROM expenses")
     fun getTotalExpensesCountFlow(): Flow<Int>
 
+    @Query("SELECT EXISTS(SELECT 1 FROM expenses LIMIT 1)")
+    suspend fun hasAnyExpense(): Boolean
+
     @Query("""
         SELECT * FROM expenses
         WHERE (:query = ''
@@ -1888,6 +1940,9 @@ interface IncomeDao {
 
     @Query("SELECT COUNT(*) FROM incomes")
     fun getTotalIncomesCountFlow(): Flow<Int>
+
+    @Query("SELECT EXISTS(SELECT 1 FROM incomes LIMIT 1)")
+    suspend fun hasAnyIncome(): Boolean
 
     @Query("""
         SELECT * FROM incomes
@@ -2107,6 +2162,9 @@ interface OrderDao {
 
     @Query("SELECT COUNT(*) FROM orders")
     fun getTotalOrdersCount(): Flow<Int>
+
+    @Query("SELECT EXISTS(SELECT 1 FROM orders LIMIT 1)")
+    suspend fun hasAnyOrder(): Boolean
 
     @Query("""
         SELECT * FROM orders

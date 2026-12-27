@@ -254,14 +254,14 @@ class AuthManager private constructor(
 
     private suspend fun hasAnyStoreOperationalData(): Boolean {
         return try {
-            db.productDao().getAllProducts().first().isNotEmpty() ||
-                    db.saleDao().getAllSales().first().isNotEmpty() ||
-                    db.customerDao().getAllCustomersList().isNotEmpty() ||
-                    db.supplierDao().getAllSuppliers().first().isNotEmpty() ||
-                    db.purchaseDao().getAllPurchases().first().isNotEmpty() ||
-                    db.expenseDao().getAllExpenses().first().isNotEmpty() ||
-                    db.incomeDao().getAllIncomes().first().isNotEmpty() ||
-                    db.orderDao().getAllOrders().first().isNotEmpty()
+            db.productDao().hasAnyProduct() ||
+                    db.saleDao().hasAnySale() ||
+                    db.customerDao().hasAnyCustomer() ||
+                    db.supplierDao().hasAnySupplier() ||
+                    db.purchaseDao().hasAnyPurchase() ||
+                    db.expenseDao().hasAnyExpense() ||
+                    db.incomeDao().hasAnyIncome() ||
+                    db.orderDao().hasAnyOrder()
         } catch (_: Exception) {
             false
         }

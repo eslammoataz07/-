@@ -186,6 +186,16 @@ class LedgerRecomputer(private val db: AppDatabase) {
     }
 
     /**
+     * يُستدعى داخل معاملة Room قائمة بالفعل لضمان ذرية تطبيق المقطع + إعادة الحساب + تقديم المؤشر.
+     */
+    internal suspend fun recomputeAffectedInCurrentTransaction(
+        affected: AffectedEntities
+    ): RecomputationReport {
+        if (affected.isEmpty()) return RecomputationReport()
+        return recomputeInternal(affected)
+    }
+
+    /**
      * إعادة حساب شاملة لكل الكيانات في قاعدة البيانات (لزر «إعادة الحساب» وفحص التطابق).
      */
     suspend fun recomputeAll(

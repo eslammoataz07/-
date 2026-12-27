@@ -149,6 +149,24 @@ class MainViewModel @JvmOverloads constructor(
     val totalAuditLogsCount = repository.totalAuditLogsCount.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
     val totalOrdersCount = repository.totalOrdersCount.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
 
+    // SQL-backed alert badge counts & lazy dialog lists
+    val lowStockAlertCount = repository.lowStockAlertCount.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+    val customerDebtsAlertCount = repository.customerDebtsAlertCount.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+    val supplierDebtsAlertCount = repository.supplierDebtsAlertCount.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+
+    fun observeLowStockAlertItems(): Flow<List<ProductEntity>> = repository.lowStockAlertItems
+    fun observeCustomersWithDebtAlert(): Flow<List<CustomerEntity>> = repository.customersWithDebtAlert
+    fun observeSuppliersWithDebtAlert(): Flow<List<SupplierEntity>> = repository.suppliersWithDebtAlert
+
+    fun searchProductsLimited(query: String, limit: Int): Flow<List<ProductEntity>> =
+        repository.searchProductsLimited(query, limit)
+
+    fun searchCustomersLimited(query: String, limit: Int): Flow<List<CustomerEntity>> =
+        repository.searchCustomersLimited(query, limit)
+
+    fun searchSuppliersLimited(query: String, limit: Int): Flow<List<SupplierEntity>> =
+        repository.searchSuppliersLimited(query, limit)
+
     // Aggregates
     val totalInventoryCost = repository.totalInventoryCost.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0.0)
     val totalInventoryRetail = repository.totalInventoryRetail.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0.0)

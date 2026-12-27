@@ -131,6 +131,23 @@ class StoreRepository(
     val totalAuditLogsCount: Flow<Int> = db.auditLogDao().getTotalLogsCount()
     val totalOrdersCount: Flow<Int> = db.orderDao().getTotalOrdersCount()
 
+    // Lightweight alert counts & filtered alert lists (SQL-backed)
+    val lowStockAlertCount: Flow<Int> = db.productDao().getLowStockAlertCount()
+    val lowStockAlertItems: Flow<List<ProductEntity>> = db.productDao().getLowStockAlertItems()
+    val customerDebtsAlertCount: Flow<Int> = db.customerDao().getActiveCustomersWithDebtCount()
+    val customersWithDebtAlert: Flow<List<CustomerEntity>> = db.customerDao().getActiveCustomersWithDebt()
+    val supplierDebtsAlertCount: Flow<Int> = db.supplierDao().getActiveSuppliersWithDebtCount()
+    val suppliersWithDebtAlert: Flow<List<SupplierEntity>> = db.supplierDao().getActiveSuppliersWithDebt()
+
+    fun searchProductsLimited(query: String, limit: Int): Flow<List<ProductEntity>> =
+        db.productDao().searchProductsLimited(query, limit)
+
+    fun searchCustomersLimited(query: String, limit: Int): Flow<List<CustomerEntity>> =
+        db.customerDao().searchCustomersLimited(query, limit)
+
+    fun searchSuppliersLimited(query: String, limit: Int): Flow<List<SupplierEntity>> =
+        db.supplierDao().searchSuppliersLimited(query, limit)
+
     fun getSalesBetween(startTime: Long, endTime: Long): Flow<List<SaleEntity>> =
         db.saleDao().getSalesBetween(startTime, endTime)
     suspend fun getSalesBetweenSync(startTime: Long, endTime: Long): List<SaleEntity> =

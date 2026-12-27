@@ -38,10 +38,12 @@ import com.example.util.StorageSpaceHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class DbStartupFailure(
     val messageAr: String,
@@ -359,17 +361,9 @@ class MatgariApp : Application(), ImageLoaderFactory {
                 if (lanSyncPrefs.isPairedToHub && !lanSyncPrefs.hubModeEnabled) {
                     ensureLanPeerAutoSyncHooksRegistered()
                 }
-                runCatching {
-                    DatabaseBackupUtils.backupDatabaseFile(
-                        context = this@MatgariApp,
-                        tag = "auto_startup",
-                        database = database
-                    )
-                }
                 autoBackupManager.startScheduleAndCatchUp()
                 if (cloudSyncManager.isCloudLinkActive()) {
                     ensureCloudMasterSyncHooksRegistered()
-                    cloudSyncManager.touchDeviceLastSeenIfDue()
                     cloudSyncManager.refreshLocalSyncStats()
                     CloudMasterSyncWorker.scheduleOrCancel(
                         context = this@MatgariApp,
@@ -405,6 +399,47 @@ class MatgariApp : Application(), ImageLoaderFactory {
             technicalSummary = summary,
             isDiskFull = isDiskFull
         )
+    }
+
+    private val firstScreenBackupScheduled = AtomicBoolean(false)
+
+    /**
+     * يُستدعى بعد عرض الشاشة الأولى للمستخدم حتى لا يزاحم النسخ الاحتياطي التلقائي
+     * وفحص سلامة قاعدة البيانات (PRAGMA integrity_check) زمن بدء التشغيل.
+     * يعمل بحد أقصى مرة واحدة كل 24 ساعة.
+     */
+    fun onFirstScreenDisplayed() {
+        if (!firstScreenBackupScheduled.compareAndSet(false, true)) return
+        applicationScope.launch(Dispatchers.IO) {
+            delay(STARTUP_BACKUP_DELAY_MS)
+            if (!isDatabaseReady()) {
+                firstScreenBackupScheduled.set(false)
+                return@launch
+            }
+            val prefs = getSharedPreferences(STARTUP_BACKUP_PREFS_NAME, Context.MODE_PRIVATE)
+            val now = System.currentTimeMillis()
+            val lastRunMs = prefs.getLong(KEY_LAST_AUTO_STARTUP_BACKUP_MS, 0L)
+            if (lastRunMs > 0L && now >= lastRunMs && (now - lastRunMs) < STARTUP_BACKUP_INTERVAL_MS) {
+                return@launch
+            }
+            val backupFile = runCatching {
+                DatabaseBackupUtils.backupDatabaseFile(
+                    context = this@MatgariApp,
+                    tag = "auto_startup",
+                    database = database
+                )
+            }.getOrNull()
+            if (backupFile != null) {
+                prefs.edit().putLong(KEY_LAST_AUTO_STARTUP_BACKUP_MS, System.currentTimeMillis()).apply()
+            }
+        }
+    }
+
+    companion object {
+        private const val STARTUP_BACKUP_PREFS_NAME = "matgari_startup_prefs"
+        private const val KEY_LAST_AUTO_STARTUP_BACKUP_MS = "last_auto_startup_backup_ms"
+        private const val STARTUP_BACKUP_INTERVAL_MS = 24L * 60L * 60L * 1000L
+        private const val STARTUP_BACKUP_DELAY_MS = 2_500L
     }
 
     @Volatile
