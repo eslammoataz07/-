@@ -531,7 +531,7 @@ class Tasks2To5VerificationTest {
         waitForIdle()
         onNodeWithTag("invoice_void_button").assertDoesNotExist()
 
-        // 2) User WITH SALES_VOID sees button & clicking opens deposit options
+        // 2) Even Admin WITH SALES_VOID must NOT see invoice_void_button (returns are the sole UI path)
         val adminWithVoid = UserEntity(
             id = "u_void",
             username = "admin",
@@ -543,18 +543,10 @@ class Tasks2To5VerificationTest {
         app.authManager.setCurrentUserForTesting(adminWithVoid)
         waitForIdle()
 
+        onNodeWithTag("invoice_void_button").assertDoesNotExist()
         waitUntil(timeoutMillis = 5_000L) {
-            onAllNodesWithTag("invoice_void_button").fetchSemanticsNodes().isNotEmpty()
+            onAllNodesWithTag("invoice_return_button").fetchSemanticsNodes().isNotEmpty()
         }
-        onNodeWithTag("invoice_void_button").assertExists().performScrollTo().performClick()
-        waitForIdle()
-
-        onNodeWithTag("void_sale_dialog").assertIsDisplayed()
-        waitUntil(timeoutMillis = 5_000L) {
-            onAllNodesWithTag("void_sale_deposit_refund_cash").fetchSemanticsNodes().isNotEmpty()
-        }
-        onNodeWithTag("void_sale_deposit_refund_cash").performScrollTo().assertIsDisplayed()
-        onNodeWithTag("void_sale_deposit_account_selector").performScrollTo().assertIsDisplayed()
-        onNodeWithTag("void_sale_deposit_customer_credit").performScrollTo().assertIsDisplayed()
+        onNodeWithTag("invoice_return_button").assertExists().performScrollTo().assertIsDisplayed()
     }
 }

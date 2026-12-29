@@ -135,19 +135,18 @@ fun InvoiceDetailsDialog(
     val context = LocalContext.current
     val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
     val canReturnSale = currentUser?.hasPermission(Permissions.SALES_RETURN) == true
-    val canVoidSale = currentUser?.hasPermission(Permissions.SALES_VOID) == true
     val canViewCost = currentUser?.hasPermission(Permissions.PRODUCTS_VIEW_COST) == true
     var items by remember { mutableStateOf<List<SaleItemEntity>>(emptyList()) }
     var materials by remember { mutableStateOf<List<SaleItemMaterialEntity>>(emptyList()) }
-    var linkedOrder by remember { mutableStateOf<OrderEntity?>(null) }
+    var saleReturns by remember { mutableStateOf<List<ReturnEntity>>(emptyList()) }
     var showReturnDialog by remember { mutableStateOf(false) }
-    var showVoidDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(sale.id) {
         val details = viewModel.getSaleDetails(sale.id)
         items = details.second
         materials = viewModel.getMaterialsForSale(sale.id)
-        linkedOrder = viewModel.getOrderBySaleId(sale.id)
+        saleReturns = viewModel.getReturnsForSale(sale.id)
+            .filter { it.type == ReturnType.SALE_RETURN.name }
     }
 
     Dialog(onDismissRequest = onDismiss) {
@@ -248,6 +247,32 @@ fun InvoiceDetailsDialog(
                                 fontWeight = FontWeight.SemiBold,
                                 fontSize = 11.sp
                             )
+                        }
+                    }
+                }
+
+                if (saleReturns.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = Color(0xFFFFF3E0),
+                        modifier = Modifier.fillMaxWidth().testTag("invoice_returns_reasons_section")
+                    ) {
+                        Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text(
+                                text = "المرتجعات المسجلة على الفاتورة:",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFFE65100)
+                            )
+                            saleReturns.forEach { ret ->
+                                val reasonLabel = ret.reason.trim().ifBlank { "غير محدد" }
+                                Text(
+                                    text = "• مرتجع #${com.example.util.InvoiceNumbering.format(ret.returnNumber)} (${String.format(Locale.US, "%.2f %s", ret.totalAmount, settings.currencySymbol)}) — السبب: $reasonLabel",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color(0xFFBF360C)
+                                )
+                            }
                         }
                     }
                 }
@@ -458,7 +483,16 @@ fun InvoiceDetailsDialog(
                         )
                     }
                 }
-                val invoiceDocument = remember(sale, items, settings, customerPhone, productsById, isReprint, invoicePaymentLines) {
+                val invoiceReturnSummaries = remember(saleReturns) {
+                    saleReturns.map { ret ->
+                        com.example.util.invoice.InvoiceReturnSummary(
+                            returnNumber = ret.returnNumber,
+                            amount = ret.totalAmount,
+                            reason = ret.reason
+                        )
+                    }
+                }
+                val invoiceDocument = remember(sale, items, settings, customerPhone, productsById, isReprint, invoicePaymentLines, invoiceReturnSummaries) {
                     InvoiceDocument.fromSale(
                         sale = sale,
                         items = items,
@@ -466,7 +500,8 @@ fun InvoiceDetailsDialog(
                         customerPhone = customerPhone,
                         productsById = productsById,
                         isReprint = isReprint,
-                        paymentLines = invoicePaymentLines
+                        paymentLines = invoicePaymentLines,
+                        returns = invoiceReturnSummaries
                     )
                 }
 
@@ -625,7 +660,8 @@ fun InvoiceDetailsDialog(
                                     items = items,
                                     customerPhone = customerPhone.ifBlank { null },
                                     settings = settings,
-                                    paymentLines = paymentBreakdown
+                                    paymentLines = paymentBreakdown,
+                                    returnLines = saleReturns
                                 )
                             },
                             contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
@@ -645,7 +681,10 @@ fun InvoiceDetailsDialog(
                             FilledTonalButton(
                                 onClick = { showReturnDialog = true },
                                 contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
-                                modifier = Modifier.weight(1f),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("invoice_return_button"),
                                 colors = ButtonDefaults.filledTonalButtonColors(
                                     containerColor = Color(0xFFFFF3E0),
                                     contentColor = Color(0xFFE65100)
@@ -667,24 +706,6 @@ fun InvoiceDetailsDialog(
                             }
                         }
                     }
-
-                    if (sale.status == SaleStatus.COMPLETED.name && sale.returnedAmount <= 0.0 && canVoidSale) {
-                        Button(
-                            onClick = { showVoidDialog = true },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = MaterialTheme.colorScheme.error,
-                                contentColor = MaterialTheme.colorScheme.onError
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp)
-                                .testTag("invoice_void_button")
-                        ) {
-                            Icon(Icons.Default.Cancel, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("إلغاء الفاتورة", fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                        }
-                    }
                 }
             }
         }
@@ -703,205 +724,6 @@ fun InvoiceDetailsDialog(
             }
         )
     }
-
-    if (showVoidDialog) {
-        VoidSaleConfirmDialog(
-            sale = sale,
-            linkedOrder = linkedOrder,
-            viewModel = viewModel,
-            currency = settings.currencySymbol,
-            onDismiss = { showVoidDialog = false },
-            onConfirmed = {
-                showVoidDialog = false
-                onDismiss()
-            }
-        )
-    }
-}
-
-@Composable
-private fun VoidSaleConfirmDialog(
-    sale: SaleEntity,
-    linkedOrder: OrderEntity?,
-    viewModel: MainViewModel,
-    currency: String,
-    onDismiss: () -> Unit,
-    onConfirmed: () -> Unit
-) {
-    val accounts by viewModel.accounts.collectAsStateWithLifecycle()
-    val hasAppliedDeposit = linkedOrder != null &&
-        linkedOrder.depositResolution == "APPLIED" &&
-        !linkedOrder.depositTxId.isNullOrBlank() &&
-        linkedOrder.depositAmount > 0.0
-    val hasCustomerForCredit = !linkedOrder?.customerId.isNullOrBlank() || !sale.customerId.isNullOrBlank()
-    var reason by remember { mutableStateOf("") }
-    var depositAction by remember { mutableStateOf(OrderDepositCancelAction.REFUND_CASH) }
-    var selectedAccountId by remember(accounts, linkedOrder, sale) {
-        mutableStateOf(
-            linkedOrder?.depositAccountId?.takeIf { id -> id.isNotBlank() && accounts.any { it.id == id } }
-                ?: sale.accountId?.takeIf { id -> id.isNotBlank() && accounts.any { it.id == id } }
-                ?: accounts.firstOrNull { it.isDefault }?.id
-                ?: accounts.firstOrNull()?.id
-        )
-    }
-    var accountMenuExpanded by remember { mutableStateOf(false) }
-    val selectedAccount = accounts.firstOrNull { it.id == selectedAccountId }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        icon = {
-            Icon(
-                imageVector = Icons.Default.Cancel,
-                contentDescription = "إلغاء الفاتورة",
-                tint = MaterialTheme.colorScheme.error
-            )
-        },
-        title = {
-            Text(
-                text = "تأكيد إلغاء فاتورة #${com.example.util.InvoiceNumbering.format(sale.invoiceNumber)}",
-                fontWeight = FontWeight.Bold
-            )
-        },
-        text = {
-            Column(
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.verticalScroll(rememberScrollState())
-            ) {
-                Text(
-                    text = "سيتم عكس حركة المخزون والمديونية والتحصيل المرتبطة بهذه الفاتورة دون حذف أي سجل تاريخي.",
-                    style = MaterialTheme.typography.bodySmall
-                )
-                OutlinedTextField(
-                    value = reason,
-                    onValueChange = { reason = it },
-                    label = { Text("سبب الإلغاء (اختياري)") },
-                    singleLine = true,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("void_sale_reason_input")
-                )
-                if (hasAppliedDeposit && linkedOrder != null) {
-                    val depAmtText = String.format(Locale.US, "%.2f %s", linkedOrder.depositAmount, currency)
-                    HorizontalDivider()
-                    Text(
-                        text = "الفاتورة مرتبطة بطلب عليه عربون ($depAmtText):",
-                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold)
-                    )
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .clickable { depositAction = OrderDepositCancelAction.REFUND_CASH }
-                            .testTag("void_sale_deposit_refund_cash"),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        RadioButton(
-                            selected = depositAction == OrderDepositCancelAction.REFUND_CASH,
-                            onClick = { depositAction = OrderDepositCancelAction.REFUND_CASH }
-                        )
-                        Text("رد العربون نقداً", style = MaterialTheme.typography.bodyMedium)
-                    }
-                    if (depositAction == OrderDepositCancelAction.REFUND_CASH) {
-                        Box(modifier = Modifier.fillMaxWidth()) {
-                            OutlinedButton(
-                                onClick = { accountMenuExpanded = true },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 48.dp)
-                                    .testTag("void_sale_deposit_account_selector")
-                            ) {
-                                Icon(Icons.Default.AccountBalanceWallet, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = selectedAccount?.name ?: "اختر حساب الرد",
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Icon(Icons.Default.ArrowDropDown, contentDescription = null)
-                            }
-                            DropdownMenu(
-                                expanded = accountMenuExpanded,
-                                onDismissRequest = { accountMenuExpanded = false }
-                            ) {
-                                accounts.forEach { acc ->
-                                    DropdownMenuItem(
-                                        text = { Text("${acc.name} (${String.format(Locale.US, "%.2f", acc.balance)} $currency)") },
-                                        onClick = {
-                                            selectedAccountId = acc.id
-                                            accountMenuExpanded = false
-                                        }
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .clickable(enabled = hasCustomerForCredit) {
-                                depositAction = OrderDepositCancelAction.CUSTOMER_CREDIT
-                            }
-                            .testTag("void_sale_deposit_customer_credit"),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        RadioButton(
-                            selected = depositAction == OrderDepositCancelAction.CUSTOMER_CREDIT,
-                            onClick = { if (hasCustomerForCredit) depositAction = OrderDepositCancelAction.CUSTOMER_CREDIT },
-                            enabled = hasCustomerForCredit
-                        )
-                        Text(
-                            text = if (hasCustomerForCredit) {
-                                "تحويل العربون رصيداً للعميل"
-                            } else {
-                                "تحويل رصيد (غير متاح لعدم وجود عميل مسجّل)"
-                            },
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = if (hasCustomerForCredit) {
-                                MaterialTheme.colorScheme.onSurface
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            }
-                        )
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    val effectiveReason = reason.trim().ifBlank { "طلب المستخدم" }
-                    viewModel.voidSale(
-                        saleId = sale.id,
-                        reason = effectiveReason,
-                        depositAction = depositAction,
-                        depositRefundAccountId = if (hasAppliedDeposit && depositAction == OrderDepositCancelAction.REFUND_CASH) {
-                            selectedAccountId
-                        } else null,
-                        onSuccess = onConfirmed
-                    )
-                },
-                enabled = !hasAppliedDeposit || depositAction == OrderDepositCancelAction.CUSTOMER_CREDIT || !selectedAccountId.isNullOrBlank(),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = MaterialTheme.colorScheme.error,
-                    contentColor = MaterialTheme.colorScheme.onError
-                ),
-                modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .testTag("void_sale_confirm_btn")
-            ) {
-                Text("تأكيد الإلغاء", fontWeight = FontWeight.Bold)
-            }
-        },
-        dismissButton = {
-            TextButton(
-                onClick = onDismiss,
-                modifier = Modifier.heightIn(min = 48.dp)
-            ) {
-                Text("تراجع")
-            }
-        },
-        modifier = Modifier.testTag("void_sale_dialog")
-    )
 }
 
 @Composable
@@ -922,10 +744,13 @@ fun CreateSaleReturnDialog(
     }
     var selectedAccountId by remember { mutableStateOf(accounts.firstOrNull { it.isDefault }?.id ?: accounts.firstOrNull()?.id) }
     var autoDistributeRefund by remember { mutableStateOf(false) }
-    var reason by remember { mutableStateOf("") }
+    var returnAllMode by remember { mutableStateOf(false) }
+    var selectedReasonOption by remember { mutableStateOf<String?>(null) }
+    var customReasonText by remember { mutableStateOf("") }
     var refundMode by remember { mutableStateOf("AUTO") }
 
     var previouslyReturnedItems by remember { mutableStateOf<List<ReturnItemEntity>>(emptyList()) }
+    var returnsLoaded by remember { mutableStateOf(false) }
     var linkedOrder by remember { mutableStateOf<OrderEntity?>(null) }
     var originalPaymentBreakdown by remember { mutableStateOf<List<com.example.util.SalePaymentBreakdownItem>>(emptyList()) }
     val hasMultiAccountPayments = remember(originalPaymentBreakdown) {
@@ -933,6 +758,7 @@ fun CreateSaleReturnDialog(
     }
     LaunchedEffect(sale.id) {
         previouslyReturnedItems = viewModel.getReturnedItemsForSale(sale.id)
+        returnsLoaded = true
         linkedOrder = viewModel.getOrderBySaleId(sale.id)
         val breakdown = viewModel.getSalePaymentBreakdown(sale.id)
         originalPaymentBreakdown = breakdown
@@ -945,6 +771,26 @@ fun CreateSaleReturnDialog(
         mutableStateMapOf<String, Double>().apply {
             items.forEach { this[it.id] = 0.0 }
         }
+    }
+
+    fun applyFullReturnQuantities() {
+        items.forEach { item ->
+            val returnedSoFar = previouslyReturnedItems.filter {
+                it.saleItemId == item.id || (it.saleItemId.isBlank() && it.productId == item.productId)
+            }.sumOf { it.quantity }
+            val remainingToReturn = com.example.util.UnitPolicy.roundQty((item.quantity - returnedSoFar).coerceAtLeast(0.0))
+            returnQuantities[item.id] = remainingToReturn
+        }
+    }
+
+    LaunchedEffect(returnAllMode, returnsLoaded, previouslyReturnedItems) {
+        if (returnAllMode) {
+            applyFullReturnQuantities()
+        }
+    }
+
+    val resolvedReason = remember(selectedReasonOption, customReasonText) {
+        com.example.util.SaleReturnReasons.resolve(selectedReasonOption, customReasonText)
     }
 
     val selectedItemsToReturn by remember {
@@ -1052,6 +898,41 @@ fun CreateSaleReturnDialog(
                     }
                 }
 
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilterChip(
+                        selected = returnAllMode,
+                        onClick = {
+                            if (!isReturnInProgress) {
+                                returnAllMode = true
+                                applyFullReturnQuantities()
+                            }
+                        },
+                        enabled = !isReturnInProgress,
+                        label = { Text("إرجاع كل الفاتورة", fontWeight = FontWeight.Bold) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("sale_return_mode_full")
+                    )
+                    FilterChip(
+                        selected = !returnAllMode,
+                        onClick = {
+                            if (!isReturnInProgress) {
+                                returnAllMode = false
+                            }
+                        },
+                        enabled = !isReturnInProgress,
+                        label = { Text("إرجاع جزء", fontWeight = FontWeight.Bold) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("sale_return_mode_partial")
+                    )
+                }
+
                 Spacer(modifier = Modifier.height(6.dp))
 
                 LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1100,6 +981,7 @@ fun CreateSaleReturnDialog(
                                             quantity = currentReturnQty,
                                             onQuantityChange = { newQ ->
                                                 if (!isReturnInProgress) {
+                                                    returnAllMode = false
                                                     returnQuantities[item.id] = com.example.util.UnitPolicy.roundQty(newQ.coerceIn(0.0, remainingToReturn))
                                                 }
                                             },
@@ -1129,15 +1011,61 @@ fun CreateSaleReturnDialog(
 
                     item {
                         Spacer(modifier = Modifier.height(6.dp))
-                        OutlinedTextField(
-                            value = reason,
-                            onValueChange = { reason = it },
-                            enabled = !isReturnInProgress,
-                            label = { Text("سبب المرتجع أو ملاحظة (اختياري)") },
-                            placeholder = { Text("مثال: عيب مصنعي أو استبدال") },
-                            modifier = Modifier.fillMaxWidth(),
-                            singleLine = true
-                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "سبب المرتجع (إجباري):",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                            com.example.util.SaleReturnReasons.PRESET_OPTIONS.chunked(2).forEach { rowOptions ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    rowOptions.forEach { option ->
+                                        val isChosen = selectedReasonOption == option
+                                        val tagKey = when (option) {
+                                            com.example.util.SaleReturnReasons.DEFECTIVE -> "DEFECTIVE"
+                                            com.example.util.SaleReturnReasons.INVOICE_ERROR -> "INVOICE_ERROR"
+                                            com.example.util.SaleReturnReasons.CUSTOMER_CHANGED_MIND -> "CUSTOMER_CHANGED_MIND"
+                                            com.example.util.SaleReturnReasons.WRONG_PRODUCT -> "WRONG_PRODUCT"
+                                            else -> "OTHER"
+                                        }
+                                        FilterChip(
+                                            selected = isChosen,
+                                            onClick = {
+                                                if (!isReturnInProgress) {
+                                                    selectedReasonOption = option
+                                                }
+                                            },
+                                            enabled = !isReturnInProgress,
+                                            label = { Text(option, fontSize = 12.sp) },
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .heightIn(min = 48.dp)
+                                                .testTag("sale_return_reason_$tagKey")
+                                        )
+                                    }
+                                    if (rowOptions.size == 1) {
+                                        Spacer(modifier = Modifier.weight(1f))
+                                    }
+                                }
+                            }
+                            if (selectedReasonOption == com.example.util.SaleReturnReasons.OTHER) {
+                                OutlinedTextField(
+                                    value = customReasonText,
+                                    onValueChange = { customReasonText = it },
+                                    enabled = !isReturnInProgress,
+                                    label = { Text("اكتب سبب المرتجع (إجباري)") },
+                                    placeholder = { Text("مثال: اتفاق خاص مع العميل") },
+                                    isError = customReasonText.trim().isBlank(),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("sale_return_other_reason_input"),
+                                    singleLine = true
+                                )
+                            }
+                        }
                     }
 
                     if (accounts.isNotEmpty()) {
@@ -1265,6 +1193,18 @@ fun CreateSaleReturnDialog(
                         Text("مبلغ الاسترجاع المتوقع:", fontWeight = FontWeight.Bold)
                         Text("%.2f %s".format(totalRefund, currency), fontWeight = FontWeight.Bold, color = Color(0xFFE65100))
                     }
+                    if (resolvedReason == null) {
+                        Text(
+                            text = if (selectedReasonOption == com.example.util.SaleReturnReasons.OTHER) {
+                                "يرجى كتابة سبب المرتجع عند اختيار \"أخرى\""
+                            } else {
+                                "يرجى اختيار سبب المرتجع لإتمام العملية"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.testTag("sale_return_reason_error")
+                        )
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(10.dp))
@@ -1278,6 +1218,7 @@ fun CreateSaleReturnDialog(
                     Button(
                         onClick = {
                             if (isReturnInProgress) return@Button
+                            val validReason = resolvedReason ?: return@Button
                             val itemsToReturn = selectedItemsToReturn.map { item ->
                                 val qty = returnQuantities[item.id] ?: 0.0
                                 ReturnItemEntity(
@@ -1293,7 +1234,7 @@ fun CreateSaleReturnDialog(
                             viewModel.returnSale(
                                 saleId = sale.id,
                                 itemsToReturn = itemsToReturn,
-                                reason = reason.ifBlank { "طلب العميل" },
+                                reason = validReason,
                                 refundAccountId = if (autoDistributeRefund) null else selectedAccountId,
                                 refundMode = refundMode,
                                 autoDistributeRefund = autoDistributeRefund
@@ -1301,8 +1242,8 @@ fun CreateSaleReturnDialog(
                                 onSuccess()
                             }
                         },
-                        enabled = totalRefund > 0 && !isReturnInProgress,
-                        modifier = Modifier.weight(1.5f).testTag("confirm_sale_return_button"),
+                        enabled = totalRefund > 0 && resolvedReason != null && !isReturnInProgress,
+                        modifier = Modifier.weight(1.5f).heightIn(min = 48.dp).testTag("confirm_sale_return_button"),
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE65100))
                     ) {
                         if (isReturnInProgress) {

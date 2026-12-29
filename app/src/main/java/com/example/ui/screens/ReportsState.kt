@@ -188,7 +188,8 @@ data class ReportsBreakdowns(
     val salesByPriceTier: List<PriceTierSalesSummaryRow> = emptyList(),
     val damagedWriteOffSummary: DamagedWriteOffSummary = DamagedWriteOffSummary(0.0, 0, 0.0),
     val damagedWriteOffByReason: List<DamagedWriteOffByReasonRow> = emptyList(),
-    val damagedWriteOffByProduct: List<DamagedWriteOffByProductRow> = emptyList()
+    val damagedWriteOffByProduct: List<DamagedWriteOffByProductRow> = emptyList(),
+    val saleReturnsByReason: List<SaleReturnByReasonRow> = emptyList()
 )
 
 data class ReportsCatalogData(
@@ -291,7 +292,7 @@ fun rememberReportsData(
 
     val cash = rememberReportsCashData(viewModel, boundsFlow, totalAccountsBalance ?: 0.0)
     val metrics = rememberReportsPeriodMetrics(viewModel, bounds, boundsFlow)
-    val breakdowns = rememberReportsBreakdowns(viewModel, bounds, metrics.unifiedReport)
+    val breakdowns = rememberReportsBreakdowns(viewModel, bounds, metrics.unifiedReport, metrics.returnsSummary)
     val catalog = rememberReportsCatalogData(viewModel, showMoreDetails)
 
     return ReportsDataState(
@@ -415,7 +416,8 @@ private fun rememberReportsPeriodMetrics(
 private fun rememberReportsBreakdowns(
     viewModel: MainViewModel,
     bounds: DateRangeBounds,
-    unifiedReport: UnifiedFinancialReport
+    unifiedReport: UnifiedFinancialReport,
+    returnsSummary: ReturnsPeriodSummary
 ): ReportsBreakdowns {
     var breakdowns by remember { mutableStateOf(ReportsBreakdowns()) }
     LaunchedEffect(
@@ -423,7 +425,9 @@ private fun rememberReportsBreakdowns(
         bounds.endMillis,
         unifiedReport.invoiceCount,
         unifiedReport.netSales,
-        unifiedReport.damagedWriteOffLoss
+        unifiedReport.damagedWriteOffLoss,
+        returnsSummary.saleReturnsCount,
+        returnsSummary.saleReturnsTotal
     ) {
         breakdowns = ReportsBreakdowns(
             paymentMethodBreakdown = viewModel.getSalesPaymentMethodBreakdown(bounds.startMillis, bounds.endMillis),
@@ -431,7 +435,8 @@ private fun rememberReportsBreakdowns(
             salesByPriceTier = viewModel.getSalesByPriceTierSummary(bounds.startMillis, bounds.endMillis),
             damagedWriteOffSummary = viewModel.getDamagedWriteOffSummaryBetween(bounds.startMillis, bounds.endMillis),
             damagedWriteOffByReason = viewModel.getDamagedWriteOffByReason(bounds.startMillis, bounds.endMillis),
-            damagedWriteOffByProduct = viewModel.getDamagedWriteOffByProduct(bounds.startMillis, bounds.endMillis)
+            damagedWriteOffByProduct = viewModel.getDamagedWriteOffByProduct(bounds.startMillis, bounds.endMillis),
+            saleReturnsByReason = viewModel.getSaleReturnsByReason(bounds.startMillis, bounds.endMillis)
         )
     }
     return breakdowns

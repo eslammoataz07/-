@@ -183,7 +183,14 @@ fun ReturnsScreen(
                                             StatusBadge(text = "ملغي", color = MaterialTheme.colorScheme.error)
                                         }
                                     }
-                                    Text("الطرف: ${ret.entityName} • السبب: ${ret.reason}", style = MaterialTheme.typography.bodySmall)
+                                    Text("الطرف: ${ret.entityName}", style = MaterialTheme.typography.bodySmall)
+                                    Text(
+                                        text = "السبب: ${ret.reason.trim().ifBlank { "غير محدد" }}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.Medium,
+                                        color = if (isPurchaseReturn) Color(0xFF01579B) else Color(0xFFBF360C),
+                                        modifier = Modifier.testTag("return_item_reason_${ret.id}")
+                                    )
                                     Text("بواسطة: ${ret.userName} • ${df.format(Date(ret.createdAt))}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                                 Text(

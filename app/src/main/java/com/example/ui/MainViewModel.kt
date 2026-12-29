@@ -3388,6 +3388,15 @@ class MainViewModel @JvmOverloads constructor(
     fun getReturnsPeriodSummary(startTime: Long, endTime: Long) =
         repository.getReturnsPeriodSummary(startTime, endTime)
 
+    suspend fun getReturnsForSale(saleId: String): List<ReturnEntity> =
+        withContext(Dispatchers.IO) { repository.getReturnsForSale(saleId) }
+
+    suspend fun getSaleReturnsByReason(
+        startTime: Long,
+        endTime: Long
+    ): List<com.example.data.local.dao.SaleReturnByReasonRow> =
+        withContext(Dispatchers.IO) { repository.getSaleReturnsByReasonSync(startTime, endTime) }
+
     fun getRecentPersonalTransactionsBetween(startTime: Long, endTime: Long, limit: Int = 10) =
         repository.getRecentPersonalTransactionsBetween(startTime, endTime, limit)
 

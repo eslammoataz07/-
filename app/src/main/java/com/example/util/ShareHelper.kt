@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.widget.Toast
 import androidx.core.content.FileProvider
+import com.example.data.model.ReturnEntity
 import com.example.data.model.SaleEntity
 import com.example.data.model.SaleItemEntity
 import com.example.data.model.StoreSettingsEntity
@@ -25,7 +26,8 @@ object ShareHelper {
         sale: SaleEntity,
         items: List<SaleItemEntity>,
         settings: StoreSettingsEntity,
-        paymentLines: List<SalePaymentBreakdownItem> = emptyList()
+        paymentLines: List<SalePaymentBreakdownItem> = emptyList(),
+        returnLines: List<ReturnEntity> = emptyList()
     ): String {
         val itemsSummary = items.joinToString("\n") {
             "- ${it.productName} × ${it.quantity} = ${it.subtotal} ${settings.currencySymbol}"
@@ -42,6 +44,15 @@ object ShareHelper {
         } else {
             ""
         }
+        val returnsSection = if (returnLines.isNotEmpty()) {
+            val rLines = returnLines.joinToString("\n") { ret ->
+                val reasonText = ret.reason.trim().ifBlank { "غير محدد" }
+                "- مرتجع #${InvoiceNumbering.format(ret.returnNumber)}: ${ret.totalAmount} ${settings.currencySymbol} (السبب: $reasonText)"
+            }
+            "\nالمرتجعات:\n$rLines"
+        } else {
+            ""
+        }
 
         return """
 مرحباً بك من ${settings.storeName}!
@@ -53,7 +64,7 @@ $itemsSummary
 الخصم: ${sale.discountAmount} ${settings.currencySymbol}
 الإجمالي الصافي: ${sale.finalAmount} ${settings.currencySymbol}
 المدفوع: ${sale.paidAmount} ${settings.currencySymbol}
-المتبقي: ${sale.remainingAmount} ${settings.currencySymbol}$paymentBreakdownSection
+المتبقي: ${sale.remainingAmount} ${settings.currencySymbol}$paymentBreakdownSection$returnsSection
 -------------------------
 ${settings.invoiceFooterNotes}
         """.trimIndent()
@@ -65,13 +76,15 @@ ${settings.invoiceFooterNotes}
         items: List<SaleItemEntity>,
         customerPhone: String?,
         settings: StoreSettingsEntity,
-        paymentLines: List<SalePaymentBreakdownItem> = emptyList()
+        paymentLines: List<SalePaymentBreakdownItem> = emptyList(),
+        returnLines: List<ReturnEntity> = emptyList()
     ) {
         val message = buildInvoiceWhatsAppMessage(
             sale = sale,
             items = items,
             settings = settings,
-            paymentLines = paymentLines
+            paymentLines = paymentLines,
+            returnLines = returnLines
         )
 
         WhatsAppLauncher.openChat(

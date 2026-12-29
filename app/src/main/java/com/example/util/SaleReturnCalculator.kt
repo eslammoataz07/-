@@ -57,6 +57,32 @@ data class SaleReturnCalculationResult(
  * 4) Total refund strictly respects maxRemainingRefundable = sale.finalAmount - sale.returnedAmount.
  * 5) Order shipping follows [ReturnShippingPolicy] (default [ReturnShippingPolicy.FULL_RETURN_ONLY]).
  */
+object SaleReturnReasons {
+    const val DEFECTIVE = "عيب في المنتج"
+    const val INVOICE_ERROR = "غلط في الفاتورة"
+    const val CUSTOMER_CHANGED_MIND = "العميل غيّر رأيه"
+    const val WRONG_PRODUCT = "منتج غلط"
+    const val OTHER = "أخرى"
+
+    val PRESET_OPTIONS: List<String> = listOf(
+        DEFECTIVE,
+        INVOICE_ERROR,
+        CUSTOMER_CHANGED_MIND,
+        WRONG_PRODUCT,
+        OTHER
+    )
+
+    fun resolve(selectedOption: String?, customText: String): String? {
+        val option = selectedOption?.trim().orEmpty()
+        if (option.isBlank()) return null
+        return if (option == OTHER) {
+            customText.trim().takeIf { it.isNotBlank() }
+        } else {
+            option
+        }
+    }
+}
+
 object SaleReturnCalculator {
 
     val DEFAULT_SHIPPING_POLICY: ReturnShippingPolicy = ReturnShippingPolicy.FULL_RETURN_ONLY

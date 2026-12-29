@@ -24,6 +24,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.local.dao.CustomerTypeSalesSummaryRow
 import com.example.data.local.dao.PriceTierSalesSummaryRow
+import com.example.data.local.dao.SaleReturnByReasonRow
 import com.example.data.model.DamagedStockReason
 import com.example.data.model.PriceTier
 import com.example.data.model.TransactionType
@@ -696,6 +697,56 @@ internal fun ReportsSalesSection(
                     items = data.metrics.topSellingItems,
                     currency = currency,
                     onSelectItem = { dialogState.selectedTopItemForDetails = it }
+                )
+            }
+            if (data.breakdowns.saleReturnsByReason.isNotEmpty()) {
+                ReportsSaleReturnsByReasonBreakdown(
+                    rows = data.breakdowns.saleReturnsByReason,
+                    currency = currency
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReportsSaleReturnsByReasonBreakdown(
+    rows: List<SaleReturnByReasonRow>,
+    currency: String
+) {
+    Spacer(modifier = Modifier.height(12.dp))
+    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+    Spacer(modifier = Modifier.height(8.dp))
+    Text(
+        text = "مرتجعات المبيعات حسب السبب:",
+        style = MaterialTheme.typography.labelMedium,
+        fontWeight = FontWeight.Bold
+    )
+    Spacer(modifier = Modifier.height(6.dp))
+    Column(
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+        modifier = Modifier.testTag("reports_sale_returns_by_reason")
+    ) {
+        rows.forEach { row ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "${row.reason} (${row.returnCount})",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = formatCurrency(row.totalAmount, currency),
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.Bold,
+                    color = Color(0xFFE65100)
                 )
             }
         }

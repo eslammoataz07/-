@@ -1187,6 +1187,10 @@ internal class StoreSalesReturnsDelegate(
         if (itemsToReturn.isEmpty()) {
             throw IllegalArgumentException("يجب تحديد صنف واحد على الأقل لعمل المرتجع")
         }
+        val trimmedReason = reason.trim()
+        if (trimmedReason.isBlank()) {
+            throw IllegalArgumentException("سبب المرتجع إجباري، يرجى تحديد سبب المرتجع")
+        }
         val sale = db.saleDao().getSaleById(saleId) ?: throw IllegalArgumentException("الفاتورة غير موجودة")
         if (sale.status == SaleStatus.RETURNED.name) {
             throw IllegalStateException("الفاتورة تم إرجاعها بالكامل مسبقاً، ولا يمكن عمل مرتجع لها مرة أخرى")
@@ -1480,7 +1484,7 @@ internal class StoreSalesReturnsDelegate(
                         referenceNumber = "RET-$nextReturnNo",
                         category = "مرتجعات مبيعات",
                         paymentMethod = refundMethodLabel,
-                        notes = "رد نقدي لمرتجع فاتورة #${sale.invoiceNumber}$splitSuffix للعميل ${sale.customerName} - $reason",
+                        notes = "رد نقدي لمرتجع فاتورة #${sale.invoiceNumber}$splitSuffix للعميل ${sale.customerName} - $trimmedReason",
                         userId = currentUser?.id ?: ""
                     )
                 )
@@ -1514,7 +1518,7 @@ internal class StoreSalesReturnsDelegate(
             creditIssued = creditAdded,
             refundMethod = refundMethodArabic,
             accountId = if (cashToCustomer > 0) effectiveAccountId else null,
-            reason = reason,
+            reason = trimmedReason,
             userId = currentUser?.id ?: "",
             userName = currentUser?.fullName ?: "النظام"
         )
@@ -1544,7 +1548,7 @@ internal class StoreSalesReturnsDelegate(
                             remainingStockAfter = com.example.util.UnitPolicy.roundQty(updated?.currentStock ?: 0.0),
                             referenceId = returnEntity.id,
                             referenceNumber = "RET-$nextReturnNo",
-                            notes = "مرتجع مبيعات فاتورة #${sale.invoiceNumber} - السبب: $reason",
+                            notes = "مرتجع مبيعات فاتورة #${sale.invoiceNumber} - السبب: $trimmedReason",
                             userId = currentUser?.id ?: ""
                         )
                     )
@@ -1621,7 +1625,7 @@ internal class StoreSalesReturnsDelegate(
                 userId = currentUser?.id ?: "",
                 userName = currentUser?.fullName ?: "النظام",
                 action = if (isFullyReturned) "مرتجع كلي لفاتورة" else "مرتجع جزئي لفاتورة",
-                details = "مرتجع فاتورة #${sale.invoiceNumber} بقيمة $totalRefund ج.م - طريقة الرد: $refundMethodArabic - الحالة: ${if (isFullyReturned) "مرتجع كلي" else "مرتجع جزئي"}"
+                details = "مرتجع فاتورة #${sale.invoiceNumber} بقيمة $totalRefund ج.م - السبب: $trimmedReason - طريقة الرد: $refundMethodArabic - الحالة: ${if (isFullyReturned) "مرتجع كلي" else "مرتجع جزئي"}"
             )
         )
     }

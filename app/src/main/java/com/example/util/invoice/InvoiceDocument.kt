@@ -65,6 +65,12 @@ data class InvoicePaymentLine(
     val amount: Double
 )
 
+data class InvoiceReturnSummary(
+    val returnNumber: Long,
+    val amount: Double,
+    val reason: String
+)
+
 data class InvoiceDocument(
     val type: InvoiceType,
     val invoiceNumber: Long,
@@ -85,7 +91,8 @@ data class InvoiceDocument(
     val paymentMethod: String = "نقدي",
     val paymentLines: List<InvoicePaymentLine> = emptyList(),
     val notes: String = "",
-    val isReprint: Boolean = false
+    val isReprint: Boolean = false,
+    val returns: List<InvoiceReturnSummary> = emptyList()
 ) {
     val partyRoleLabelAr: String
         get() = if (type == InvoiceType.PURCHASE) "المورد" else "العميل"
@@ -98,7 +105,8 @@ data class InvoiceDocument(
             customerPhone: String = "",
             productsById: Map<String, ProductEntity> = emptyMap(),
             isReprint: Boolean = false,
-            paymentLines: List<InvoicePaymentLine> = emptyList()
+            paymentLines: List<InvoicePaymentLine> = emptyList(),
+            returns: List<InvoiceReturnSummary> = emptyList()
         ): InvoiceDocument {
             val codes = productsById.mapValues { (_, p) ->
                 p.sku.ifBlank { p.barcode }
@@ -110,7 +118,8 @@ data class InvoiceDocument(
                 settings = settings,
                 productCodesById = codes,
                 isReprint = isReprint,
-                paymentLines = paymentLines
+                paymentLines = paymentLines,
+                returns = returns
             )
         }
 
@@ -121,7 +130,8 @@ data class InvoiceDocument(
             settings: StoreSettingsEntity? = null,
             productCodesById: Map<String, String> = emptyMap(),
             isReprint: Boolean = false,
-            paymentLines: List<InvoicePaymentLine> = emptyList()
+            paymentLines: List<InvoicePaymentLine> = emptyList(),
+            returns: List<InvoiceReturnSummary> = emptyList()
         ): InvoiceDocument {
             val prefix = (settings?.invoicePrefix ?: "INV-").trim()
             val formattedNum = com.example.util.InvoiceNumbering.format(sale.invoiceNumber)
@@ -163,7 +173,8 @@ data class InvoiceDocument(
                 paymentMethod = sale.paymentMethod.ifBlank { "نقدي" },
                 paymentLines = paymentLines,
                 notes = sale.notes,
-                isReprint = isReprint
+                isReprint = isReprint,
+                returns = returns
             )
         }
 

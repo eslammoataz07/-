@@ -365,6 +365,8 @@ class StoreRepository(
         db.returnDao().getReturnsPeriodSummary(startTime, endTime)
     suspend fun getReturnsPeriodSummarySync(startTime: Long, endTime: Long) =
         db.returnDao().getReturnsPeriodSummarySync(startTime, endTime)
+    suspend fun getSaleReturnsByReasonSync(startTime: Long, endTime: Long) =
+        db.returnDao().getSaleReturnsByReasonSync(startTime, endTime)
 
     fun getReturnItemsPeriodAggregate(startTime: Long, endTime: Long) =
         db.returnDao().getReturnItemsPeriodAggregate(startTime, endTime)

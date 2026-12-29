@@ -650,6 +650,7 @@ object ReportPdfExporter {
                         ReportDataLoader.formatCairoDateTime(it.createdAt),
                         if (it.type == ReturnType.SALE_RETURN.name) "مبيعات" else "مشتريات",
                         it.entityName,
+                        it.reason.trim().ifBlank { "غير محدد" },
                         fmtMoney(it.totalAmount, cur),
                         fmtMoney(it.cashRefunded, cur),
                         fmtMoney(it.debtOffset, cur)
@@ -659,17 +660,18 @@ object ReportPdfExporter {
                     TableSection(
                         title = "تفاصيل المرتجعات",
                         columns = listOf(
-                            TableColumn("رقم", 0.11f),
-                            TableColumn("التاريخ", 0.18f),
-                            TableColumn("النوع", 0.11f),
-                            TableColumn("الطرف", 0.22f, Layout.Alignment.ALIGN_NORMAL),
-                            TableColumn("الإجمالي", 0.13f),
-                            TableColumn("رد نقدي", 0.13f),
-                            TableColumn("خصم دين", 0.12f)
+                            TableColumn("رقم", 0.09f),
+                            TableColumn("التاريخ", 0.16f),
+                            TableColumn("النوع", 0.09f),
+                            TableColumn("الطرف", 0.18f, Layout.Alignment.ALIGN_NORMAL),
+                            TableColumn("السبب", 0.16f, Layout.Alignment.ALIGN_NORMAL),
+                            TableColumn("الإجمالي", 0.11f),
+                            TableColumn("رد نقدي", 0.11f),
+                            TableColumn("خصم دين", 0.10f)
                         ),
                         rows = rows,
                         totalRow = listOf(
-                            "الإجمالي", "${rows.size} مرتجع", "", "",
+                            "الإجمالي", "${rows.size} مرتجع", "", "", "",
                             fmtMoney(data.returns.sumOf { it.totalAmount }, cur),
                             fmtMoney(data.returns.sumOf { it.cashRefunded }, cur),
                             fmtMoney(data.returns.sumOf { it.debtOffset }, cur)

@@ -1364,6 +1364,12 @@ data class ReturnItemsPeriodAggregate(
     val returnedCogs: Double = 0.0
 )
 
+data class SaleReturnByReasonRow(
+    val reason: String,
+    val returnCount: Int,
+    val totalAmount: Double
+)
+
 @Dao
 interface ReturnDao {
     @Query("SELECT * FROM returns ORDER BY createdAt DESC")
@@ -1550,6 +1556,19 @@ interface ReturnDao {
           AND type = 'SALE_RETURN'
     """)
     suspend fun getReturnsPeriodSummarySync(startTime: Long, endTime: Long): ReturnsPeriodSummary
+
+    @Query("""
+        SELECT
+            CASE WHEN TRIM(COALESCE(reason, '')) = '' THEN 'غير محدد' ELSE TRIM(reason) END AS reason,
+            COUNT(*) AS returnCount,
+            COALESCE(SUM(totalAmount), 0.0) AS totalAmount
+        FROM returns
+        WHERE createdAt >= :startTime AND createdAt <= :endTime
+          AND type = 'SALE_RETURN'
+        GROUP BY CASE WHEN TRIM(COALESCE(reason, '')) = '' THEN 'غير محدد' ELSE TRIM(reason) END
+        ORDER BY totalAmount DESC, returnCount DESC
+    """)
+    suspend fun getSaleReturnsByReasonSync(startTime: Long, endTime: Long): List<SaleReturnByReasonRow>
 
     @Query("""
         SELECT

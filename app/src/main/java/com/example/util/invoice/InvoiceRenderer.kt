@@ -1735,6 +1735,35 @@ object InvoiceRenderer {
 
         y += max(totalsBoxH, codesH) + 10f * scale
 
+        // Sale Returns & Reasons
+        if (document.returns.isNotEmpty()) {
+            val retTitlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                typeface = fonts.bold
+                textSize = 9.5f * scale
+                color = Color.rgb(230, 81, 0)
+            }
+            val retBodyPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                typeface = fonts.regular
+                textSize = 8.5f * scale
+                color = Color.DKGRAY
+            }
+            val linesText = document.returns.joinToString("\n") { ret ->
+                val retNum = com.example.util.InvoiceNumbering.format(ret.returnNumber)
+                val reasonLabel = ret.reason.trim().ifBlank { "غير محدد" }
+                "• مرتجع #$retNum (${formatMoney(ret.amount)} $currency) — السبب: $reasonLabel"
+            }
+            val titleLayout = buildStaticLayout("المرتجعات المسجلة على الفاتورة:", retTitlePaint, (contentWidth - 16f * scale).roundToInt().coerceAtLeast(80))
+            val bodyLayout = buildStaticLayout(linesText, retBodyPaint, (contentWidth - 16f * scale).roundToInt().coerceAtLeast(80))
+            val boxH = titleLayout.height + bodyLayout.height + 14f * scale
+            if (canvas != null) {
+                val retBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(255, 243, 224) }
+                canvas.drawRoundRect(RectF(left, y, right, y + boxH), 6f * scale, 6f * scale, retBg)
+                drawLayout(canvas, titleLayout, left + 8f * scale, y + 6f * scale)
+                drawLayout(canvas, bodyLayout, left + 8f * scale, y + 8f * scale + titleLayout.height)
+            }
+            y += boxH + 8f * scale
+        }
+
         // Terms & Conditions
         if (settings.showInvoiceTerms && settings.invoiceTerms.isNotBlank()) {
             val termsTitlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -2135,6 +2164,34 @@ object InvoiceRenderer {
         }
         if (document.remainingAmount > 0.001) {
             drawTotalRow("المتبقي:", "${formatMoney(document.remainingAmount)} $currency", bold = true)
+        }
+
+        // Sale Returns & Reasons on Thermal Receipt
+        if (document.returns.isNotEmpty()) {
+            y += drawDivider(y)
+            recordCut(y)
+            val retTitlePaint = thermalTextPaint(16f, true)
+            val retTitleLayout = buildStaticLayout("المرتجعات المسجلة:", retTitlePaint, contentWidth)
+            val retTitleEndY = y + retTitleLayout.height
+            if (shouldDrawRange(y, retTitleEndY)) {
+                thermalDrawLayout(retTitleLayout, left, y)
+            }
+            y = retTitleEndY + 2f * scale
+            recordCut(y)
+            val retLinePaint = thermalTextPaint(15f, false)
+            for (ret in document.returns) {
+                val retNum = com.example.util.InvoiceNumbering.format(ret.returnNumber)
+                val reasonLabel = ret.reason.trim().ifBlank { "غير محدد" }
+                val lineStr = "• #$retNum (${formatMoney(ret.amount)} $currency) - السبب: $reasonLabel"
+                val lineLayout = buildStaticLayout(lineStr, retLinePaint, contentWidth)
+                recordLayoutLineCuts(y, lineLayout)
+                val lineEndY = y + lineLayout.height
+                if (shouldDrawRange(y, lineEndY)) {
+                    thermalDrawLayout(lineLayout, left, y)
+                }
+                y = lineEndY + 2f * scale
+                recordCut(y)
+            }
         }
 
         // 7. Centered QR Code & Caption
