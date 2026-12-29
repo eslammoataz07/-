@@ -614,7 +614,6 @@ class SyncLocalApplier(
 
                     recomputeInTx()
                     db.syncDao().deleteAllOutbox()
-                    db.syncDao().putStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ, 0L)
 
                     val activeId = currentUserIdProvider()
                     if (activeId != null) {

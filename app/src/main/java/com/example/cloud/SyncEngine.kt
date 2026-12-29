@@ -439,6 +439,13 @@ class SyncEngine(
                 val myIndex = registration.assignedDeviceIndex
                 val myRegAt = registration.registeredAt
 
+                val resumeSegmentSeq = resolveMaxLocalSegmentSeq(
+                    accessToken = accessToken,
+                    meta = meta,
+                    keyBytes = derivedKey,
+                    myDeviceId = myDeviceId
+                )
+
                 if (effectiveChoice == InitialSyncChoice.USE_CLOUD) {
                     onProgress?.invoke(SyncProgress(phaseLabelAr = "تطبيق بيانات السحابة وإعادة حساب الأرصدة...", completedSteps = 4, totalSteps = 5))
                     val applyRes = applier.replaceAllDataAtomicallyFromCloud(
@@ -462,6 +469,7 @@ class SyncEngine(
                         setAppliedSeqForDevice(devId, seq)
                     }
                     db.syncDao().putState(SyncStateEntity(SyncStateEntity.KEY_HLC_LAST, hlc.current().encode()))
+                    db.syncDao().putStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ, resumeSegmentSeq)
 
                     val myState = RemoteDeviceState(
                         deviceId = myDeviceId,
@@ -473,7 +481,7 @@ class SyncEngine(
                         protocolVersion = maxSupportedProtocolVersion,
                         registeredAt = myRegAt,
                         lastAppliedSeqByDevice = loadAppliedSeqMap(),
-                        lastUploadedSeq = 0L,
+                        lastUploadedSeq = resumeSegmentSeq,
                         lastSeenAt = clock(),
                         keyVersion = meta.keyVersion
                     )
@@ -581,7 +589,7 @@ class SyncEngine(
 
                     lanBridge?.onRemoteLinesPulledFromDrive(myDeviceId, now, localLines)
                     db.syncDao().deleteAllOutbox()
-                    db.syncDao().putStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ, 0L)
+                    db.syncDao().putStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ, resumeSegmentSeq)
                     db.syncDao().putStateLong(KEY_SEGMENTS_SINCE_SNAPSHOT, 0L)
 
                     val myState = RemoteDeviceState(
@@ -594,7 +602,7 @@ class SyncEngine(
                         protocolVersion = maxSupportedProtocolVersion,
                         registeredAt = myRegAt,
                         lastAppliedSeqByDevice = emptyMap(),
-                        lastUploadedSeq = 0L,
+                        lastUploadedSeq = resumeSegmentSeq,
                         lastSeenAt = clock(),
                         keyVersion = meta.keyVersion
                     )
@@ -1923,6 +1931,43 @@ class SyncEngine(
                 existingFileId = existingFileId
             )
         }
+    }
+
+    private suspend fun resolveMaxLocalSegmentSeq(
+        accessToken: String,
+        meta: CloudStoreMeta,
+        keyBytes: ByteArray,
+        myDeviceId: String
+    ): Long {
+        var maxSeq = db.syncDao().getStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ, 0L)
+
+        // Check numbers of this device's existing segment files on Drive
+        val logFiles = listAllFilesWithPrefix(accessToken, DriveProtocolCodec.LOG_SEGMENT_PREFIX)
+        for (file in logFiles) {
+            val parsed = DriveProtocolCodec.parseLogSegmentName(file.name) ?: continue
+            if (parsed.deviceId == myDeviceId) {
+                maxSeq = maxOf(maxSeq, parsed.seq)
+            }
+        }
+
+        // Check own lastUploadedSeq and largest lastAppliedSeqByDevice[myDeviceId] across all peers
+        val stateFiles = listAllFilesWithPrefix(accessToken, DriveProtocolCodec.DEVICE_STATE_PREFIX)
+        for (file in stateFiles) {
+            runCatching {
+                val bytes = retryWithBackoff { transport.downloadFile(accessToken, file.id) }
+                val dec = SyncCrypto.decryptEnvelope(keyBytes, bytes, expectedKeyVersion = meta.keyVersion)
+                val st = DriveProtocolCodec.decodeRemoteDeviceState(dec.plaintext)
+                if (st.deviceId == myDeviceId) {
+                    maxSeq = maxOf(maxSeq, st.lastUploadedSeq)
+                } else {
+                    st.lastAppliedSeqByDevice[myDeviceId]?.let { applied ->
+                        maxSeq = maxOf(maxSeq, applied)
+                    }
+                }
+            }
+        }
+
+        return maxSeq
     }
 
     // --- Local stats & cursor helpers ---

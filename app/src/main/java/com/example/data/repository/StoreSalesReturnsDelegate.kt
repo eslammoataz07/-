@@ -1222,18 +1222,26 @@ internal class StoreSalesReturnsDelegate(
             if (item.quantity <= 0.0001) {
                 throw IllegalStateException("الكمية المرتجعة يجب أن تكون أكبر من الصفر للصنف ${saleItem.productName}")
             }
-            requestedQtyBySaleItemId[saleItem.id] = (requestedQtyBySaleItemId[saleItem.id] ?: 0.0) + item.quantity
+            requestedQtyBySaleItemId[saleItem.id] = com.example.util.UnitPolicy.roundQty(
+                (requestedQtyBySaleItemId[saleItem.id] ?: 0.0) + item.quantity
+            )
             resolvedPairs.add(item to saleItem)
         }
         for ((sItemId, totalRequestedQty) in requestedQtyBySaleItemId) {
             val saleItem = saleItems.first { it.id == sItemId }
-            val alreadyReturned = db.returnDao().getTotalReturnedQtyForSaleItem(saleItem.id)
-            val returnableQty = round2(saleItem.quantity - alreadyReturned)
+            val alreadyReturned = com.example.util.UnitPolicy.roundQty(
+                db.returnDao().getTotalReturnedQtyForSaleItem(saleItem.id)
+            )
+            val returnableQty = com.example.util.UnitPolicy.roundQty(
+                (saleItem.quantity - alreadyReturned).coerceAtLeast(0.0)
+            )
             if (totalRequestedQty <= 0.0001) {
                 throw IllegalStateException("الكمية المرتجعة يجب أن تكون أكبر من الصفر للصنف ${saleItem.productName}")
             }
             if (totalRequestedQty > returnableQty + 0.0001) {
-                throw IllegalStateException("الكمية المرتجعة (${round2(totalRequestedQty)}) تتجاوز المتاح للإرجاع ($returnableQty) للصنف ${saleItem.productName}")
+                throw IllegalStateException(
+                    "الكمية المرتجعة (${com.example.util.UnitPolicy.formatQty(totalRequestedQty)}) تتجاوز المتاح للإرجاع (${com.example.util.UnitPolicy.formatQty(returnableQty)}) للصنف ${saleItem.productName}"
+                )
             }
         }
 
@@ -1605,8 +1613,10 @@ internal class StoreSalesReturnsDelegate(
         // Check if fully returned across all items
         val allReturnedItems = db.returnDao().getReturnedItemsForInvoice(saleId)
         val isFullyReturned = saleItems.all { sItem ->
-            val totalRet = allReturnedItems.filter { it.saleItemId == sItem.id || (it.saleItemId.isBlank() && it.productId == sItem.productId) }.sumOf { it.quantity }
-            totalRet >= sItem.quantity - 0.0001
+            val totalRet = com.example.util.UnitPolicy.roundQty(
+                allReturnedItems.filter { it.saleItemId == sItem.id || (it.saleItemId.isBlank() && it.productId == sItem.productId) }.sumOf { it.quantity }
+            )
+            totalRet >= com.example.util.UnitPolicy.roundQty(sItem.quantity) - 0.0001
         }
 
         val newStatus = if (isFullyReturned) SaleStatus.RETURNED.name else SaleStatus.PARTIALLY_RETURNED.name

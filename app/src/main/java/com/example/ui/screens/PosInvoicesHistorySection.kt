@@ -949,7 +949,7 @@ fun CreateSaleReturnDialog(
                         val returnedSoFar = previouslyReturnedItems.filter {
                             it.saleItemId == item.id || (it.saleItemId.isBlank() && it.productId == item.productId)
                         }.sumOf { it.quantity }
-                        val remainingToReturn = (item.quantity - returnedSoFar).coerceAtLeast(0.0)
+                        val remainingToReturn = com.example.util.UnitPolicy.roundQty((item.quantity - returnedSoFar).coerceAtLeast(0.0))
                         val currentReturnQty = returnQuantities[item.id] ?: 0.0
                         val isSelected = currentReturnQty > 0.0
                         Card(
