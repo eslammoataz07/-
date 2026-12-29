@@ -5,8 +5,10 @@ import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -586,5 +588,178 @@ class SaleReturnMandatoryReasonAndFullReturnTest {
         onNodeWithTag("sale_return_reason_DEFECTIVE").performClick()
         waitForIdle()
         onNodeWithTag("confirm_sale_return_button").assertIsEnabled()
+    }
+
+    @OptIn(androidx.compose.ui.test.ExperimentalTestApi::class)
+    @Test
+    fun createSaleReturnDialog_switchingFullToPartial_resetsQuantitiesToZero() = runComposeUiTest {
+        val acc = AccountEntity(id = "acc_cash", name = "الخزينة", type = AccountType.CASH_DRAWER.name, balance = 1000.0, isDefault = true)
+        val prod = ProductEntity(id = "p_rst", name = "شاحن سريع", sellPrice = 200.0, buyPrice = 100.0, currentStock = 10.0)
+        val sale = SaleEntity(
+            id = "s_rst",
+            invoiceNumber = 707L,
+            customerName = "عميل نقدي",
+            totalAmount = 400.0,
+            finalAmount = 400.0,
+            paidAmount = 400.0,
+            remainingAmount = 0.0,
+            paymentMethod = "نقدي",
+            accountId = acc.id,
+            status = SaleStatus.COMPLETED.name
+        )
+        val sItem = SaleItemEntity(
+            id = "si_rst",
+            saleId = sale.id,
+            productId = prod.id,
+            productName = prod.name,
+            itemType = ItemType.PRODUCT.name,
+            quantity = 2.0,
+            unitPrice = 200.0,
+            buyCost = 100.0,
+            subtotal = 400.0
+        )
+        runBlocking {
+            db.accountDao().insertAccount(acc)
+            db.productDao().insertProduct(prod)
+            db.saleDao().insertSale(sale)
+            db.saleDao().insertSaleItems(listOf(sItem))
+        }
+        val vm = MainViewModel(app)
+
+        setContent {
+            CreateSaleReturnDialog(
+                sale = sale,
+                items = listOf(sItem),
+                viewModel = vm,
+                currency = "ج.م",
+                onDismiss = {},
+                onSuccess = {}
+            )
+        }
+        waitForIdle()
+
+        val verticalListMatcher = hasScrollToNodeAction() and SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange)
+        onNode(verticalListMatcher).performScrollToNode(hasTestTag("sale_return_reason_DEFECTIVE"))
+        onNodeWithTag("sale_return_reason_DEFECTIVE").performClick()
+        waitForIdle()
+
+        // Full return populates 2 units = 400.00 and enables confirm button
+        onNodeWithTag("sale_return_mode_full").performClick()
+        waitForIdle()
+        onNodeWithText("400.00 ج.م", substring = true).assertExists()
+        onNodeWithTag("confirm_sale_return_button").assertIsEnabled()
+
+        // Switching from full -> partial resets quantities to 0 and disables confirm button
+        onNodeWithTag("sale_return_mode_partial").performClick()
+        waitForIdle()
+        onNodeWithText("0.00 ج.م", substring = true).assertExists()
+        onNodeWithTag("confirm_sale_return_button").assertIsNotEnabled()
+    }
+
+    @OptIn(androidx.compose.ui.test.ExperimentalTestApi::class)
+    @Test
+    fun createSaleReturnDialog_showsSummaryWithIrreversibleWarning_beforeExecutingReturn() = runComposeUiTest {
+        val acc = AccountEntity(id = "acc_cash", name = "الخزينة الرئيسية", type = AccountType.CASH_DRAWER.name, balance = 1000.0, isDefault = true)
+        val prod = ProductEntity(id = "p_sum", name = "لوحة مفاتيح", sellPrice = 250.0, buyPrice = 150.0, currentStock = 8.0)
+        val sale = runBlocking {
+            db.accountDao().insertAccount(acc)
+            db.productDao().insertProduct(prod)
+            repo.createSale(
+                sale = SaleEntity(
+                    id = "s_sum",
+                    customerName = "عميل نقدي",
+                    totalAmount = 500.0,
+                    finalAmount = 500.0,
+                    paidAmount = 500.0,
+                    remainingAmount = 0.0,
+                    paymentMethod = "نقدي",
+                    accountId = acc.id
+                ),
+                items = listOf(
+                    SaleItemEntity(
+                        id = "si_sum",
+                        saleId = "s_sum",
+                        productId = prod.id,
+                        productName = prod.name,
+                        itemType = ItemType.PRODUCT.name,
+                        quantity = 2.0,
+                        unitPrice = 250.0,
+                        buyCost = 150.0,
+                        subtotal = 500.0
+                    )
+                ),
+                currentUser = admin
+            )
+        }
+        val sItem = runBlocking { db.saleDao().getItemsForSaleSync(sale.id).single() }
+        val vm = MainViewModel(app)
+        var succeeded = false
+
+        setContent {
+            CreateSaleReturnDialog(
+                sale = sale,
+                items = listOf(sItem),
+                viewModel = vm,
+                currency = "ج.م",
+                onDismiss = {},
+                onSuccess = { succeeded = true }
+            )
+        }
+        waitForIdle()
+
+        val verticalListMatcher = hasScrollToNodeAction() and SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange)
+        onNodeWithTag("sale_return_mode_full").performClick()
+        waitForIdle()
+        onNode(verticalListMatcher).performScrollToNode(hasTestTag("sale_return_reason_DEFECTIVE"))
+        onNodeWithTag("sale_return_reason_DEFECTIVE").performClick()
+        waitForIdle()
+
+        // First click opens summary dialog without executing return
+        onNodeWithTag("confirm_sale_return_button").performClick()
+        waitForIdle()
+        onNodeWithTag("sale_return_confirm_summary_dialog").assertIsDisplayed()
+        onNodeWithTag("sale_return_irreversible_warning").assertIsDisplayed()
+        onNodeWithText("لا يمكن التراجع", substring = true).assertExists()
+        onNodeWithText("لوحة مفاتيح × 2", substring = true).assertExists()
+        waitUntil(timeoutMillis = 5_000L) {
+            try {
+                onNodeWithText("الخزينة الرئيسية", substring = true).assertExists()
+                true
+            } catch (_: AssertionError) {
+                false
+            }
+        }
+        onNodeWithText("الخزينة الرئيسية", substring = true).assertExists()
+        onNode(
+            hasText(SaleReturnReasons.DEFECTIVE, substring = true) and
+                hasAnyAncestor(hasTestTag("sale_return_confirm_summary_dialog"))
+        ).assertExists()
+        assertEquals(0, runBlocking { repo.getReturnsForSale(sale.id).size })
+
+        // Back/review dismisses summary without saving
+        onNodeWithTag("sale_return_summary_back_button").performClick()
+        waitForIdle()
+        onNodeWithTag("sale_return_confirm_summary_dialog").assertDoesNotExist()
+        assertEquals(0, runBlocking { repo.getReturnsForSale(sale.id).size })
+
+        // Re-open summary and confirm final execution
+        vm.clearMessage()
+        onNodeWithTag("confirm_sale_return_button").performClick()
+        waitForIdle()
+        onNodeWithTag("sale_return_final_confirm_button").performClick()
+
+        waitUntil(timeoutMillis = 5_000L) {
+            mainClock.advanceTimeBy(50L)
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            succeeded || vm.snackbarMessage.value != null
+        }
+        assertTrue(
+            "Expected returnSale to succeed, but snackbarMessage='${vm.snackbarMessage.value}', isReturnInProgress=${vm.isReturnInProgress.value}",
+            succeeded
+        )
+        val savedReturn = runBlocking { repo.getReturnsForSale(sale.id).single() }
+        assertEquals(SaleReturnReasons.DEFECTIVE, savedReturn.reason)
+        assertEquals(500.0, savedReturn.totalAmount, 0.001)
+        assertEquals(8.0, runBlocking { db.productDao().getProductById(prod.id)!!.currentStock }, 0.001)
     }
 }

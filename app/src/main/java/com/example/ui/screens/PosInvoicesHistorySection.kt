@@ -743,11 +743,17 @@ fun CreateSaleReturnDialog(
         activeCustomers.find { it.id == sale.customerId }
     }
     var selectedAccountId by remember { mutableStateOf(accounts.firstOrNull { it.isDefault }?.id ?: accounts.firstOrNull()?.id) }
+    LaunchedEffect(accounts) {
+        if (selectedAccountId == null && accounts.isNotEmpty()) {
+            selectedAccountId = accounts.firstOrNull { it.isDefault }?.id ?: accounts.firstOrNull()?.id
+        }
+    }
     var autoDistributeRefund by remember { mutableStateOf(false) }
     var returnAllMode by remember { mutableStateOf(false) }
     var selectedReasonOption by remember { mutableStateOf<String?>(null) }
     var customReasonText by remember { mutableStateOf("") }
     var refundMode by remember { mutableStateOf("AUTO") }
+    var showConfirmSummary by remember { mutableStateOf(false) }
 
     var previouslyReturnedItems by remember { mutableStateOf<List<ReturnItemEntity>>(emptyList()) }
     var returnsLoaded by remember { mutableStateOf(false) }
@@ -921,6 +927,9 @@ fun CreateSaleReturnDialog(
                         selected = !returnAllMode,
                         onClick = {
                             if (!isReturnInProgress) {
+                                if (returnAllMode) {
+                                    items.forEach { returnQuantities[it.id] = 0.0 }
+                                }
                                 returnAllMode = false
                             }
                         },
@@ -1218,29 +1227,8 @@ fun CreateSaleReturnDialog(
                     Button(
                         onClick = {
                             if (isReturnInProgress) return@Button
-                            val validReason = resolvedReason ?: return@Button
-                            val itemsToReturn = selectedItemsToReturn.map { item ->
-                                val qty = returnQuantities[item.id] ?: 0.0
-                                ReturnItemEntity(
-                                    returnId = "",
-                                    saleItemId = item.id,
-                                    productId = item.productId,
-                                    productName = item.productName,
-                                    quantity = qty,
-                                    unitPrice = item.unitPrice,
-                                    subtotal = previewRefundByItemId[item.id] ?: com.example.util.calcLineGross(item.unitPrice, qty)
-                                )
-                            }
-                            viewModel.returnSale(
-                                saleId = sale.id,
-                                itemsToReturn = itemsToReturn,
-                                reason = validReason,
-                                refundAccountId = if (autoDistributeRefund) null else selectedAccountId,
-                                refundMode = refundMode,
-                                autoDistributeRefund = autoDistributeRefund
-                            ) {
-                                onSuccess()
-                            }
+                            if (resolvedReason == null || totalRefund <= 0.0 || selectedItemsToReturn.isEmpty()) return@Button
+                            showConfirmSummary = true
                         },
                         enabled = totalRefund > 0 && resolvedReason != null && !isReturnInProgress,
                         modifier = Modifier.weight(1.5f).heightIn(min = 48.dp).testTag("confirm_sale_return_button"),
@@ -1261,6 +1249,214 @@ fun CreateSaleReturnDialog(
                 }
             }
         }
+    }
+
+    if (showConfirmSummary && resolvedReason != null) {
+        val selectedAccountName = accounts.find { it.id == selectedAccountId }?.name
+        val refundMethodSummary = when {
+            refundMode == "DEBT_OFFSET" -> "خصم من مديونية العميل"
+            refundMode == "CUSTOMER_CREDIT" -> "إضافة كرصيد دائن للعميل"
+            sale.remainingAmount > 0.001 -> {
+                val cashDest = if (autoDistributeRefund) {
+                    "توزيع تلقائي على حسابات الدفع الأصلية"
+                } else {
+                    "رد نقدي من ${selectedAccountName ?: "الخزينة"}"
+                }
+                "خصم من متبقي الفاتورة أولاً، والباقي: $cashDest"
+            }
+            autoDistributeRefund -> "توزيع تلقائي على حسابات الدفع الأصلية"
+            else -> "رد نقدي من ${selectedAccountName ?: "الخزينة"}"
+        }
+        AlertDialog(
+            onDismissRequest = { if (!isReturnInProgress) showConfirmSummary = false },
+            modifier = Modifier.testTag("sale_return_confirm_summary_dialog"),
+            title = {
+                Text(
+                    text = "ملخص تأكيد المرتجع",
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "الأصناف المرتجعة (${selectedItemsToReturn.size}):",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            selectedItemsToReturn.forEach { item ->
+                                val qty = returnQuantities[item.id] ?: 0.0
+                                val lineRefund = previewRefundByItemId[item.id]
+                                    ?: com.example.util.calcLineGross(item.unitPrice, qty)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "${item.productName} × ${com.example.util.UnitPolicy.formatQty(qty)}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Text(
+                                        text = String.format(Locale.US, "%.2f %s", lineRefund, currency),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("مبلغ المرتجع:", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold)
+                        Text(
+                            text = if (shippingRefundedInThisReturn > 0.0) {
+                                String.format(Locale.US, "%.2f %s (يشمل شحن %.2f)", totalRefund, currency, shippingRefundedInThisReturn)
+                            } else {
+                                String.format(Locale.US, "%.2f %s", totalRefund, currency)
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = Color(0xFFE65100)
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Text("طريقة الرد:", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = refundMethodSummary,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Text("السبب:", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = resolvedReason,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("sale_return_irreversible_warning")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Warning,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Text(
+                                text = "تنبيه: لا يمكن التراجع عن عملية المرتجع بعد تأكيدها.",
+                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                        }
+                    }
+                }
+            },
+            dismissButton = {
+                OutlinedButton(
+                    onClick = { if (!isReturnInProgress) showConfirmSummary = false },
+                    enabled = !isReturnInProgress,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("sale_return_summary_back_button")
+                ) {
+                    Text("مراجعة")
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (isReturnInProgress) return@Button
+                        val validReason = resolvedReason ?: return@Button
+                        val itemsToReturn = selectedItemsToReturn.map { item ->
+                            val qty = returnQuantities[item.id] ?: 0.0
+                            ReturnItemEntity(
+                                returnId = "",
+                                saleItemId = item.id,
+                                productId = item.productId,
+                                productName = item.productName,
+                                quantity = qty,
+                                unitPrice = item.unitPrice,
+                                subtotal = previewRefundByItemId[item.id] ?: com.example.util.calcLineGross(item.unitPrice, qty)
+                            )
+                        }
+                        viewModel.returnSale(
+                            saleId = sale.id,
+                            itemsToReturn = itemsToReturn,
+                            reason = validReason,
+                            refundAccountId = if (autoDistributeRefund) null else selectedAccountId,
+                            refundMode = refundMode,
+                            autoDistributeRefund = autoDistributeRefund
+                        ) {
+                            showConfirmSummary = false
+                            onSuccess()
+                        }
+                    },
+                    enabled = !isReturnInProgress,
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE65100)),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("sale_return_final_confirm_button")
+                ) {
+                    if (isReturnInProgress) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("جاري التنفيذ...")
+                    } else {
+                        Text("تنفيذ المرتجع نهائياً")
+                    }
+                }
+            }
+        )
     }
 }
 

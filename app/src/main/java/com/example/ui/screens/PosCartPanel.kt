@@ -630,59 +630,7 @@ fun PosCartPanel(
                                 )
                             }
 
-                            // Single row payment methods + Split payment toggle
-                            PaymentMethodsRow(
-                                paymentMethods = paymentMethods,
-                                selectedMethod = selectedMethod,
-                                isSplitPaymentMode = isSplitPaymentMode,
-                                isCurrentCustomerCash = isCurrentCustomerCash,
-                                dimens = dimens,
-                                onSelectMethod = { method ->
-                                    isSplitPaymentMode = false
-                                    if (method == "آجل (مديونية)" && isCurrentCustomerCash) {
-                                        viewModel.showMessage("الدفع الآجل غير متاح للعميل النقدي. يرجى اختيار عميل مسجل أو تسجيل عميل جديد.")
-                                        openPickerForDeferred = true
-                                        showCustomerPicker = true
-                                    } else {
-                                        selectedMethod = method
-                                        paidAmountInput = if (method == "آجل (مديونية)") {
-                                            "0"
-                                        } else {
-                                            String.format(Locale.US, "%.2f", grandTotal)
-                                        }
-                                    }
-                                },
-                                onToggleSplit = {
-                                    isSplitPaymentMode = !isSplitPaymentMode
-                                    if (isSplitPaymentMode) {
-                                        val defaultAccId = selectedAccountId
-                                            ?: accounts.firstOrNull { it.isDefault }?.id
-                                            ?: accounts.firstOrNull()?.id
-                                        val secondAccId = accounts.firstOrNull { it.id != defaultAccId }?.id ?: defaultAccId
-                                        val firstMethod = if (selectedMethod == "آجل (مديونية)") "نقدي" else selectedMethod
-                                        val secondMethod = if (firstMethod == "نقدي") "فيزا / بطاقة" else "نقدي"
-                                        splitLineCounter = 2
-                                        splitLines = listOf(
-                                            SplitPaymentDraftRow(
-                                                rowId = 1,
-                                                method = firstMethod,
-                                                accountId = defaultAccId,
-                                                amountInput = if (grandTotal > 0.0) String.format(Locale.US, "%.2f", round2(grandTotal / 2.0)) else "",
-                                                tenderedInput = ""
-                                            ),
-                                            SplitPaymentDraftRow(
-                                                rowId = 2,
-                                                method = secondMethod,
-                                                accountId = secondAccId,
-                                                amountInput = if (grandTotal > 0.0) String.format(Locale.US, "%.2f", round2(grandTotal - round2(grandTotal / 2.0))) else "",
-                                                tenderedInput = ""
-                                            )
-                                        )
-                                    }
-                                }
-                            )
-
-                            // Paid & Remaining directly under payment methods row
+                            // Paid & Remaining inputs inside scrollable controls
                             if (!isSplitPaymentMode) {
                                 SinglePaymentInputs(
                                     paidAmountInput = paidAmountInput,
@@ -753,11 +701,81 @@ fun PosCartPanel(
                     }
                 }
 
-                // 4. Sticky bottom bar: net total + checkout button
+                // 4. Fixed payment methods row pinned above sticky checkout bar
+                if (cart.isNotEmpty()) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surface,
+                        tonalElevation = 2.dp,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 2.dp)
+                            ) {
+                                PaymentMethodsRow(
+                                    paymentMethods = paymentMethods,
+                                    selectedMethod = selectedMethod,
+                                    isSplitPaymentMode = isSplitPaymentMode,
+                                    isCurrentCustomerCash = isCurrentCustomerCash,
+                                    dimens = dimens,
+                                    onSelectMethod = { method ->
+                                        isSplitPaymentMode = false
+                                        if (method == "آجل (مديونية)" && isCurrentCustomerCash) {
+                                            viewModel.showMessage("الدفع الآجل غير متاح للعميل النقدي. يرجى اختيار عميل مسجل أو تسجيل عميل جديد.")
+                                            openPickerForDeferred = true
+                                            showCustomerPicker = true
+                                        } else {
+                                            selectedMethod = method
+                                            paidAmountInput = if (method == "آجل (مديونية)") {
+                                                "0"
+                                            } else {
+                                                String.format(Locale.US, "%.2f", grandTotal)
+                                            }
+                                        }
+                                    },
+                                    onToggleSplit = {
+                                        isSplitPaymentMode = !isSplitPaymentMode
+                                        if (isSplitPaymentMode) {
+                                            val defaultAccId = selectedAccountId
+                                                ?: accounts.firstOrNull { it.isDefault }?.id
+                                                ?: accounts.firstOrNull()?.id
+                                            val secondAccId = accounts.firstOrNull { it.id != defaultAccId }?.id ?: defaultAccId
+                                            val firstMethod = if (selectedMethod == "آجل (مديونية)") "نقدي" else selectedMethod
+                                            val secondMethod = if (firstMethod == "نقدي") "فيزا / بطاقة" else "نقدي"
+                                            splitLineCounter = 2
+                                            splitLines = listOf(
+                                                SplitPaymentDraftRow(
+                                                    rowId = 1,
+                                                    method = firstMethod,
+                                                    accountId = defaultAccId,
+                                                    amountInput = if (grandTotal > 0.0) String.format(Locale.US, "%.2f", round2(grandTotal / 2.0)) else "",
+                                                    tenderedInput = ""
+                                                ),
+                                                SplitPaymentDraftRow(
+                                                    rowId = 2,
+                                                    method = secondMethod,
+                                                    accountId = secondAccId,
+                                                    amountInput = if (grandTotal > 0.0) String.format(Locale.US, "%.2f", round2(grandTotal - round2(grandTotal / 2.0))) else "",
+                                                    tenderedInput = ""
+                                                )
+                                            )
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 5. Sticky bottom bar: net total + remaining credit + checkout button with active method
                 StickyCheckoutBar(
                     grandTotal = grandTotal,
                     remaining = remaining,
                     currency = currency,
+                    paymentMethodLabel = if (isSplitPaymentMode) SplitPaymentCalculator.MIXED_PAYMENT_LABEL else selectedMethod,
                     dimens = dimens,
                     selectedCustomer = selectedCustomer,
                     isCheckoutInProgress = isCheckoutInProgress,

@@ -651,7 +651,9 @@ internal fun PaymentMethodsRow(
     LazyRow(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("pos_payment_methods_row")
     ) {
         items(paymentMethods, key = { it }, contentType = { "payment_method" }) { method ->
             val isMethodSelected = !isSplitPaymentMode && selectedMethod == method
@@ -1230,6 +1232,7 @@ internal fun StickyCheckoutBar(
     grandTotal: Double,
     remaining: Double,
     currency: String,
+    paymentMethodLabel: String,
     dimens: PosDimens,
     selectedCustomer: CustomerEntity?,
     isCheckoutInProgress: Boolean,
@@ -1249,32 +1252,48 @@ internal fun StickyCheckoutBar(
         Column(modifier = Modifier.fillMaxWidth().navigationBarsPadding()) {
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f))
 
+            val shortMethodLabel = when (paymentMethodLabel) {
+                "آجل (مديونية)" -> "آجل"
+                else -> paymentMethodLabel
+            }
+            val showRemainingCredit = !hasInvalidSinglePaid && remaining > 0.001
             val checkoutButtonLabel = when {
                 isCheckoutInProgress -> "جارٍ الحفظ…"
                 hasInvalidSinglePaid -> "أدخل مدفوعاً صالحاً"
                 isDeferredWithoutCustomer -> "سجّل عميلاً للآجل"
-                remaining > 0.001 && selectedCustomer != null ->
-                    if (isCompactWidth) "إتمام البيع (آجل)" else "إتمام البيع وتسجيل المديونية (${String.format(Locale.US, "%.2f %s", remaining, currency)})"
-                else -> if (isCompactWidth) "إتمام البيع" else "إتمام البيع وحفظ الفاتورة"
+                else -> "إتمام البيع - $shortMethodLabel"
             }
 
             if (isCompactWidth || isLargeFont) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = "الصافي المطلوب:",
-                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "الصافي المطلوب:",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1
+                            )
+                            if (showRemainingCredit) {
+                                Text(
+                                    text = "متبقي آجل: ${String.format(Locale.US, "%.2f %s", remaining, currency)}",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = if (isDeferredWithoutCustomer) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.tertiary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.testTag("pos_sticky_remaining_credit_text")
+                                )
+                            }
+                        }
                         Text(
                             text = String.format(Locale.US, "%.2f %s", grandTotal, currency),
                             style = MaterialTheme.typography.titleLarge.copy(
@@ -1302,7 +1321,7 @@ internal fun StickyCheckoutBar(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -1324,6 +1343,16 @@ internal fun StickyCheckoutBar(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.testTag("pos_grand_total_text")
                         )
+                        if (showRemainingCredit) {
+                            Text(
+                                text = "متبقي آجل: ${String.format(Locale.US, "%.2f %s", remaining, currency)}",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = if (isDeferredWithoutCustomer) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.tertiary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.testTag("pos_sticky_remaining_credit_text")
+                            )
+                        }
                     }
                     CheckoutActionButton(
                         label = checkoutButtonLabel,
@@ -1356,9 +1385,9 @@ private fun CheckoutActionButton(
         onClick = onClick,
         enabled = enabled,
         shape = RoundedCornerShape(12.dp),
-        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
         modifier = modifier
-            .heightIn(min = 52.dp)
+            .heightIn(min = 48.dp)
             .testTag("confirm_checkout_button")
     ) {
         if (isCheckoutInProgress) {
