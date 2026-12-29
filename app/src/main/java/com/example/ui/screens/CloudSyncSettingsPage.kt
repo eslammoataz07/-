@@ -54,7 +54,6 @@ fun CloudSyncSettingsPage(
     @Suppress("UNUSED_PARAMETER") onNavigateToSecurity: () -> Unit = {},
     @Suppress("UNUSED_PARAMETER") onNavigateToUsers: () -> Unit = {},
     onNavigateToBackup: () -> Unit = {},
-    onNavigateToPairedDevices: () -> Unit = {},
     onNavigateToConflicts: () -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -218,15 +217,6 @@ fun CloudSyncSettingsPage(
                         )
                     }
                 }
-            }
-
-            // Offline Wi-Fi LAN Sync section (coexists alongside Google Drive)
-            item {
-                LanSyncSettingsSection(
-                    currentUser = currentUser,
-                    onRequestNotificationPermission = requestNotificationPermissionIfNeeded,
-                    onNavigateToPairedDevices = onNavigateToPairedDevices
-                )
             }
 
             // Unobtrusive prominent in-app banner when Google re-authorization is needed

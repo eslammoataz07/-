@@ -14,25 +14,15 @@ import com.example.cloud.SyncEngine
 import com.example.cloud.SyncKeyStore
 import com.example.cloud.SyncLogLine
 import com.example.cloud.UnsupportedProtocolVersionException
-import com.example.cloud.lan.LanClientTransport
-import com.example.cloud.lan.LanCommand
-import com.example.cloud.lan.LanPairingManager
-import com.example.cloud.lan.LanRequest
-import com.example.cloud.lan.LanResponse
-import com.example.cloud.lan.LanSyncCoordinator
-import com.example.cloud.lan.LanSyncPrefs
 import com.example.cloud.translateAuthThrowable
 import com.example.data.local.AppDatabase
 import com.example.data.model.CategoryEntity
-import com.example.data.model.LanDeviceRole
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -43,8 +33,7 @@ import java.io.File
 import java.util.UUID
 
 /**
- * اختبارات رفع CURRENT_PROTOCOL_VERSION إلى 4 وتبادل/فحص الإصدار في كلٍّ من
- * Google Drive والمزامنة المحلية (LAN):
+ * اختبارات رفع CURRENT_PROTOCOL_VERSION إلى 4 وتبادل/فحص الإصدار عبر Google Drive:
  * الجهاز الأقدم يُرفض برسالة «حدّث التطبيق» دون تطبيق أو رفع أي بيانات ودون فقدان بياناته المحلية.
  */
 @RunWith(RobolectricTestRunner::class)
@@ -86,24 +75,6 @@ class ProtocolV4RejectionTest {
         app.getSharedPreferences(name, Context.MODE_PRIVATE).edit().clear().commit()
         return SyncKeyStore(app, name)
     }
-
-    private fun newLanPrefs(tag: String): LanSyncPrefs {
-        val name = "lan_p4_${tag}_${UUID.randomUUID()}"
-        app.getSharedPreferences(name, Context.MODE_PRIVATE).edit().clear().commit()
-        return LanSyncPrefs(app, name)
-    }
-
-    private fun wireRoundTripTransport(hub: LanSyncCoordinator): LanClientTransport =
-        object : LanClientTransport {
-            override suspend fun send(request: LanRequest): LanResponse {
-                val rawReq = request.toJson()
-                val parsedReq = LanRequest.fromJson(rawReq)
-                    ?: error("Failed to parse LanRequest JSON: $rawReq")
-                val rawResp = hub.handleHubRequest(parsedReq).toJson()
-                return LanResponse.fromJson(rawResp)
-                    ?: error("Failed to parse LanResponse JSON: $rawResp")
-            }
-        }
 
     @Test
     fun currentProtocolVersion_isFour() {
@@ -274,227 +245,5 @@ class ProtocolV4RejectionTest {
             oldFilesBeforeSync,
             oldFilesAfterSync
         )
-    }
-
-    @Test
-    fun lan_protocolJson_roundTripsProtoVer_andMissingDefaultsToZero() {
-        val req = LanRequest(command = LanCommand.STATUS, deviceId = "d1", protocolVersion = 4)
-        val parsedReq = LanRequest.fromJson(req.toJson())!!
-        assertEquals(4, parsedReq.protocolVersion)
-
-        val legacyReq = LanRequest.fromJson("""{"cmd":"STATUS","devId":"d_legacy"}""")!!
-        assertEquals(0, legacyReq.protocolVersion)
-
-        val resp = LanResponse(ok = true, hubDeviceId = "hub1", protocolVersion = 4)
-        val parsedResp = LanResponse.fromJson(resp.toJson())!!
-        assertEquals(4, parsedResp.protocolVersion)
-
-        val legacyResp = LanResponse.fromJson("""{"ok":true,"hubId":"hub_legacy"}""")!!
-        assertEquals(0, legacyResp.protocolVersion)
-    }
-
-    @Test
-    fun lan_olderPeerV3_rejectedOnPairByHubV4_withoutConsumingTokenOrRegistering() = runBlocking {
-        val hubDb = newDb()
-        val oldPeerDb = newDb()
-        val newPeerDb = newDb()
-        val hubPrefs = newLanPrefs("hub_pair")
-        val oldPeerPrefs = newLanPrefs("old_pair")
-        val newPeerPrefs = newLanPrefs("new_pair")
-        val pairingMgr = LanPairingManager(clock = { nowMs })
-
-        val hub = LanSyncCoordinator(
-            db = hubDb,
-            prefs = hubPrefs,
-            deviceIdProvider = { "hub_v4" },
-            deviceNameProvider = { "رئيسي P4" },
-            deviceIndexProvider = { 0 },
-            onDeviceIndexAssigned = {},
-            pairingManager = pairingMgr,
-            clock = { nowMs },
-            protocolVersion = 4
-        )
-        val oldPeer = LanSyncCoordinator(
-            db = oldPeerDb,
-            prefs = oldPeerPrefs,
-            deviceIdProvider = { "peer_v3" },
-            deviceNameProvider = { "فرعي P3" },
-            deviceIndexProvider = { 0 },
-            onDeviceIndexAssigned = {},
-            clock = { nowMs },
-            protocolVersion = 3
-        )
-        val newPeer = LanSyncCoordinator(
-            db = newPeerDb,
-            prefs = newPeerPrefs,
-            deviceIdProvider = { "peer_v4" },
-            deviceNameProvider = { "فرعي P4" },
-            deviceIndexProvider = { 0 },
-            onDeviceIndexAssigned = {},
-            clock = { nowMs },
-            protocolVersion = 4
-        )
-
-        oldPeerDb.categoryDao().insertCategory(CategoryEntity(id = "cat_old_peer_keep", name = "محتفظ به"))
-        val session = pairingMgr.createSession(
-            hubDeviceId = "hub_v4",
-            hubDeviceName = "رئيسي P4",
-            host = "192.168.1.10",
-            port = 8443,
-            certFingerprintSha256 = "ab".repeat(32),
-            storeId = "st_lan_p4",
-            targetDeviceRole = LanDeviceRole.ADMIN
-        )
-
-        val transport = wireRoundTripTransport(hub)
-        val oldPairRes = oldPeer.pairWithHub(session, transport)
-        assertFalse(oldPairRes.ok)
-        assertEquals(LanResponse.ERR_UNSUPPORTED_PROTOCOL_VERSION, oldPairRes.errorCode)
-        assertTrue("Expected 'حدّث التطبيق' in: ${oldPairRes.messageAr}", oldPairRes.messageAr.contains("حدّث التطبيق"))
-        assertFalse(oldPeerPrefs.isPairedToHub)
-        assertEquals(listOf("cat_old_peer_keep"), oldPeerDb.categoryDao().getAllCategories().first().map { it.id })
-        assertTrue("Hub must NOT register rejected older peer", hub.getPeers().isEmpty())
-
-        // The pairing token must NOT have been consumed — a compatible P4 peer can still pair!
-        val newPairRes = newPeer.pairWithHub(session, transport)
-        assertTrue("Token should still be valid for P4 peer: ${newPairRes.messageAr}", newPairRes.ok)
-        assertEquals(1, hub.getPeers().size)
-        assertEquals("peer_v4", hub.getPeers().first().deviceId)
-    }
-
-    @Test
-    fun lan_olderPeerV3_rejectedOnSyncAndSnapshotByHubV4_withoutApplyingUploadingOrLosingData() = runBlocking {
-        val hubDb = newDb()
-        val peerDb = newDb()
-        val hubPrefs = newLanPrefs("hub_sync")
-        val peerPrefs = newLanPrefs("peer_sync")
-        val pairingMgr = LanPairingManager(clock = { nowMs })
-
-        // First pair while both are on v4 (simulating an existing paired peer before Hub upgraded)
-        val hubV4 = LanSyncCoordinator(
-            db = hubDb,
-            prefs = hubPrefs,
-            deviceIdProvider = { "hub_v4" },
-            deviceNameProvider = { "رئيسي P4" },
-            deviceIndexProvider = { 0 },
-            onDeviceIndexAssigned = {},
-            pairingManager = pairingMgr,
-            clock = { nowMs },
-            protocolVersion = 4
-        )
-        val peerInitiallyV4 = LanSyncCoordinator(
-            db = peerDb,
-            prefs = peerPrefs,
-            deviceIdProvider = { "peer_upgraded_later" },
-            deviceNameProvider = { "فرعي" },
-            deviceIndexProvider = { 0 },
-            onDeviceIndexAssigned = {},
-            clock = { nowMs },
-            protocolVersion = 4
-        )
-        val transport = wireRoundTripTransport(hubV4)
-        val session = pairingMgr.createSession(
-            hubDeviceId = "hub_v4",
-            hubDeviceName = "رئيسي P4",
-            host = "192.168.1.10",
-            port = 8443,
-            certFingerprintSha256 = "cd".repeat(32),
-            storeId = "st_lan_sync_p4",
-            targetDeviceRole = LanDeviceRole.ADMIN
-        )
-        assertTrue(peerInitiallyV4.pairWithHub(session, transport).ok)
-        peerPrefs.needsInitialSnapshot = false
-
-        // Now Hub has v4 data, and peer is simulated as older v3 app with local pending data
-        hubDb.categoryDao().insertCategory(CategoryEntity(id = "cat_hub_v4", name = "بيانات رئيسي P4"))
-        peerDb.categoryDao().insertCategory(CategoryEntity(id = "cat_peer_v3_local", name = "بيانات فرعي P3"))
-        val safetyBackup = File.createTempFile("lan_p4_backup_", ".json").also {
-            it.writeText("{}")
-            tempFiles.add(it)
-        }
-        val peerOldV3 = LanSyncCoordinator(
-            db = peerDb,
-            prefs = peerPrefs,
-            deviceIdProvider = { "peer_upgraded_later" },
-            deviceNameProvider = { "فرعي" },
-            deviceIndexProvider = { 1 },
-            onDeviceIndexAssigned = {},
-            safetyBackupCreator = { Result.success(safetyBackup) },
-            clock = { nowMs },
-            protocolVersion = 3
-        )
-
-        // 1) Sync (PUSH/PULL) rejected
-        val syncRes = peerOldV3.syncWithHub(transport)
-        assertFalse(syncRes.ok)
-        assertEquals(LanResponse.ERR_UNSUPPORTED_PROTOCOL_VERSION, syncRes.errorCode)
-        assertTrue("Expected 'حدّث التطبيق' in: ${syncRes.messageAr}", syncRes.messageAr.contains("حدّث التطبيق"))
-        assertEquals(0L, peerPrefs.lastLocalPeerUploadedSeq)
-        assertEquals(0L, peerPrefs.lastLocalHubAckedSeq)
-        assertTrue(hubDb.categoryDao().getAllCategories().first().none { it.id == "cat_peer_v3_local" })
-        assertTrue(peerDb.categoryDao().getAllCategories().first().none { it.id == "cat_hub_v4" })
-        assertTrue(peerDb.categoryDao().getAllCategories().first().any { it.id == "cat_peer_v3_local" })
-        assertTrue("Peer local lan_sync_log must keep pending row", peerOldV3.countLocalPendingPush() >= 1)
-
-        // 2) Snapshot rejected too (even with overwrite confirmation)
-        val snapRes = peerOldV3.pullAndApplyInitialSnapshot(transport, userConfirmedOverwrite = true)
-        assertFalse(snapRes.ok)
-        assertEquals(LanResponse.ERR_UNSUPPORTED_PROTOCOL_VERSION, snapRes.errorCode)
-        assertTrue("Expected 'حدّث التطبيق' in: ${snapRes.messageAr}", snapRes.messageAr.contains("حدّث التطبيق"))
-        assertTrue(peerDb.categoryDao().getAllCategories().first().any { it.id == "cat_peer_v3_local" })
-        assertTrue(peerDb.categoryDao().getAllCategories().first().none { it.id == "cat_hub_v4" })
-
-        // 3) Legacy raw JSON request with NO protoVer field (decoded as 0) is rejected by Hub v4
-        val legacyReq = LanRequest.fromJson("""{"cmd":"PULL","devId":"peer_upgraded_later","auth":"${peerPrefs.pairedPeerToken}"}""")!!
-        val legacyResp = hubV4.handleHubRequest(legacyReq)
-        assertFalse(legacyResp.ok)
-        assertEquals(LanResponse.ERR_UNSUPPORTED_PROTOCOL_VERSION, legacyResp.errorCode)
-        assertEquals(4, legacyResp.protocolVersion)
-        assertTrue(legacyResp.errorMessageAr.orEmpty().contains("حدّث التطبيق"))
-    }
-
-    @Test
-    fun lan_peerV4_alsoRejectsOlderOrUnversionedHubResponse_withoutApplyingData() = runBlocking {
-        val peerDb = newDb()
-        val peerPrefs = newLanPrefs("peer_v4_vs_old_hub")
-        peerPrefs.savePairing(
-            hubId = "hub_old",
-            hubName = "رئيسي قديم",
-            host = "192.168.1.20",
-            port = 8443,
-            fingerprintSha256 = "ef".repeat(32),
-            peerToken = "tok_123",
-            storeId = "st_1"
-        )
-        peerPrefs.needsInitialSnapshot = false
-        peerDb.categoryDao().insertCategory(CategoryEntity(id = "cat_peer_v4_keep", name = "باقية"))
-
-        val peerV4 = LanSyncCoordinator(
-            db = peerDb,
-            prefs = peerPrefs,
-            deviceIdProvider = { "peer_v4" },
-            deviceNameProvider = { "فرعي P4" },
-            deviceIndexProvider = { 1 },
-            onDeviceIndexAssigned = {},
-            clock = { nowMs },
-            protocolVersion = 4
-        )
-
-        val unversionedHubTransport = object : LanClientTransport {
-            override suspend fun send(request: LanRequest): LanResponse {
-                // Simulate an older Hub that forgets to check protoVer and omits protoVer from its JSON reply
-                return LanResponse.fromJson("""{"ok":true,"hubId":"hub_old","recvSeq":999,"hubMax":50,"items":[]}""")!!
-            }
-        }
-
-        val syncRes = peerV4.syncWithHub(unversionedHubTransport)
-        assertFalse(syncRes.ok)
-        assertEquals(LanResponse.ERR_UNSUPPORTED_PROTOCOL_VERSION, syncRes.errorCode)
-        assertTrue("Expected 'حدّث التطبيق' in: ${syncRes.messageAr}", syncRes.messageAr.contains("حدّث التطبيق"))
-        assertEquals("Cursor must NOT advance on protocol mismatch", 0L, peerPrefs.lastLocalPeerUploadedSeq)
-        assertEquals(0L, peerPrefs.lastLocalHubAckedSeq)
-        assertTrue(peerDb.categoryDao().getAllCategories().first().any { it.id == "cat_peer_v4_keep" })
-        assertNotNull(peerPrefs.lastErrorAr)
-        assertNull(peerPrefs.lastSyncAtMs.takeIf { it > 0L })
     }
 }

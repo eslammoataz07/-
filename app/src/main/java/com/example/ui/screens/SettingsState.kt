@@ -498,18 +498,6 @@ fun rememberSettingsHubCards(
                 )
             )
         }
-        if (permissions.currentUser?.role == UserRole.ADMIN.name) {
-            add(
-                SettingsHubItem(
-                    title = "الأجهزة المربوطة",
-                    description = "أجهزة الكاشير والمخزن والعمليات المرفوضة",
-                    icon = Icons.Default.Devices,
-                    tint = Color(0xFF4338CA),
-                    testTag = "settings_card_paired_devices",
-                    onClick = { onSelectPage(SettingsPage.PAIRED_DEVICES) }
-                )
-            )
-        }
         add(
             SettingsHubItem(
                 title = "الوسائط والصور",

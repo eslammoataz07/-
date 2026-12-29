@@ -353,12 +353,8 @@ private fun ClearAllDataConfirmDialog(
     restoreState: BackupRestoreDialogState,
     viewModel: MainViewModel
 ) {
-    val context = LocalContext.current
-    val app = context.applicationContext as? com.example.MatgariApp
-    val isSyncLinked = remember(viewModel, app) {
-        viewModel.cloudSyncManager.isCloudLinkActive() ||
-            app?.lanSyncPrefs?.isPairedToHub == true ||
-            app?.lanSyncPrefs?.hubModeEnabled == true
+    val isSyncLinked = remember(viewModel) {
+        viewModel.cloudSyncManager.isCloudLinkActive()
     }
     AlertDialog(
         onDismissRequest = {

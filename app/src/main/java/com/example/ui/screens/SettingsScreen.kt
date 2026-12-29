@@ -26,7 +26,6 @@ enum class SettingsPage {
     SECURITY,
     DATA,
     CLOUD,
-    PAIRED_DEVICES,
     CONFLICTS,
     MEDIA
 }
@@ -90,11 +89,6 @@ fun SettingsScreen(
 
     if (!permissions.canEditSettings &&
         (settingsPage == SettingsPage.STORE || settingsPage == SettingsPage.PRINT || settingsPage == SettingsPage.CLOUD)
-    ) {
-        settingsPage = SettingsPage.HUB
-    }
-    if (settingsPage == SettingsPage.PAIRED_DEVICES &&
-        permissions.currentUser?.role != UserRole.ADMIN.name
     ) {
         settingsPage = SettingsPage.HUB
     }
@@ -169,13 +163,7 @@ fun SettingsScreen(
                         onNavigateToSecurity = { settingsPage = SettingsPage.SECURITY },
                         onNavigateToUsers = onNavigateToUsers,
                         onNavigateToBackup = onNavigateToBackup,
-                        onNavigateToPairedDevices = { settingsPage = SettingsPage.PAIRED_DEVICES },
                         onNavigateToConflicts = { settingsPage = SettingsPage.CONFLICTS }
-                    )
-                    SettingsPage.PAIRED_DEVICES -> PairedDevicesScreen(
-                        currentUser = permissions.currentUser,
-                        allUsers = security.allUsers,
-                        onBack = { settingsPage = SettingsPage.HUB }
                     )
                     SettingsPage.CONFLICTS -> SyncConflictsScreen(
                         viewModel = viewModel,

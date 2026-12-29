@@ -253,12 +253,8 @@ private fun ResetOperationalDataDialog(
                     )
                 }
 
-                val wipeContext = LocalContext.current
-                val wipeApp = wipeContext.applicationContext as? com.example.MatgariApp
-                val isSyncLinked = remember(viewModel, wipeApp) {
-                    viewModel.cloudSyncManager.isCloudLinkActive() ||
-                        wipeApp?.lanSyncPrefs?.isPairedToHub == true ||
-                        wipeApp?.lanSyncPrefs?.hubModeEnabled == true
+                val isSyncLinked = remember(viewModel) {
+                    viewModel.cloudSyncManager.isCloudLinkActive()
                 }
                 if (isSyncLinked) {
                     Surface(

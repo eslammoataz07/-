@@ -63,7 +63,6 @@ internal fun SettingsTopBar(
                 SettingsPage.SECURITY -> "الأمان والخصوصية"
                 SettingsPage.DATA -> "إدارة البيانات والنسخ الاحتياطي"
                 SettingsPage.CLOUD -> "الحساب والمزامنة"
-                SettingsPage.PAIRED_DEVICES -> "الأجهزة المربوطة"
                 SettingsPage.CONFLICTS -> "تعارضات المزامنة"
                 SettingsPage.MEDIA -> "الوسائط والصور"
             }

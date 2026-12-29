@@ -10,9 +10,6 @@ import com.example.cloud.SyncEngine
 import com.example.cloud.SyncKeyStore
 import com.example.cloud.SyncLogLine
 import com.example.cloud.SyncTableRegistry
-import com.example.cloud.lan.LanDevicePermissionPolicy
-import com.example.cloud.lan.LanDriveSyncBridge
-import com.example.cloud.lan.LanRelayBatch
 import com.example.data.local.AppDatabase
 import com.example.data.model.*
 import com.example.data.repository.StoreRepository
@@ -206,89 +203,6 @@ class SixTargetedFixesTest {
     }
 
     // ------------------------------------------------------------------
-    // 3) LanDevicePermissionPolicy uses SyncEventEntity constants,
-    //    StockMovementType values, and checks returns before SALE/PURCHASE
-    // ------------------------------------------------------------------
-    @Test
-    fun item3_lanPermissionPolicy_usesConstantsAndChecksReturnsFirst() {
-        fun line(table: String, payload: JSONObject) = SyncLogLine(
-            table = table, id = "x1", op = "UPSERT", hlc = "1:0:d", deviceId = "d", updatedAt = 1L, payload = payload
-        )
-
-        assertEquals(
-            Permissions.SALES_VOID,
-            LanDevicePermissionPolicy.requiredPermissionForLine(
-                line(SyncTableRegistry.TABLE_SYNC_EVENTS, JSONObject().put("eventType", SyncEventEntity.TYPE_SALE_VOID))
-            )
-        )
-        assertEquals(
-            Permissions.PURCHASES_MANAGE,
-            LanDevicePermissionPolicy.requiredPermissionForLine(
-                line(SyncTableRegistry.TABLE_SYNC_EVENTS, JSONObject().put("eventType", SyncEventEntity.TYPE_PURCHASE_VOID))
-            )
-        )
-        assertEquals(
-            Permissions.PURCHASES_MANAGE,
-            LanDevicePermissionPolicy.requiredPermissionForLine(
-                line(SyncTableRegistry.TABLE_SYNC_EVENTS, JSONObject().put("eventType", SyncEventEntity.TYPE_PURCHASE_RETURN_VOID))
-            )
-        )
-        assertEquals(
-            Permissions.ORDERS_MANAGE,
-            LanDevicePermissionPolicy.requiredPermissionForLine(
-                line(SyncTableRegistry.TABLE_SYNC_EVENTS, JSONObject().put("eventType", SyncEventEntity.TYPE_ORDER_EDIT))
-            )
-        )
-        assertEquals(
-            Permissions.CUSTOMERS_MANAGE,
-            LanDevicePermissionPolicy.requiredPermissionForLine(
-                line(SyncTableRegistry.TABLE_SYNC_EVENTS, JSONObject().put("eventType", SyncEventEntity.TYPE_CUSTOMER_MERGE))
-            )
-        )
-
-        for (mv in listOf(StockMovementType.DAMAGE, StockMovementType.DAMAGE_RESTORE, StockMovementType.LOSS)) {
-            assertEquals(
-                "Movement ${mv.name} must require INVENTORY_WRITE_OFF",
-                Permissions.INVENTORY_WRITE_OFF,
-                LanDevicePermissionPolicy.requiredPermissionForLine(
-                    line(SyncTableRegistry.TABLE_STOCK_MOVEMENTS, JSONObject().put("type", mv.name))
-                )
-            )
-        }
-        assertEquals(
-            Permissions.SALES_RETURN,
-            LanDevicePermissionPolicy.requiredPermissionForLine(
-                line(SyncTableRegistry.TABLE_STOCK_MOVEMENTS, JSONObject().put("type", StockMovementType.SALE_RETURN.name))
-            )
-        )
-        assertEquals(
-            Permissions.PURCHASES_MANAGE,
-            LanDevicePermissionPolicy.requiredPermissionForLine(
-                line(SyncTableRegistry.TABLE_STOCK_MOVEMENTS, JSONObject().put("type", StockMovementType.PURCHASE_RETURN.name))
-            )
-        )
-
-        assertEquals(
-            Permissions.SALES_RETURN,
-            LanDevicePermissionPolicy.requiredPermissionForLine(
-                line(
-                    SyncTableRegistry.TABLE_FINANCIAL_TRANSACTIONS,
-                    JSONObject().put("type", "SALE_RETURN_REFUND").put("referenceType", "SALE_RETURN")
-                )
-            )
-        )
-        assertEquals(
-            Permissions.PURCHASES_MANAGE,
-            LanDevicePermissionPolicy.requiredPermissionForLine(
-                line(
-                    SyncTableRegistry.TABLE_FINANCIAL_TRANSACTIONS,
-                    JSONObject().put("type", "PURCHASE_RETURN_REFUND").put("referenceType", "PURCHASE_RETURN")
-                )
-            )
-        )
-    }
-
-    // ------------------------------------------------------------------
     // 4) StoreOrdersDelegate.updateOrderStatus: treat "CREDIT" like "آجل"
     //    and do NOT record paid invoice when no receiving account exists
     // ------------------------------------------------------------------
@@ -442,75 +356,5 @@ class SixTargetedFixesTest {
         val ev = db.syncDao().getEventById("ev_prv_${ret.id}")
         assertNotNull(ev)
         assertEquals("dev_real_key_123", ev!!.deviceId)
-    }
-
-    // ------------------------------------------------------------------
-    // 6) SyncEngine UPLOAD_LOCAL passes localLines to lanBridge (not old snapshotLines)
-    // ------------------------------------------------------------------
-    @Test
-    fun item6_syncEngineUploadLocal_passesLocalLinesToLanBridge() = runBlocking {
-        val transport = InMemoryDriveSyncTransport()
-        val syncPassword = "StrongSyncPassword123!"
-        val token = "tok_test"
-
-        // Node A creates cloud store containing ONLY prod_old_cloud
-        val dbA = Room.inMemoryDatabaseBuilder(app, AppDatabase::class.java).allowMainThreadQueries().build()
-        val ksA = SyncKeyStore(app, "ks_a_${UUID.randomUUID()}")
-        dbA.userDao().insertUser(admin.copy(id = "admin_a"))
-        dbA.productDao().insertProduct(
-            ProductEntity(id = "prod_old_cloud", name = "صنف سحابي قديم", sellPrice = 10.0, currentStock = 5.0)
-        )
-        dbA.syncDao().setDeviceId("dev_old_cloud")
-        val engineA = SyncEngine(
-            db = dbA,
-            transport = transport,
-            keyStore = ksA,
-            deviceIdProvider = { "dev_old_cloud" },
-            deviceNameProvider = { "جهاز قديم" },
-            retryBaseDelayMs = 1L
-        )
-        assertTrue(engineA.createNewStore(token, "store_old_cloud", "متجر قديم", syncPassword).isSuccess)
-        dbA.close()
-
-        // Node B has prod_local_only and connects with UPLOAD_LOCAL
-        db.productDao().insertProduct(
-            ProductEntity(id = "prod_local_only", name = "صنف محلي جديد", sellPrice = 55.0, currentStock = 7.0)
-        )
-        db.syncDao().setDeviceId("dev_upload_local")
-        val capturedLanLines = mutableListOf<SyncLogLine>()
-        val recordingBridge = object : LanDriveSyncBridge {
-            override suspend fun onLocalOutboxPushedToDrive(itemsWithLines: List<Pair<Long, SyncLogLine>>, maxOutboxSeq: Long) {}
-            override suspend fun onRemoteLinesPulledFromDrive(remoteDeviceId: String, segmentSeq: Long, lines: List<SyncLogLine>) {
-                capturedLanLines.addAll(lines)
-            }
-            override suspend fun getPendingLanRelayLines(limit: Int): LanRelayBatch = LanRelayBatch(0L, emptyList())
-            override suspend fun markLanRelayLinesUploaded(maxLanSeq: Long) {}
-        }
-        val ksB = SyncKeyStore(app, "ks_b_${UUID.randomUUID()}")
-        val engineB = SyncEngine(
-            db = db,
-            transport = transport,
-            keyStore = ksB,
-            deviceIdProvider = { "dev_upload_local" },
-            deviceNameProvider = { "جهاز رافع" },
-            retryBaseDelayMs = 1L,
-            lanBridge = recordingBridge
-        )
-        val res = engineB.connectToExistingStore(
-            accessToken = token,
-            syncPassword = syncPassword,
-            initialChoice = InitialSyncChoice.UPLOAD_LOCAL,
-            createSafetyBackup = { "/cache/safety.db" },
-            actor = admin
-        ).getOrThrow()
-        assertTrue("Expected Connected, got $res", res is ConnectToStoreResult.Connected)
-        assertTrue(
-            "يجب تمرير localLines (prod_local_only) لـ lanBridge",
-            capturedLanLines.any { it.table == SyncTableRegistry.TABLE_PRODUCTS && it.id == "prod_local_only" }
-        )
-        assertFalse(
-            "لا يجب تمرير snapshotLines السحابية القديمة (prod_old_cloud) لـ lanBridge",
-            capturedLanLines.any { it.table == SyncTableRegistry.TABLE_PRODUCTS && it.id == "prod_old_cloud" }
-        )
     }
 }

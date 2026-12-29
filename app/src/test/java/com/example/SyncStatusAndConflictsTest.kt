@@ -4,11 +4,7 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.cloud.CloudSyncUiState
 import com.example.cloud.LedgerRecomputer
-import com.example.cloud.lan.LanRuntimeStatus
-import com.example.cloud.lan.LanSyncCoordinator
-import com.example.cloud.lan.LanSyncPrefs
 import com.example.data.local.AppDatabase
-import com.example.data.model.LanSyncLogEntity
 import com.example.data.model.ProductEntity
 import com.example.data.model.SaleEntity
 import com.example.data.model.StockMovementEntity
@@ -71,13 +67,10 @@ class SyncStatusAndConflictsTest {
     )
 
     @Test
-    fun posIndicator_notLinked_whenNoLanAndNoDrive() {
+    fun posIndicator_notLinked_whenNoDrive() {
         val display = computePosSyncDisplayState(
             cloudState = CloudSyncUiState(),
-            pendingOutboxCount = 0,
-            lanStatus = LanRuntimeStatus(),
-            isHubRunning = false,
-            pendingLanCount = 0
+            pendingOutboxCount = 0
         )
         assertEquals(PosSyncMode.NOT_LINKED, display.mode)
         assertEquals("بدون مزامنة", display.sourceLabelAr)
@@ -85,80 +78,17 @@ class SyncStatusAndConflictsTest {
     }
 
     @Test
-    fun posIndicator_lanOnly_syncedPendingOfflineAndSyncing() {
-        val synced = computePosSyncDisplayState(
-            cloudState = CloudSyncUiState(),
-            pendingOutboxCount = 0,
-            lanStatus = LanRuntimeStatus(isPaired = true, hubReachable = true, lastSyncAtMs = 5000L),
-            isHubRunning = false,
-            pendingLanCount = 0
-        )
-        assertEquals(PosSyncMode.SYNCED, synced.mode)
-        assertEquals("محلي", synced.sourceLabelAr)
-        assertTrue(synced.canSyncNow)
-
-        val pending = computePosSyncDisplayState(
-            cloudState = CloudSyncUiState(),
-            pendingOutboxCount = 0,
-            lanStatus = LanRuntimeStatus(isPaired = true, hubReachable = true),
-            isHubRunning = false,
-            pendingLanCount = 3
-        )
-        assertEquals(PosSyncMode.PENDING, pending.mode)
-        assertEquals(3, pending.pendingCount)
-        assertTrue(pending.statusLabelAr.contains("3"))
-        assertEquals("محلي", pending.sourceLabelAr)
-
-        val offline = computePosSyncDisplayState(
-            cloudState = CloudSyncUiState(),
-            pendingOutboxCount = 0,
-            lanStatus = LanRuntimeStatus(isPaired = true, hubReachable = false, lastErrorAr = "الرئيسي مقفول"),
-            isHubRunning = false,
-            pendingLanCount = 2
-        )
-        assertEquals(PosSyncMode.OFFLINE, offline.mode)
-        assertEquals("أوفلاين", offline.statusLabelAr)
-        assertEquals("الرئيسي مقفول", offline.lastErrorAr)
-
-        val syncing = computePosSyncDisplayState(
-            cloudState = CloudSyncUiState(),
-            pendingOutboxCount = 0,
-            lanStatus = LanRuntimeStatus(isPaired = true, isSyncing = true),
-            isHubRunning = false,
-            pendingLanCount = 1
-        )
-        assertEquals(PosSyncMode.SYNCING, syncing.mode)
-        assertFalse(syncing.canSyncNow)
-
-        val hubOnly = computePosSyncDisplayState(
-            cloudState = CloudSyncUiState(),
-            pendingOutboxCount = 0,
-            lanStatus = LanRuntimeStatus(),
-            isHubRunning = true,
-            pendingLanCount = 0
-        )
-        assertEquals(PosSyncMode.SYNCED, hubOnly.mode)
-        assertEquals("محلي", hubOnly.sourceLabelAr)
-    }
-
-    @Test
-    fun posIndicator_driveOnly_andCombinedSources() {
+    fun posIndicator_driveOnly_syncedPendingOfflineAndSyncing() {
         val driveSynced = computePosSyncDisplayState(
             cloudState = linkedDriveState(pendingChangesCount = 0),
-            pendingOutboxCount = 0,
-            lanStatus = LanRuntimeStatus(),
-            isHubRunning = false,
-            pendingLanCount = 0
+            pendingOutboxCount = 0
         )
         assertEquals(PosSyncMode.SYNCED, driveSynced.mode)
         assertEquals("Drive", driveSynced.sourceLabelAr)
 
         val drivePending = computePosSyncDisplayState(
             cloudState = linkedDriveState(pendingChangesCount = 1),
-            pendingOutboxCount = 4,
-            lanStatus = LanRuntimeStatus(),
-            isHubRunning = false,
-            pendingLanCount = 0
+            pendingOutboxCount = 4
         )
         assertEquals(PosSyncMode.PENDING, drivePending.mode)
         assertEquals(4, drivePending.pendingCount)
@@ -166,34 +96,17 @@ class SyncStatusAndConflictsTest {
 
         val driveOffline = computePosSyncDisplayState(
             cloudState = linkedDriveState(isOnline = false),
-            pendingOutboxCount = 2,
-            lanStatus = LanRuntimeStatus(),
-            isHubRunning = false,
-            pendingLanCount = 0
+            pendingOutboxCount = 2
         )
         assertEquals(PosSyncMode.OFFLINE, driveOffline.mode)
         assertEquals("Drive", driveOffline.sourceLabelAr)
 
-        val bothOneUp = computePosSyncDisplayState(
-            cloudState = linkedDriveState(isOnline = true, pendingChangesCount = 0),
-            pendingOutboxCount = 2,
-            lanStatus = LanRuntimeStatus(isPaired = true, hubReachable = false),
-            isHubRunning = false,
-            pendingLanCount = 5
+        val driveSyncing = computePosSyncDisplayState(
+            cloudState = linkedDriveState(isSyncing = true),
+            pendingOutboxCount = 1
         )
-        assertEquals(PosSyncMode.PENDING, bothOneUp.mode)
-        assertEquals("محلي + Drive", bothOneUp.sourceLabelAr)
-        assertEquals(5, bothOneUp.pendingCount)
-
-        val bothOffline = computePosSyncDisplayState(
-            cloudState = linkedDriveState(isOnline = false),
-            pendingOutboxCount = 2,
-            lanStatus = LanRuntimeStatus(isPaired = true, hubReachable = false),
-            isHubRunning = false,
-            pendingLanCount = 5
-        )
-        assertEquals(PosSyncMode.OFFLINE, bothOffline.mode)
-        assertEquals("محلي + Drive", bothOffline.sourceLabelAr)
+        assertEquals(PosSyncMode.SYNCING, driveSyncing.mode)
+        assertFalse(driveSyncing.canSyncNow)
     }
 
     @Test
@@ -368,7 +281,7 @@ class SyncStatusAndConflictsTest {
     }
 
     @Test
-    fun lightCountFlows_andAllConflictsOrdering_andLanRuntimeStatusRefresh() = runBlocking {
+    fun lightCountFlows_andAllConflictsOrdering() = runBlocking {
         // Sync outbox pending count Flow
         assertEquals(0, db.syncDao().observePendingOutboxCount().first())
         db.openHelper.writableDatabase.execSQL(
@@ -408,57 +321,5 @@ class SyncStatusAndConflictsTest {
         assertEquals(2, ordered.size)
         assertEquals("c_open", ordered[0].id)
         assertEquals("c_resolved", ordered[1].id)
-
-        // LAN pending count + runtimeStatus refresh
-        val prefs = LanSyncPrefs(app, "test_lan_prefs_${UUID.randomUUID()}")
-        val coordinator = LanSyncCoordinator(
-            db = db,
-            prefs = prefs,
-            deviceIdProvider = { "peer_1" },
-            deviceNameProvider = { "كاشير" },
-            deviceIndexProvider = { 1 },
-            onDeviceIndexAssigned = {}
-        )
-        assertFalse(coordinator.runtimeStatus.value.isPaired)
-        prefs.pairedHubId = "hub_1"
-        prefs.pairedPeerToken = "tok_1"
-        prefs.pairedHubFingerprint = "fp_1"
-        prefs.lastLocalPeerUploadedSeq = 1L
-        coordinator.refreshRuntimeStatus()
-        assertTrue(coordinator.runtimeStatus.value.isPaired)
-
-        db.lanSyncDao().insertLogIgnore(
-            LanSyncLogEntity(
-                eventKey = "e1",
-                originDeviceId = "peer_1",
-                originSeq = 1L,
-                lineJson = "{}",
-                createdAt = 100L
-            )
-        )
-        db.lanSyncDao().insertLogIgnore(
-            LanSyncLogEntity(
-                eventKey = "e2",
-                originDeviceId = "peer_1",
-                originSeq = 2L,
-                lineJson = "{}",
-                createdAt = 101L
-            )
-        )
-        db.lanSyncDao().insertLogIgnore(
-            LanSyncLogEntity(
-                eventKey = "e3",
-                originDeviceId = "hub_1",
-                originSeq = 1L,
-                lineJson = "{}",
-                createdAt = 102L
-            )
-        )
-        // seq 1 already uploaded, seq 2 pending from peer_1, seq 3 from hub_1 ignored
-        assertEquals(1, coordinator.observeLocalPendingPushCount().first())
-
-        prefs.clearPairing()
-        coordinator.refreshRuntimeStatus()
-        assertFalse(coordinator.runtimeStatus.value.isPaired)
     }
 }

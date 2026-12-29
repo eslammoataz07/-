@@ -125,56 +125,6 @@ class MatgariApp : Application(), ImageLoaderFactory {
         )
     }
 
-    val lanSyncPrefs: com.example.cloud.lan.LanSyncPrefs by lazy {
-        com.example.cloud.lan.LanSyncPrefs(this)
-    }
-
-    val lanTlsIdentity: com.example.cloud.lan.LanTlsIdentity by lazy {
-        com.example.cloud.lan.LanTlsIdentity.loadOrCreate(
-            context = this,
-            commonName = "Matgari ${deviceIdentity.deviceName}"
-        )
-    }
-
-    val lanPairingManager: com.example.cloud.lan.LanPairingManager by lazy {
-        com.example.cloud.lan.LanPairingManager()
-    }
-
-    val lanSyncCoordinator: com.example.cloud.lan.LanSyncCoordinator by lazy {
-        com.example.cloud.lan.LanSyncCoordinator(
-            db = database,
-            prefs = lanSyncPrefs,
-            deviceIdProvider = { deviceIdentity.deviceId },
-            deviceNameProvider = { deviceIdentity.deviceName },
-            deviceIndexProvider = { deviceIdentity.deviceIndex },
-            onDeviceIndexAssigned = { assignedIdx ->
-                deviceIdentity.deviceIndex = assignedIdx
-            },
-            storeIdProvider = { cloudSyncPrefs.linkedStoreId },
-            pairingManager = lanPairingManager,
-            currentUserIdProvider = {
-                authManager.currentUser.value?.id ?: authManager.pendingPinChangeUser.value?.id
-            },
-            onCurrentUserInvalidated = {
-                authManager.onCurrentUserRemovedFromSync()
-            },
-            safetyBackupCreator = { tag ->
-                DatabaseBackupUtils.backupDatabaseFileResult(this, tag, database)
-            },
-            syncLogStore = syncLogStore
-        )
-    }
-
-    val lanPeerAutoSyncController: com.example.cloud.lan.LanPeerAutoSyncController by lazy {
-        com.example.cloud.lan.LanPeerAutoSyncController(
-            appContext = this,
-            prefs = lanSyncPrefs,
-            coordinator = lanSyncCoordinator,
-            scope = applicationScope,
-            syncLogStore = syncLogStore
-        )
-    }
-
     lateinit var syncEngine: SyncEngine
         private set
 
@@ -299,24 +249,6 @@ class MatgariApp : Application(), ImageLoaderFactory {
             },
             defaultSafetyBackupCreator = { reasonTag ->
                 cloudSyncManager.createVerifiedSafetyBackup(reasonTag)
-            },
-            lanBridge = object : com.example.cloud.lan.LanDriveSyncBridge {
-                override suspend fun onLocalOutboxPushedToDrive(
-                    itemsWithLines: List<Pair<Long, com.example.cloud.SyncLogLine>>,
-                    maxOutboxSeq: Long
-                ) = lanSyncCoordinator.onLocalOutboxPushedToDrive(itemsWithLines, maxOutboxSeq)
-
-                override suspend fun onRemoteLinesPulledFromDrive(
-                    remoteDeviceId: String,
-                    segmentSeq: Long,
-                    lines: List<com.example.cloud.SyncLogLine>
-                ) = lanSyncCoordinator.onRemoteLinesPulledFromDrive(remoteDeviceId, segmentSeq, lines)
-
-                override suspend fun getPendingLanRelayLines(limit: Int): com.example.cloud.lan.LanRelayBatch =
-                    lanSyncCoordinator.getPendingLanRelayLines(limit)
-
-                override suspend fun markLanRelayLinesUploaded(maxLanSeq: Long) =
-                    lanSyncCoordinator.markLanRelayLinesUploaded(maxLanSeq)
             }
         )
         cloudSyncManager.syncEngine = syncEngine
@@ -360,14 +292,6 @@ class MatgariApp : Application(), ImageLoaderFactory {
                 repository.initializeCleanDatabase()
                 authManager.syncInitialSecurityState(markReadyIfEmpty = true)
                 database.syncDao().setActiveUserId(authManager.currentUser.value?.id)
-                if (lanSyncPrefs.hubModeEnabled && !com.example.cloud.lan.LanHubForegroundService.state.value.isRunning) {
-                    val started = com.example.cloud.lan.LanHubForegroundService.startSafe(this@MatgariApp)
-                    if (!started) {
-                        com.example.cloud.lan.LanHubForegroundService.postStartRequiredNotification(this@MatgariApp)
-                    }
-                } else if (lanSyncPrefs.isPairedToHub && !lanSyncPrefs.hubModeEnabled) {
-                    ensureLanPeerAutoSyncHooksRegistered()
-                }
                 autoBackupManager.startScheduleAndCatchUp()
                 if (cloudSyncManager.isCloudLinkActive()) {
                     ensureCloudMasterSyncHooksRegistered()
@@ -466,26 +390,6 @@ class MatgariApp : Application(), ImageLoaderFactory {
                 }
             )
             cloudSyncManager.registerConnectivityCallback(applicationScope)
-        }
-    }
-
-    @Volatile
-    private var lanPeerHooksRegistered = false
-
-    fun ensureLanPeerAutoSyncHooksRegistered() {
-        if (lanPeerHooksRegistered) return
-        synchronized(this) {
-            if (lanPeerHooksRegistered) return
-            lanPeerHooksRegistered = true
-            val trackedTables = SyncTableRegistry.ALL_TABLE_NAMES.toTypedArray()
-            database.invalidationTracker.addObserver(
-                object : InvalidationTracker.Observer(trackedTables) {
-                    override fun onInvalidated(tables: Set<String>) {
-                        lanPeerAutoSyncController.onLocalTableChanged()
-                    }
-                }
-            )
-            lanPeerAutoSyncController.registerWifiConnectivityCallback()
         }
     }
 

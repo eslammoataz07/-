@@ -85,10 +85,6 @@ class MainActivity : FragmentActivity() {
         val app = application as? MatgariApp
         if (app?.isDatabaseReady() == true) {
             app.cloudSyncManager.startForegroundSync(lifecycleScope)
-            if (app.lanSyncPrefs.hubModeEnabled && !com.example.cloud.lan.LanHubForegroundService.state.value.isRunning) {
-                com.example.cloud.lan.LanHubForegroundService.startSafe(this)
-            }
-            app.lanPeerAutoSyncController.startForeground()
         }
     }
 
@@ -104,7 +100,6 @@ class MainActivity : FragmentActivity() {
         val app = application as? MatgariApp
         if (app?.isDatabaseReady() == true) {
             app.cloudSyncManager.stopForegroundSync()
-            app.lanPeerAutoSyncController.stopForeground()
             viewModel.invalidateScreenReauth()
         }
     }

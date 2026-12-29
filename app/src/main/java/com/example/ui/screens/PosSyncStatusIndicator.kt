@@ -18,12 +18,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.MatgariApp
 import com.example.cloud.CloudSyncUiState
-import com.example.cloud.lan.LanConnectionState
-import com.example.cloud.lan.LanHubForegroundService
-import com.example.cloud.lan.LanRuntimeStatus
-import com.example.cloud.lan.LanTlsClient
 import com.example.ui.MainViewModel
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -42,9 +37,7 @@ data class PosSyncDisplayState(
     val sourceLabelAr: String,
     val statusLabelAr: String,
     val pendingCount: Int,
-    val isLanConfigured: Boolean,
     val isDriveConfigured: Boolean,
-    val lanPendingCount: Int,
     val drivePendingCount: Int,
     val lastSyncAtMs: Long,
     val lastErrorAr: String?,
@@ -56,81 +49,40 @@ data class PosSyncDisplayState(
  */
 fun computePosSyncDisplayState(
     cloudState: CloudSyncUiState,
-    pendingOutboxCount: Int,
-    lanStatus: LanRuntimeStatus,
-    isHubRunning: Boolean,
-    pendingLanCount: Int
+    pendingOutboxCount: Int
 ): PosSyncDisplayState {
-    val isLanActive = lanStatus.isPaired || isHubRunning
     val isDriveActive = cloudState.isLinkedActive
-    val sourceLabel = when {
-        isLanActive && isDriveActive -> "محلي + Drive"
-        isLanActive -> "محلي"
-        isDriveActive -> "Drive"
-        else -> "بدون مزامنة"
-    }
-
+    val sourceLabel = if (isDriveActive) "Drive" else "بدون مزامنة"
     val effectiveDrivePending = if (isDriveActive) maxOf(pendingOutboxCount, cloudState.pendingChangesCount) else 0
-    val effectiveLanPending = if (lanStatus.isPaired) pendingLanCount else 0
-    val totalPending = when {
-        isLanActive && isDriveActive -> maxOf(effectiveDrivePending, effectiveLanPending)
-        isLanActive -> effectiveLanPending
-        isDriveActive -> effectiveDrivePending
-        else -> 0
-    }
-
-    val isSyncing = (isDriveActive && cloudState.isSyncing) || (isLanActive && lanStatus.isSyncing)
+    val isSyncing = isDriveActive && cloudState.isSyncing
     val driveOffline = isDriveActive && !cloudState.isOnline
-    val lanOffline = lanStatus.isPaired && lanStatus.hubReachable == false
-    val allConfiguredOffline = when {
-        isLanActive && isDriveActive -> {
-            val lanDown = lanStatus.isPaired && lanStatus.hubReachable == false
-            val driveDown = !cloudState.isOnline
-            if (isHubRunning) driveDown else (lanDown && driveDown)
-        }
-        lanStatus.isPaired -> lanOffline
-        isDriveActive -> driveOffline
-        else -> false
-    }
 
     val mode = when {
-        !isLanActive && !isDriveActive -> PosSyncMode.NOT_LINKED
+        !isDriveActive -> PosSyncMode.NOT_LINKED
         isSyncing -> PosSyncMode.SYNCING
-        allConfiguredOffline -> PosSyncMode.OFFLINE
-        totalPending > 0 -> PosSyncMode.PENDING
+        driveOffline -> PosSyncMode.OFFLINE
+        effectiveDrivePending > 0 -> PosSyncMode.PENDING
         else -> PosSyncMode.SYNCED
     }
 
-    val isLanRetrying = lanStatus.isPaired && lanStatus.connectionState == LanConnectionState.RETRYING
     val statusLabel = when (mode) {
         PosSyncMode.SYNCING -> "جارٍ…"
         PosSyncMode.SYNCED -> "متزامن"
-        PosSyncMode.PENDING -> "معلّق ($totalPending)"
-        PosSyncMode.OFFLINE -> if (isLanRetrying) "بيعيد المحاولة" else "أوفلاين"
+        PosSyncMode.PENDING -> "معلّق ($effectiveDrivePending)"
+        PosSyncMode.OFFLINE -> "أوفلاين"
         PosSyncMode.NOT_LINKED -> "غير مربوط"
     }
 
-    val lastSyncTs = maxOf(
-        if (isDriveActive) cloudState.lastSyncTimestampMillis else 0L,
-        if (isLanActive) lanStatus.lastSyncAtMs else 0L
-    )
-    val err = when {
-        mode == PosSyncMode.OFFLINE && lanStatus.isPaired && !lanStatus.lastErrorAr.isNullOrBlank() -> lanStatus.lastErrorAr
-        isDriveActive && !cloudState.errorMessageAr.isNullOrBlank() -> cloudState.errorMessageAr
-        lanStatus.isPaired && !lanStatus.lastErrorAr.isNullOrBlank() -> lanStatus.lastErrorAr
-        else -> null
-    }
-
-    val canSync = (lanStatus.isPaired || (isDriveActive && cloudState.canSyncNow)) && !isSyncing
+    val lastSyncTs = if (isDriveActive) cloudState.lastSyncTimestampMillis else 0L
+    val err = if (isDriveActive && !cloudState.errorMessageAr.isNullOrBlank()) cloudState.errorMessageAr else null
+    val canSync = isDriveActive && cloudState.canSyncNow && !isSyncing
 
     return PosSyncDisplayState(
         mode = mode,
         sourceLabelAr = sourceLabel,
         statusLabelAr = statusLabel,
-        pendingCount = totalPending,
-        isLanConfigured = isLanActive,
+        pendingCount = effectiveDrivePending,
         isDriveConfigured = isDriveActive,
-        lanPendingCount = effectiveLanPending,
         drivePendingCount = effectiveDrivePending,
         lastSyncAtMs = lastSyncTs,
         lastErrorAr = err,
@@ -159,27 +111,10 @@ fun PosSyncStatusIndicator(
         viewModel.cloudSyncManager.pendingOutboxCountFlow
     }.collectAsStateWithLifecycle(initialValue = 0)
 
-    val hubServiceState by LanHubForegroundService.state.collectAsStateWithLifecycle()
-    val lanStatus by remember(app) {
-        app?.lanSyncCoordinator?.runtimeStatus ?: kotlinx.coroutines.flow.MutableStateFlow(LanRuntimeStatus())
-    }.collectAsStateWithLifecycle()
-
-    val pendingLanFlow = remember(app, lanStatus.isPaired, lanStatus.lastSyncAtMs) {
-        if (app != null && lanStatus.isPaired) {
-            app.lanSyncCoordinator.observeLocalPendingPushCount()
-        } else {
-            flowOf(0)
-        }
-    }
-    val pendingLanCount by pendingLanFlow.collectAsStateWithLifecycle(initialValue = 0)
-
-    val display = remember(cloudState, pendingOutboxCount, lanStatus, hubServiceState.isRunning, pendingLanCount) {
+    val display = remember(cloudState, pendingOutboxCount) {
         computePosSyncDisplayState(
             cloudState = cloudState,
-            pendingOutboxCount = pendingOutboxCount,
-            lanStatus = lanStatus,
-            isHubRunning = hubServiceState.isRunning,
-            pendingLanCount = pendingLanCount
+            pendingOutboxCount = pendingOutboxCount
         )
     }
 
@@ -214,14 +149,7 @@ fun PosSyncStatusIndicator(
         )
     }
 
-    val effectiveIcon = if (display.isLanConfigured && !display.isDriveConfigured) {
-        when (display.mode) {
-            PosSyncMode.OFFLINE -> Icons.Default.WifiOff
-            else -> Icons.Default.Wifi
-        }
-    } else {
-        icon
-    }
+    val effectiveIcon = icon
 
     Surface(
         onClick = {
@@ -333,19 +261,6 @@ fun PosSyncStatusIndicator(
                             label = "العمليات المعلّقة",
                             value = if (display.pendingCount == 0) "لا يوجد (0)" else "${display.pendingCount} عملية"
                         )
-                        if (display.isLanConfigured) {
-                            SyncDetailRow(
-                                label = "الشبكة المحلية (واي فاي)",
-                                value = when {
-                                    hubServiceState.isRunning -> "هذا الجهاز هو الرئيسي (Hub)"
-                                    lanStatus.connectionState == LanConnectionState.CONNECTED -> "متصل بالرئيسي"
-                                    lanStatus.connectionState == LanConnectionState.RETRYING -> "بيعيد المحاولة (محاولة ${lanStatus.retryAttempt})"
-                                    lanStatus.hubReachable == true -> "متصل بالرئيسي"
-                                    lanStatus.hubReachable == false -> "غير متصل بالرئيسي"
-                                    else -> "مربوط بجهاز رئيسي"
-                                }
-                            )
-                        }
                         if (display.isDriveConfigured) {
                             SyncDetailRow(
                                 label = "Google Drive",
@@ -393,27 +308,17 @@ fun PosSyncStatusIndicator(
                     }
                 }
 
-                if (display.isLanConfigured || display.isDriveConfigured) {
+                if (display.isDriveConfigured) {
                     Button(
                         onClick = {
                             syncFeedbackAr = "بدأت المزامنة في الخلفية — يمكنك متابعة البيع طبيعياً."
                             scope.launch {
-                                if (app != null && app.lanSyncPrefs.isPairedToHub) {
-                                    if (app.lanSyncPrefs.needsInitialSnapshot) {
-                                        syncFeedbackAr = "يلزم استكمال تنزيل نسخة المتجر الكاملة من إعدادات المزامنة أولاً."
-                                    } else {
-                                        val lanRes = app.lanPeerAutoSyncController.triggerSyncOnce(rediscoverOnFailure = true)
-                                        if (lanRes != null) {
-                                            syncFeedbackAr = lanRes.messageAr
-                                        }
-                                    }
-                                }
                                 if (cloudState.isLinkedActive && cloudState.canSyncNow) {
                                     val driveRes = viewModel.cloudSyncManager.syncNow(manual = true)
                                     if (driveRes.isFailure) {
                                         val msg = driveRes.exceptionOrNull()?.message ?: "تعذّرت مزامنة Drive"
-                                        syncFeedbackAr = if (syncFeedbackAr.isNullOrBlank()) msg else "$syncFeedbackAr\nDrive: $msg"
-                                    } else if (app?.lanSyncPrefs?.isPairedToHub != true) {
+                                        syncFeedbackAr = msg
+                                    } else {
                                         syncFeedbackAr = "اكتملت المزامنة عبر Google Drive بنجاح."
                                     }
                                 }
