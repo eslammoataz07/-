@@ -9,6 +9,7 @@ import com.example.cloud.LedgerRecomputer
 import com.example.cloud.StoreDataSummary
 import com.example.cloud.SyncLocalApplier
 import com.example.cloud.SyncLogLine
+import com.example.cloud.SyncLogStore
 import com.example.cloud.SyncTableRegistry
 import com.example.data.local.AppDatabase
 import com.example.data.model.AuditLogEntity
@@ -32,13 +33,23 @@ import java.io.File
 import java.io.IOException
 import java.util.UUID
 
+enum class LanConnectionState {
+    CONNECTED,
+    RETRYING,
+    DISCONNECTED
+}
+
 data class LanRuntimeStatus(
     val isSyncing: Boolean = false,
     val isPaired: Boolean = false,
     val isHubModeEnabled: Boolean = false,
     val hubReachable: Boolean? = null,
     val lastSyncAtMs: Long = 0L,
-    val lastErrorAr: String? = null
+    val lastErrorAr: String? = null,
+    val connectionState: LanConnectionState = LanConnectionState.DISCONNECTED,
+    val retryAttempt: Int = 0,
+    val nextRetryDelayMs: Long = 0L,
+    val lastFailureReasonAr: String? = null
 )
 
 data class LanSyncCycleResult(
@@ -47,7 +58,8 @@ data class LanSyncCycleResult(
     val pulledCount: Int = 0,
     val rejectedCount: Int = 0,
     val errorCode: String? = null,
-    val messageAr: String
+    val messageAr: String,
+    val errorType: String? = null
 )
 
 /**
@@ -76,7 +88,8 @@ class LanSyncCoordinator(
     },
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val batchSize: Int = DEFAULT_BATCH_SIZE,
-    private val protocolVersion: Int = CloudStoreMeta.CURRENT_PROTOCOL_VERSION
+    private val protocolVersion: Int = CloudStoreMeta.CURRENT_PROTOCOL_VERSION,
+    private val syncLogStore: SyncLogStore? = null
 ) : LanDriveSyncBridge {
 
     val applier = SyncLocalApplier(
@@ -115,6 +128,33 @@ class LanSyncCoordinator(
             isHubModeEnabled = prefs.hubModeEnabled,
             lastSyncAtMs = prefs.lastSyncAtMs,
             lastErrorAr = prefs.lastErrorAr
+        )
+    }
+
+    fun updateConnectionStatus(
+        connectionState: LanConnectionState,
+        retryAttempt: Int = 0,
+        nextRetryDelayMs: Long = 0L,
+        lastFailureReasonAr: String? = null,
+        hubReachable: Boolean? = when (connectionState) {
+            LanConnectionState.CONNECTED -> true
+            LanConnectionState.DISCONNECTED, LanConnectionState.RETRYING -> false
+        }
+    ) {
+        _runtimeStatus.value = _runtimeStatus.value.copy(
+            isPaired = prefs.isPairedToHub,
+            isHubModeEnabled = prefs.hubModeEnabled,
+            hubReachable = hubReachable,
+            lastSyncAtMs = prefs.lastSyncAtMs,
+            connectionState = connectionState,
+            retryAttempt = retryAttempt,
+            nextRetryDelayMs = nextRetryDelayMs,
+            lastFailureReasonAr = lastFailureReasonAr,
+            lastErrorAr = if (connectionState == LanConnectionState.CONNECTED) {
+                prefs.lastErrorAr
+            } else {
+                lastFailureReasonAr ?: _runtimeStatus.value.lastErrorAr
+            }
         )
     }
 
@@ -1582,7 +1622,11 @@ class LanSyncCoordinator(
                 isHubModeEnabled = prefs.hubModeEnabled,
                 hubReachable = true,
                 lastSyncAtMs = now,
-                lastErrorAr = lastRejectedSummary
+                lastErrorAr = lastRejectedSummary,
+                connectionState = LanConnectionState.CONNECTED,
+                retryAttempt = 0,
+                nextRetryDelayMs = 0L,
+                lastFailureReasonAr = null
             )
             LanSyncCycleResult(
                 ok = true,
@@ -1592,23 +1636,37 @@ class LanSyncCoordinator(
                 messageAr = lastRejectedSummary ?: statusMsg
             )
         } catch (e: IOException) {
+            val errorType = e::class.java.simpleName.ifBlank { "IOException" }
+            val hostLabel = prefs.pairedHubHost ?: "unknown"
+            val portLabel = prefs.pairedHubPort
             val msg = "الجهاز الرئيسي غير متاح — سيتم الإرسال عند الاتصال"
+            val detailReason = "$msg ($errorType: ${e.message ?: "no details"})"
             prefs.lastSyncStatusAr = msg
-            prefs.lastErrorAr = e.message
+            prefs.lastErrorAr = detailReason
+            syncLogStore?.append(
+                table = "lan_sync",
+                operation = "sync_failed",
+                result = "host=$hostLabel port=$portLabel errorType=$errorType msg=${e.message.orEmpty()}"
+            )
             _runtimeStatus.value = LanRuntimeStatus(
                 isSyncing = false,
                 isPaired = prefs.isPairedToHub,
                 isHubModeEnabled = prefs.hubModeEnabled,
                 hubReachable = false,
                 lastSyncAtMs = prefs.lastSyncAtMs,
-                lastErrorAr = msg
+                lastErrorAr = detailReason,
+                connectionState = LanConnectionState.DISCONNECTED,
+                retryAttempt = _runtimeStatus.value.retryAttempt,
+                nextRetryDelayMs = _runtimeStatus.value.nextRetryDelayMs,
+                lastFailureReasonAr = detailReason
             )
             LanSyncCycleResult(
                 ok = false,
                 pushedCount = totalPushed,
                 pulledCount = totalPulled,
                 errorCode = "HUB_UNREACHABLE",
-                messageAr = msg
+                messageAr = msg,
+                errorType = errorType
             )
         } finally {
             if (_runtimeStatus.value.isSyncing) {

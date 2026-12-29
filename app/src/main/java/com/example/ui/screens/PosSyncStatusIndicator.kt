@@ -18,6 +18,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.MatgariApp
 import com.example.cloud.CloudSyncUiState
+import com.example.cloud.lan.LanConnectionState
 import com.example.cloud.lan.LanHubForegroundService
 import com.example.cloud.lan.LanRuntimeStatus
 import com.example.cloud.lan.LanTlsClient
@@ -100,11 +101,12 @@ fun computePosSyncDisplayState(
         else -> PosSyncMode.SYNCED
     }
 
+    val isLanRetrying = lanStatus.isPaired && lanStatus.connectionState == LanConnectionState.RETRYING
     val statusLabel = when (mode) {
         PosSyncMode.SYNCING -> "جارٍ…"
         PosSyncMode.SYNCED -> "متزامن"
         PosSyncMode.PENDING -> "معلّق ($totalPending)"
-        PosSyncMode.OFFLINE -> "أوفلاين"
+        PosSyncMode.OFFLINE -> if (isLanRetrying) "بيعيد المحاولة" else "أوفلاين"
         PosSyncMode.NOT_LINKED -> "غير مربوط"
     }
 
@@ -336,8 +338,10 @@ fun PosSyncStatusIndicator(
                                 label = "الشبكة المحلية (واي فاي)",
                                 value = when {
                                     hubServiceState.isRunning -> "هذا الجهاز هو الرئيسي (Hub)"
+                                    lanStatus.connectionState == LanConnectionState.CONNECTED -> "متصل بالرئيسي"
+                                    lanStatus.connectionState == LanConnectionState.RETRYING -> "بيعيد المحاولة (محاولة ${lanStatus.retryAttempt})"
                                     lanStatus.hubReachable == true -> "متصل بالرئيسي"
-                                    lanStatus.hubReachable == false -> "الرئيسي غير متاح حالياً"
+                                    lanStatus.hubReachable == false -> "غير متصل بالرئيسي"
                                     else -> "مربوط بجهاز رئيسي"
                                 }
                             )

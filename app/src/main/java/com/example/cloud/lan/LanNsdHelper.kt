@@ -5,6 +5,7 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
+import com.example.cloud.SyncLogStore
 import java.util.concurrent.atomic.AtomicBoolean
 
 data class DiscoveredLanHub(
@@ -17,7 +18,11 @@ data class DiscoveredLanHub(
 /**
  * مساعد اكتشاف وإعلان خدمة المزامنة المحلية عبر NSD (`_matgari._tcp.`) مع MulticastLock.
  */
-class LanNsdHelper(context: Context) {
+class LanNsdHelper(
+    context: Context,
+    private val syncLogStore: SyncLogStore? = null,
+    private val onError: ((operation: String, errorCode: Int) -> Unit)? = null
+) {
     private val appContext = context.applicationContext
     private val nsdManager: NsdManager? =
         appContext.getSystemService(Context.NSD_SERVICE) as? NsdManager
@@ -29,6 +34,8 @@ class LanNsdHelper(context: Context) {
     private var discoveryListener: NsdManager.DiscoveryListener? = null
     private val isRegistered = AtomicBoolean(false)
     private val isDiscovering = AtomicBoolean(false)
+    @Volatile
+    private var lastRegisteredPort: Int = -1
 
     fun registerHub(
         hubDeviceId: String,
@@ -49,6 +56,7 @@ class LanNsdHelper(context: Context) {
             setAttribute("v", "1")
         }
 
+        lastRegisteredPort = port
         val listener = object : NsdManager.RegistrationListener {
             override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {
                 isRegistered.set(true)
@@ -57,6 +65,7 @@ class LanNsdHelper(context: Context) {
 
             override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
                 isRegistered.set(false)
+                recordNsdError("register_failed", "service=${serviceInfo.serviceName} port=$port errorCode=$errorCode", errorCode)
                 onFailed?.invoke(errorCode)
             }
 
@@ -66,10 +75,19 @@ class LanNsdHelper(context: Context) {
 
             override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
                 isRegistered.set(false)
+                recordNsdError("unregister_failed", "service=${serviceInfo.serviceName} port=$port errorCode=$errorCode", errorCode)
             }
         }
         registrationListener = listener
         runCatching { mgr.registerService(info, NsdManager.PROTOCOL_DNS_SD, listener) }
+            .onFailure { t ->
+                recordNsdError(
+                    "register_exception",
+                    "port=$port type=${t::class.java.simpleName} msg=${t.message.orEmpty()}",
+                    -1
+                )
+                onFailed?.invoke(-1)
+            }
     }
 
     fun unregisterHub() {
@@ -113,16 +131,24 @@ class LanNsdHelper(context: Context) {
 
             override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
                 isDiscovering.set(false)
+                recordNsdError("start_discovery_failed", "type=$serviceType errorCode=$errorCode", errorCode)
                 runCatching { mgr.stopServiceDiscovery(this) }
             }
 
             override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
                 isDiscovering.set(false)
+                recordNsdError("stop_discovery_failed", "type=$serviceType errorCode=$errorCode", errorCode)
             }
         }
         discoveryListener = listener
         runCatching {
             mgr.discoverServices(LanSyncPrefs.NSD_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
+        }.onFailure { t ->
+            recordNsdError(
+                "start_discovery_exception",
+                "type=${t::class.java.simpleName} msg=${t.message.orEmpty()}",
+                -1
+            )
         }
     }
 
@@ -133,7 +159,13 @@ class LanNsdHelper(context: Context) {
         onHubFound: (DiscoveredLanHub) -> Unit
     ) {
         val resolveListener = object : NsdManager.ResolveListener {
-            override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) = Unit
+            override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {
+                recordNsdError(
+                    "resolve_failed",
+                    "service=${info.serviceName} port=${info.port} errorCode=$errorCode",
+                    errorCode
+                )
+            }
             override fun onServiceResolved(info: NsdServiceInfo) {
                 val hostAddr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                     info.hostAddresses.firstOrNull { !it.isLoopbackAddress }?.hostAddress
@@ -188,5 +220,10 @@ class LanNsdHelper(context: Context) {
             }
             multicastLock = null
         }
+    }
+
+    private fun recordNsdError(operation: String, detail: String, errorCode: Int) {
+        syncLogStore?.append("lan_nsd", operation, detail)
+        onError?.invoke(operation, errorCode)
     }
 }

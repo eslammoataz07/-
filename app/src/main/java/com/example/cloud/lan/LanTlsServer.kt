@@ -25,7 +25,8 @@ class LanTlsServer(
     private val coordinator: LanSyncCoordinator,
     private val preferredPort: Int = LanSyncPrefs.DEFAULT_PORT,
     private val socketTimeoutMs: Int = DEFAULT_SOCKET_TIMEOUT_MS,
-    private val onClientError: ((Throwable) -> Unit)? = null
+    private val onClientError: ((Throwable) -> Unit)? = null,
+    private val onClientSocketError: ((remoteIp: String?, remotePort: Int, Throwable) -> Unit)? = null
 ) {
     private var serverSocket: SSLServerSocket? = null
     private var scope: CoroutineScope? = null
@@ -60,8 +61,14 @@ class LanTlsServer(
             while (isActive && !ss.isClosed) {
                 val client = try {
                     ss.accept() as SSLSocket
-                } catch (_: Exception) {
-                    if (ss.isClosed) break else continue
+                } catch (e: Exception) {
+                    if (ss.isClosed) {
+                        break
+                    } else {
+                        onClientSocketError?.invoke(null, boundPort, e)
+                        onClientError?.invoke(e)
+                        continue
+                    }
                 }
                 serverScope.launch {
                     handleClient(client)
@@ -96,6 +103,7 @@ class LanTlsServer(
             }
             LanWireFraming.writeFrame(output, response.toJson())
         } catch (e: Exception) {
+            onClientSocketError?.invoke(socket.inetAddress?.hostAddress, socket.port, e)
             onClientError?.invoke(e)
         } finally {
             runCatching { socket.close() }

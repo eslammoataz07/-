@@ -23,8 +23,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import android.content.Intent
+import android.provider.Settings
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.MatgariApp
 import com.example.cloud.lan.DiscoveredLanHub
+import com.example.cloud.lan.LanConnectionState
 import com.example.cloud.lan.LanHubForegroundService
 import com.example.cloud.lan.LanNsdHelper
 import com.example.cloud.lan.LanPairingPayload
@@ -61,10 +67,27 @@ fun LanSyncSettingsSection(
     val prefs = remember(app) { app.lanSyncPrefs }
     val pairingManager = remember(app) { app.lanPairingManager }
     val hubState by LanHubForegroundService.state.collectAsStateWithLifecycle()
+    val lanRuntimeStatus by remember(coordinator) { coordinator.runtimeStatus }
+        .collectAsStateWithLifecycle()
     val peers by remember(coordinator) { coordinator.observePeers() }
         .collectAsStateWithLifecycle(initialValue = emptyList())
     val unackedRejectedCount by remember(coordinator) { coordinator.observeUnacknowledgedRejectedCount() }
         .collectAsStateWithLifecycle(initialValue = 0)
+    var isBatteryOptimizationIgnored by remember {
+        mutableStateOf(LanHubForegroundService.isBatteryOptimizationIgnored(context))
+    }
+    var showBatteryOptDialog by remember { mutableStateOf(false) }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                isBatteryOptimizationIgnored = LanHubForegroundService.isBatteryOptimizationIgnored(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     val isAdmin = currentUser == null || currentUser.role == UserRole.ADMIN.name
     val isStrictAdmin = currentUser?.role == UserRole.ADMIN.name
@@ -302,7 +325,11 @@ fun LanSyncSettingsSection(
                                     onRequestNotificationPermission()
                                     notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                                 } else {
-                                    LanHubForegroundService.start(context)
+                                    LanHubForegroundService.startSafe(context)
+                                }
+                                if (!LanHubForegroundService.isBatteryOptimizationIgnored(context)) {
+                                    isBatteryOptimizationIgnored = false
+                                    showBatteryOptDialog = true
                                 }
                             } else {
                                 pairingManager.clearSession()
@@ -330,6 +357,52 @@ fun LanSyncSettingsSection(
                         )
                         Spacer(Modifier.width(8.dp))
                         Text("عرض رمز QR لربط جهاز جديد")
+                    }
+
+                    if (!isBatteryOptimizationIgnored) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.7f),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("lan_battery_opt_banner")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.BatteryAlert,
+                                        contentDescription = "تنبيه تحسين البطارية",
+                                        tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = "لضمان عدم توقف الخادم عند قفل الشاشة، استثنِ التطبيق من توفير البطارية.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onTertiaryContainer
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = { showBatteryOptDialog = true },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                        .testTag("lan_battery_opt_btn")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.BatterySaver,
+                                        contentDescription = "إعداد استثناء البطارية"
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("استثناء من تحسين البطارية")
+                                }
+                            }
+                        }
                     }
 
                     if (pendingDriveRelayCount > 0) {
@@ -405,6 +478,76 @@ fun LanSyncSettingsSection(
                                 style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold)
                             )
                         }
+                        val connState = lanRuntimeStatus.connectionState
+                        val connLabel = when (connState) {
+                            LanConnectionState.CONNECTED -> "متصل"
+                            LanConnectionState.RETRYING -> {
+                                val sec = (lanRuntimeStatus.nextRetryDelayMs / 1000L).coerceAtLeast(1L)
+                                "بيعيد المحاولة (محاولة ${lanRuntimeStatus.retryAttempt} • بعد $sec ث)"
+                            }
+                            LanConnectionState.DISCONNECTED -> "غير متصل"
+                        }
+                        val connBg = when (connState) {
+                            LanConnectionState.CONNECTED -> MaterialTheme.colorScheme.primaryContainer
+                            LanConnectionState.RETRYING -> MaterialTheme.colorScheme.tertiaryContainer
+                            LanConnectionState.DISCONNECTED -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.75f)
+                        }
+                        val connFg = when (connState) {
+                            LanConnectionState.CONNECTED -> MaterialTheme.colorScheme.onPrimaryContainer
+                            LanConnectionState.RETRYING -> MaterialTheme.colorScheme.onTertiaryContainer
+                            LanConnectionState.DISCONNECTED -> MaterialTheme.colorScheme.onErrorContainer
+                        }
+                        val connIcon = when (connState) {
+                            LanConnectionState.CONNECTED -> Icons.Default.CheckCircle
+                            LanConnectionState.RETRYING -> Icons.Default.Sync
+                            LanConnectionState.DISCONNECTED -> Icons.Default.WifiOff
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = connBg,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("lan_peer_connection_status_card")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = connIcon,
+                                        contentDescription = connLabel,
+                                        tint = connFg,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = connLabel,
+                                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                        color = connFg
+                                    )
+                                }
+                                val effectiveLastSync = maxOf(lastSyncAtMs, lanRuntimeStatus.lastSyncAtMs)
+                                if (effectiveLastSync > 0L) {
+                                    Text(
+                                        text = "آخر نجاح: ${formatLanTimestamp(effectiveLastSync)}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = connFg
+                                    )
+                                }
+                                val failureReason = lanRuntimeStatus.lastFailureReasonAr
+                                if (connState != LanConnectionState.CONNECTED && !failureReason.isNullOrBlank()) {
+                                    Text(
+                                        text = "السبب: $failureReason",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = connFg
+                                    )
+                                }
+                            }
+                        }
+
                         val endpointText = buildString {
                             append(discoveredHub?.host ?: pairedHubHost ?: "—")
                             append(":")
@@ -419,13 +562,6 @@ fun LanSyncSettingsSection(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        if (lastSyncAtMs > 0L) {
-                            Text(
-                                text = "آخر مزامنة محلية: ${formatLanTimestamp(lastSyncAtMs)}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -479,6 +615,55 @@ fun LanSyncSettingsSection(
                 }
             }
         }
+    }
+
+    if (showBatteryOptDialog) {
+        AlertDialog(
+            onDismissRequest = { showBatteryOptDialog = false },
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.BatterySaver,
+                    contentDescription = "استثناء البطارية"
+                )
+            },
+            title = { Text("استثناء من تحسين البطارية") },
+            text = {
+                Text(
+                    "لتفادي انقطاع المزامنة المحلية عندما تُقفل شاشة الجهاز الرئيسي، " +
+                        "يحتاج التطبيق إلى استثناء من تحسين البطارية (توفير الطاقة) " +
+                        "حتى يظل خادم الواي فاي يعمل بثبات طوال اليوم."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showBatteryOptDialog = false
+                        runCatching {
+                            context.startActivity(LanHubForegroundService.createBatteryOptimizationIntent(context))
+                        }.onFailure {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    }
+                                )
+                            }
+                        }
+                    },
+                    modifier = Modifier.testTag("lan_battery_opt_confirm_btn")
+                ) {
+                    Text("فتح الإعدادات")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showBatteryOptDialog = false },
+                    modifier = Modifier.testTag("lan_battery_opt_dismiss_btn")
+                ) {
+                    Text("لاحقاً")
+                }
+            }
+        )
     }
 
     if (showQrDialog && activePairingPayload != null) {

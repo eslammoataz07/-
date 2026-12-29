@@ -160,7 +160,8 @@ class MatgariApp : Application(), ImageLoaderFactory {
             },
             safetyBackupCreator = { tag ->
                 DatabaseBackupUtils.backupDatabaseFileResult(this, tag, database)
-            }
+            },
+            syncLogStore = syncLogStore
         )
     }
 
@@ -169,7 +170,8 @@ class MatgariApp : Application(), ImageLoaderFactory {
             appContext = this,
             prefs = lanSyncPrefs,
             coordinator = lanSyncCoordinator,
-            scope = applicationScope
+            scope = applicationScope,
+            syncLogStore = syncLogStore
         )
     }
 
@@ -358,7 +360,12 @@ class MatgariApp : Application(), ImageLoaderFactory {
                 repository.initializeCleanDatabase()
                 authManager.syncInitialSecurityState(markReadyIfEmpty = true)
                 database.syncDao().setActiveUserId(authManager.currentUser.value?.id)
-                if (lanSyncPrefs.isPairedToHub && !lanSyncPrefs.hubModeEnabled) {
+                if (lanSyncPrefs.hubModeEnabled && !com.example.cloud.lan.LanHubForegroundService.state.value.isRunning) {
+                    val started = com.example.cloud.lan.LanHubForegroundService.startSafe(this@MatgariApp)
+                    if (!started) {
+                        com.example.cloud.lan.LanHubForegroundService.postStartRequiredNotification(this@MatgariApp)
+                    }
+                } else if (lanSyncPrefs.isPairedToHub && !lanSyncPrefs.hubModeEnabled) {
                     ensureLanPeerAutoSyncHooksRegistered()
                 }
                 autoBackupManager.startScheduleAndCatchUp()
