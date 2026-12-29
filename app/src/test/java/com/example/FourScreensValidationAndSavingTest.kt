@@ -403,6 +403,8 @@ class FourScreensValidationAndSavingTest {
         }
         composeRule.waitForIdle()
 
+        composeRule.onNodeWithTag("pos_discount_tax_toggle").performScrollTo().performClick()
+        composeRule.waitForIdle()
         composeRule.onNodeWithTag("pos_discount_input").performScrollTo().performTextInput("abc")
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("pos_discount_error").assertExists()
