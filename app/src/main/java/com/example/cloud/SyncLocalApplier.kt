@@ -2659,6 +2659,104 @@ class SyncLocalApplier(
         }
     }
 
+    /**
+     * يطبّق صفاً محدداً اختاره المدير صراحةً (`USE_REMOTE`) في شاشة دمج السجلات الناقصة،
+     * مع احترام `sync_tombstones` وعدم إعادة إحياء أي سجل محذوف عمداً.
+     */
+    suspend fun forceApplyResolvedConflictLine(
+        line: SyncLogLine,
+        bumpUpdatedAtMs: Long
+    ): Boolean = withContext(Dispatchers.IO) {
+        val payload = line.payload ?: return@withContext false
+        val spec = SyncTableRegistry.BY_TABLE_NAME[line.table] ?: return@withContext false
+        val excluded = spec.excludedColumns
+        db.withTransaction {
+            if (db.syncDao().getTombstone(line.table, line.id) != null) {
+                return@withTransaction false
+            }
+            db.syncDao().setApplyingRemote(true)
+            isApplyingRemote = true
+            try {
+                when (line.table) {
+                    SyncTableRegistry.TABLE_CUSTOMERS -> {
+                        val existing = db.customerDao().getCustomerById(line.id)
+                        val defaultCountryCode = db.storeSettingsDao().getSettings()?.defaultCountryCode
+                            ?: com.example.util.PhoneNumberFormatter.DEFAULT_COUNTRY_CODE
+                        val rawDecoded = EntityJsonCodec.decodeCustomer(payload, existing, excluded)
+                        val computedNorm = com.example.util.PhoneNumberFormatter.normalizeForMatching(
+                            rawPhone = rawDecoded.phone,
+                            rawWhatsapp = rawDecoded.whatsapp,
+                            defaultCountryCode = defaultCountryCode
+                        )
+                        val decoded = rawDecoded.copy(
+                            phoneNormalized = computedNorm,
+                            updatedAt = maxOf(bumpUpdatedAtMs, rawDecoded.updatedAt),
+                            deviceId = line.deviceId
+                        )
+                        db.customerDao().insertCustomer(decoded)
+                        true
+                    }
+                    SyncTableRegistry.TABLE_PRODUCTS -> {
+                        val existing = db.productDao().getProductById(line.id)
+                        val decoded = EntityJsonCodec.decodeProduct(payload, existing, excluded)
+                            .copy(updatedAt = maxOf(bumpUpdatedAtMs, payload.optLong("updatedAt", 0L)), deviceId = line.deviceId)
+                        db.productDao().insertProduct(decoded)
+                        true
+                    }
+                    SyncTableRegistry.TABLE_ORDERS -> {
+                        val decoded = FullSyncCodec.decodeOrder(payload)
+                        db.orderDao().insertOrder(decoded.copy(updatedAt = maxOf(bumpUpdatedAtMs, decoded.updatedAt)))
+                        true
+                    }
+                    SyncTableRegistry.TABLE_SALES -> {
+                        val decoded = FullSyncCodec.decodeSale(payload)
+                        db.saleDao().insertSale(decoded)
+                        true
+                    }
+                    SyncTableRegistry.TABLE_RETURNS -> {
+                        val decoded = FullSyncCodec.decodeReturn(payload)
+                        db.returnDao().insertReturn(decoded)
+                        true
+                    }
+                    SyncTableRegistry.TABLE_FINANCIAL_TRANSACTIONS -> {
+                        val decoded = FullSyncCodec.decodeFinancialTransaction(payload)
+                        db.accountDao().insertTransaction(decoded)
+                        true
+                    }
+                    SyncTableRegistry.TABLE_CUSTOMER_LEDGER -> {
+                        val decoded = FullSyncCodec.decodeCustomerLedger(payload)
+                        db.customerLedgerDao().insertEntry(decoded)
+                        true
+                    }
+                    SyncTableRegistry.TABLE_SUPPLIER_LEDGER -> {
+                        val decoded = FullSyncCodec.decodeSupplierLedger(payload)
+                        db.supplierLedgerDao().insertEntry(decoded)
+                        true
+                    }
+                    SyncTableRegistry.TABLE_STOCK_MOVEMENTS -> {
+                        val decoded = FullSyncCodec.decodeStockMovement(payload)
+                        db.stockMovementDao().insertMovement(decoded)
+                        true
+                    }
+                    SyncTableRegistry.TABLE_EXPENSES -> {
+                        val decoded = FullSyncCodec.decodeExpense(payload)
+                        db.expenseDao().insertExpense(decoded)
+                        true
+                    }
+                    SyncTableRegistry.TABLE_INCOMES -> {
+                        val decoded = FullSyncCodec.decodeIncome(payload)
+                        db.incomeDao().insertIncome(decoded)
+                        true
+                    }
+                    else -> false
+                }
+            } finally {
+                isApplyingRemote = false
+                db.syncDao().setApplyingRemote(false)
+            }
+        }
+    }
+
     companion object {
         const val DEFAULT_CHUNK_SIZE = 500
         const val MAX_SNAPSHOT_AUDIT_LOGS = 2000

@@ -61,6 +61,7 @@ object DriveProtocolCodec {
     const val LEGACY_JOIN_REQUEST_PREFIX = "join_request_"
     const val DEVICE_STATE_PREFIX = "device_"
     const val PARITY_FILE_PREFIX = "parity_"
+    const val MANIFEST_FILE_PREFIX = "manifest_"
     const val LOG_SEGMENT_PREFIX = "log_"
     const val SNAPSHOT_PREFIX = "snapshot_"
     const val MEDIA_FILE_PREFIX = "media_"
@@ -69,6 +70,8 @@ object DriveProtocolCodec {
     fun deviceStateFileName(deviceId: String): String = "$DEVICE_STATE_PREFIX$deviceId.json"
 
     fun parityFileName(deviceId: String): String = "$PARITY_FILE_PREFIX$deviceId.msync"
+
+    fun manifestFileName(deviceId: String): String = "$MANIFEST_FILE_PREFIX$deviceId.msync"
 
     fun logSegmentFileName(deviceId: String, seq: Long): String =
         "${LOG_SEGMENT_PREFIX}${deviceId}_${seq.toString().padStart(8, '0')}.msync"

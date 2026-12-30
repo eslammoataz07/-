@@ -1238,6 +1238,39 @@ class CloudSyncManager(
         return engine.exportLocalOnlyRecordsReport(preview, exportDir)
     }
 
+    suspend fun previewMissingRecordMerge(): Result<MissingRecordMergePreview> {
+        val engine = syncEngine ?: return Result.failure(IllegalStateException("SYNC_ENGINE_NOT_READY"))
+        val token = obtainAccessToken(allowInteractive = false)
+            ?: return Result.failure(IllegalStateException("REAUTH_REQUIRED"))
+        return engine.previewMissingRecordMerge(token)
+    }
+
+    suspend fun executeMissingRecordMerge(
+        conflictChoices: Map<String, MergeConflictChoice> = emptyMap()
+    ): Result<MissingRecordMergeResult> {
+        val engine = syncEngine ?: return Result.failure(IllegalStateException("SYNC_ENGINE_NOT_READY"))
+        val token = obtainAccessToken(allowInteractive = true)
+            ?: return Result.failure(IllegalStateException("REAUTH_REQUIRED"))
+        val res = engine.executeMissingRecordMerge(
+            accessToken = token,
+            conflictChoices = conflictChoices,
+            createSafetyBackup = { createVerifiedSafetyBackup("pre_missing_record_merge") }
+        )
+        if (res.isSuccess) {
+            val out = res.getOrThrow()
+            _state.update {
+                it.copy(
+                    lastSafetyBackupPath = out.safetyBackupPath ?: it.lastSafetyBackupPath,
+                    infoMessageAr = "تم دمج السجلات الناقصة: إرسال ${out.missingRecordsSent} عملية (${out.enqueuedBundleRows} سجل)، تجاهل ${out.skippedTombstonedCount} محذوف، واستلام ${out.pulledAfterSync} سجل."
+                )
+            }
+            refreshLocalSyncStats()
+        } else {
+            recordFailure(res.exceptionOrNull())
+        }
+        return res
+    }
+
     fun exportParityReportText(comparisons: List<DeviceParityComparison>): String =
         formatParityReportText(comparisons, clock())
 
