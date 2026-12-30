@@ -148,7 +148,9 @@ data class SnapshotRequestInfo(
     val targetDeviceId: String,
     val missingAfterSeq: Long,
     val observedSeq: Long,
-    val requestedAt: Long
+    val requestedAt: Long = 0L,
+    val requestSeq: Long = 0L,
+    val baseSnapshotFileId: String? = null
 )
 
 data class SyncRepairStatus(

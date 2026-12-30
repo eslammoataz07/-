@@ -258,6 +258,10 @@ object DriveProtocolCodec {
                             put("missingAfterSeq", req.missingAfterSeq)
                             put("observedSeq", req.observedSeq)
                             put("requestedAt", req.requestedAt)
+                            if (req.requestSeq > 0L) put("requestSeq", req.requestSeq)
+                            if (!req.baseSnapshotFileId.isNullOrBlank()) {
+                                put("baseSnapshotFileId", req.baseSnapshotFileId)
+                            }
                         }
                     )
                 }
@@ -288,7 +292,9 @@ object DriveProtocolCodec {
                     targetDeviceId = targetId,
                     missingAfterSeq = item.optLong("missingAfterSeq", 0L),
                     observedSeq = item.optLong("observedSeq", 0L),
-                    requestedAt = item.optLong("requestedAt", 0L)
+                    requestedAt = item.optLong("requestedAt", 0L),
+                    requestSeq = item.optLong("requestSeq", 0L),
+                    baseSnapshotFileId = item.optString("baseSnapshotFileId", "").takeIf { it.isNotBlank() }
                 )
             }
         }

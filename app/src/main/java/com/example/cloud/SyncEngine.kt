@@ -411,7 +411,8 @@ class SyncEngine(
                 } else {
                     emptyList()
                 }
-                val deltaBatch = downloadAllPeerSegmentsInMemory(accessToken, meta, derivedKey)
+                val deltaBatch = downloadPostSnapshotSegmentsInMemory(accessToken, meta, derivedKey)
+                val restoredSeqByDevice = buildRestoredSeqMap(meta, deltaBatch)
 
                 val (localHasData, localSummary) = applier.inspectLocalBusinessData()
                 val (cloudHasData, cloudSummary) = applier.inspectCloudBusinessData(snapshotLines, deltaBatch.segments)
@@ -433,6 +434,25 @@ class SyncEngine(
                     else -> InitialSyncChoice.USE_CLOUD
                 }
 
+                val myDeviceId = deviceIdProvider()
+                if (effectiveChoice == InitialSyncChoice.USE_CLOUD) {
+                    val verifyFailure = verifyRestoreCompleteness(
+                        deltaBatch = deltaBatch,
+                        restoredSeqByDevice = restoredSeqByDevice,
+                        myDeviceId = myDeviceId,
+                        previousAppliedByPeer = emptyMap(),
+                        ownUploadedSeq = if (meta.devices.any { it.deviceId == myDeviceId }) {
+                            getOwnConfirmedUploadedSeq()
+                        } else {
+                            0L
+                        }
+                    )
+                    if (verifyFailure != null) {
+                        logStore?.append("all", "peer_connect_aborted", verifyFailure)
+                        throw IllegalStateException("CORRUPT_OR_MISSING_SEGMENT: $verifyFailure")
+                    }
+                }
+
                 // Mandatory verified safety backup BEFORE any overwrite when both sides have data
                 val safetyBackupPath: String? = if (localHasData && cloudHasData) {
                     onProgress?.invoke(SyncProgress(phaseLabelAr = "حفظ نسخة أمان محلية قبل الاستبدال...", completedSteps = 3, totalSteps = 5))
@@ -444,7 +464,6 @@ class SyncEngine(
                 // Persist key ONLY after choice is confirmed and backup (if needed) succeeded
                 keyStore.saveKey(derivedKey, meta.keyVersion)
 
-                val myDeviceId = deviceIdProvider()
                 val myDeviceName = deviceNameProvider()
                 val now = clock()
                 db.syncDao().setDeviceId(myDeviceId)
@@ -495,8 +514,11 @@ class SyncEngine(
                             }
                         }
                     }
-                    for ((devId, seq) in deltaBatch.maxSeqByDevice) {
-                        setAppliedSeqForDevice(devId, seq)
+                    db.syncDao().deleteStateByPrefix(KEY_APPLIED_SEQ_PREFIX)
+                    for ((devId, seq) in restoredSeqByDevice) {
+                        if (devId != myDeviceId && seq > 0L) {
+                            setAppliedSeqForDevice(devId, seq)
+                        }
                     }
                     db.syncDao().putState(SyncStateEntity(SyncStateEntity.KEY_HLC_LAST, hlc.current().encode()))
                     db.syncDao().deleteStateKey(SyncStateEntity.KEY_PENDING_UPLOAD_SEGMENT)
@@ -1032,9 +1054,11 @@ class SyncEngine(
                 val fulfillPeerRequest = peerStates.values.any { peerState ->
                     val req = peerState.snapshotRequests[myDeviceId] ?: return@any false
                     val requiredSeq = maxOf(req.missingAfterSeq, req.observedSeq - 1L)
-                    val covered = !meta.latestSnapshotFileId.isNullOrBlank() &&
-                        (meta.snapshotSeqByDevice[myDeviceId] ?: 0L) >= requiredSeq &&
-                        meta.latestSnapshotTime >= req.requestedAt
+                    val hasSnapshot = !meta.latestSnapshotFileId.isNullOrBlank()
+                    val seqCovered = (meta.snapshotSeqByDevice[myDeviceId] ?: 0L) >= requiredSeq
+                    val snapshotChanged = req.baseSnapshotFileId.isNullOrBlank() ||
+                        meta.latestSnapshotFileId != req.baseSnapshotFileId
+                    val covered = hasSnapshot && seqCovered && snapshotChanged
                     !covered
                 }
 
@@ -1516,85 +1540,61 @@ class SyncEngine(
         val corruptFilesSkipped: Int,
         val failedLinesCount: Int,
         val corruptSegmentWarningAr: String?,
-        val clockSkewWarningAr: String?
+        val clockSkewWarningAr: String?,
+        val failedReasonByDevice: Map<String, String> = emptyMap(),
+        val firstFailureReasonAr: String? = null
     )
 
-    private suspend fun downloadAllPeerSegmentsInMemory(
-        accessToken: String,
+    private fun buildRestoredSeqMap(
         meta: CloudStoreMeta,
-        keyBytes: ByteArray
-    ): DownloadedJoinDelta {
-        val myDeviceId = deviceIdProvider()
-        val allLogFiles = listAllFilesWithPrefix(accessToken, DriveProtocolCodec.LOG_SEGMENT_PREFIX)
-        val grouped = allLogFiles
-            .mapNotNull { file ->
-                val parsed = DriveProtocolCodec.parseLogSegmentName(file.name) ?: return@mapNotNull null
-                if (parsed.deviceId == myDeviceId) return@mapNotNull null
-                Triple(file, parsed.deviceId, parsed.seq)
-            }
-            .sortedWith(compareBy<Triple<DriveSyncFile, String, Long>>({ it.second }, { it.third }, { it.first.id }))
-            .groupBy { it.second to it.third }
+        deltaBatch: DownloadedJoinDelta
+    ): Map<String, Long> {
+        val merged = LinkedHashMap<String, Long>()
+        for ((dev, cov) in meta.snapshotSeqByDevice) {
+            merged[dev] = maxOf(merged[dev] ?: 0L, cov)
+        }
+        for ((dev, maxSeq) in deltaBatch.maxSeqByDevice) {
+            merged[dev] = maxOf(merged[dev] ?: 0L, maxSeq)
+        }
+        return merged
+    }
 
-        val segments = ArrayList<SourcedSyncSegment>()
-        val maxSeqByDevice = LinkedHashMap<String, Long>()
-        val blockedDevices = mutableSetOf<String>()
-        var downloadedCount = 0
-        var corruptFilesSkipped = 0
-        var failedLinesCount = 0
-        var corruptWarningMsg: String? = null
+    private suspend fun getOwnConfirmedUploadedSeq(): Long {
+        val localSegSeq = db.syncDao().getStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ, 0L)
+        val pendingSeg = db.syncDao().getStateValue(SyncStateEntity.KEY_PENDING_UPLOAD_SEGMENT)
+            ?.let { PendingUploadSegment.decode(it) }
+        return if (pendingSeg != null && pendingSeg.seq == localSegSeq) {
+            pendingSeg.previousSeq.coerceAtLeast(0L)
+        } else {
+            localSegSeq
+        }
+    }
 
-        for ((devSeqKey, duplicateFiles) in grouped) {
-            val (remoteDevId, seq) = devSeqKey
-            if (remoteDevId in blockedDevices) continue
-            var accepted = false
-            var lastCorruptName: String? = null
-            var lastFailedLines = 0
-            for ((file, _, _) in duplicateFiles) {
-                val rawBytes = retryWithBackoff { transport.downloadFile(accessToken, file.id) }
-                val decrypted = try {
-                    SyncCrypto.decryptEnvelope(keyBytes, rawBytes, expectedKeyVersion = meta.keyVersion)
-                } catch (e: WrongKeyVersionException) {
-                    if (e.envelopeKeyVersion < meta.keyVersion) {
-                        maxSeqByDevice[remoteDevId] = maxOf(maxSeqByDevice[remoteDevId] ?: 0L, seq)
-                        accepted = true
-                        break
-                    }
-                    throw e
-                }
-                if (decrypted.header.deviceId != remoteDevId) {
-                    maxSeqByDevice[remoteDevId] = maxOf(maxSeqByDevice[remoteDevId] ?: 0L, seq)
-                    accepted = true
-                    break
-                }
-                val parsedResult = parseLinesLogged(decrypted.plaintext, file.name)
-                if (parsedResult.failedLineCount > 0) {
-                    lastCorruptName = file.name
-                    lastFailedLines = parsedResult.failedLineCount
-                    continue
-                }
-                segments.add(SourcedSyncSegment(fileName = file.name, lines = parsedResult.lines))
-                maxSeqByDevice[remoteDevId] = maxOf(maxSeqByDevice[remoteDevId] ?: 0L, seq)
-                downloadedCount++
-                accepted = true
-                break
-            }
-            if (!accepted && lastCorruptName != null) {
-                corruptFilesSkipped++
-                failedLinesCount += lastFailedLines
-                blockedDevices.add(remoteDevId)
-                corruptWarningMsg = recordCorruptSegmentAlert(lastCorruptName, lastFailedLines)
+    private fun verifyRestoreCompleteness(
+        deltaBatch: DownloadedJoinDelta,
+        restoredSeqByDevice: Map<String, Long>,
+        myDeviceId: String,
+        previousAppliedByPeer: Map<String, Long>,
+        ownUploadedSeq: Long
+    ): String? {
+        if (deltaBatch.failedReasonByDevice.isNotEmpty()) {
+            return deltaBatch.firstFailureReasonAr
+                ?: deltaBatch.failedReasonByDevice.values.firstOrNull()
+        }
+        for ((peerId, prevAppliedSeq) in previousAppliedByPeer) {
+            if (peerId == myDeviceId || prevAppliedSeq <= 0L) continue
+            val restoredSeq = restoredSeqByDevice[peerId] ?: 0L
+            if (restoredSeq < prevAppliedSeq) {
+                return "تم إلغاء إعادة المزامنة دون تغيير البيانات المحلية: الملفات المطبّقة سابقاً للجهاز ($peerId) حتى الرقم #$prevAppliedSeq لن تعود كاملة من اللقطة والملفات اللاحقة (المتاح حتى #$restoredSeq)."
             }
         }
-
-        return DownloadedJoinDelta(
-            segments = segments,
-            maxSeqByDevice = maxSeqByDevice,
-            segmentsDownloaded = downloadedCount,
-            corruptFilesSkipped = corruptFilesSkipped,
-            failedLinesCount = failedLinesCount,
-            corruptSegmentWarningAr = corruptWarningMsg,
-            clockSkewWarningAr = null
-        )
+        if (ownUploadedSeq > 0L) {
+            val ownRestoredSeq = restoredSeqByDevice[myDeviceId] ?: 0L
+            if (ownRestoredSeq < ownUploadedSeq) {
+                return "تم إلغاء إعادة المزامنة دون تغيير البيانات المحلية: ملفات هذا الجهاز ($myDeviceId) المرفوعة سابقاً حتى الرقم #$ownUploadedSeq لن تعود كاملة من اللقطة والملفات اللاحقة (المتاح حتى #$ownRestoredSeq)."
+            }
+        }
+        return null
     }
 
     private data class GapInfo(
@@ -1854,20 +1854,102 @@ class SyncEngine(
                     (meta.snapshotSeqByDevice[remoteDevId] ?: 0L) >= gap.observedPrevSeq
 
                 if (!resyncedFromSnapshot && snapCoversGap && (forceRepairNow || retries >= gapRetryThreshold)) {
-                    val backupPath = requireVerifiedSafetyBackup("pre_gap_snapshot_resync", createSafetyBackup)
-                    if (!backupPath.isNullOrBlank()) safetyBackupPath = backupPath
-
-                    val snapBytes = retryWithBackoff { transport.downloadFile(accessToken, snapId!!) }
-                    val decryptedSnap = SyncCrypto.decryptEnvelope(keyBytes, snapBytes, expectedKeyVersion = meta.keyVersion)
                     val snapFileName = DriveProtocolCodec.snapshotFileName(meta.latestSnapshotTime)
-                    val parsedSnap = parseLinesLogged(decryptedSnap.plaintext, snapFileName)
+                    val parsedSnap = try {
+                        val snapBytes = retryWithBackoff { transport.downloadFile(accessToken, snapId!!) }
+                        val decryptedSnap = SyncCrypto.decryptEnvelope(keyBytes, snapBytes, expectedKeyVersion = meta.keyVersion)
+                        parseLinesLogged(decryptedSnap.plaintext, snapFileName)
+                    } catch (e: Exception) {
+                        val reason = "تم إلغاء إعادة المزامنة دون تغيير البيانات المحلية: تعذر قراءة أو فك تشفير اللقطة السحابية ($snapFileName): ${e.message ?: e::class.java.simpleName}"
+                        missingWarningMsg = reason
+                        corruptWarningMsg = reason
+                        saveLocalSnapshotRequest(
+                            targetDeviceId = remoteDevId,
+                            missingAfterSeq = gap.expectedPrevSeq,
+                            observedSeq = gap.observedSeq,
+                            baseSnapshotFileId = snapId
+                        )
+                        logStore?.append("all", "gap_snapshot_resync_aborted", reason)
+                        db.syncDao().upsertConflict(
+                            SyncConflictEntity(
+                                id = "${SyncConflictEntity.TYPE_MISSING_SYNC_SEGMENT}:$remoteDevId",
+                                type = SyncConflictEntity.TYPE_MISSING_SYNC_SEGMENT,
+                                entityType = "device",
+                                entityId = remoteDevId,
+                                titleAr = "تعذر إصلاح المزامنة (اللقطة تالفة)",
+                                detailsAr = reason,
+                                createdAt = clock(),
+                                resolved = false
+                            )
+                        )
+                        continue
+                    }
                     if (parsedSnap.failedLineCount > 0) {
-                        corruptWarningMsg = recordCorruptSegmentAlert(snapFileName, parsedSnap.failedLineCount)
+                        val corruptMsg = recordCorruptSegmentAlert(snapFileName, parsedSnap.failedLineCount)
+                        val reason = "تم إلغاء إعادة المزامنة دون تغيير البيانات المحلية: $corruptMsg"
+                        corruptWarningMsg = corruptMsg
+                        missingWarningMsg = reason
+                        saveLocalSnapshotRequest(
+                            targetDeviceId = remoteDevId,
+                            missingAfterSeq = gap.expectedPrevSeq,
+                            observedSeq = gap.observedSeq,
+                            baseSnapshotFileId = snapId
+                        )
+                        logStore?.append("all", "gap_snapshot_resync_aborted", reason)
+                        db.syncDao().upsertConflict(
+                            SyncConflictEntity(
+                                id = "${SyncConflictEntity.TYPE_MISSING_SYNC_SEGMENT}:$remoteDevId",
+                                type = SyncConflictEntity.TYPE_MISSING_SYNC_SEGMENT,
+                                entityType = "device",
+                                entityId = remoteDevId,
+                                titleAr = "تعذر إصلاح المزامنة (اللقطة تالفة)",
+                                detailsAr = reason,
+                                createdAt = clock(),
+                                resolved = false
+                            )
+                        )
                         continue
                     }
 
-                    // Download valid post-snapshot segments (only those with seq > snapshotSeqByDevice[dev])
+                    // Download & verify ALL post-snapshot segments for ALL devices (including this device itself) BEFORE any backup/wipe
                     val deltaBatch = downloadPostSnapshotSegmentsInMemory(accessToken, meta, keyBytes)
+                    val restoredSeqByDevice = buildRestoredSeqMap(meta, deltaBatch)
+                    val previousAppliedByPeer = loadAppliedSeqMap()
+                    val ownUploadedSeq = getOwnConfirmedUploadedSeq()
+                    val abortReason = verifyRestoreCompleteness(
+                        deltaBatch = deltaBatch,
+                        restoredSeqByDevice = restoredSeqByDevice,
+                        myDeviceId = myDeviceId,
+                        previousAppliedByPeer = previousAppliedByPeer,
+                        ownUploadedSeq = ownUploadedSeq
+                    )
+                    if (abortReason != null) {
+                        corruptCount += deltaBatch.corruptFilesSkipped
+                        failedLinesCount += deltaBatch.failedLinesCount
+                        if (deltaBatch.corruptSegmentWarningAr != null) {
+                            corruptWarningMsg = deltaBatch.corruptSegmentWarningAr
+                        }
+                        missingWarningMsg = abortReason
+                        logStore?.append("all", "gap_snapshot_resync_aborted", abortReason)
+                        db.syncDao().upsertConflict(
+                            SyncConflictEntity(
+                                id = "${SyncConflictEntity.TYPE_MISSING_SYNC_SEGMENT}:$remoteDevId",
+                                type = SyncConflictEntity.TYPE_MISSING_SYNC_SEGMENT,
+                                entityType = "device",
+                                entityId = remoteDevId,
+                                titleAr = "تم إلغاء إصلاح المزامنة لعدم اكتمال الملفات",
+                                detailsAr = abortReason,
+                                createdAt = clock(),
+                                resolved = false
+                            )
+                        )
+                        continue
+                    }
+
+                    // Verified complete: take safety backup and resync preserving un-uploaded local outbox
+                    val backupPath = requireVerifiedSafetyBackup("pre_gap_snapshot_resync", createSafetyBackup)
+                    if (!backupPath.isNullOrBlank()) safetyBackupPath = backupPath
+
                     val applyRes = applier.resyncFromSnapshotPreservingLocalOutbox(
                         localDeviceId = myDeviceId,
                         snapshotLines = parsedSnap.lines,
@@ -1880,15 +1962,11 @@ class SyncEngine(
                     if (applyRes.currentUserInvalidated) userInvalidated = true
                     downloadedCount += deltaBatch.segmentsDownloaded + 1
 
-                    // Advance appliedSeq to snapshot coverage + any applied post-snapshot deltas
-                    for ((dev, covSeq) in meta.snapshotSeqByDevice) {
-                        if (dev != myDeviceId) {
-                            setAppliedSeqForDevice(dev, maxOf(getAppliedSeqForDevice(dev), covSeq))
-                        }
-                    }
-                    for ((dev, maxSeq) in deltaBatch.maxSeqByDevice) {
-                        if (dev != myDeviceId) {
-                            setAppliedSeqForDevice(dev, maxOf(getAppliedSeqForDevice(dev), maxSeq))
+                    // Set appliedSeq strictly to what was actually restored (NO maxOf with old appliedSeq!)
+                    db.syncDao().deleteStateByPrefix(KEY_APPLIED_SEQ_PREFIX)
+                    for ((dev, restoredSeq) in restoredSeqByDevice) {
+                        if (dev != myDeviceId && restoredSeq > 0L) {
+                            setAppliedSeqForDevice(dev, restoredSeq)
                         }
                     }
                     db.syncDao().deleteStateKey(retryKey)
@@ -1914,7 +1992,8 @@ class SyncEngine(
                     saveLocalSnapshotRequest(
                         targetDeviceId = remoteDevId,
                         missingAfterSeq = gap.expectedPrevSeq,
-                        observedSeq = gap.observedSeq
+                        observedSeq = gap.observedSeq,
+                        baseSnapshotFileId = meta.latestSnapshotFileId
                     )
                     val msg = "يوجد ملف مزامنة مفقود من الجهاز ($remoteDevId) بين #${gap.expectedPrevSeq} و#${gap.observedSeq} ولا توجد لقطة سحابية تغطيه حالياً. تم إرسال طلب لقطة جديدة للجهاز صاحب الملف ليُنشئها تلقائياً عند اتصاله."
                     missingWarningMsg = msg
@@ -1970,7 +2049,6 @@ class SyncEngine(
         meta: CloudStoreMeta,
         keyBytes: ByteArray
     ): DownloadedJoinDelta {
-        val myDeviceId = deviceIdProvider()
         val allLogFiles = listAllFilesWithPrefix(accessToken, DriveProtocolCodec.LOG_SEGMENT_PREFIX)
         val grouped = allLogFiles
             .mapNotNull { file ->
@@ -1985,36 +2063,107 @@ class SyncEngine(
         val segments = ArrayList<SourcedSyncSegment>()
         val maxSeqByDevice = LinkedHashMap<String, Long>()
         val blockedDevices = mutableSetOf<String>()
+        val failedReasonByDevice = LinkedHashMap<String, String>()
         val runningApplied = mutableMapOf<String, Long>()
         var downloadedCount = 0
+        var corruptFilesSkipped = 0
+        var failedLinesCount = 0
+        var corruptWarningMsg: String? = null
+        var firstFailureReason: String? = null
 
         for ((devSeqKey, duplicateFiles) in grouped) {
             val (remoteDevId, seq) = devSeqKey
             if (remoteDevId in blockedDevices) continue
-            val file = duplicateFiles.first().first
-            val rawBytes = retryWithBackoff { transport.downloadFile(accessToken, file.id) }
-            val decrypted = runCatching {
-                SyncCrypto.decryptEnvelope(keyBytes, rawBytes, expectedKeyVersion = meta.keyVersion)
-            }.getOrNull() ?: run {
-                blockedDevices.add(remoteDevId)
-                continue
-            }
-            if (decrypted.header.deviceId != remoteDevId) continue
-            val parsed = parseLinesLogged(decrypted.plaintext, file.name)
-            if (parsed.failedLineCount > 0) {
-                blockedDevices.add(remoteDevId)
-                continue
-            }
-            val prevSeq = decrypted.header.previousSeq
-            if (prevSeq != null) {
-                val expectedPrev = maxOf(runningApplied[remoteDevId] ?: 0L, meta.snapshotSeqByDevice[remoteDevId] ?: 0L)
-                if (prevSeq > expectedPrev) {
-                    blockedDevices.add(remoteDevId)
+
+            val expectedPrev = maxOf(runningApplied[remoteDevId] ?: 0L, meta.snapshotSeqByDevice[remoteDevId] ?: 0L)
+            var chosenFile: DriveSyncFile? = null
+            var chosenLines: List<SyncLogLine>? = null
+            var lastCorruptName: String? = null
+            var lastFailedLines = 0
+            var lastFailureDetail: String? = null
+            var sawGapPrevSeq: Long? = null
+
+            // Try EVERY duplicate copy for (deviceId, seq), never just duplicateFiles.first()
+            for ((file, _, _) in duplicateFiles) {
+                val rawBytes = try {
+                    retryWithBackoff { transport.downloadFile(accessToken, file.id) }
+                } catch (e: Exception) {
+                    lastCorruptName = file.name
+                    lastFailedLines = 1
+                    lastFailureDetail = "تعذر تحميل الملف (${file.name}): ${e.message ?: e::class.java.simpleName}"
                     continue
                 }
+                val decrypted = try {
+                    SyncCrypto.decryptEnvelope(keyBytes, rawBytes, expectedKeyVersion = meta.keyVersion)
+                } catch (e: WrongKeyVersionException) {
+                    if (e.envelopeKeyVersion < meta.keyVersion) {
+                        lastCorruptName = file.name
+                        lastFailedLines = 1
+                        lastFailureDetail = "الملف (${file.name}) مشفّر بمفتاح قديم (v${e.envelopeKeyVersion}) وغير مغطّى باللقطة الحالية"
+                        continue
+                    }
+                    throw e
+                } catch (e: CorruptEnvelopeException) {
+                    lastCorruptName = file.name
+                    lastFailedLines = 1
+                    lastFailureDetail = "ملف تالف أو غير مكتمل (${file.name}): ${e.message}"
+                    continue
+                } catch (e: DecryptionFailedException) {
+                    lastCorruptName = file.name
+                    lastFailedLines = 1
+                    lastFailureDetail = "تعذر فك تشفير الملف (${file.name})"
+                    continue
+                }
+                if (decrypted.header.deviceId != remoteDevId) {
+                    lastCorruptName = file.name
+                    lastFailedLines = 1
+                    lastFailureDetail = "عدم تطابق معرّف الجهاز داخل الملف (${file.name})"
+                    continue
+                }
+                val parsed = parseLinesLogged(decrypted.plaintext, file.name)
+                if (parsed.failedLineCount > 0) {
+                    lastCorruptName = file.name
+                    lastFailedLines = parsed.failedLineCount
+                    lastFailureDetail = "يحتوي الملف (${file.name}) على ${parsed.failedLineCount} سطر تالف"
+                    continue
+                }
+                val prevSeq = decrypted.header.previousSeq
+                if (prevSeq != null && prevSeq > expectedPrev) {
+                    sawGapPrevSeq = prevSeq
+                    lastCorruptName = file.name
+                    lastFailureDetail = "يوجد ملف مفقود للجهاز ($remoteDevId) بين #$expectedPrev و#$seq (الملف يطلب #$prevSeq)"
+                    continue
+                }
+                if (prevSeq == null && seq > expectedPrev + 1L) {
+                    sawGapPrevSeq = seq - 1L
+                    lastCorruptName = file.name
+                    lastFailureDetail = "يوجد ملف مفقود للجهاز ($remoteDevId) بين #$expectedPrev و#$seq"
+                    continue
+                }
+                chosenFile = file
+                chosenLines = parsed.lines
+                break
             }
+
+            if (chosenFile == null || chosenLines == null) {
+                blockedDevices.add(remoteDevId)
+                val reason = if (sawGapPrevSeq != null) {
+                    "تم إلغاء إعادة المزامنة دون تغيير البيانات المحلية: ${lastFailureDetail ?: "فجوة في ملفات الجهاز ($remoteDevId) بعد #$expectedPrev"}"
+                } else {
+                    corruptFilesSkipped++
+                    failedLinesCount += lastFailedLines
+                    if (lastCorruptName != null) {
+                        corruptWarningMsg = recordCorruptSegmentAlert(lastCorruptName, lastFailedLines)
+                    }
+                    "تم إلغاء إعادة المزامنة دون تغيير البيانات المحلية: تعذّر التحقق من كل نسخ الملف (${lastCorruptName ?: "$remoteDevId#$seq"}): ${lastFailureDetail ?: "ملف غير صالح"}"
+                }
+                failedReasonByDevice[remoteDevId] = reason
+                if (firstFailureReason == null) firstFailureReason = reason
+                continue
+            }
+
             runningApplied[remoteDevId] = maxOf(runningApplied[remoteDevId] ?: 0L, seq)
-            segments.add(SourcedSyncSegment(fileName = file.name, lines = parsed.lines))
+            segments.add(SourcedSyncSegment(fileName = chosenFile.name, lines = chosenLines))
             maxSeqByDevice[remoteDevId] = maxOf(maxSeqByDevice[remoteDevId] ?: 0L, seq)
             downloadedCount++
         }
@@ -2023,10 +2172,12 @@ class SyncEngine(
             segments = segments,
             maxSeqByDevice = maxSeqByDevice,
             segmentsDownloaded = downloadedCount,
-            corruptFilesSkipped = 0,
-            failedLinesCount = 0,
-            corruptSegmentWarningAr = null,
-            clockSkewWarningAr = null
+            corruptFilesSkipped = corruptFilesSkipped,
+            failedLinesCount = failedLinesCount,
+            corruptSegmentWarningAr = corruptWarningMsg,
+            clockSkewWarningAr = null,
+            failedReasonByDevice = failedReasonByDevice,
+            firstFailureReasonAr = firstFailureReason
         )
     }
 
@@ -2771,7 +2922,9 @@ class SyncEngine(
                     targetDeviceId = targetId,
                     missingAfterSeq = o.optLong("missingAfterSeq", 0L),
                     observedSeq = o.optLong("observedSeq", 0L),
-                    requestedAt = o.optLong("requestedAt", 0L)
+                    requestedAt = o.optLong("requestedAt", 0L),
+                    requestSeq = o.optLong("requestSeq", 0L),
+                    baseSnapshotFileId = o.optString("baseSnapshotFileId", "").takeIf { it.isNotBlank() }
                 )
             }.getOrNull() ?: continue
             if (parsed.targetDeviceId.isNotBlank()) out[parsed.targetDeviceId] = parsed
@@ -2782,25 +2935,37 @@ class SyncEngine(
     private suspend fun saveLocalSnapshotRequest(
         targetDeviceId: String,
         missingAfterSeq: Long,
-        observedSeq: Long
+        observedSeq: Long,
+        baseSnapshotFileId: String? = null
     ) {
         val key = "$KEY_SNAPSHOT_REQ_PREFIX$targetDeviceId"
         val existing = db.syncDao().getStateValue(key)?.let { raw ->
             runCatching { JSONObject(raw) }.getOrNull()
         }
-        val keepRequestedAt = if (existing != null &&
+        val normalizedBaseSnap = baseSnapshotFileId?.takeIf { it.isNotBlank() }
+        val sameRequest = existing != null &&
             existing.optLong("observedSeq", -1L) == observedSeq &&
-            existing.optLong("missingAfterSeq", -1L) == missingAfterSeq
-        ) {
-            existing.optLong("requestedAt", clock())
+            existing.optLong("missingAfterSeq", -1L) == missingAfterSeq &&
+            existing.optString("baseSnapshotFileId", "").takeIf { it.isNotBlank() } == normalizedBaseSnap
+        val keepRequestedAt = if (sameRequest) {
+            existing!!.optLong("requestedAt", clock())
         } else {
             clock()
+        }
+        val nextRequestSeq = if (sameRequest) {
+            existing!!.optLong("requestSeq", 1L).coerceAtLeast(1L)
+        } else {
+            (existing?.optLong("requestSeq", 0L) ?: 0L) + 1L
         }
         val json = JSONObject().apply {
             put("targetDeviceId", targetDeviceId)
             put("missingAfterSeq", missingAfterSeq)
             put("observedSeq", observedSeq)
             put("requestedAt", keepRequestedAt)
+            put("requestSeq", nextRequestSeq)
+            if (normalizedBaseSnap != null) {
+                put("baseSnapshotFileId", normalizedBaseSnap)
+            }
         }.toString()
         db.syncDao().putState(SyncStateEntity(key, json))
     }
@@ -2991,9 +3156,12 @@ class SyncEngine(
                 }
             } else {
                 val neededPrev = maxOf(req.missingAfterSeq, req.observedSeq - 1L)
+                val snapshotChanged = req.baseSnapshotFileId.isNullOrBlank() ||
+                    remoteMeta?.latestSnapshotFileId != req.baseSnapshotFileId
                 val covered = remoteMeta != null &&
                     !remoteMeta.latestSnapshotFileId.isNullOrBlank() &&
-                    (remoteMeta.snapshotSeqByDevice[devId] ?: 0L) >= neededPrev
+                    (remoteMeta.snapshotSeqByDevice[devId] ?: 0L) >= neededPrev &&
+                    snapshotChanged
                 if (covered) readyCount++ else waitingCount++
             }
         }
