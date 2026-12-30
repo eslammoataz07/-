@@ -1,16 +1,24 @@
 package com.example.cloud
 
 import android.util.Base64
+import androidx.room.withTransaction
 import com.example.data.local.AppDatabase
 import com.example.data.model.SyncConflictEntity
 import com.example.data.model.SyncStateEntity
 import com.example.data.model.UserEntity
+import com.example.util.UnitPolicy
+import com.example.util.round2
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
 
 data class SyncProgress(
     val currentTableName: String = "",
@@ -28,6 +36,7 @@ data class SyncCycleReport(
     val corruptFilesSkipped: Int = 0,
     val failedLinesCount: Int = 0,
     val corruptSegmentWarningAr: String? = null,
+    val missingSegmentWarningAr: String? = null,
     val snapshotCreated: Boolean = false,
     val segmentsGarbageCollected: Int = 0,
     val clockSkewWarningAr: String? = null,
@@ -84,7 +93,8 @@ class SyncEngine(
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val retryBaseDelayMs: Long = DEFAULT_RETRY_BASE_DELAY_MS,
     private val snapshotIntervalSegments: Int = DEFAULT_SNAPSHOT_INTERVAL_SEGMENTS,
-    private val defaultSafetyBackupCreator: (suspend (reasonTag: String) -> String?)? = null
+    private val defaultSafetyBackupCreator: (suspend (reasonTag: String) -> String?)? = null,
+    private val gapRetryThreshold: Int = DEFAULT_GAP_RETRY_THRESHOLD
 ) {
     val applier = SyncLocalApplier(
         db = db,
@@ -287,7 +297,8 @@ class SyncEngine(
             keyVersion = 1,
             latestSnapshotFileId = snapshotFile.id,
             latestSnapshotTime = now,
-            latestSnapshotHlc = snapHlc
+            latestSnapshotHlc = snapHlc,
+            snapshotSeqByDevice = mapOf(myDeviceId to 0L)
         )
         retryWithBackoff {
             transport.uploadFile(
@@ -310,12 +321,17 @@ class SyncEngine(
             lastAppliedSeqByDevice = emptyMap(),
             lastUploadedSeq = 0L,
             lastSeenAt = now,
-            keyVersion = 1
+            keyVersion = 1,
+            pendingOutboxCount = 0,
+            reconnectBaseSeq = 0L,
+            paritySummary = computeLocalParitySummary()
         )
         uploadDeviceState(accessToken, keyBytes, 1, devState, existingFileId = null)
 
         db.syncDao().deleteAllOutbox()
+        db.syncDao().deleteStateKey(SyncStateEntity.KEY_PENDING_UPLOAD_SEGMENT)
         db.syncDao().putStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ, 0L)
+        db.syncDao().putStateLong(SyncStateEntity.KEY_LAST_RECONNECT_BASE_SEQ, 0L)
         db.syncDao().putStateLong(KEY_SEGMENTS_SINCE_SNAPSHOT, 0L)
         val startToken = retryWithBackoff { transport.getStartPageToken(accessToken) }
         db.syncDao().putState(SyncStateEntity(SyncStateEntity.KEY_DRIVE_START_PAGE_TOKEN, startToken))
@@ -437,12 +453,18 @@ class SyncEngine(
                 val myIndex = registration.assignedDeviceIndex
                 val myRegAt = registration.registeredAt
 
+                val prevLocalSegSeq = db.syncDao().getStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ, 0L)
                 val resumeSegmentSeq = resolveMaxLocalSegmentSeq(
                     accessToken = accessToken,
                     meta = meta,
                     keyBytes = derivedKey,
                     myDeviceId = myDeviceId
                 )
+                val newReconnectBaseSeq = if (resumeSegmentSeq > prevLocalSegSeq) {
+                    maxOf(db.syncDao().getStateLong(SyncStateEntity.KEY_LAST_RECONNECT_BASE_SEQ, 0L), resumeSegmentSeq)
+                } else {
+                    db.syncDao().getStateLong(SyncStateEntity.KEY_LAST_RECONNECT_BASE_SEQ, 0L)
+                }
 
                 if (effectiveChoice == InitialSyncChoice.USE_CLOUD) {
                     onProgress?.invoke(SyncProgress(phaseLabelAr = "تطبيق بيانات السحابة وإعادة حساب الأرصدة...", completedSteps = 4, totalSteps = 5))
@@ -467,7 +489,9 @@ class SyncEngine(
                         setAppliedSeqForDevice(devId, seq)
                     }
                     db.syncDao().putState(SyncStateEntity(SyncStateEntity.KEY_HLC_LAST, hlc.current().encode()))
+                    db.syncDao().deleteStateKey(SyncStateEntity.KEY_PENDING_UPLOAD_SEGMENT)
                     db.syncDao().putStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ, resumeSegmentSeq)
+                    db.syncDao().putStateLong(SyncStateEntity.KEY_LAST_RECONNECT_BASE_SEQ, newReconnectBaseSeq)
 
                     val myState = RemoteDeviceState(
                         deviceId = myDeviceId,
@@ -481,7 +505,10 @@ class SyncEngine(
                         lastAppliedSeqByDevice = loadAppliedSeqMap(),
                         lastUploadedSeq = resumeSegmentSeq,
                         lastSeenAt = clock(),
-                        keyVersion = meta.keyVersion
+                        keyVersion = meta.keyVersion,
+                        pendingOutboxCount = db.syncDao().countPendingOutbox(),
+                        reconnectBaseSeq = newReconnectBaseSeq,
+                        paritySummary = computeLocalParitySummary()
                     )
                     val existingStateFile = findFileByExactName(accessToken, DriveProtocolCodec.deviceStateFileName(myDeviceId))
                     uploadDeviceState(accessToken, derivedKey, meta.keyVersion, myState, existingStateFile?.id)
@@ -566,7 +593,8 @@ class SyncEngine(
                         protocolVersion = if (joiningLegacyUpgradable) maxSupportedProtocolVersion else meta.protocolVersion,
                         latestSnapshotFileId = newSnapFile.id,
                         latestSnapshotTime = now,
-                        latestSnapshotHlc = snapHlc
+                        latestSnapshotHlc = snapHlc,
+                        snapshotSeqByDevice = mapOf(myDeviceId to resumeSegmentSeq)
                     )
                     retryWithBackoff {
                         transport.uploadFile(
@@ -586,7 +614,9 @@ class SyncEngine(
                     }
 
                     db.syncDao().deleteAllOutbox()
+                    db.syncDao().deleteStateKey(SyncStateEntity.KEY_PENDING_UPLOAD_SEGMENT)
                     db.syncDao().putStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ, resumeSegmentSeq)
+                    db.syncDao().putStateLong(SyncStateEntity.KEY_LAST_RECONNECT_BASE_SEQ, newReconnectBaseSeq)
                     db.syncDao().putStateLong(KEY_SEGMENTS_SINCE_SNAPSHOT, 0L)
 
                     val myState = RemoteDeviceState(
@@ -601,7 +631,10 @@ class SyncEngine(
                         lastAppliedSeqByDevice = emptyMap(),
                         lastUploadedSeq = resumeSegmentSeq,
                         lastSeenAt = clock(),
-                        keyVersion = meta.keyVersion
+                        keyVersion = meta.keyVersion,
+                        pendingOutboxCount = 0,
+                        reconnectBaseSeq = newReconnectBaseSeq,
+                        paritySummary = computeLocalParitySummary()
                     )
                     val existingStateFile = findFileByExactName(accessToken, DriveProtocolCodec.deviceStateFileName(myDeviceId))
                     uploadDeviceState(accessToken, derivedKey, meta.keyVersion, myState, existingStateFile?.id)
@@ -747,7 +780,8 @@ class SyncEngine(
                     keyVersion = newKeyVersion,
                     latestSnapshotFileId = snapFile.id,
                     latestSnapshotTime = now,
-                    latestSnapshotHlc = snapHlc
+                    latestSnapshotHlc = snapHlc,
+                    snapshotSeqByDevice = computeSnapshotSeqCoverage(meta, myDeviceId)
                 )
                 retryWithBackoff {
                     transport.uploadFile(
@@ -779,7 +813,10 @@ class SyncEngine(
                     lastAppliedSeqByDevice = loadAppliedSeqMap(),
                     lastUploadedSeq = db.syncDao().getStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ, 0L),
                     lastSeenAt = now,
-                    keyVersion = newKeyVersion
+                    keyVersion = newKeyVersion,
+                    pendingOutboxCount = db.syncDao().countPendingOutbox(),
+                    reconnectBaseSeq = db.syncDao().getStateLong(SyncStateEntity.KEY_LAST_RECONNECT_BASE_SEQ, 0L),
+                    paritySummary = computeLocalParitySummary()
                 )
                 val existingStateFile = findFileByExactName(accessToken, DriveProtocolCodec.deviceStateFileName(myDeviceId))
                 uploadDeviceState(accessToken, newKey, newKeyVersion, devState, existingStateFile?.id)
@@ -934,7 +971,10 @@ class SyncEngine(
                     lastAppliedSeqByDevice = loadAppliedSeqMap(),
                     lastUploadedSeq = myUploadedSeq,
                     lastSeenAt = clock(),
-                    keyVersion = meta.keyVersion
+                    keyVersion = meta.keyVersion,
+                    pendingOutboxCount = db.syncDao().countPendingOutbox(),
+                    reconnectBaseSeq = db.syncDao().getStateLong(SyncStateEntity.KEY_LAST_RECONNECT_BASE_SEQ, 0L),
+                    paritySummary = computeLocalParitySummary()
                 )
                 val existingStateFile = findFileByExactName(accessToken, DriveProtocolCodec.deviceStateFileName(myDeviceId))
                 uploadDeviceState(accessToken, keyBytes, meta.keyVersion, myState, existingStateFile?.id)
@@ -995,6 +1035,7 @@ class SyncEngine(
                     corruptFilesSkipped = pullRes.corruptFilesSkipped,
                     failedLinesCount = pullRes.failedLinesCount,
                     corruptSegmentWarningAr = pullRes.corruptSegmentWarningAr,
+                    missingSegmentWarningAr = pullRes.missingSegmentWarningAr,
                     snapshotCreated = snapshotCreated,
                     segmentsGarbageCollected = gcCount,
                     clockSkewWarningAr = pullRes.clockSkewWarningAr,
@@ -1258,6 +1299,7 @@ class SyncEngine(
         val corruptFilesSkipped: Int,
         val failedLinesCount: Int,
         val corruptSegmentWarningAr: String?,
+        val missingSegmentWarningAr: String? = null,
         val clockSkewWarningAr: String?,
         val currentUserInvalidated: Boolean,
         val safetyBackupPath: String? = null
@@ -1402,13 +1444,14 @@ class SyncEngine(
     ): DownloadedJoinDelta {
         val myDeviceId = deviceIdProvider()
         val allLogFiles = listAllFilesWithPrefix(accessToken, DriveProtocolCodec.LOG_SEGMENT_PREFIX)
-        val candidates = allLogFiles
+        val grouped = allLogFiles
             .mapNotNull { file ->
                 val parsed = DriveProtocolCodec.parseLogSegmentName(file.name) ?: return@mapNotNull null
                 if (parsed.deviceId == myDeviceId) return@mapNotNull null
                 Triple(file, parsed.deviceId, parsed.seq)
             }
-            .sortedWith(compareBy<Triple<DriveSyncFile, String, Long>>({ it.second }, { it.third }))
+            .sortedWith(compareBy<Triple<DriveSyncFile, String, Long>>({ it.second }, { it.third }, { it.first.id }))
+            .groupBy { it.second to it.third }
 
         val segments = ArrayList<SourcedSyncSegment>()
         val maxSeqByDevice = LinkedHashMap<String, Long>()
@@ -1418,33 +1461,47 @@ class SyncEngine(
         var failedLinesCount = 0
         var corruptWarningMsg: String? = null
 
-        for ((file, remoteDevId, seq) in candidates) {
+        for ((devSeqKey, duplicateFiles) in grouped) {
+            val (remoteDevId, seq) = devSeqKey
             if (remoteDevId in blockedDevices) continue
-            val rawBytes = retryWithBackoff { transport.downloadFile(accessToken, file.id) }
-            val decrypted = try {
-                SyncCrypto.decryptEnvelope(keyBytes, rawBytes, expectedKeyVersion = meta.keyVersion)
-            } catch (e: WrongKeyVersionException) {
-                if (e.envelopeKeyVersion < meta.keyVersion) {
+            var accepted = false
+            var lastCorruptName: String? = null
+            var lastFailedLines = 0
+            for ((file, _, _) in duplicateFiles) {
+                val rawBytes = retryWithBackoff { transport.downloadFile(accessToken, file.id) }
+                val decrypted = try {
+                    SyncCrypto.decryptEnvelope(keyBytes, rawBytes, expectedKeyVersion = meta.keyVersion)
+                } catch (e: WrongKeyVersionException) {
+                    if (e.envelopeKeyVersion < meta.keyVersion) {
+                        maxSeqByDevice[remoteDevId] = maxOf(maxSeqByDevice[remoteDevId] ?: 0L, seq)
+                        accepted = true
+                        break
+                    }
+                    throw e
+                }
+                if (decrypted.header.deviceId != remoteDevId) {
                     maxSeqByDevice[remoteDevId] = maxOf(maxSeqByDevice[remoteDevId] ?: 0L, seq)
+                    accepted = true
+                    break
+                }
+                val parsedResult = parseLinesLogged(decrypted.plaintext, file.name)
+                if (parsedResult.failedLineCount > 0) {
+                    lastCorruptName = file.name
+                    lastFailedLines = parsedResult.failedLineCount
                     continue
                 }
-                throw e
-            }
-            if (decrypted.header.deviceId != remoteDevId) {
+                segments.add(SourcedSyncSegment(fileName = file.name, lines = parsedResult.lines))
                 maxSeqByDevice[remoteDevId] = maxOf(maxSeqByDevice[remoteDevId] ?: 0L, seq)
-                continue
+                downloadedCount++
+                accepted = true
+                break
             }
-            val parsedResult = parseLinesLogged(decrypted.plaintext, file.name)
-            if (parsedResult.failedLineCount > 0) {
+            if (!accepted && lastCorruptName != null) {
                 corruptFilesSkipped++
-                failedLinesCount += parsedResult.failedLineCount
+                failedLinesCount += lastFailedLines
                 blockedDevices.add(remoteDevId)
-                corruptWarningMsg = recordCorruptSegmentAlert(file.name, parsedResult.failedLineCount)
-                continue
+                corruptWarningMsg = recordCorruptSegmentAlert(lastCorruptName, lastFailedLines)
             }
-            segments.add(SourcedSyncSegment(fileName = file.name, lines = parsedResult.lines))
-            maxSeqByDevice[remoteDevId] = maxOf(maxSeqByDevice[remoteDevId] ?: 0L, seq)
-            downloadedCount++
         }
 
         return DownloadedJoinDelta(
@@ -1458,6 +1515,26 @@ class SyncEngine(
         )
     }
 
+    private data class GapInfo(
+        val expectedPrevSeq: Long,
+        val observedSeq: Long,
+        val observedPrevSeq: Long
+    )
+
+    private suspend fun fetchPeerReconnectBaseSeq(
+        accessToken: String,
+        remoteDevId: String,
+        keyBytes: ByteArray,
+        keyVersion: Int
+    ): Long {
+        val stateFile = findFileByExactName(accessToken, DriveProtocolCodec.deviceStateFileName(remoteDevId)) ?: return 0L
+        return runCatching {
+            val bytes = retryWithBackoff { transport.downloadFile(accessToken, stateFile.id) }
+            val dec = SyncCrypto.decryptEnvelope(keyBytes, bytes, expectedKeyVersion = keyVersion)
+            DriveProtocolCodec.decodeRemoteDeviceState(dec.plaintext).reconnectBaseSeq
+        }.getOrDefault(0L)
+    }
+
     private suspend fun pullNewSegmentsInternal(
         accessToken: String,
         meta: CloudStoreMeta,
@@ -1467,7 +1544,7 @@ class SyncEngine(
         val myDeviceId = deviceIdProvider()
         val allLogFiles = listAllFilesWithPrefix(accessToken, DriveProtocolCodec.LOG_SEGMENT_PREFIX)
 
-        val candidates = allLogFiles
+        val grouped = allLogFiles
             .mapNotNull { file ->
                 val parsed = DriveProtocolCodec.parseLogSegmentName(file.name) ?: return@mapNotNull null
                 if (parsed.deviceId == myDeviceId) return@mapNotNull null
@@ -1475,68 +1552,131 @@ class SyncEngine(
                 if (parsed.seq <= appliedSeq) return@mapNotNull null
                 Triple(file, parsed.deviceId, parsed.seq)
             }
-            .sortedWith(compareBy<Triple<DriveSyncFile, String, Long>>({ it.second }, { it.third }))
+            .sortedWith(compareBy<Triple<DriveSyncFile, String, Long>>({ it.second }, { it.third }, { it.first.id }))
+            .groupBy { it.second to it.third }
 
         var totalPulled = 0
         var downloadedCount = 0
         var corruptCount = 0
         var failedLinesCount = 0
         var corruptWarningMsg: String? = null
+        var missingWarningMsg: String? = null
         var clockSkewMsg: String? = null
         var userInvalidated = false
         val totalAffected = AffectedEntities()
         val blockedDevices = mutableSetOf<String>()
-        val preparedSegments = ArrayList<PreparedPullSegment>(candidates.size)
+        val gappedDevices = LinkedHashMap<String, GapInfo>()
+        val runningAppliedSeq = mutableMapOf<String, Long>()
+        val peerReconnectCache = mutableMapOf<String, Long>()
+        val preparedSegments = ArrayList<PreparedPullSegment>(grouped.size)
         val skippedSeqUpdates = ArrayList<Pair<String, Long>>()
 
-        // Phase 1: Download & decrypt candidate segments in memory to inspect delete volume BEFORE touching local DB
-        for ((file, remoteDevId, seq) in candidates) {
+        // Phase 1: Download & decrypt candidate segments in memory (deduplicated by (deviceId, seq)),
+        // checking previousSeq chaining before applying anything.
+        for ((devSeqKey, duplicateFiles) in grouped) {
+            val (remoteDevId, seq) = devSeqKey
             if (remoteDevId in blockedDevices) {
                 continue
             }
-            val rawBytes = retryWithBackoff { transport.downloadFile(accessToken, file.id) }
-            val decrypted = try {
-                SyncCrypto.decryptEnvelope(keyBytes, rawBytes, expectedKeyVersion = meta.keyVersion)
-            } catch (e: WrongKeyVersionException) {
-                if (e.envelopeKeyVersion < meta.keyVersion) {
-                    skippedSeqUpdates.add(remoteDevId to seq)
+
+            var chosenFile: DriveSyncFile? = null
+            var chosenDecrypted: SyncCrypto.DecryptedEnvelope? = null
+            var chosenLines: List<SyncLogLine>? = null
+            var skippedOldOrSpoofed = false
+            var lastCorruptFileName: String? = null
+            var lastCorruptErrMsg: String? = null
+            var lastFailedLines = 0
+
+            for ((file, _, _) in duplicateFiles) {
+                val rawBytes = retryWithBackoff { transport.downloadFile(accessToken, file.id) }
+                val decrypted = try {
+                    SyncCrypto.decryptEnvelope(keyBytes, rawBytes, expectedKeyVersion = meta.keyVersion)
+                } catch (e: WrongKeyVersionException) {
+                    if (e.envelopeKeyVersion < meta.keyVersion) {
+                        skippedSeqUpdates.add(remoteDevId to seq)
+                        runningAppliedSeq[remoteDevId] = maxOf(runningAppliedSeq[remoteDevId] ?: getAppliedSeqForDevice(remoteDevId), seq)
+                        skippedOldOrSpoofed = true
+                        break
+                    }
+                    throw e
+                } catch (e: CorruptEnvelopeException) {
+                    lastCorruptFileName = file.name
+                    lastCorruptErrMsg = "تجاهل ملف غير مكتمل/تالف (${file.name}): ${e.message}"
+                    lastFailedLines = 1
+                    continue
+                } catch (e: DecryptionFailedException) {
+                    lastCorruptFileName = file.name
+                    lastCorruptErrMsg = "تعذر فك تشفير الملف (${file.name}) وستتم إعادة المحاولة لاحقاً"
+                    lastFailedLines = 1
                     continue
                 }
-                throw e
-            } catch (e: CorruptEnvelopeException) {
+
+                if (decrypted.header.deviceId != remoteDevId) {
+                    corruptCount++
+                    skippedSeqUpdates.add(remoteDevId to seq)
+                    runningAppliedSeq[remoteDevId] = maxOf(runningAppliedSeq[remoteDevId] ?: getAppliedSeqForDevice(remoteDevId), seq)
+                    skippedOldOrSpoofed = true
+                    break
+                }
+
+                val parsedResult = parseLinesLogged(decrypted.plaintext, file.name)
+                if (parsedResult.failedLineCount > 0) {
+                    lastCorruptFileName = file.name
+                    lastCorruptErrMsg = null
+                    lastFailedLines = parsedResult.failedLineCount
+                    continue
+                }
+
+                chosenFile = file
+                chosenDecrypted = decrypted
+                chosenLines = parsedResult.lines
+                break
+            }
+
+            if (skippedOldOrSpoofed) continue
+
+            if (chosenFile == null || chosenDecrypted == null || chosenLines == null) {
                 corruptCount++
+                failedLinesCount += if (lastCorruptErrMsg != null) 0 else lastFailedLines
                 blockedDevices.add(remoteDevId)
-                logStore?.append("all", "corrupt_segment_skipped", "تجاهل ملف غير مكتمل/تالف (${file.name}): ${e.message}")
-                corruptWarningMsg = recordCorruptSegmentAlert(file.name, 1)
-                continue
-            } catch (e: DecryptionFailedException) {
-                corruptCount++
-                blockedDevices.add(remoteDevId)
-                logStore?.append("all", "corrupt_segment_skipped", "تعذر فك تشفير الملف (${file.name}) وستتم إعادة المحاولة لاحقاً")
-                corruptWarningMsg = recordCorruptSegmentAlert(file.name, 1)
+                if (lastCorruptFileName != null) {
+                    if (lastCorruptErrMsg != null) {
+                        logStore?.append("all", "corrupt_segment_skipped", lastCorruptErrMsg)
+                    }
+                    corruptWarningMsg = recordCorruptSegmentAlert(lastCorruptFileName, lastFailedLines)
+                }
                 continue
             }
 
-            if (decrypted.header.deviceId != remoteDevId) {
-                corruptCount++
-                skippedSeqUpdates.add(remoteDevId to seq)
-                continue
+            // Check previousSeq chaining for new segments (legacy files with previousSeq == null stay accepted)
+            val prevSeq = chosenDecrypted.header.previousSeq
+            if (prevSeq != null) {
+                val baseApplied = runningAppliedSeq[remoteDevId] ?: getAppliedSeqForDevice(remoteDevId)
+                var expectedPrev = baseApplied
+                if (prevSeq > expectedPrev) {
+                    val reconnectBase = peerReconnectCache.getOrPut(remoteDevId) {
+                        fetchPeerReconnectBaseSeq(accessToken, remoteDevId, keyBytes, meta.keyVersion)
+                    }
+                    expectedPrev = maxOf(expectedPrev, reconnectBase)
+                }
+                if (prevSeq > expectedPrev) {
+                    // Missing segment gap detected: block this device and do NOT apply this or subsequent segments!
+                    // If a Drive snapshot covers the gap, Phase 4 will resync from it after retries and a safety backup.
+                    blockedDevices.add(remoteDevId)
+                    gappedDevices[remoteDevId] = GapInfo(
+                        expectedPrevSeq = expectedPrev,
+                        observedSeq = seq,
+                        observedPrevSeq = prevSeq
+                    )
+                    continue
+                }
             }
 
-            val parsedResult = parseLinesLogged(decrypted.plaintext, file.name)
-            if (parsedResult.failedLineCount > 0) {
-                corruptCount++
-                failedLinesCount += parsedResult.failedLineCount
-                blockedDevices.add(remoteDevId)
-                corruptWarningMsg = recordCorruptSegmentAlert(file.name, parsedResult.failedLineCount)
-                continue
-            }
-
-            preparedSegments.add(PreparedPullSegment(file, remoteDevId, seq, parsedResult.lines))
+            runningAppliedSeq[remoteDevId] = maxOf(runningAppliedSeq[remoteDevId] ?: getAppliedSeqForDevice(remoteDevId), seq)
+            preparedSegments.add(PreparedPullSegment(chosenFile, remoteDevId, seq, chosenLines))
         }
 
         // Phase 2: If this batch contains a large number of DELETE operations, create & verify a local safety backup FIRST.
-        // If safety backup fails, ABORT immediately without applying a single remote delete or advancing appliedSeq!
         val incomingDeleteCount = preparedSegments.sumOf { seg ->
             seg.lines.count { line ->
                 line.deviceId == seg.remoteDevId &&
@@ -1544,18 +1684,19 @@ class SyncEngine(
                     SyncTableRegistry.BY_TABLE_NAME[line.table] != null
             }
         }
-        val safetyBackupPath: String? = if (incomingDeleteCount >= LARGE_DELETE_BATCH_THRESHOLD) {
+        var safetyBackupPath: String? = if (incomingDeleteCount >= LARGE_DELETE_BATCH_THRESHOLD) {
             requireVerifiedSafetyBackup("pre_large_delete_sync", createSafetyBackup)
         } else {
             null
         }
 
-        // Phase 3: Commit skipped old/spoofed sequence markers and apply validated segments
+        // Phase 3: Commit skipped old/spoofed sequence markers and apply validated segments (for non-gapped/earlier seqs)
         for ((devId, seq) in skippedSeqUpdates) {
             setAppliedSeqForDevice(devId, seq)
         }
 
         val deviceIndexMap = meta.devices.associate { it.deviceId to it.deviceIndex }
+        val appliedCleanDevices = mutableSetOf<String>()
         for (seg in preparedSegments) {
             for (line in seg.lines) {
                 if (line.deviceId != seg.remoteDevId) continue
@@ -1594,6 +1735,7 @@ class SyncEngine(
                 setAppliedSeqForDevice(seg.remoteDevId, seg.seq)
                 db.syncDao().resolveConflict("${SyncConflictEntity.TYPE_CORRUPT_SYNC_SEGMENT}:${seg.file.name}")
             }
+            appliedCleanDevices.add(seg.remoteDevId)
             totalPulled += applyRes.appliedCount
             if (applyRes.currentUserInvalidated) userInvalidated = true
             totalAffected.productIds.addAll(applyRes.affected.productIds)
@@ -1607,15 +1749,177 @@ class SyncEngine(
             downloadedCount++
         }
 
+        // Clear gap retries & auto-resolve missing-segment alerts ONLY for devices that synced without a gap
+        for (devId in appliedCleanDevices) {
+            if (devId !in gappedDevices) {
+                db.syncDao().deleteStateKey("$KEY_GAP_RETRY_PREFIX$devId")
+                db.syncDao().resolveConflict("${SyncConflictEntity.TYPE_MISSING_SYNC_SEGMENT}:$devId")
+            }
+        }
+
+        // Phase 4: Handle any detected missing-segment gaps (retry, or snapshot resync after safety backup preserving un-uploaded local outbox)
+        if (gappedDevices.isNotEmpty()) {
+            var resyncedFromSnapshot = false
+            for ((remoteDevId, gap) in gappedDevices) {
+                val retryKey = "$KEY_GAP_RETRY_PREFIX$remoteDevId"
+                val retries = db.syncDao().getStateLong(retryKey, 0L) + 1L
+                db.syncDao().putStateLong(retryKey, retries)
+
+                val snapId = meta.latestSnapshotFileId
+                val snapCoversGap = !snapId.isNullOrBlank() &&
+                    (meta.snapshotSeqByDevice[remoteDevId] ?: 0L) >= gap.observedPrevSeq
+
+                if (!resyncedFromSnapshot && retries >= gapRetryThreshold && snapCoversGap) {
+                    val backupPath = requireVerifiedSafetyBackup("pre_gap_snapshot_resync", createSafetyBackup)
+                    if (!backupPath.isNullOrBlank()) safetyBackupPath = backupPath
+
+                    val snapBytes = retryWithBackoff { transport.downloadFile(accessToken, snapId!!) }
+                    val decryptedSnap = SyncCrypto.decryptEnvelope(keyBytes, snapBytes, expectedKeyVersion = meta.keyVersion)
+                    val snapFileName = DriveProtocolCodec.snapshotFileName(meta.latestSnapshotTime)
+                    val parsedSnap = parseLinesLogged(decryptedSnap.plaintext, snapFileName)
+                    if (parsedSnap.failedLineCount > 0) {
+                        corruptWarningMsg = recordCorruptSegmentAlert(snapFileName, parsedSnap.failedLineCount)
+                        continue
+                    }
+
+                    // Download valid post-snapshot segments (only those with seq > snapshotSeqByDevice[dev])
+                    val deltaBatch = downloadPostSnapshotSegmentsInMemory(accessToken, meta, keyBytes)
+                    val applyRes = applier.resyncFromSnapshotPreservingLocalOutbox(
+                        localDeviceId = myDeviceId,
+                        snapshotLines = parsedSnap.lines,
+                        deltaSegments = deltaBatch.segments,
+                        deviceIndexByDeviceId = deviceIndexMap
+                    ) {
+                        recomputer.recomputeAllInCurrentTransaction()
+                    }
+                    totalPulled += applyRes.appliedCount
+                    if (applyRes.currentUserInvalidated) userInvalidated = true
+                    downloadedCount += deltaBatch.segmentsDownloaded + 1
+
+                    // Advance appliedSeq to snapshot coverage + any applied post-snapshot deltas
+                    for ((dev, covSeq) in meta.snapshotSeqByDevice) {
+                        if (dev != myDeviceId) {
+                            setAppliedSeqForDevice(dev, maxOf(getAppliedSeqForDevice(dev), covSeq))
+                        }
+                    }
+                    for ((dev, maxSeq) in deltaBatch.maxSeqByDevice) {
+                        if (dev != myDeviceId) {
+                            setAppliedSeqForDevice(dev, maxOf(getAppliedSeqForDevice(dev), maxSeq))
+                        }
+                    }
+                    db.syncDao().deleteStateKey(retryKey)
+                    resyncedFromSnapshot = true
+
+                    val msg = "كان هناك ملف مزامنة مفقود من الجهاز ($remoteDevId) بعد الرقم ${gap.expectedPrevSeq} (تم استلام #${gap.observedSeq} الذي يحتاج #${gap.observedPrevSeq}). تم حفظ نسخة أمان محلية وإعادة المزامنة من لقطة سحابية تغطي الفجوة دون مسح عملياتك المحلية غير المرفوعة."
+                    missingWarningMsg = msg
+                    logStore?.append("all", "gap_snapshot_resync", msg)
+                    db.syncDao().upsertConflict(
+                        SyncConflictEntity(
+                            id = "${SyncConflictEntity.TYPE_MISSING_SYNC_SEGMENT}:$remoteDevId",
+                            type = SyncConflictEntity.TYPE_MISSING_SYNC_SEGMENT,
+                            entityType = "device",
+                            entityId = remoteDevId,
+                            titleAr = "تمت إعادة المزامنة بعد فقدان ملف",
+                            detailsAr = msg,
+                            createdAt = clock(),
+                            resolved = false
+                        )
+                    )
+                } else {
+                    val msg = "يوجد ملف مزامنة مفقود من الجهاز ($remoteDevId) بين #${gap.expectedPrevSeq} و#${gap.observedSeq} (المحاولة $retries من $gapRetryThreshold). تم إيقاف تطبيق الملفات اللاحقة وحفظ مؤشر المزامنة بأمان لحين وصول الملف المفقود."
+                    missingWarningMsg = msg
+                    logStore?.append("all", "missing_segment_blocked", msg)
+                    db.syncDao().upsertConflict(
+                        SyncConflictEntity(
+                            id = "${SyncConflictEntity.TYPE_MISSING_SYNC_SEGMENT}:$remoteDevId",
+                            type = SyncConflictEntity.TYPE_MISSING_SYNC_SEGMENT,
+                            entityType = "device",
+                            entityId = remoteDevId,
+                            titleAr = "ملف مزامنة مفقود (جاري الانتظار)",
+                            detailsAr = msg,
+                            createdAt = clock(),
+                            resolved = false
+                        )
+                    )
+                }
+            }
+        }
+
         return PullOutcome(
             pulledRecords = totalPulled,
             segmentsDownloaded = downloadedCount,
             corruptFilesSkipped = corruptCount,
             failedLinesCount = failedLinesCount,
             corruptSegmentWarningAr = corruptWarningMsg,
+            missingSegmentWarningAr = missingWarningMsg,
             clockSkewWarningAr = clockSkewMsg,
             currentUserInvalidated = userInvalidated,
             safetyBackupPath = safetyBackupPath
+        )
+    }
+
+    private suspend fun downloadPostSnapshotSegmentsInMemory(
+        accessToken: String,
+        meta: CloudStoreMeta,
+        keyBytes: ByteArray
+    ): DownloadedJoinDelta {
+        val myDeviceId = deviceIdProvider()
+        val allLogFiles = listAllFilesWithPrefix(accessToken, DriveProtocolCodec.LOG_SEGMENT_PREFIX)
+        val grouped = allLogFiles
+            .mapNotNull { file ->
+                val parsed = DriveProtocolCodec.parseLogSegmentName(file.name) ?: return@mapNotNull null
+                val snapCov = meta.snapshotSeqByDevice[parsed.deviceId] ?: 0L
+                if (parsed.seq <= snapCov) return@mapNotNull null
+                Triple(file, parsed.deviceId, parsed.seq)
+            }
+            .sortedWith(compareBy<Triple<DriveSyncFile, String, Long>>({ it.second }, { it.third }, { it.first.id }))
+            .groupBy { it.second to it.third }
+
+        val segments = ArrayList<SourcedSyncSegment>()
+        val maxSeqByDevice = LinkedHashMap<String, Long>()
+        val blockedDevices = mutableSetOf<String>()
+        val runningApplied = mutableMapOf<String, Long>()
+        var downloadedCount = 0
+
+        for ((devSeqKey, duplicateFiles) in grouped) {
+            val (remoteDevId, seq) = devSeqKey
+            if (remoteDevId in blockedDevices) continue
+            val file = duplicateFiles.first().first
+            val rawBytes = retryWithBackoff { transport.downloadFile(accessToken, file.id) }
+            val decrypted = runCatching {
+                SyncCrypto.decryptEnvelope(keyBytes, rawBytes, expectedKeyVersion = meta.keyVersion)
+            }.getOrNull() ?: run {
+                blockedDevices.add(remoteDevId)
+                continue
+            }
+            if (decrypted.header.deviceId != remoteDevId) continue
+            val parsed = parseLinesLogged(decrypted.plaintext, file.name)
+            if (parsed.failedLineCount > 0) {
+                blockedDevices.add(remoteDevId)
+                continue
+            }
+            val prevSeq = decrypted.header.previousSeq
+            if (prevSeq != null) {
+                val expectedPrev = maxOf(runningApplied[remoteDevId] ?: 0L, meta.snapshotSeqByDevice[remoteDevId] ?: 0L)
+                if (prevSeq > expectedPrev) {
+                    blockedDevices.add(remoteDevId)
+                    continue
+                }
+            }
+            runningApplied[remoteDevId] = maxOf(runningApplied[remoteDevId] ?: 0L, seq)
+            segments.add(SourcedSyncSegment(fileName = file.name, lines = parsed.lines))
+            maxSeqByDevice[remoteDevId] = maxOf(maxSeqByDevice[remoteDevId] ?: 0L, seq)
+            downloadedCount++
+        }
+
+        return DownloadedJoinDelta(
+            segments = segments,
+            maxSeqByDevice = maxSeqByDevice,
+            segmentsDownloaded = downloadedCount,
+            corruptFilesSkipped = 0,
+            failedLinesCount = 0,
+            corruptSegmentWarningAr = null,
+            clockSkewWarningAr = null
         )
     }
 
@@ -1623,6 +1927,38 @@ class SyncEngine(
         val pushedRecords: Int,
         val segmentsUploaded: Int
     )
+
+    private data class PendingUploadSegment(
+        val seq: Long,
+        val previousSeq: Long,
+        val maxOutboxSeq: Long,
+        val plainSha256: String,
+        val plainGzipB64: String,
+        val lineCount: Int
+    ) {
+        fun encode(): String = JSONObject().apply {
+            put("seq", seq)
+            put("previousSeq", previousSeq)
+            put("maxOutboxSeq", maxOutboxSeq)
+            put("sha256", plainSha256)
+            put("plainGzipB64", plainGzipB64)
+            put("lineCount", lineCount)
+        }.toString()
+
+        companion object {
+            fun decode(raw: String): PendingUploadSegment? = runCatching {
+                val o = JSONObject(raw)
+                PendingUploadSegment(
+                    seq = o.getLong("seq"),
+                    previousSeq = o.optLong("previousSeq", 0L),
+                    maxOutboxSeq = o.getLong("maxOutboxSeq"),
+                    plainSha256 = o.getString("sha256"),
+                    plainGzipB64 = o.getString("plainGzipB64"),
+                    lineCount = o.optInt("lineCount", 0)
+                )
+            }.getOrNull()
+        }
+    }
 
     private suspend fun pushPendingOutboxInternal(
         accessToken: String,
@@ -1634,6 +1970,18 @@ class SyncEngine(
         var totalSegments = 0
 
         while (true) {
+            // 1) If a segment number was already reserved before an interruption/lost response,
+            //    ALWAYS finish uploading THAT EXACT frozen segment first (never mix new local edits into it).
+            val savedRaw = db.syncDao().getStateValue(SyncStateEntity.KEY_PENDING_UPLOAD_SEGMENT)
+            val savedPending = savedRaw?.let { PendingUploadSegment.decode(it) }
+            if (savedPending != null) {
+                uploadReservedSegment(accessToken, keyBytes, keyVersion, myDeviceId, savedPending, checkExistingFirst = true)
+                totalPushed += savedPending.lineCount
+                totalSegments++
+                continue
+            }
+
+            // 2) Otherwise read pending outbox changes and reserve a new segment atomically BEFORE uploading.
             val batch = db.syncDao().getPendingOutboxBatch(MAX_OUTBOX_BATCH_SIZE)
             if (batch.isEmpty()) break
 
@@ -1644,24 +1992,23 @@ class SyncEngine(
             }
 
             val lines = ArrayList<SyncLogLine>(dedup.size)
-            val pushedWithOutboxSeq = ArrayList<Pair<Long, SyncLogLine>>(dedup.size)
             for (item in dedup.values) {
                 if (SyncTableRegistry.BY_TABLE_NAME[item.tableName] == null) continue
 
                 val tickHlc = hlc.tick().encode()
                 if (item.opType == "DELETE") {
                     val deleteTs = db.syncDao().getTombstone(item.tableName, item.entityId)?.deletedAt ?: item.createdAt
-                    val line = SyncLogLine(
-                        table = item.tableName,
-                        id = item.entityId,
-                        op = "DELETE",
-                        hlc = tickHlc,
-                        deviceId = myDeviceId,
-                        updatedAt = deleteTs,
-                        payload = null
+                    lines.add(
+                        SyncLogLine(
+                            table = item.tableName,
+                            id = item.entityId,
+                            op = "DELETE",
+                            hlc = tickHlc,
+                            deviceId = myDeviceId,
+                            updatedAt = deleteTs,
+                            payload = null
+                        )
                     )
-                    lines.add(line)
-                    pushedWithOutboxSeq.add(item.seq to line)
                 } else {
                     val payload = applier.readRowForUpload(item.tableName, item.entityId) ?: continue
                     val ts = payload.optLong("updatedAt", item.createdAt).takeIf { it > 0L } ?: item.createdAt
@@ -1695,51 +2042,128 @@ class SyncEngine(
                         }
                         else -> null
                     }
-                    val line = SyncLogLine(
-                        table = item.tableName,
-                        id = item.entityId,
-                        op = item.opType,
-                        hlc = tickHlc,
-                        deviceId = myDeviceId,
-                        updatedAt = ts,
-                        payload = payload,
-                        originHlc = originHlc
+                    lines.add(
+                        SyncLogLine(
+                            table = item.tableName,
+                            id = item.entityId,
+                            op = item.opType,
+                            hlc = tickHlc,
+                            deviceId = myDeviceId,
+                            updatedAt = ts,
+                            payload = payload,
+                            originHlc = originHlc
+                        )
                     )
-                    lines.add(line)
-                    pushedWithOutboxSeq.add(item.seq to line)
                 }
             }
 
-            if (lines.isNotEmpty()) {
-                val nextSegSeq = db.syncDao().getStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ, 0L) + 1L
-                val plainBytes = lines.joinToString("\n") { it.toJsonLine() }.toByteArray(Charsets.UTF_8)
-                val encBytes = SyncCrypto.encryptEnvelope(
-                    keyBytes = keyBytes,
-                    plaintext = plainBytes,
-                    keyVersion = keyVersion,
-                    deviceId = myDeviceId,
-                    seq = nextSegSeq,
-                    payloadType = "SEGMENT"
+            if (lines.isEmpty()) {
+                db.syncDao().markOutboxUploadedUpTo(maxSeq)
+                db.syncDao().pruneUploadedOutboxUpTo(maxSeq)
+                continue
+            }
+
+            val plainBytes = lines.joinToString("\n") { it.toJsonLine() }.toByteArray(Charsets.UTF_8)
+            val plainSha256 = SyncCrypto.sha256Hex(plainBytes)
+            val plainGzipB64 = Base64.encodeToString(gzipBytes(plainBytes), Base64.NO_WRAP)
+
+            // Reserve & persist segment seq + frozen payload ATOMICALLY before touching Drive!
+            val reserved = db.withTransaction {
+                val prevSeq = db.syncDao().getStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ, 0L)
+                val nextSeq = prevSeq + 1L
+                val pending = PendingUploadSegment(
+                    seq = nextSeq,
+                    previousSeq = prevSeq,
+                    maxOutboxSeq = maxSeq,
+                    plainSha256 = plainSha256,
+                    plainGzipB64 = plainGzipB64,
+                    lineCount = lines.size
                 )
-                val fileName = DriveProtocolCodec.logSegmentFileName(myDeviceId, nextSegSeq)
-                retryWithBackoff {
+                db.syncDao().putStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ, nextSeq)
+                db.syncDao().putState(SyncStateEntity(SyncStateEntity.KEY_PENDING_UPLOAD_SEGMENT, pending.encode()))
+                pending
+            }
+
+            uploadReservedSegment(accessToken, keyBytes, keyVersion, myDeviceId, reserved, checkExistingFirst = false)
+            totalPushed += reserved.lineCount
+            totalSegments++
+        }
+
+        return PushOutcome(pushedRecords = totalPushed, segmentsUploaded = totalSegments)
+    }
+
+    private suspend fun uploadReservedSegment(
+        accessToken: String,
+        keyBytes: ByteArray,
+        keyVersion: Int,
+        myDeviceId: String,
+        reserved: PendingUploadSegment,
+        checkExistingFirst: Boolean
+    ) {
+        val fileName = DriveProtocolCodec.logSegmentFileName(myDeviceId, reserved.seq)
+        val plainBytes = gunzipBytes(Base64.decode(reserved.plainGzipB64, Base64.NO_WRAP))
+
+        suspend fun alreadyUploadedWithSameContent(): Boolean {
+            val existing = findFileByExactName(accessToken, fileName) ?: return false
+            val remoteBytes = retryWithBackoff { transport.downloadFile(accessToken, existing.id) }
+            val decrypted = runCatching {
+                SyncCrypto.decryptEnvelope(keyBytes, remoteBytes, expectedKeyVersion = keyVersion)
+            }.getOrNull() ?: return false
+            val remoteSha = SyncCrypto.sha256Hex(decrypted.plaintext)
+            if (remoteSha.equals(reserved.plainSha256, ignoreCase = true)) {
+                return true
+            }
+            throw IllegalStateException("SEGMENT_SEQ_COLLISION: $fileName already exists on Drive with different content")
+        }
+
+        var confirmed = false
+        if (checkExistingFirst) {
+            confirmed = alreadyUploadedWithSameContent()
+        }
+
+        if (!confirmed) {
+            val encBytes = SyncCrypto.encryptEnvelope(
+                keyBytes = keyBytes,
+                plaintext = plainBytes,
+                keyVersion = keyVersion,
+                deviceId = myDeviceId,
+                seq = reserved.seq,
+                payloadType = "SEGMENT",
+                previousSeq = reserved.previousSeq
+            )
+            var attempt = 0
+            var delayMs = retryBaseDelayMs
+            while (!confirmed) {
+                try {
+                    if (attempt > 0 && alreadyUploadedWithSameContent()) {
+                        confirmed = true
+                        break
+                    }
                     transport.uploadFile(
                         accessToken = accessToken,
                         name = fileName,
                         mimeType = DriveProtocolCodec.MIME_MSYNC,
                         bytes = encBytes
                     )
+                    confirmed = true
+                } catch (e: DriveApiException) {
+                    attempt++
+                    if (!e.isRetryable || attempt >= MAX_BACKOFF_ATTEMPTS) throw e
+                    if (delayMs > 0L) delay(delayMs)
+                    delayMs = (delayMs * 2L).coerceAtMost(30_000L)
                 }
-                db.syncDao().putStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ, nextSegSeq)
-                totalPushed += lines.size
-                totalSegments++
             }
-
-            db.syncDao().markOutboxUploadedUpTo(maxSeq)
-            db.syncDao().pruneUploadedOutboxUpTo(maxSeq)
         }
 
-        return PushOutcome(pushedRecords = totalPushed, segmentsUploaded = totalSegments)
+        db.withTransaction {
+            val currentSeq = db.syncDao().getStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ, 0L)
+            if (reserved.seq > currentSeq) {
+                db.syncDao().putStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ, reserved.seq)
+            }
+            db.syncDao().markOutboxUploadedUpTo(reserved.maxOutboxSeq)
+            db.syncDao().pruneUploadedOutboxUpTo(reserved.maxOutboxSeq)
+            db.syncDao().deleteStateKey(SyncStateEntity.KEY_PENDING_UPLOAD_SEGMENT)
+        }
     }
 
     private suspend fun resolveOrRecordLocalOriginHlc(
@@ -1806,7 +2230,8 @@ class SyncEngine(
             protocolVersion = targetProtocolVersion ?: meta.protocolVersion,
             latestSnapshotFileId = snapFile.id,
             latestSnapshotTime = now,
-            latestSnapshotHlc = snapHlc
+            latestSnapshotHlc = snapHlc,
+            snapshotSeqByDevice = computeSnapshotSeqCoverage(meta, myDeviceId)
         )
         retryWithBackoff {
             transport.uploadFile(
@@ -2059,13 +2484,164 @@ class SyncEngine(
         return deleted
     }
 
+    private suspend fun computeSnapshotSeqCoverage(
+        meta: CloudStoreMeta,
+        myDeviceId: String
+    ): Map<String, Long> {
+        val merged = LinkedHashMap<String, Long>()
+        merged.putAll(meta.snapshotSeqByDevice)
+        val applied = loadAppliedSeqMap()
+        for ((dev, seq) in applied) {
+            merged[dev] = maxOf(merged[dev] ?: 0L, seq)
+        }
+        val mySeq = db.syncDao().getStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ, 0L)
+        merged[myDeviceId] = maxOf(merged[myDeviceId] ?: 0L, mySeq)
+        return merged
+    }
+
+    /**
+     * حساب ملخص التطابق المحلي لهذا الجهاز (مبيعات، مرتجعات، تحصيلات، مخزون الأصناف، أرصدة العملاء، أرصدة الحسابات).
+     */
+    suspend fun computeLocalParitySummary(): DeviceParitySummary = withContext(Dispatchers.IO) {
+        val sqlDb = db.openHelper.readableDatabase
+        var salesCount = 0
+        var salesTotal = 0.0
+        sqlDb.query("SELECT COUNT(*), COALESCE(SUM(finalAmount), 0.0) FROM sales WHERE status != 'VOIDED'").use { c ->
+            if (c.moveToFirst()) {
+                salesCount = c.getInt(0)
+                salesTotal = round2(c.getDouble(1))
+            }
+        }
+        var returnsCount = 0
+        var returnsTotal = 0.0
+        sqlDb.query("SELECT COUNT(*), COALESCE(SUM(totalAmount), 0.0) FROM returns").use { c ->
+            if (c.moveToFirst()) {
+                returnsCount = c.getInt(0)
+                returnsTotal = round2(c.getDouble(1))
+            }
+        }
+        var collectionsCount = 0
+        var collectionsTotal = 0.0
+        sqlDb.query("SELECT COUNT(*), COALESCE(SUM(amount), 0.0) FROM financial_transactions WHERE type = 'CUSTOMER_PAYMENT'").use { c ->
+            if (c.moveToFirst()) {
+                collectionsCount = c.getInt(0)
+                collectionsTotal = round2(c.getDouble(1))
+            }
+        }
+        val products = ArrayList<NamedQtyEntry>()
+        sqlDb.query("SELECT id, name, currentStock FROM products ORDER BY id ASC").use { c ->
+            while (c.moveToNext()) {
+                products.add(
+                    NamedQtyEntry(
+                        id = c.getString(0),
+                        name = c.getString(1) ?: "",
+                        qty = UnitPolicy.roundQty(c.getDouble(2))
+                    )
+                )
+            }
+        }
+        val customers = ArrayList<NamedAmountEntry>()
+        sqlDb.query("SELECT id, name, balance FROM customers ORDER BY id ASC").use { c ->
+            while (c.moveToNext()) {
+                customers.add(
+                    NamedAmountEntry(
+                        id = c.getString(0),
+                        name = c.getString(1) ?: "",
+                        amount = round2(c.getDouble(2))
+                    )
+                )
+            }
+        }
+        val accounts = ArrayList<NamedAmountEntry>()
+        sqlDb.query("SELECT id, name, balance FROM accounts ORDER BY id ASC").use { c ->
+            while (c.moveToNext()) {
+                accounts.add(
+                    NamedAmountEntry(
+                        id = c.getString(0),
+                        name = c.getString(1) ?: "",
+                        amount = round2(c.getDouble(2))
+                    )
+                )
+            }
+        }
+        DeviceParitySummary(
+            salesCount = salesCount,
+            salesTotal = salesTotal,
+            returnsCount = returnsCount,
+            returnsTotal = returnsTotal,
+            collectionsCount = collectionsCount,
+            collectionsTotal = collectionsTotal,
+            productStocks = products,
+            customerBalances = customers,
+            accountBalances = accounts,
+            generatedAt = clock()
+        )
+    }
+
+    /**
+     * قراءة ملخصات تطابق الأجهزة الأخرى من Google Drive ومقارنتها بالجهاز المحلي (قراءة فقط، بلا تصحيح تلقائي).
+     */
+    suspend fun fetchDeviceParityComparisons(accessToken: String): Result<List<DeviceParityComparison>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val meta = fetchStoreMeta(accessToken).getOrThrow()
+                    ?: throw IllegalStateException("CLOUD_DATA_DELETED")
+                val keyBytes = keyStore.loadKey() ?: throw SecurityException("SYNC_PASSWORD_INVALID")
+                if (keyStore.getKeyVersion() != meta.keyVersion) {
+                    throw SecurityException("SYNC_KEY_ROTATED")
+                }
+                val myDeviceId = deviceIdProvider()
+                val localState = RemoteDeviceState(
+                    deviceId = myDeviceId,
+                    deviceName = deviceNameProvider(),
+                    deviceIndex = deviceIndexProvider(),
+                    appVersion = appVersionProvider(),
+                    appVersionCode = appVersionCodeProvider(),
+                    dbVersion = dbVersionProvider(),
+                    protocolVersion = maxSupportedProtocolVersion,
+                    registeredAt = registeredAtProvider(),
+                    lastAppliedSeqByDevice = loadAppliedSeqMap(),
+                    lastUploadedSeq = db.syncDao().getStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ, 0L),
+                    lastSeenAt = clock(),
+                    keyVersion = meta.keyVersion,
+                    pendingOutboxCount = db.syncDao().countPendingOutbox(),
+                    reconnectBaseSeq = db.syncDao().getStateLong(SyncStateEntity.KEY_LAST_RECONNECT_BASE_SEQ, 0L),
+                    paritySummary = computeLocalParitySummary()
+                )
+                val stateFiles = listAllFilesWithPrefix(accessToken, DriveProtocolCodec.DEVICE_STATE_PREFIX)
+                val comparisons = ArrayList<DeviceParityComparison>()
+                for (file in stateFiles) {
+                    runCatching {
+                        val bytes = retryWithBackoff { transport.downloadFile(accessToken, file.id) }
+                        val dec = SyncCrypto.decryptEnvelope(keyBytes, bytes, expectedKeyVersion = meta.keyVersion)
+                        val remote = DriveProtocolCodec.decodeRemoteDeviceState(dec.plaintext)
+                        if (remote.deviceId == myDeviceId || remote.deviceId in meta.removedDevices) return@runCatching
+                        comparisons.add(compareDeviceParity(localState, remote))
+                    }
+                }
+                comparisons.sortedBy { it.remoteState.deviceIndex }
+            }
+        }
+
+    private fun gzipBytes(input: ByteArray): ByteArray {
+        val baos = ByteArrayOutputStream()
+        GZIPOutputStream(baos).use { it.write(input) }
+        return baos.toByteArray()
+    }
+
+    private fun gunzipBytes(input: ByteArray): ByteArray {
+        return GZIPInputStream(ByteArrayInputStream(input)).use { it.readBytes() }
+    }
+
     companion object {
         const val KEY_APPLIED_SEQ_PREFIX = "applied_seq_"
+        const val KEY_GAP_RETRY_PREFIX = "gap_retry_"
         const val KEY_SEGMENTS_SINCE_SNAPSHOT = "segments_since_snapshot"
         const val MAX_OUTBOX_BATCH_SIZE = 1000
         const val DEFAULT_SNAPSHOT_INTERVAL_SEGMENTS = 20
         const val MAX_RETAINED_SNAPSHOTS = 2
         const val DEFAULT_RETRY_BASE_DELAY_MS = 500L
+        const val DEFAULT_GAP_RETRY_THRESHOLD = 3
         const val MAX_BACKOFF_ATTEMPTS = 4
         const val LARGE_DELETE_BATCH_THRESHOLD = 10
 

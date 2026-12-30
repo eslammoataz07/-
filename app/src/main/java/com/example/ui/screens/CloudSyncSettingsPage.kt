@@ -54,7 +54,8 @@ fun CloudSyncSettingsPage(
     @Suppress("UNUSED_PARAMETER") onNavigateToSecurity: () -> Unit = {},
     @Suppress("UNUSED_PARAMETER") onNavigateToUsers: () -> Unit = {},
     onNavigateToBackup: () -> Unit = {},
-    onNavigateToConflicts: () -> Unit = {}
+    onNavigateToConflicts: () -> Unit = {},
+    onNavigateToDeviceParity: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -1112,6 +1113,18 @@ fun CloudSyncSettingsPage(
                                 Icon(Icons.Default.Calculate, contentDescription = null)
                                 Spacer(Modifier.width(8.dp))
                                 Text("إعادة الحساب (المخزون والأرصدة)")
+                            }
+                            OutlinedButton(
+                                onClick = onNavigateToDeviceParity,
+                                enabled = uiState.isLinkedActive,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("cloud_open_device_parity_btn")
+                            ) {
+                                Icon(Icons.Default.CompareArrows, contentDescription = null)
+                                Spacer(Modifier.width(8.dp))
+                                Text("تطابق الأجهزة (مقارنة ومراجعة)")
                             }
                         }
                     }

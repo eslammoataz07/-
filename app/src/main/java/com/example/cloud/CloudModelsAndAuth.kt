@@ -89,6 +89,7 @@ data class CloudStoreMeta(
     val latestSnapshotFileId: String? = null,
     val latestSnapshotTime: Long = 0L,
     val latestSnapshotHlc: String? = null,
+    val snapshotSeqByDevice: Map<String, Long> = emptyMap(),
     val removedDevices: Map<String, Long> = emptyMap()
 ) {
     val isLegacyProtocol: Boolean
@@ -115,6 +116,34 @@ data class CloudStoreMeta(
     }
 }
 
+data class NamedQtyEntry(
+    val id: String,
+    val name: String,
+    val qty: Double
+)
+
+data class NamedAmountEntry(
+    val id: String,
+    val name: String,
+    val amount: Double
+)
+
+/**
+ * ملخص تطابق الجهاز المنشور داخل `device_<deviceId>.json` المشفّر على Google Drive.
+ */
+data class DeviceParitySummary(
+    val salesCount: Int = 0,
+    val salesTotal: Double = 0.0,
+    val returnsCount: Int = 0,
+    val returnsTotal: Double = 0.0,
+    val collectionsCount: Int = 0,
+    val collectionsTotal: Double = 0.0,
+    val productStocks: List<NamedQtyEntry> = emptyList(),
+    val customerBalances: List<NamedAmountEntry> = emptyList(),
+    val accountBalances: List<NamedAmountEntry> = emptyList(),
+    val generatedAt: Long = 0L
+)
+
 /**
  * حالة ملف الجهاز `device_<deviceId>.json` (مشفّر داخل Drive appDataFolder).
  * كل جهاز يكتب ملفه وحده فقط، ويتضمن `deviceIndex` و `registeredAt` لحسم أي تصادم فهرس حتمياً.
@@ -131,7 +160,10 @@ data class RemoteDeviceState(
     val lastAppliedSeqByDevice: Map<String, Long> = emptyMap(),
     val lastUploadedSeq: Long = 0L,
     val lastSeenAt: Long = System.currentTimeMillis(),
-    val keyVersion: Int = 1
+    val keyVersion: Int = 1,
+    val pendingOutboxCount: Int = 0,
+    val reconnectBaseSeq: Long = 0L,
+    val paritySummary: DeviceParitySummary? = null
 )
 
 class SafetyBackupFailedException(

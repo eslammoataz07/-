@@ -146,6 +146,13 @@ object DriveProtocolCodec {
             put("latestSnapshotFileId", meta.latestSnapshotFileId ?: JSONObject.NULL)
             put("latestSnapshotTime", meta.latestSnapshotTime)
             put("latestSnapshotHlc", meta.latestSnapshotHlc ?: JSONObject.NULL)
+            if (meta.snapshotSeqByDevice.isNotEmpty()) {
+                val snapSeqObj = JSONObject()
+                meta.snapshotSeqByDevice.forEach { (devId, seq) ->
+                    snapSeqObj.put(devId, seq)
+                }
+                put("snapshotSeqByDevice", snapSeqObj)
+            }
             val removedObj = JSONObject()
             meta.removedDevices.forEach { (devId, removedAt) ->
                 removedObj.put(devId, removedAt)
@@ -197,6 +204,15 @@ object DriveProtocolCodec {
             latestSnapshotFileId = root.optString("latestSnapshotFileId", "").takeIf { it.isNotBlank() && it != "null" },
             latestSnapshotTime = root.optLong("latestSnapshotTime", 0L),
             latestSnapshotHlc = root.optString("latestSnapshotHlc", "").takeIf { it.isNotBlank() && it != "null" },
+            snapshotSeqByDevice = root.optJSONObject("snapshotSeqByDevice")?.let { obj ->
+                val map = LinkedHashMap<String, Long>()
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    if (k.isNotBlank()) map[k] = obj.optLong(k, 0L)
+                }
+                map
+            } ?: emptyMap(),
             removedDevices = root.optJSONObject("removedDevices")?.let { obj ->
                 val map = LinkedHashMap<String, Long>()
                 val keys = obj.keys()
@@ -226,6 +242,11 @@ object DriveProtocolCodec {
             put("lastUploadedSeq", state.lastUploadedSeq)
             put("lastSeenAt", state.lastSeenAt)
             put("keyVersion", state.keyVersion)
+            put("pendingOutboxCount", state.pendingOutboxCount)
+            if (state.reconnectBaseSeq > 0L) put("reconnectBaseSeq", state.reconnectBaseSeq)
+            state.paritySummary?.let { summary ->
+                put("paritySummary", encodeParitySummary(summary))
+            }
         }.toString().toByteArray(Charsets.UTF_8)
     }
 
@@ -252,7 +273,91 @@ object DriveProtocolCodec {
             lastAppliedSeqByDevice = map,
             lastUploadedSeq = obj.optLong("lastUploadedSeq", 0L),
             lastSeenAt = obj.optLong("lastSeenAt", 0L),
-            keyVersion = obj.optInt("keyVersion", 1)
+            keyVersion = obj.optInt("keyVersion", 1),
+            pendingOutboxCount = obj.optInt("pendingOutboxCount", 0),
+            reconnectBaseSeq = obj.optLong("reconnectBaseSeq", 0L),
+            paritySummary = obj.optJSONObject("paritySummary")?.let { decodeParitySummary(it) }
+        )
+    }
+
+    private fun encodeParitySummary(summary: DeviceParitySummary): JSONObject = JSONObject().apply {
+        put("salesCount", summary.salesCount)
+        put("salesTotal", summary.salesTotal)
+        put("returnsCount", summary.returnsCount)
+        put("returnsTotal", summary.returnsTotal)
+        put("collectionsCount", summary.collectionsCount)
+        put("collectionsTotal", summary.collectionsTotal)
+        put("generatedAt", summary.generatedAt)
+        put("productStocks", JSONArray().apply {
+            summary.productStocks.forEach { e ->
+                put(JSONObject().apply {
+                    put("id", e.id)
+                    put("name", e.name)
+                    put("qty", e.qty)
+                })
+            }
+        })
+        put("customerBalances", JSONArray().apply {
+            summary.customerBalances.forEach { e ->
+                put(JSONObject().apply {
+                    put("id", e.id)
+                    put("name", e.name)
+                    put("amount", e.amount)
+                })
+            }
+        })
+        put("accountBalances", JSONArray().apply {
+            summary.accountBalances.forEach { e ->
+                put(JSONObject().apply {
+                    put("id", e.id)
+                    put("name", e.name)
+                    put("amount", e.amount)
+                })
+            }
+        })
+    }
+
+    private fun decodeParitySummary(obj: JSONObject): DeviceParitySummary {
+        val products = ArrayList<NamedQtyEntry>()
+        obj.optJSONArray("productStocks")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val e = arr.optJSONObject(i) ?: continue
+                products.add(
+                    NamedQtyEntry(
+                        id = e.optString("id", ""),
+                        name = e.optString("name", ""),
+                        qty = e.optDouble("qty", 0.0)
+                    )
+                )
+            }
+        }
+        fun parseAmounts(key: String): List<NamedAmountEntry> {
+            val out = ArrayList<NamedAmountEntry>()
+            obj.optJSONArray(key)?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val e = arr.optJSONObject(i) ?: continue
+                    out.add(
+                        NamedAmountEntry(
+                            id = e.optString("id", ""),
+                            name = e.optString("name", ""),
+                            amount = e.optDouble("amount", 0.0)
+                        )
+                    )
+                }
+            }
+            return out
+        }
+        return DeviceParitySummary(
+            salesCount = obj.optInt("salesCount", 0),
+            salesTotal = obj.optDouble("salesTotal", 0.0),
+            returnsCount = obj.optInt("returnsCount", 0),
+            returnsTotal = obj.optDouble("returnsTotal", 0.0),
+            collectionsCount = obj.optInt("collectionsCount", 0),
+            collectionsTotal = obj.optDouble("collectionsTotal", 0.0),
+            productStocks = products,
+            customerBalances = parseAmounts("customerBalances"),
+            accountBalances = parseAmounts("accountBalances"),
+            generatedAt = obj.optLong("generatedAt", 0L)
         )
     }
 }

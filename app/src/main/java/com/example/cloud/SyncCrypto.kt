@@ -121,7 +121,8 @@ object SyncCrypto {
         val seq: Long,
         val payloadType: String,
         val plaintextSize: Int,
-        val sha256: String
+        val sha256: String,
+        val previousSeq: Long? = null
     )
 
     data class DecryptedEnvelope(
@@ -138,7 +139,8 @@ object SyncCrypto {
         keyVersion: Int,
         deviceId: String,
         seq: Long,
-        payloadType: String // "SEGMENT", "SNAPSHOT", "DEVICE_STATE"
+        payloadType: String, // "SEGMENT", "SNAPSHOT", "DEVICE_STATE"
+        previousSeq: Long? = null
     ): ByteArray {
         val compressed = gzipCompress(plaintext)
         val iv = generateIv()
@@ -155,6 +157,7 @@ object SyncCrypto {
             put("kv", keyVersion)
             put("dev", deviceId)
             put("seq", seq)
+            if (previousSeq != null && previousSeq >= 0L) put("prevSeq", previousSeq)
             put("type", payloadType)
             put("ptSize", plaintext.size)
             put("ctSize", ciphertext.size)
@@ -243,6 +246,12 @@ object SyncCrypto {
             throw CorruptEnvelopeException("CORRUPT_SEGMENT: plaintext size mismatch")
         }
 
+        val previousSeq = if (root.has("prevSeq") && !root.isNull("prevSeq")) {
+            root.optLong("prevSeq", -1L).takeIf { it >= 0L }
+        } else {
+            null
+        }
+
         return DecryptedEnvelope(
             header = EncryptedEnvelopeHeader(
                 formatVersion = v,
@@ -251,7 +260,8 @@ object SyncCrypto {
                 seq = seq,
                 payloadType = payloadType,
                 plaintextSize = plaintext.size,
-                sha256 = expectedSha
+                sha256 = expectedSha,
+                previousSeq = previousSeq
             ),
             plaintext = plaintext
         )

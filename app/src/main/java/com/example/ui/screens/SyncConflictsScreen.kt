@@ -289,6 +289,17 @@ fun presentSyncConflict(conflict: SyncConflictEntity): ConflictPresentation {
             isCritical = true
         )
 
+        SyncConflictEntity.TYPE_MISSING_SYNC_SEGMENT -> ConflictPresentation(
+            titleAr = fallbackTitle.ifBlank { "ملف مزامنة مفقود" },
+            whatHappenedAr = details.ifBlank {
+                "تم رصد فجوة في تسلسل ملفات المزامنة من جهاز آخر. أوقِف تطبيق الملفات اللاحقة وحُفظت عملياتك المحلية بأمان."
+            },
+            suggestionAr = "جرّب المزامنة مجدداً بعد استقرار الإنترنت. إن استمرت الفجوة وكانت هناك لقطة تغطيها، سيعيد التطبيق المزامنة بعد أخذ نسخة أمان محلية دون حذف أي عملية لم تُرفع.",
+            actionLabelAr = null,
+            actionTarget = ConflictActionTarget.NONE,
+            isCritical = true
+        )
+
         else -> ConflictPresentation(
             titleAr = fallbackTitle,
             whatHappenedAr = details.ifBlank { "تم اكتشاف اختلاف بين بيانات الأجهزة أثناء المزامنة." },

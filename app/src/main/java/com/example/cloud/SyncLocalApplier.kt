@@ -156,7 +156,14 @@ class SyncLocalApplier(
         tableName: String,
         entityId: String
     ): JSONObject? = withContext(Dispatchers.IO) {
-        val spec = SyncTableRegistry.BY_TABLE_NAME[tableName] ?: return@withContext null
+        readRowForUploadInTx(tableName, entityId)
+    }
+
+    private suspend fun readRowForUploadInTx(
+        tableName: String,
+        entityId: String
+    ): JSONObject? {
+        val spec = SyncTableRegistry.BY_TABLE_NAME[tableName] ?: return null
         val excluded = spec.excludedColumns
         val json: JSONObject? = when (tableName) {
             SyncTableRegistry.TABLE_CATEGORIES ->
@@ -234,7 +241,7 @@ class SyncLocalApplier(
         if (json != null) {
             FullSyncCodec.assertNoSensitiveKeys(json, tableName)
         }
-        json
+        return json
     }
 
     // =========================================================================
@@ -614,6 +621,172 @@ class SyncLocalApplier(
 
                     recomputeInTx()
                     db.syncDao().deleteAllOutbox()
+
+                    val activeId = currentUserIdProvider()
+                    if (activeId != null) {
+                        val currentStillActive = db.userDao().getUserById(activeId)?.isActive == true
+                        currentUserRemovedOrInactive = !currentStillActive
+                    }
+                } finally {
+                    db.syncDao().setApplyingRemote(false)
+                }
+            }
+        } finally {
+            isApplyingRemote = false
+        }
+
+        ApplyBatchResult(
+            appliedCount = totalApplied,
+            skippedCount = totalSkipped,
+            affected = affected,
+            currentUserInvalidated = currentUserRemovedOrInactive
+        )
+    }
+
+    /**
+     * إعادة المزامنة من لقطة سحابية (snapshot) مع الحفاظ الكامل على العمليات المحلية غير المرفوعة (`sync_outbox WHERE uploaded = 0`)
+     * والبيانات المقابلة لها دون مسحها. تُستخدم بعد أخذ نسخة أمان محلية عند استمرار فجوة ملفات مفقودة.
+     */
+    suspend fun resyncFromSnapshotPreservingLocalOutbox(
+        localDeviceId: String,
+        snapshotLines: List<SyncLogLine>,
+        deltaSegments: List<SourcedSyncSegment>,
+        deviceIndexByDeviceId: Map<String, Int> = emptyMap(),
+        recomputeInTx: suspend () -> Unit
+    ): ApplyBatchResult = withContext(Dispatchers.IO) {
+        var totalApplied = 0
+        var totalSkipped = 0
+        val affected = AffectedEntities()
+        var currentUserRemovedOrInactive = false
+
+        isApplyingRemote = true
+        try {
+            db.withTransaction {
+                db.syncDao().setApplyingRemote(true)
+                try {
+                    val sqliteDb = db.openHelper.writableDatabase
+                    // 1) Snapshot pending un-uploaded local outbox entries and their live payloads/tombstones
+                    data class PendingOutboxRow(
+                        val seq: Long,
+                        val tableName: String,
+                        val entityId: String,
+                        val opType: String,
+                        val createdAt: Long,
+                        val actorUserId: String?
+                    )
+                    val pendingRows = ArrayList<PendingOutboxRow>()
+                    sqliteDb.query(
+                        "SELECT seq, tableName, entityId, opType, createdAt, actorUserId FROM sync_outbox WHERE uploaded = 0 ORDER BY seq ASC"
+                    ).use { c ->
+                        while (c.moveToNext()) {
+                            pendingRows.add(
+                                PendingOutboxRow(
+                                    seq = c.getLong(0),
+                                    tableName = c.getString(1),
+                                    entityId = c.getString(2),
+                                    opType = c.getString(3),
+                                    createdAt = c.getLong(4),
+                                    actorUserId = if (c.isNull(5)) null else c.getString(5)
+                                )
+                            )
+                        }
+                    }
+
+                    val dedupLocal = LinkedHashMap<Pair<String, String>, PendingOutboxRow>()
+                    for (row in pendingRows) {
+                        dedupLocal[row.tableName to row.entityId] = row
+                    }
+
+                    val capturedLocalLines = ArrayList<SyncLogLine>(dedupLocal.size)
+                    val localHlc = HybridLogicalClock(localDeviceId, { System.currentTimeMillis() })
+                    for (row in dedupLocal.values) {
+                        if (SyncTableRegistry.BY_TABLE_NAME[row.tableName] == null) continue
+                        val hlcEnc = localHlc.tick().encode()
+                        if (row.opType == "DELETE") {
+                            val delTs = db.syncDao().getTombstone(row.tableName, row.entityId)?.deletedAt ?: row.createdAt
+                            capturedLocalLines.add(
+                                SyncLogLine(
+                                    table = row.tableName,
+                                    id = row.entityId,
+                                    op = "DELETE",
+                                    hlc = hlcEnc,
+                                    deviceId = localDeviceId,
+                                    updatedAt = delTs,
+                                    payload = null,
+                                    actorUserId = row.actorUserId
+                                )
+                            )
+                        } else {
+                            val payload = readRowForUploadInTx(row.tableName, row.entityId) ?: continue
+                            val ts = payload.optLong("updatedAt", row.createdAt).takeIf { it > 0L } ?: row.createdAt
+                            capturedLocalLines.add(
+                                SyncLogLine(
+                                    table = row.tableName,
+                                    id = row.entityId,
+                                    op = row.opType,
+                                    hlc = hlcEnc,
+                                    deviceId = localDeviceId,
+                                    updatedAt = ts,
+                                    payload = payload,
+                                    actorUserId = row.actorUserId
+                                )
+                            )
+                        }
+                    }
+
+                    // 2) Wipe synced business tables & sync metadata (KEEP sync_outbox, sync_conflicts, and local sequence/reservation keys!)
+                    for (spec in SyncTableRegistry.ALL_TABLES.reversed()) {
+                        sqliteDb.execSQL("DELETE FROM `${spec.tableName}`")
+                    }
+                    db.syncDao().deleteAllTombstones()
+                    db.syncDao().deleteAllEvents()
+                    db.syncDao().deleteStateByPrefix(ORIGIN_META_PREFIX)
+                    db.syncDao().deleteStateByPrefix(RENUM_SALE_PREFIX)
+                    db.syncDao().deleteStateByPrefix(RENUM_RET_REF_PREFIX)
+
+                    // 3) Apply snapshot lines
+                    for (line in snapshotLines) {
+                        val outcome = applySingleLine(
+                            line = line,
+                            isSnapshot = true,
+                            fileSourceDeviceId = null,
+                            affected = affected,
+                            deviceIndexByDeviceId = deviceIndexByDeviceId
+                        )
+                        if (outcome.applied) totalApplied++ else totalSkipped++
+                    }
+
+                    // 4) Apply valid post-snapshot delta segments
+                    for (segment in deltaSegments) {
+                        val segDeviceId = DriveProtocolCodec.parseLogSegmentName(segment.fileName)
+                            ?.deviceId
+                            ?.takeIf { it.isNotBlank() }
+                        for (line in segment.lines) {
+                            val outcome = applySingleLine(
+                                line = line,
+                                isSnapshot = false,
+                                fileSourceDeviceId = segDeviceId,
+                                affected = affected,
+                                deviceIndexByDeviceId = deviceIndexByDeviceId
+                            )
+                            if (outcome.applied) totalApplied++ else totalSkipped++
+                        }
+                    }
+
+                    // 5) Re-apply preserved local un-uploaded edits/deletes on top
+                    for (localLine in capturedLocalLines) {
+                        val outcome = applySingleLine(
+                            line = localLine,
+                            isSnapshot = false,
+                            fileSourceDeviceId = localDeviceId,
+                            affected = affected,
+                            deviceIndexByDeviceId = deviceIndexByDeviceId
+                        )
+                        if (outcome.applied) totalApplied++ else totalSkipped++
+                    }
+
+                    // 6) Recompute all balances & stock atomically
+                    recomputeInTx()
 
                     val activeId = currentUserIdProvider()
                     if (activeId != null) {

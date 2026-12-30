@@ -43,6 +43,8 @@ data class SyncStateEntity(
         const val KEY_LOCAL_OUTBOX_UPLOADED_SEQ = "local_outbox_uploaded_seq"
         const val KEY_LOCAL_SEGMENT_SEQ = "local_segment_seq"
         const val KEY_ACTIVE_USER_ID = "activeUserId"
+        const val KEY_PENDING_UPLOAD_SEGMENT = "pending_upload_segment"
+        const val KEY_LAST_RECONNECT_BASE_SEQ = "last_reconnect_base_seq"
     }
 }
 
@@ -145,5 +147,6 @@ data class SyncConflictEntity(
         const val TYPE_CORRUPT_SYNC_SEGMENT = "CORRUPT_SYNC_SEGMENT"
         const val TYPE_ORDER_DOUBLE_DEPOSIT_REFUND = "ORDER_DOUBLE_DEPOSIT_REFUND"
         const val TYPE_FALSE_DUP_DELIVERY_REVERSAL = "FALSE_DUP_DELIVERY_REVERSAL"
+        const val TYPE_MISSING_SYNC_SEGMENT = "MISSING_SYNC_SEGMENT"
     }
 }

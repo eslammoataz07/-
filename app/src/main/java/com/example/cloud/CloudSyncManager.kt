@@ -912,11 +912,18 @@ class CloudSyncManager(
             clearAuthFailureStateAndCancelNotification()
 
             val safetyNote = report.safetyBackupPath?.let { "\nتم حفظ نسخة أمان محلية تلقائياً في:\n$it" }.orEmpty()
+            val missingWarn = report.missingSegmentWarningAr?.takeIf { it.isNotBlank() }
             val corruptWarn = report.corruptSegmentWarningAr?.takeIf { it.isNotBlank() }
                 ?: if (report.failedLinesCount > 0 || report.corruptFilesSkipped > 0) {
                     "تعذّر قراءة بعض أسطر ملفات المزامنة (${report.corruptFilesSkipped} ملف). لم تُعتَبر مستلمة بالكامل — راجع سجل المزامنة أو التعارضات."
                 } else null
+            val activeWarn = corruptWarn ?: missingWarn
             _state.update {
+                val activeWarnCode = when {
+                    corruptWarn != null -> "CORRUPT_SEGMENT"
+                    missingWarn != null -> "MISSING_SEGMENT"
+                    else -> it.errorCode
+                }
                 it.copy(
                     storeMeta = meta ?: it.storeMeta,
                     remoteInspection = meta?.let { m -> RemoteStoreInspection.ActiveStore(m) } ?: it.remoteInspection,
@@ -935,12 +942,19 @@ class CloudSyncManager(
                     needsSyncPasswordRotation = false,
                     lastSafetyBackupPath = report.safetyBackupPath ?: it.lastSafetyBackupPath,
                     lastSyncTimestampMillis = now,
-                    lastSyncLabelAr = formatSyncTimeLabel(now, if (corruptWarn != null) "تحذير: ملف غير مكتمل" else prefs.lastSyncStatus),
+                    lastSyncLabelAr = formatSyncTimeLabel(
+                        now,
+                        when {
+                            corruptWarn != null -> "تحذير: ملف غير مكتمل"
+                            missingWarn != null -> "تحذير: ملف مفقود"
+                            else -> prefs.lastSyncStatus
+                        }
+                    ),
                     clockSkewWarningAr = report.clockSkewWarningAr,
-                    errorCode = if (corruptWarn != null) "CORRUPT_SEGMENT" else it.errorCode,
-                    errorMessageAr = corruptWarn ?: it.errorMessageAr,
+                    errorCode = if (activeWarn != null) activeWarnCode else it.errorCode,
+                    errorMessageAr = activeWarn ?: it.errorMessageAr,
                     infoMessageAr = when {
-                        corruptWarn != null -> null
+                        activeWarn != null -> null
                         report.safetyBackupPath != null ->
                             "اكتملت المزامنة (رفع ${report.pushedRecords} / سحب ${report.pulledRecords}).$safetyNote"
                         manual ->
@@ -1117,6 +1131,13 @@ class CloudSyncManager(
     suspend fun resolveConflict(conflictId: String) {
         syncEngine?.db?.syncDao()?.resolveConflict(conflictId)
         refreshLocalSyncStats()
+    }
+
+    suspend fun fetchDeviceParityComparisons(): Result<List<DeviceParityComparison>> {
+        val engine = syncEngine ?: return Result.failure(IllegalStateException("SYNC_ENGINE_NOT_READY"))
+        val token = obtainAccessToken(allowInteractive = false)
+            ?: return Result.failure(IllegalStateException("REAUTH_REQUIRED"))
+        return engine.fetchDeviceParityComparisons(token)
     }
 
     suspend fun skipCorruptSegment(fileName: String, actor: UserEntity?): Result<Long> {

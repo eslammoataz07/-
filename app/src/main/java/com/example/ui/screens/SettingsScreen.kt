@@ -27,7 +27,8 @@ enum class SettingsPage {
     DATA,
     CLOUD,
     CONFLICTS,
-    MEDIA
+    MEDIA,
+    DEVICE_PARITY
 }
 
 data class SettingsHubItem(
@@ -75,6 +76,8 @@ fun SettingsScreen(
         ) {
             dialogs.pendingBackAction = { settingsPage = SettingsPage.HUB }
             dialogs.showUnsavedStoreChangesDialog = true
+        } else if (settingsPage == SettingsPage.DEVICE_PARITY) {
+            settingsPage = SettingsPage.CLOUD
         } else if (settingsPage != SettingsPage.HUB) {
             settingsPage = SettingsPage.HUB
         } else if (form.hasUnsavedStoreChanges || form.hasUnsavedPrintChanges) {
@@ -163,7 +166,8 @@ fun SettingsScreen(
                         onNavigateToSecurity = { settingsPage = SettingsPage.SECURITY },
                         onNavigateToUsers = onNavigateToUsers,
                         onNavigateToBackup = onNavigateToBackup,
-                        onNavigateToConflicts = { settingsPage = SettingsPage.CONFLICTS }
+                        onNavigateToConflicts = { settingsPage = SettingsPage.CONFLICTS },
+                        onNavigateToDeviceParity = { settingsPage = SettingsPage.DEVICE_PARITY }
                     )
                     SettingsPage.CONFLICTS -> SyncConflictsScreen(
                         viewModel = viewModel,
@@ -179,6 +183,10 @@ fun SettingsScreen(
                     SettingsPage.MEDIA -> MediaSettingsPage(
                         viewModel = viewModel,
                         onBack = { settingsPage = SettingsPage.HUB }
+                    )
+                    SettingsPage.DEVICE_PARITY -> DeviceParityScreen(
+                        viewModel = viewModel,
+                        onBack = { settingsPage = SettingsPage.CLOUD }
                     )
                 }
             }

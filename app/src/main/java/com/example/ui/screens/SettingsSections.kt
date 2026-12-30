@@ -65,6 +65,7 @@ internal fun SettingsTopBar(
                 SettingsPage.CLOUD -> "الحساب والمزامنة"
                 SettingsPage.CONFLICTS -> "تعارضات المزامنة"
                 SettingsPage.MEDIA -> "الوسائط والصور"
+                SettingsPage.DEVICE_PARITY -> "تطابق الأجهزة"
             }
             Text(titleText, fontWeight = FontWeight.Bold)
         },
