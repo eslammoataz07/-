@@ -62,6 +62,7 @@ object DriveProtocolCodec {
     const val DEVICE_STATE_PREFIX = "device_"
     const val PARITY_FILE_PREFIX = "parity_"
     const val MANIFEST_FILE_PREFIX = "manifest_"
+    const val MERGE_REQUEST_FILE_NAME = "merge_request.msync"
     const val LOG_SEGMENT_PREFIX = "log_"
     const val SNAPSHOT_PREFIX = "snapshot_"
     const val MEDIA_FILE_PREFIX = "media_"

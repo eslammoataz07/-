@@ -18,6 +18,8 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
@@ -364,7 +366,9 @@ class MissingRecordMergeTest {
         assertEquals(2, a.db.accountDao().getTransactionsForAccount("acc_cash").first().size)
         assertEquals(2, b.db.accountDao().getTransactionsForAccount("acc_cash").first().size)
 
-        // Repeat merge on BOTH A and B -> must change NOTHING!
+        // Repeat merge in a fresh merge-request round on BOTH A and B -> must change NOTHING!
+        a.engine.previewMissingRecordMerge(token, forceNewRequest = true).getOrThrow()
+        b.engine.syncNow(token).getOrThrow()
         val repeatA = a.engine.executeMissingRecordMerge(token, createSafetyBackup = { "/backups/noop_a.zip" }).getOrThrow()
         val repeatB = b.engine.executeMissingRecordMerge(token, createSafetyBackup = { "/backups/noop_b.zip" }).getOrThrow()
         assertEquals(0, repeatA.enqueuedBundleRows)
@@ -392,7 +396,7 @@ class MissingRecordMergeTest {
         }
         b.db.openHelper.writableDatabase.execSQL(
             "INSERT INTO sync_tombstones(entityType, entityId, deletedAt, deviceId) VALUES (?, ?, ?, ?)",
-            arrayOf(SyncTableRegistry.TABLE_CUSTOMERS, "c_del", nowMs + 1_000L, b.deviceId)
+            arrayOf<Any>(SyncTableRegistry.TABLE_CUSTOMERS, "c_del", nowMs + 1_000L, b.deviceId)
         )
 
         a.engine.previewMissingRecordMerge(token).getOrThrow()
@@ -476,5 +480,460 @@ class MissingRecordMergeTest {
         assertTrue("Merge must abort if safety backup fails", res.isFailure)
         assertEquals(0, a.db.syncDao().countPendingOutbox())
         assertNull(b.db.customerDao().getCustomerById("c_only_a"))
+    }
+
+    private class CountingDriveSyncTransport(
+        private val delegate: DriveSyncTransport
+    ) : DriveSyncTransport by delegate {
+        val uploadCounts = ConcurrentHashMap<String, AtomicInteger>()
+
+        fun uploadCountFor(name: String): Int = uploadCounts[name]?.get() ?: 0
+
+        override suspend fun uploadFile(
+            accessToken: String,
+            name: String,
+            mimeType: String,
+            bytes: ByteArray,
+            existingFileId: String?,
+            appProperties: Map<String, String>
+        ): DriveSyncFile {
+            uploadCounts.computeIfAbsent(name) { AtomicInteger(0) }.incrementAndGet()
+            return delegate.uploadFile(accessToken, name, mimeType, bytes, existingFileId, appProperties)
+        }
+    }
+
+    private suspend fun linkPairWithTransport(customTransport: DriveSyncTransport): Pair<DeviceNode, DeviceNode> {
+        fun buildNode(deviceId: String, deviceName: String): DeviceNode {
+            val db = Room.inMemoryDatabaseBuilder(appContext, AppDatabase::class.java)
+                .allowMainThreadQueries()
+                .addCallback(AppDatabase.SYNC_TRIGGERS_CALLBACK)
+                .build()
+            openedDbs.add(db)
+            val ksPrefsName = "ks_merge_${deviceId}_${UUID.randomUUID()}"
+            appContext.getSharedPreferences(ksPrefsName, Context.MODE_PRIVATE).edit().clear().commit()
+            val keyStore = SyncKeyStore(appContext, ksPrefsName)
+            var currentIndex = 0
+            var currentRegAt = 0L
+            var nodeRef: DeviceNode? = null
+            val repo = StoreRepository(db = db, deviceIndexProvider = { currentIndex })
+            val engine = SyncEngine(
+                db = db,
+                transport = customTransport,
+                keyStore = keyStore,
+                deviceIdProvider = { deviceId },
+                deviceNameProvider = { deviceName },
+                deviceIndexProvider = { currentIndex },
+                onDeviceIndexAssigned = { assigned ->
+                    currentIndex = assigned
+                    nodeRef?.index = assigned
+                },
+                registeredAtProvider = { currentRegAt },
+                onRegisteredAtAssigned = { reg ->
+                    currentRegAt = reg
+                    nodeRef?.registeredAt = reg
+                },
+                currentUserIdProvider = { nodeRef?.activeUserId },
+                clock = { nowMs }
+            )
+            return DeviceNode(deviceId, deviceName, db, repo, keyStore, engine).also { nodeRef = it }
+        }
+
+        val a = buildNode("dev_a", "جهاز A")
+        val b = buildNode("dev_b", "جهاز B")
+        seedBaseStore(a)
+        a.engine.createNewStore(
+            accessToken = token,
+            storeId = storeId,
+            storeName = "متجري",
+            syncPassword = syncPassword
+        ).getOrThrow()
+        val connected = b.engine.connectToExistingStore(
+            accessToken = token,
+            syncPassword = syncPassword,
+            initialChoice = InitialSyncChoice.USE_CLOUD,
+            createSafetyBackup = { "/tmp/backup_join_b.zip" }
+        ).getOrThrow()
+        assertTrue("B should connect: $connected", connected is ConnectToStoreResult.Connected)
+        b.activeUserId = "u_admin"
+        return a to b
+    }
+
+    // 1) Normal sync cycle must NOT compute or upload record manifests without an active merge request
+    @Test
+    fun normalSync_doesNotComputeOrUploadManifestWithoutMergeRequest() = runBlocking {
+        val counting = CountingDriveSyncTransport(transport)
+        val (a, b) = linkPairWithTransport(counting)
+        nowMs += 2_000L
+
+        a.db.customerDao().insertCustomer(
+            CustomerEntity(id = "c_norm_a", name = "عميل عادي A", phone = "01111111111", updatedAt = nowMs)
+        )
+        b.db.customerDao().insertCustomer(
+            CustomerEntity(id = "c_norm_b", name = "عميل عادي B", phone = "01222222222", updatedAt = nowMs + 500L)
+        )
+
+        a.engine.syncNow(token).getOrThrow()
+        b.engine.syncNow(token).getOrThrow()
+        a.engine.syncNow(token).getOrThrow()
+        b.engine.syncNow(token).getOrThrow()
+
+        val manifestFiles = transport.listFiles(token, DriveProtocolCodec.MANIFEST_FILE_PREFIX).files
+        val requestFiles = transport.listFiles(token, DriveProtocolCodec.MERGE_REQUEST_FILE_NAME).files
+        assertTrue("No manifest files should exist after normal sync", manifestFiles.isEmpty())
+        assertTrue("No merge_request.msync should exist after normal sync", requestFiles.isEmpty())
+        assertEquals(0, counting.uploadCountFor(DriveProtocolCodec.manifestFileName("dev_a")))
+        assertEquals(0, counting.uploadCountFor(DriveProtocolCodec.manifestFileName("dev_b")))
+        assertNull(a.db.syncDao().getStateValue(SyncEngine.KEY_LAST_MANIFEST_HASH))
+        assertNull(b.db.syncDao().getStateValue(SyncEngine.KEY_LAST_MANIFEST_HASH))
+        assertNull(a.db.syncDao().getStateValue(SyncEngine.KEY_LAST_FULFILLED_MERGE_REQUEST_ID))
+        assertNull(b.db.syncDao().getStateValue(SyncEngine.KEY_LAST_FULFILLED_MERGE_REQUEST_ID))
+    }
+
+    // 2) Merge request flow: manager publishes request, each peer uploads once per request,
+    //    preview shows timestamps, and stale or missing manifests block execution.
+    @Test
+    fun mergeRequest_peerUploadsOncePerRequest_previewShowsTimestamps_andBlocksStaleOrMissing() = runBlocking {
+        val counting = CountingDriveSyncTransport(transport)
+        val (a, b) = linkPairWithTransport(counting)
+        // Give B a non-manager user to confirm peer fulfillment works for normal syncs too
+        val salt = SecurityUtils.generateSalt()
+        val staff = UserEntity(
+            id = "u_staff",
+            username = "staff",
+            fullName = "موظف",
+            role = UserRole.SALES.name,
+            pinHash = SecurityUtils.hashPin("5678", salt),
+            pinSalt = salt,
+            isActive = true
+        )
+        insertLocalOnlyWithoutOutbox(b.db) {
+            b.db.userDao().insertUser(staff)
+        }
+        b.activeUserId = staff.id
+
+        nowMs += 3_000L
+        val reqStartTime = nowMs
+
+        // Manager A previews -> publishes merge_request.msync; B has NOT uploaded manifest yet
+        val preInitial = a.engine.previewMissingRecordMerge(token).getOrThrow()
+        assertNotNull("Manager preview must publish merge request", preInitial.activeMergeRequest)
+        assertEquals(reqStartTime, preInitial.activeMergeRequest!!.requestedAt)
+        assertEquals(1, counting.uploadCountFor(DriveProtocolCodec.MERGE_REQUEST_FILE_NAME))
+        assertEquals(1, counting.uploadCountFor(DriveProtocolCodec.manifestFileName("dev_a")))
+        assertEquals(0, counting.uploadCountFor(DriveProtocolCodec.manifestFileName("dev_b")))
+
+        val bStatusMissing = preInitial.peerManifestStatuses.firstOrNull { it.deviceId == "dev_b" }
+        assertNotNull(bStatusMissing)
+        assertFalse(bStatusMissing!!.hasManifest)
+        assertFalse(bStatusMissing.isFresh)
+        assertNotNull(bStatusMissing.staleReasonAr)
+        assertTrue(preInitial.hasStaleOrMissingPeerManifests)
+        assertFalse(preInitial.canExecuteMerge)
+
+        // Executing merge while B's manifest is missing must fail BEFORE backup
+        var backupCalls = 0
+        val blockedMissing = a.engine.executeMissingRecordMerge(
+            accessToken = token,
+            createSafetyBackup = {
+                backupCalls++
+                "/backups/should_not_run.zip"
+            }
+        )
+        assertTrue("Merge must be blocked when peer manifest is missing", blockedMissing.isFailure)
+        assertTrue(blockedMissing.exceptionOrNull()?.message?.contains("MERGE_MANIFESTS_STALE") == true)
+        assertEquals(0, backupCalls)
+
+        // Peer B syncs TWICE -> must upload its manifest EXACTLY ONCE for this request
+        nowMs += 10_000L
+        val bUploadTime = nowMs
+        b.engine.syncNow(token).getOrThrow()
+        nowMs += 5_000L
+        b.engine.syncNow(token).getOrThrow()
+        assertEquals(
+            "Peer B must upload manifest exactly once per merge request",
+            1,
+            counting.uploadCountFor(DriveProtocolCodec.manifestFileName("dev_b"))
+        )
+
+        // Manager A refreshes preview (without forcing a new request) -> B is fresh with timestamp
+        val preReady = a.engine.previewMissingRecordMerge(token, forceNewRequest = false).getOrThrow()
+        assertEquals(preInitial.activeMergeRequest!!.requestId, preReady.activeMergeRequest!!.requestId)
+        val bStatusFresh = preReady.peerManifestStatuses.firstOrNull { it.deviceId == "dev_b" }
+        assertNotNull(bStatusFresh)
+        assertTrue(bStatusFresh!!.hasManifest)
+        assertTrue(bStatusFresh.isFresh)
+        assertEquals(bUploadTime, bStatusFresh.generatedAt)
+        assertNull(bStatusFresh.staleReasonAr)
+        assertFalse(preReady.hasStaleOrMissingPeerManifests)
+        assertTrue(preReady.canExecuteMerge)
+
+        // Age-based staleness check (same requestId, timestamp older than maxManifestAgeMs)
+        val agedStatuses = MissingRecordMergeHelper.evaluatePeerManifestStatuses(
+            activePeers = listOf("dev_b" to "جهاز B"),
+            peerManifests = listOf(
+                RecordManifest(
+                    deviceId = "dev_b",
+                    deviceName = "جهاز B",
+                    generatedAt = bUploadTime,
+                    recordsByTable = emptyMap(),
+                    tombstones = emptySet(),
+                    requestId = preReady.activeMergeRequest!!.requestId
+                )
+            ),
+            activeMergeRequest = preReady.activeMergeRequest,
+            nowMs = bUploadTime + MissingRecordMergeHelper.DEFAULT_MAX_MANIFEST_AGE_MS + 1_000L
+        )
+        assertFalse(agedStatuses.single().isFresh)
+        assertNotNull(agedStatuses.single().staleReasonAr)
+
+        // Publishing a new merge request makes B's previous manifest stale (mismatched requestId)
+        nowMs += 5_000L
+        val preNewReq = a.engine.previewMissingRecordMerge(token, forceNewRequest = true).getOrThrow()
+        assertNotEquals(preInitial.activeMergeRequest!!.requestId, preNewReq.activeMergeRequest!!.requestId)
+        val bStatusStale = preNewReq.peerManifestStatuses.firstOrNull { it.deviceId == "dev_b" }
+        assertNotNull(bStatusStale)
+        assertTrue(bStatusStale!!.hasManifest)
+        assertFalse(bStatusStale.isFresh)
+        assertTrue(bStatusStale.staleReasonAr!!.contains("قديمة"))
+        assertFalse(preNewReq.canExecuteMerge)
+
+        val blockedStale = a.engine.executeMissingRecordMerge(
+            accessToken = token,
+            createSafetyBackup = {
+                backupCalls++
+                "/backups/should_not_run_stale.zip"
+            }
+        )
+        assertTrue("Merge must be blocked when peer manifest is stale", blockedStale.isFailure)
+        assertTrue(blockedStale.exceptionOrNull()?.message?.contains("MERGE_MANIFESTS_STALE") == true)
+        assertEquals(0, backupCalls)
+
+        // Peer B syncs twice again -> responds ONCE more to the new request (total uploads == 2)
+        b.engine.syncNow(token).getOrThrow()
+        b.engine.syncNow(token).getOrThrow()
+        assertEquals(2, counting.uploadCountFor(DriveProtocolCodec.manifestFileName("dev_b")))
+
+        val preRefreshed = a.engine.previewMissingRecordMerge(token, forceNewRequest = false).getOrThrow()
+        assertTrue(preRefreshed.canExecuteMerge)
+    }
+
+    // 3) KEEP_LOCAL must actually apply on peer for supported tables (customers, products, non-downgrading orders)
+    //    and must be marked unsupported (hidden in UI & skipped in engine) for append-only / downgrading conflicts.
+    @Test
+    fun keepLocal_appliesOnPeerForSupportedTables_andIsUnsupportedForAppendOnlyOrDowngrade() = runBlocking {
+        val (a, b) = linkPair()
+        nowMs += 4_000L
+
+        // Verify pure helper flags for all other append-only operational tables
+        val dummyEntry = ManifestRecordEntry(hash = "abc", updatedAt = nowMs, summaryAr = "x")
+        val unsupportedTables = listOf(
+            SyncTableRegistry.TABLE_SALES,
+            SyncTableRegistry.TABLE_RETURNS,
+            SyncTableRegistry.TABLE_FINANCIAL_TRANSACTIONS,
+            SyncTableRegistry.TABLE_CUSTOMER_LEDGER,
+            SyncTableRegistry.TABLE_SUPPLIER_LEDGER,
+            SyncTableRegistry.TABLE_STOCK_MOVEMENTS,
+            SyncTableRegistry.TABLE_EXPENSES,
+            SyncTableRegistry.TABLE_INCOMES
+        )
+        for (tbl in unsupportedTables) {
+            assertFalse(
+                "Table $tbl must not advertise KEEP_LOCAL support",
+                MissingRecordMergeHelper.supportsKeepLocalForConflict(tbl, dummyEntry, dummyEntry)
+            )
+        }
+
+        // Seed conflicts directly without outbox so both devices diverge on identical IDs
+        insertLocalOnlyWithoutOutbox(a.db) {
+            // Supported: customer & product
+            a.db.customerDao().insertCustomer(
+                CustomerEntity(id = "c_1", name = "عميل محلي A", phone = "01000000001", updatedAt = nowMs)
+            )
+            a.db.productDao().insertProduct(
+                ProductEntity(id = "p_1", name = "صنف ١", sellPrice = 155.0, buyPrice = 50.0, currentStock = 20.0, updatedAt = nowMs)
+            )
+            // Supported: non-downgrading order (CONFIRMED vs CONFIRMED, notes differ)
+            a.db.orderDao().insertOrder(
+                OrderEntity(
+                    id = "ord_kl_ok",
+                    orderNumber = 201L,
+                    customerId = "c_1",
+                    customerName = "عميل محلي A",
+                    customerPhone = "01000000001",
+                    status = OrderStatus.PREPARING.name,
+                    paymentStatus = "UNPAID",
+                    paymentMethod = "CASH",
+                    itemsTotal = 100.0,
+                    finalAmount = 100.0,
+                    notes = "ملاحظة A",
+                    createdAt = nowMs,
+                    updatedAt = nowMs
+                )
+            )
+            // Unsupported: downgrading order (local NEW vs remote CONFIRMED)
+            a.db.orderDao().insertOrder(
+                OrderEntity(
+                    id = "ord_kl_down",
+                    orderNumber = 202L,
+                    customerId = "c_1",
+                    customerName = "عميل محلي A",
+                    customerPhone = "01000000001",
+                    status = OrderStatus.NEW.name,
+                    paymentStatus = "UNPAID",
+                    paymentMethod = "CASH",
+                    itemsTotal = 100.0,
+                    finalAmount = 100.0,
+                    notes = "نسخة NEW",
+                    createdAt = nowMs,
+                    updatedAt = nowMs
+                )
+            )
+            // Unsupported: order clearing saleId (local saleId=null vs remote saleId="sale_linked_1")
+            a.db.orderDao().insertOrder(
+                OrderEntity(
+                    id = "ord_kl_clearsale",
+                    orderNumber = 203L,
+                    customerId = "c_1",
+                    customerName = "عميل محلي A",
+                    customerPhone = "01000000001",
+                    status = OrderStatus.DELIVERED.name,
+                    paymentStatus = "PAID",
+                    paymentMethod = "CASH",
+                    itemsTotal = 100.0,
+                    finalAmount = 100.0,
+                    saleId = null,
+                    createdAt = nowMs,
+                    updatedAt = nowMs
+                )
+            )
+            // Unsupported: append-only sale
+            a.db.saleDao().insertSale(
+                SaleEntity(
+                    id = "sale_kl_unsup",
+                    invoiceNumber = 601L,
+                    customerId = "c_1",
+                    customerName = "عميل محلي A",
+                    totalAmount = 250.0,
+                    finalAmount = 250.0,
+                    paidAmount = 250.0,
+                    remainingAmount = 0.0,
+                    paymentMethod = "CASH",
+                    status = SaleStatus.COMPLETED.name,
+                    createdAt = nowMs
+                )
+            )
+        }
+
+        insertLocalOnlyWithoutOutbox(b.db) {
+            b.db.customerDao().insertCustomer(
+                CustomerEntity(id = "c_1", name = "عميل B", phone = "01000000001", updatedAt = nowMs + 100L)
+            )
+            b.db.productDao().insertProduct(
+                ProductEntity(id = "p_1", name = "صنف ١", sellPrice = 120.0, buyPrice = 50.0, currentStock = 20.0, updatedAt = nowMs + 100L)
+            )
+            b.db.orderDao().insertOrder(
+                OrderEntity(
+                    id = "ord_kl_ok",
+                    orderNumber = 201L,
+                    customerId = "c_1",
+                    customerName = "عميل B",
+                    customerPhone = "01000000001",
+                    status = OrderStatus.PREPARING.name,
+                    paymentStatus = "UNPAID",
+                    paymentMethod = "CASH",
+                    itemsTotal = 100.0,
+                    finalAmount = 100.0,
+                    notes = "ملاحظة B",
+                    createdAt = nowMs,
+                    updatedAt = nowMs + 100L
+                )
+            )
+            b.db.orderDao().insertOrder(
+                OrderEntity(
+                    id = "ord_kl_down",
+                    orderNumber = 202L,
+                    customerId = "c_1",
+                    customerName = "عميل B",
+                    customerPhone = "01000000001",
+                    status = OrderStatus.PREPARING.name,
+                    paymentStatus = "UNPAID",
+                    paymentMethod = "CASH",
+                    itemsTotal = 100.0,
+                    finalAmount = 100.0,
+                    notes = "مؤكد B",
+                    createdAt = nowMs,
+                    updatedAt = nowMs + 100L
+                )
+            )
+            b.db.orderDao().insertOrder(
+                OrderEntity(
+                    id = "ord_kl_clearsale",
+                    orderNumber = 203L,
+                    customerId = "c_1",
+                    customerName = "عميل B",
+                    customerPhone = "01000000001",
+                    status = OrderStatus.DELIVERED.name,
+                    paymentStatus = "PAID",
+                    paymentMethod = "CASH",
+                    itemsTotal = 100.0,
+                    finalAmount = 100.0,
+                    saleId = "sale_linked_1",
+                    createdAt = nowMs,
+                    updatedAt = nowMs + 100L
+                )
+            )
+            b.db.saleDao().insertSale(
+                SaleEntity(
+                    id = "sale_kl_unsup",
+                    invoiceNumber = 601L,
+                    customerId = "c_1",
+                    customerName = "عميل B",
+                    totalAmount = 300.0,
+                    finalAmount = 300.0,
+                    paidAmount = 300.0,
+                    remainingAmount = 0.0,
+                    paymentMethod = "CASH",
+                    status = SaleStatus.COMPLETED.name,
+                    createdAt = nowMs
+                )
+            )
+        }
+
+        // Manager A publishes merge request, B fulfills once, A previews
+        a.engine.previewMissingRecordMerge(token).getOrThrow()
+        b.engine.syncNow(token).getOrThrow()
+        val preA = a.engine.previewMissingRecordMerge(token, forceNewRequest = false).getOrThrow()
+        assertTrue(preA.canExecuteMerge)
+
+        val byKey = preA.conflicts.associateBy { it.key }
+        assertEquals(true, byKey["customers:c_1"]?.supportsKeepLocal)
+        assertEquals(true, byKey["products:p_1"]?.supportsKeepLocal)
+        assertEquals(true, byKey["orders:ord_kl_ok"]?.supportsKeepLocal)
+        assertEquals(false, byKey["orders:ord_kl_down"]?.supportsKeepLocal)
+        assertEquals(false, byKey["orders:ord_kl_clearsale"]?.supportsKeepLocal)
+        assertEquals(false, byKey["sales:sale_kl_unsup"]?.supportsKeepLocal)
+
+        // Try KEEP_LOCAL on all 6 conflicts -> only the 3 supported ones should apply
+        val choices = byKey.keys.associateWith { MergeConflictChoice.KEEP_LOCAL }
+        val res = a.engine.executeMissingRecordMerge(
+            accessToken = token,
+            conflictChoices = choices,
+            createSafetyBackup = { "/backups/keep_local_test.zip" }
+        ).getOrThrow()
+        assertEquals(3, res.conflictsKeptLocal)
+        assertEquals(3, res.conflictsSkipped)
+
+        // Peer B pulls A's pushed updates
+        b.engine.syncNow(token).getOrThrow()
+
+        // Supported conflicts MUST actually apply on B
+        assertEquals("عميل محلي A", b.db.customerDao().getCustomerById("c_1")!!.name)
+        assertEquals(155.0, b.db.productDao().getProductById("p_1")!!.sellPrice, 0.001)
+        assertEquals("ملاحظة A", b.db.orderDao().getOrderById("ord_kl_ok")!!.notes)
+
+        // Unsupported conflicts MUST NOT overwrite B
+        assertEquals(OrderStatus.PREPARING.name, b.db.orderDao().getOrderById("ord_kl_down")!!.status)
+        assertEquals("sale_linked_1", b.db.orderDao().getOrderById("ord_kl_clearsale")!!.saleId)
+        assertEquals(300.0, b.db.saleDao().getSaleById("sale_kl_unsup")!!.finalAmount, 0.001)
     }
 }

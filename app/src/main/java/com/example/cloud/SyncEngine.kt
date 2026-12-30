@@ -101,7 +101,8 @@ class SyncEngine(
     private val defaultSafetyBackupCreator: (suspend (reasonTag: String) -> String?)? = null,
     private val gapRetryThreshold: Int = DEFAULT_GAP_RETRY_THRESHOLD,
     private val staleDeviceSyncThresholdMs: Long = DEFAULT_STALE_DEVICE_SYNC_THRESHOLD_MS,
-    private val longPendingOutboxThresholdMs: Long = DEFAULT_LONG_PENDING_OUTBOX_THRESHOLD_MS
+    private val longPendingOutboxThresholdMs: Long = DEFAULT_LONG_PENDING_OUTBOX_THRESHOLD_MS,
+    private val maxManifestAgeMs: Long = MissingRecordMergeHelper.DEFAULT_MAX_MANIFEST_AGE_MS
 ) {
     val applier = SyncLocalApplier(
         db = db,
@@ -338,13 +339,11 @@ class SyncEngine(
         db.syncDao().deleteAllOutbox()
         db.syncDao().deleteStateKey(SyncStateEntity.KEY_PENDING_UPLOAD_SEGMENT)
         db.syncDao().deleteStateKey(SyncStateEntity.KEY_LAST_PARITY_HASH)
-        db.syncDao().deleteStateKey(KEY_LAST_MANIFEST_HASH)
         db.syncDao().deleteStateByPrefix(KEY_SNAPSHOT_REQ_PREFIX)
         db.syncDao().putStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ, 0L)
         db.syncDao().putStateLong(SyncStateEntity.KEY_LAST_RECONNECT_BASE_SEQ, 0L)
         db.syncDao().putStateLong(KEY_SEGMENTS_SINCE_SNAPSHOT, 0L)
         uploadParitySummaryIfChanged(accessToken, keyBytes, 1, myDeviceId, computeLocalParitySummary())
-        runCatching { uploadRecordManifestIfChanged(accessToken, keyBytes, 1, myDeviceId, computeLocalRecordManifest()) }
         val startToken = retryWithBackoff { transport.getStartPageToken(accessToken) }
         db.syncDao().putState(SyncStateEntity(SyncStateEntity.KEY_DRIVE_START_PAGE_TOKEN, startToken))
 
@@ -525,7 +524,6 @@ class SyncEngine(
                     db.syncDao().putState(SyncStateEntity(SyncStateEntity.KEY_HLC_LAST, hlc.current().encode()))
                     db.syncDao().deleteStateKey(SyncStateEntity.KEY_PENDING_UPLOAD_SEGMENT)
                     db.syncDao().deleteStateKey(SyncStateEntity.KEY_LAST_PARITY_HASH)
-                    db.syncDao().deleteStateKey(KEY_LAST_MANIFEST_HASH)
                     db.syncDao().deleteStateByPrefix(KEY_SNAPSHOT_REQ_PREFIX)
                     db.syncDao().putStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ, resumeSegmentSeq)
                     db.syncDao().putStateLong(SyncStateEntity.KEY_LAST_RECONNECT_BASE_SEQ, newReconnectBaseSeq)
@@ -552,7 +550,6 @@ class SyncEngine(
                     val existingStateFile = findFileByExactName(accessToken, DriveProtocolCodec.deviceStateFileName(myDeviceId))
                     uploadDeviceState(accessToken, derivedKey, meta.keyVersion, myState, existingStateFile?.id)
                     uploadParitySummaryIfChanged(accessToken, derivedKey, meta.keyVersion, myDeviceId, computeLocalParitySummary())
-                    runCatching { uploadRecordManifestIfChanged(accessToken, derivedKey, meta.keyVersion, myDeviceId, computeLocalRecordManifest()) }
                     db.syncDao().putStateLong(KEY_SEGMENTS_SINCE_SNAPSHOT, 0L)
 
                     if (joiningLegacyUpgradable && deltaBatch.corruptFilesSkipped == 0) {
@@ -657,7 +654,6 @@ class SyncEngine(
                     db.syncDao().deleteAllOutbox()
                     db.syncDao().deleteStateKey(SyncStateEntity.KEY_PENDING_UPLOAD_SEGMENT)
                     db.syncDao().deleteStateKey(SyncStateEntity.KEY_LAST_PARITY_HASH)
-                    db.syncDao().deleteStateKey(KEY_LAST_MANIFEST_HASH)
                     db.syncDao().deleteStateByPrefix(KEY_SNAPSHOT_REQ_PREFIX)
                     db.syncDao().putStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ, resumeSegmentSeq)
                     db.syncDao().putStateLong(SyncStateEntity.KEY_LAST_RECONNECT_BASE_SEQ, newReconnectBaseSeq)
@@ -684,7 +680,6 @@ class SyncEngine(
                     val existingStateFile = findFileByExactName(accessToken, DriveProtocolCodec.deviceStateFileName(myDeviceId))
                     uploadDeviceState(accessToken, derivedKey, meta.keyVersion, myState, existingStateFile?.id)
                     uploadParitySummaryIfChanged(accessToken, derivedKey, meta.keyVersion, myDeviceId, computeLocalParitySummary())
-                    runCatching { uploadRecordManifestIfChanged(accessToken, derivedKey, meta.keyVersion, myDeviceId, computeLocalRecordManifest()) }
 
                     val startToken = retryWithBackoff { transport.getStartPageToken(accessToken) }
                     db.syncDao().putState(SyncStateEntity(SyncStateEntity.KEY_DRIVE_START_PAGE_TOKEN, startToken))
@@ -877,11 +872,9 @@ class SyncEngine(
                     adoptedReferenceEpoch = db.syncDao().getStateLong(KEY_ADOPTED_REFERENCE_EPOCH, 0L)
                 )
                 db.syncDao().deleteStateKey(SyncStateEntity.KEY_LAST_PARITY_HASH)
-                db.syncDao().deleteStateKey(KEY_LAST_MANIFEST_HASH)
                 val existingStateFile = findFileByExactName(accessToken, DriveProtocolCodec.deviceStateFileName(myDeviceId))
                 uploadDeviceState(accessToken, newKey, newKeyVersion, devState, existingStateFile?.id)
                 uploadParitySummaryIfChanged(accessToken, newKey, newKeyVersion, myDeviceId, computeLocalParitySummary())
-                runCatching { uploadRecordManifestIfChanged(accessToken, newKey, newKeyVersion, myDeviceId, computeLocalRecordManifest()) }
                 logStore?.append("all", "sync_password_changed", "تم تغيير كلمة مرور المزامنة وإعادة تشفير اللقطة (keyVersion=$newKeyVersion)")
                 updatedMeta
             }
@@ -1068,13 +1061,13 @@ class SyncEngine(
                     myDeviceId = myDeviceId,
                     summary = computeLocalParitySummary()
                 )
+                // Respond ONCE per manager-published merge request (never computes manifest during normal sync!)
                 runCatching {
-                    uploadRecordManifestIfChanged(
+                    fulfillPendingMergeRequestOnce(
                         accessToken = accessToken,
+                        meta = meta,
                         keyBytes = keyBytes,
-                        keyVersion = meta.keyVersion,
-                        myDeviceId = myDeviceId,
-                        manifest = computeLocalRecordManifest()
+                        myDeviceId = myDeviceId
                     )
                 }
 
@@ -3509,15 +3502,6 @@ class SyncEngine(
                         myDeviceId = myDeviceId,
                         summary = computeLocalParitySummary()
                     )
-                    runCatching {
-                        uploadRecordManifestIfChanged(
-                            accessToken = accessToken,
-                            keyBytes = keyBytes,
-                            keyVersion = updatedMeta.keyVersion,
-                            myDeviceId = myDeviceId,
-                            manifest = computeLocalRecordManifest()
-                        )
-                    }
                     logStore?.append(
                         "all",
                         "reference_snapshot_published",
@@ -3671,7 +3655,6 @@ class SyncEngine(
                 db.syncDao().deleteStateByPrefix(KEY_GAP_RETRY_PREFIX)
                 db.syncDao().deleteStateByPrefix(KEY_SNAPSHOT_REQ_PREFIX)
                 db.syncDao().deleteStateKey(SyncStateEntity.KEY_LAST_PARITY_HASH)
-                db.syncDao().deleteStateKey(KEY_LAST_MANIFEST_HASH)
                 runCatching {
                     val myPending = db.syncDao().countPendingOutbox()
                     val myState = RemoteDeviceState(
@@ -3726,7 +3709,7 @@ class SyncEngine(
     // Missing Record Merge (دمج السجلات الناقصة عبر sync_outbox وبنفس الـ ID)
     // =========================================================================
 
-    suspend fun computeLocalRecordManifest(): RecordManifest = withContext(Dispatchers.IO) {
+    suspend fun computeLocalRecordManifest(requestId: String? = null): RecordManifest = withContext(Dispatchers.IO) {
         val myDeviceId = deviceIdProvider()
         val myDeviceName = deviceNameProvider().ifBlank { myDeviceId }
         val sqlDb = db.openHelper.readableDatabase
@@ -3751,10 +3734,18 @@ class SyncEngine(
                     else -> 0L
                 }
                 val summaryAr = MissingRecordMergeHelper.buildSummaryAr(tableName, payload)
+                val orderStatus = if (tableName == SyncTableRegistry.TABLE_ORDERS) {
+                    payload.optString("status", "").takeIf { it.isNotBlank() && it != "null" }
+                } else null
+                val orderHasSale = if (tableName == SyncTableRegistry.TABLE_ORDERS) {
+                    payload.optString("saleId", "").let { it.isNotBlank() && it != "null" }
+                } else false
                 tableMap[id] = ManifestRecordEntry(
                     hash = hash,
                     updatedAt = updatedAt,
-                    summaryAr = summaryAr
+                    summaryAr = summaryAr,
+                    status = orderStatus,
+                    hasSaleId = orderHasSale
                 )
             }
             recordsByTable[tableName] = tableMap
@@ -3768,24 +3759,67 @@ class SyncEngine(
             deviceName = myDeviceName,
             generatedAt = clock(),
             recordsByTable = recordsByTable,
-            tombstones = tombstones
+            tombstones = tombstones,
+            requestId = requestId
         )
     }
 
-    private suspend fun uploadRecordManifestIfChanged(
+    private suspend fun fetchActiveMergeRequest(
+        accessToken: String,
+        meta: CloudStoreMeta,
+        keyBytes: ByteArray
+    ): MergeManifestRequest? {
+        val file = findFileByExactName(accessToken, DriveProtocolCodec.MERGE_REQUEST_FILE_NAME) ?: return null
+        return runCatching {
+            val enc = retryWithBackoff { transport.downloadFile(accessToken, file.id) }
+            val dec = SyncCrypto.decryptEnvelope(keyBytes, enc, expectedKeyVersion = meta.keyVersion)
+            MissingRecordMergeHelper.decodeMergeManifestRequestBytes(dec.plaintext)
+        }.getOrNull()
+    }
+
+    private suspend fun publishMergeRequest(
+        accessToken: String,
+        keyBytes: ByteArray,
+        keyVersion: Int,
+        myDeviceId: String
+    ): MergeManifestRequest {
+        val request = MergeManifestRequest(
+            requestId = java.util.UUID.randomUUID().toString(),
+            requestedByDeviceId = myDeviceId,
+            requestedByDeviceName = deviceNameProvider().ifBlank { myDeviceId },
+            requestedAt = clock()
+        )
+        val existingFile = findFileByExactName(accessToken, DriveProtocolCodec.MERGE_REQUEST_FILE_NAME)
+        val plain = MissingRecordMergeHelper.encodeMergeManifestRequestBytes(request)
+        val enc = SyncCrypto.encryptEnvelope(
+            keyBytes = keyBytes,
+            plaintext = plain,
+            keyVersion = keyVersion,
+            deviceId = myDeviceId,
+            seq = 0L,
+            payloadType = "MERGE_REQUEST"
+        )
+        retryWithBackoff {
+            transport.uploadFile(
+                accessToken = accessToken,
+                name = DriveProtocolCodec.MERGE_REQUEST_FILE_NAME,
+                mimeType = DriveProtocolCodec.MIME_MSYNC,
+                bytes = enc,
+                existingFileId = existingFile?.id
+            )
+        }
+        return request
+    }
+
+    private suspend fun uploadRecordManifest(
         accessToken: String,
         keyBytes: ByteArray,
         keyVersion: Int,
         myDeviceId: String,
         manifest: RecordManifest
-    ): Boolean {
-        val newHash = MissingRecordMergeHelper.computeManifestSignature(manifest)
-        val prevHash = db.syncDao().getStateValue(KEY_LAST_MANIFEST_HASH)
+    ) {
         val fileName = DriveProtocolCodec.manifestFileName(myDeviceId)
         val existingFile = findFileByExactName(accessToken, fileName)
-        if (prevHash == newHash && existingFile != null) {
-            return false
-        }
         val plain = MissingRecordMergeHelper.encodeRecordManifestBytes(manifest)
         val enc = SyncCrypto.encryptEnvelope(
             keyBytes = keyBytes,
@@ -3804,7 +3838,25 @@ class SyncEngine(
                 existingFileId = existingFile?.id
             )
         }
-        db.syncDao().putState(SyncStateEntity(KEY_LAST_MANIFEST_HASH, newHash))
+        db.syncDao().putState(SyncStateEntity(KEY_LAST_MANIFEST_HASH, MissingRecordMergeHelper.computeManifestSignature(manifest)))
+    }
+
+    /**
+     * يتحقق من وجود طلب دمج على Drive، وإذا وُجد طلب لم يستجب له هذا الجهاز بعد، يرفع قائمته **مرة واحدة فقط**.
+     * في المزامنة العادية (بلا طلب دمج جديد) لا يُستدعى `computeLocalRecordManifest()` إطلاقاً.
+     */
+    private suspend fun fulfillPendingMergeRequestOnce(
+        accessToken: String,
+        meta: CloudStoreMeta,
+        keyBytes: ByteArray,
+        myDeviceId: String
+    ): Boolean {
+        val request = fetchActiveMergeRequest(accessToken, meta, keyBytes) ?: return false
+        val fulfilledId = db.syncDao().getStateValue(KEY_LAST_FULFILLED_MERGE_REQUEST_ID)
+        if (fulfilledId == request.requestId) return false
+        val manifest = computeLocalRecordManifest(requestId = request.requestId)
+        uploadRecordManifest(accessToken, keyBytes, meta.keyVersion, myDeviceId, manifest)
+        db.syncDao().putState(SyncStateEntity(KEY_LAST_FULFILLED_MERGE_REQUEST_ID, request.requestId))
         return true
     }
 
@@ -3910,9 +3962,14 @@ class SyncEngine(
     }
 
     /**
-     * معاينة «دمج السجلات الناقصة» (قراءة فقط محلياً، مع تحديث قائمة بصمات هذا الجهاز على Drive إن تغيّرت).
+     * معاينة «دمج السجلات الناقصة»:
+     * - عند طلب المدير (ولم يوجد طلب دمج ساري، أو عند `forceNewRequest = true`) يُنشر طلب `merge_request.msync` على Drive.
+     * - يقرأ قوائم الأجهزة الأخرى ويُقيّم حداثة كل قائمة وزمن إنشائها.
      */
-    suspend fun previewMissingRecordMerge(accessToken: String): Result<MissingRecordMergePreview> =
+    suspend fun previewMissingRecordMerge(
+        accessToken: String,
+        forceNewRequest: Boolean = false
+    ): Result<MissingRecordMergePreview> =
         withContext(Dispatchers.IO) {
             runCatching {
                 val meta = fetchStoreMeta(accessToken).getOrThrow()
@@ -3922,24 +3979,57 @@ class SyncEngine(
                     throw SecurityException("SYNC_KEY_ROTATED")
                 }
                 val myDeviceId = deviceIdProvider()
-                val localManifest = computeLocalRecordManifest()
-                uploadRecordManifestIfChanged(accessToken, keyBytes, meta.keyVersion, myDeviceId, localManifest)
+                val now = clock()
+                val existingRequest = fetchActiveMergeRequest(accessToken, meta, keyBytes)
+                val isManager = isCurrentUserManagerForAlerts()
+                val requestExpired = existingRequest != null &&
+                    (existingRequest.requestedAt <= 0L || (now - existingRequest.requestedAt) > maxManifestAgeMs)
+
+                val activeRequest = if (isManager && (forceNewRequest || existingRequest == null || requestExpired)) {
+                    publishMergeRequest(accessToken, keyBytes, meta.keyVersion, myDeviceId)
+                } else {
+                    existingRequest
+                }
+
+                val localManifest = computeLocalRecordManifest(requestId = activeRequest?.requestId)
+                if (activeRequest != null) {
+                    val alreadyFulfilled = db.syncDao().getStateValue(KEY_LAST_FULFILLED_MERGE_REQUEST_ID) == activeRequest.requestId
+                    if (!alreadyFulfilled) {
+                        uploadRecordManifest(accessToken, keyBytes, meta.keyVersion, myDeviceId, localManifest)
+                        db.syncDao().putState(SyncStateEntity(KEY_LAST_FULFILLED_MERGE_REQUEST_ID, activeRequest.requestId))
+                    }
+                }
+
                 val peerManifests = loadPeerManifests(accessToken, meta, keyBytes, myDeviceId)
+                val activePeers = meta.devices
+                    .filterNot { it.deviceId in meta.removedDevices || it.deviceId == myDeviceId }
+                    .map { it.deviceId to it.name }
+                val peerStatuses = MissingRecordMergeHelper.evaluatePeerManifestStatuses(
+                    activePeers = activePeers,
+                    peerManifests = peerManifests,
+                    activeMergeRequest = activeRequest,
+                    nowMs = now,
+                    maxManifestAgeMs = maxManifestAgeMs
+                )
                 MissingRecordMergeHelper.computeMergePreview(
                     localManifest = localManifest,
                     peerManifests = peerManifests,
-                    localTombstones = localManifest.tombstones
+                    localTombstones = localManifest.tombstones,
+                    activeMergeRequest = activeRequest,
+                    peerManifestStatuses = peerStatuses,
+                    maxManifestAgeMs = maxManifestAgeMs
                 )
             }
         }
 
     /**
      * تنفيذ «دمج السجلات الناقصة»:
-     * 1) يأخذ نسخة احتياطية مؤكدة قبل أي تعديل.
-     * 2) يجمع كل سجل ناقص عند الأجهزة الأخرى مع كامل حزمته (الرأس + الأصناف + القيود + الأحداث) ويعيد إرساله عبر `sync_outbox` بنفس الـ ID.
-     * 3) يتجاهل تماماً أي سجل موجود في `sync_tombstones` (محلياً أو عند أي جهاز آخر).
-     * 4) لا يعدّل أي سجل متعارض تلقائياً — يُنفَّذ فقط ما اختاره المدير صراحةً (`KEEP_LOCAL` / `USE_REMOTE`).
-     * 5) يرفع الحزم ويسحب التحديثات ثم يعيد حساب الأرصدة والمخزون من القيود دون تكرار أي حركة.
+     * 1) يرفض التنفيذ إذا كانت قائمة أي جهاز نشط قديمة أو مفقودة (قبل أي تعديل محلي).
+     * 2) يأخذ نسخة احتياطية مؤكدة قبل أي تعديل.
+     * 3) يجمع كل سجل ناقص عند الأجهزة الأخرى مع كامل حزمته ويعيد إرساله عبر `sync_outbox` بنفس الـ ID.
+     * 4) يتجاهل تماماً أي سجل موجود في `sync_tombstones` (محلياً أو عند أي جهاز آخر).
+     * 5) لا يعدّل أي سجل متعارض تلقائياً — يُنفَّذ فقط ما اختاره المدير صراحةً (ولا يُسمح بـ `KEEP_LOCAL` إلا للجداول المدعومة فعلياً).
+     * 6) يرفع الحزم ويسحب التحديثات ثم يعيد حساب الأرصدة والمخزون من القيود دون تكرار أي حركة.
      */
     suspend fun executeMissingRecordMerge(
         accessToken: String,
@@ -3956,14 +4046,33 @@ class SyncEngine(
                     throw SecurityException("SYNC_KEY_ROTATED")
                 }
                 val myDeviceId = deviceIdProvider()
-                val localManifest = computeLocalRecordManifest()
-                uploadRecordManifestIfChanged(accessToken, keyBytes, meta.keyVersion, myDeviceId, localManifest)
+                val now = clock()
+                val activeRequest = fetchActiveMergeRequest(accessToken, meta, keyBytes)
+                val localManifest = computeLocalRecordManifest(requestId = activeRequest?.requestId)
                 val peerManifests = loadPeerManifests(accessToken, meta, keyBytes, myDeviceId)
+                val activePeers = meta.devices
+                    .filterNot { it.deviceId in meta.removedDevices || it.deviceId == myDeviceId }
+                    .map { it.deviceId to it.name }
+                val peerStatuses = MissingRecordMergeHelper.evaluatePeerManifestStatuses(
+                    activePeers = activePeers,
+                    peerManifests = peerManifests,
+                    activeMergeRequest = activeRequest,
+                    nowMs = now,
+                    maxManifestAgeMs = maxManifestAgeMs
+                )
                 val preview = MissingRecordMergeHelper.computeMergePreview(
                     localManifest = localManifest,
                     peerManifests = peerManifests,
-                    localTombstones = localManifest.tombstones
+                    localTombstones = localManifest.tombstones,
+                    activeMergeRequest = activeRequest,
+                    peerManifestStatuses = peerStatuses,
+                    maxManifestAgeMs = maxManifestAgeMs
                 )
+
+                // Block execution if any peer manifest is stale or missing
+                if (preview.peerCount == 0 || preview.hasStaleOrMissingPeerManifests) {
+                    throw IllegalStateException("MERGE_MANIFESTS_STALE: لا يمكن الدمج لأن قائمة أحد الأجهزة قديمة أو لم تُرفع بعد. نفّذ مزامنة على كل جهاز ثم أعد المعاينة.")
+                }
 
                 val allTombstones = LinkedHashSet<String>()
                 allTombstones.addAll(localManifest.tombstones)
@@ -3992,7 +4101,6 @@ class SyncEngine(
                 // Mandatory verified safety backup BEFORE any local mutation
                 val backupPath = requireVerifiedSafetyBackup("pre_missing_record_merge", createSafetyBackup)
 
-                val now = clock()
                 val pendingKeys = loadAllPendingOutboxKeys().toMutableSet()
                 val rowsToEnqueue = LinkedHashSet<Pair<String, String>>()
                 var missingRootsSent = 0
@@ -4034,6 +4142,10 @@ class SyncEngine(
                     }
                     when (choice) {
                         MergeConflictChoice.KEEP_LOCAL -> {
+                            if (!conflict.supportsKeepLocal) {
+                                skippedConflictCount++
+                                continue
+                            }
                             val bumpedTs = maxOf(now, conflict.localUpdatedAt + 1L, conflict.remoteUpdatedAt + 1L)
                             db.withTransaction {
                                 db.syncDao().setApplyingRemote(true)
@@ -4113,9 +4225,11 @@ class SyncEngine(
                     }
                 }
 
-                // Refresh local manifest & parity summary on Drive
-                val updatedManifest = computeLocalRecordManifest()
-                uploadRecordManifestIfChanged(accessToken, keyBytes, meta.keyVersion, myDeviceId, updatedManifest)
+                // Refresh parity summary on Drive (do NOT auto-upload manifest without an active request)
+                if (activeRequest != null) {
+                    val updatedManifest = computeLocalRecordManifest(requestId = activeRequest.requestId)
+                    uploadRecordManifest(accessToken, keyBytes, meta.keyVersion, myDeviceId, updatedManifest)
+                }
                 uploadParitySummaryIfChanged(accessToken, keyBytes, meta.keyVersion, myDeviceId, computeLocalParitySummary())
                 db.syncDao().putState(SyncStateEntity(SyncStateEntity.KEY_HLC_LAST, hlc.current().encode()))
 
@@ -4157,6 +4271,7 @@ class SyncEngine(
         const val KEY_SEGMENTS_SINCE_SNAPSHOT = "segments_since_snapshot"
         const val KEY_ADOPTED_REFERENCE_EPOCH = "adopted_reference_epoch"
         const val KEY_LAST_MANIFEST_HASH = "last_record_manifest_hash"
+        const val KEY_LAST_FULFILLED_MERGE_REQUEST_ID = "last_fulfilled_merge_request_id"
         const val MAX_OUTBOX_BATCH_SIZE = 1000
         const val MAX_COLLISION_RETRIES = 3
         const val DEFAULT_SNAPSHOT_INTERVAL_SEGMENTS = 20

@@ -466,8 +466,24 @@ fun DeviceParityScreen(
         MergeMissingRecordsDialog(
             preview = activeMergePreview,
             isManager = isManager,
+            isRefreshing = isLoadingMergePreview,
             isWorking = isExecutingMerge,
             onDismiss = { if (!isExecutingMerge) mergePreview = null },
+            onRefresh = { forceNewRequest ->
+                if (isLoadingMergePreview || isExecutingMerge) return@MergeMissingRecordsDialog
+                scope.launch {
+                    isLoadingMergePreview = true
+                    errorMessage = null
+                    val res = cloudManager.previewMissingRecordMerge(forceNewRequest = forceNewRequest)
+                    if (res.isSuccess) {
+                        mergePreview = res.getOrThrow()
+                    } else {
+                        errorMessage = res.exceptionOrNull()?.message?.takeIf { it.isNotBlank() }
+                            ?: "تعذر تحديث معاينة دمج السجلات الناقصة."
+                    }
+                    isLoadingMergePreview = false
+                }
+            },
             onConfirm = { choices ->
                 scope.launch {
                     isExecutingMerge = true
@@ -942,12 +958,21 @@ private fun EntityDiffSection(
     }
 }
 
+private fun formatManifestTimestamp(tsMs: Long): String {
+    if (tsMs <= 0L) return "غير متوفر"
+    return runCatching {
+        java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.getDefault()).format(java.util.Date(tsMs))
+    }.getOrDefault(tsMs.toString())
+}
+
 @Composable
 private fun MergeMissingRecordsDialog(
     preview: MissingRecordMergePreview,
     isManager: Boolean,
+    isRefreshing: Boolean,
     isWorking: Boolean,
     onDismiss: () -> Unit,
+    onRefresh: (forceNewRequest: Boolean) -> Unit,
     onConfirm: (Map<String, MergeConflictChoice>) -> Unit
 ) {
     val choices = remember(preview) {
@@ -956,7 +981,7 @@ private fun MergeMissingRecordsDialog(
         }
     }
     val hasSelectedConflictResolution = choices.values.any { it != MergeConflictChoice.SKIP }
-    val canExecute = preview.peerCount > 0 && (preview.totalMissingOnPeers > 0 || hasSelectedConflictResolution)
+    val canExecute = preview.canExecuteMerge && (preview.totalMissingOnPeers > 0 || hasSelectedConflictResolution)
     val nonZeroTables = remember(preview) {
         preview.tableCounts.filter {
             it.missingOnPeersCount > 0 ||
@@ -978,7 +1003,7 @@ private fun MergeMissingRecordsDialog(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 420.dp)
+                    .heightIn(max = 440.dp)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
@@ -995,6 +1020,13 @@ private fun MergeMissingRecordsDialog(
                             text = "الأجهزة المقارَنة: ${preview.peerCount} جهاز",
                             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold)
                         )
+                        preview.activeMergeRequest?.let { req ->
+                            Text(
+                                text = "طلب الدمج الحالي: ${formatManifestTimestamp(req.requestedAt)}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                        }
                         Text(
                             text = "• ناقص عند الآخرين (سيُعاد إرساله عبر sync_outbox بنفس الـ ID): ${preview.totalMissingOnPeers}",
                             style = MaterialTheme.typography.bodySmall
@@ -1015,9 +1047,97 @@ private fun MergeMissingRecordsDialog(
                     }
                 }
 
+                if (preview.peerManifestStatuses.isNotEmpty()) {
+                    Text(
+                        text = "حالة قوائم الأجهزة:",
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold)
+                    )
+                    preview.peerManifestStatuses.forEach { st ->
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (st.isFresh) {
+                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
+                            } else {
+                                MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f)
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = "${st.deviceName} • ${if (st.isFresh) "محدّثة" else "قديمة / غير متاحة"}",
+                                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = if (st.isFresh) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                                )
+                                Text(
+                                    text = if (st.hasManifest) {
+                                        "وقت القائمة: ${formatManifestTimestamp(st.generatedAt)}"
+                                    } else {
+                                        "لم يرفع الجهاز قائمته بعد"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                st.staleReasonAr?.let { reason ->
+                                    Text(
+                                        text = reason,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (preview.hasStaleOrMissingPeerManifests) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "تم إيقاف الدمج مؤقتاً لأن قائمة أحد الأجهزة قديمة أو لم تُرفع بعد. نفّذ مزامنة على باقي الأجهزة ثم اضغط «تحديث الحالة».",
+                            style = MaterialTheme.typography.labelSmall,
+                            modifier = Modifier.padding(8.dp),
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { onRefresh(false) },
+                        enabled = !isRefreshing && !isWorking,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("refresh_merge_preview_btn")
+                    ) {
+                        Text(if (isRefreshing) "جاري..." else "تحديث الحالة", style = MaterialTheme.typography.labelSmall)
+                    }
+                    if (isManager) {
+                        OutlinedButton(
+                            onClick = { onRefresh(true) },
+                            enabled = !isRefreshing && !isWorking,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("new_merge_request_btn")
+                        ) {
+                            Text("طلب قوائم جديدة", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
+
                 if (preview.peerCount == 0) {
                     Text(
-                        text = "لا توجد قوائم سجلات من أجهزة أخرى بعد. افتح هذه الشاشة أو نفّذ مزامنة على الجهاز الآخر أولاً لنشر قائمة سجلاته.",
+                        text = "لا توجد قوائم سجلات من أجهزة أخرى بعد. تم نشر طلب الدمج على Drive — نفّذ مزامنة على الجهاز الآخر ثم اضغط «تحديث الحالة».",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1091,7 +1211,7 @@ private fun MergeMissingRecordsDialog(
         confirmButton = {
             Button(
                 onClick = { onConfirm(choices.toMap()) },
-                enabled = canExecute && !isWorking,
+                enabled = canExecute && !isWorking && !isRefreshing,
                 modifier = Modifier
                     .heightIn(min = 48.dp)
                     .testTag("confirm_merge_missing_records_btn")
@@ -1149,6 +1269,13 @@ private fun ConflictChoiceCard(
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.error
             )
+            if (!conflict.supportsKeepLocal) {
+                Text(
+                    text = "ملاحظة: هذا النوع لا يدعم فرض «المحلي» على الجهاز الآخر تلقائياً.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -1160,13 +1287,17 @@ private fun ConflictChoiceCard(
                     label = { Text("تخطي", style = MaterialTheme.typography.labelSmall) },
                     modifier = Modifier.heightIn(min = 48.dp)
                 )
-                FilterChip(
-                    selected = selected == MergeConflictChoice.KEEP_LOCAL,
-                    onClick = { onSelect(MergeConflictChoice.KEEP_LOCAL) },
-                    enabled = enabled,
-                    label = { Text("المحلي", style = MaterialTheme.typography.labelSmall) },
-                    modifier = Modifier.heightIn(min = 48.dp)
-                )
+                if (conflict.supportsKeepLocal) {
+                    FilterChip(
+                        selected = selected == MergeConflictChoice.KEEP_LOCAL,
+                        onClick = { onSelect(MergeConflictChoice.KEEP_LOCAL) },
+                        enabled = enabled,
+                        label = { Text("المحلي", style = MaterialTheme.typography.labelSmall) },
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("conflict_keep_local_${conflict.tableName}_${conflict.entityId}")
+                    )
+                }
                 FilterChip(
                     selected = selected == MergeConflictChoice.USE_REMOTE,
                     onClick = { onSelect(MergeConflictChoice.USE_REMOTE) },

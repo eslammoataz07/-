@@ -24,19 +24,45 @@ enum class MergeConflictChoice {
 data class ManifestRecordEntry(
     val hash: String,
     val updatedAt: Long,
-    val summaryAr: String
+    val summaryAr: String,
+    val status: String? = null,
+    val hasSaleId: Boolean = false
+)
+
+/**
+ * طلب دمج يرفعه المدير على Drive (`merge_request.msync`) كي يرفع كل جهاز قائمته مرة واحدة عند مزامنته القادمة.
+ */
+data class MergeManifestRequest(
+    val requestId: String,
+    val requestedByDeviceId: String,
+    val requestedByDeviceName: String,
+    val requestedAt: Long
+)
+
+/**
+ * حالة حداثة قائمة جهاز آخر مقارنةً بطلب الدمج الحالي والحد الزمني المسموح به.
+ */
+data class PeerManifestStatus(
+    val deviceId: String,
+    val deviceName: String,
+    val generatedAt: Long,
+    val requestId: String? = null,
+    val hasManifest: Boolean,
+    val isFresh: Boolean,
+    val staleReasonAr: String? = null
 )
 
 /**
  * قائمة IDs وبصمات المحتوى لجميع السجلات المتزامنة على جهاز معيّن، بالإضافة إلى `sync_tombstones`.
- * تُحفظ مشفّرة على Google Drive في ملف مستقل `manifest_<deviceId>.msync` وتُرفع فقط عند تغيّر محتواها.
+ * تُحفظ مشفّرة على Google Drive في ملف مستقل `manifest_<deviceId>.msync` وتُرفع فقط استجابةً لطلب دمج أو معاينة.
  */
 data class RecordManifest(
     val deviceId: String,
     val deviceName: String,
     val generatedAt: Long,
     val recordsByTable: Map<String, Map<String, ManifestRecordEntry>>,
-    val tombstones: Set<String>
+    val tombstones: Set<String>,
+    val requestId: String? = null
 )
 
 data class TableMergeCounts(
@@ -57,7 +83,8 @@ data class RecordMergeConflict(
     val remoteDeviceId: String,
     val remoteDeviceName: String,
     val localUpdatedAt: Long,
-    val remoteUpdatedAt: Long
+    val remoteUpdatedAt: Long,
+    val supportsKeepLocal: Boolean = true
 ) {
     val key: String get() = "$tableName:$entityId"
 }
@@ -70,12 +97,19 @@ data class MissingRecordMergePreview(
     val missingOnLocalByTable: Map<String, Set<String>>,
     val skippedTombstonedKeys: Set<String>,
     val conflicts: List<RecordMergeConflict>,
-    val generatedAt: Long
+    val generatedAt: Long,
+    val activeMergeRequest: MergeManifestRequest? = null,
+    val peerManifestStatuses: List<PeerManifestStatus> = emptyList(),
+    val maxManifestAgeMs: Long = MissingRecordMergeHelper.DEFAULT_MAX_MANIFEST_AGE_MS
 ) {
     val totalMissingOnPeers: Int get() = missingOnPeersByTable.values.sumOf { it.size }
     val totalMissingOnLocal: Int get() = missingOnLocalByTable.values.sumOf { it.size }
     val totalSkippedTombstoned: Int get() = skippedTombstonedKeys.size
     val totalConflicts: Int get() = conflicts.size
+    val hasStaleOrMissingPeerManifests: Boolean
+        get() = peerManifestStatuses.any { !it.isFresh }
+    val canExecuteMerge: Boolean
+        get() = peerCount > 0 && !hasStaleOrMissingPeerManifests
 }
 
 data class MissingRecordMergeResult(
@@ -111,7 +145,57 @@ object MissingRecordMergeHelper {
         SyncTableRegistry.TABLE_INCOMES to "الإيرادات"
     )
 
+    const val DEFAULT_MAX_MANIFEST_AGE_MS: Long = 60L * 60L * 1000L
+
+    /** الجداول التي يقبل فيها الجهاز الآخر استبدال السجل الحالي بنسخة أحدث عبر المزامنة الطبيعية. */
+    val KEEP_LOCAL_ALWAYS_SUPPORTED_TABLES: Set<String> = setOf(
+        SyncTableRegistry.TABLE_CUSTOMERS,
+        SyncTableRegistry.TABLE_PRODUCTS
+    )
+
     val MANIFEST_TABLE_NAMES: Set<String> = MANIFEST_TABLES.map { it.first }.toSet()
+
+    /**
+     * يحدد بدقة إن كان خيار «احتفظ بالمحلي» سيُطبَّق فعلاً على الجهاز الآخر عند المزامنة أم لا.
+     * - جداول البيانات الأساسية (`customers`, `products`): مدعومة دائماً عبر LWW (`updatedAt`).
+     * - `orders`: مدعومة فقط إذا لم تكن النسخة المحلية ستُخفض الحالة من غير `NEW` إلى `NEW` أو تمسح `saleId`.
+     * - باقي الجداول التشغيلية (Append-Only): غير مدعومة فلا يُعرض الخيار.
+     */
+    fun supportsKeepLocalForConflict(
+        tableName: String,
+        localEntry: ManifestRecordEntry?,
+        remoteEntry: ManifestRecordEntry?
+    ): Boolean {
+        if (tableName in KEEP_LOCAL_ALWAYS_SUPPORTED_TABLES) return true
+        if (tableName == SyncTableRegistry.TABLE_ORDERS) {
+            val localStatus = localEntry?.status
+            val remoteStatus = remoteEntry?.status
+            if (localStatus == null || remoteStatus == null) return false
+            val wouldDowngradeStatus = remoteStatus != "NEW" && localStatus == "NEW"
+            val wouldClearSale = remoteEntry.hasSaleId && !localEntry.hasSaleId
+            return !wouldDowngradeStatus && !wouldClearSale
+        }
+        return false
+    }
+
+    fun encodeMergeManifestRequestBytes(request: MergeManifestRequest): ByteArray =
+        JSONObject().apply {
+            put("v", 1)
+            put("requestId", request.requestId)
+            put("requestedByDeviceId", request.requestedByDeviceId)
+            put("requestedByDeviceName", request.requestedByDeviceName)
+            put("requestedAt", request.requestedAt)
+        }.toString().toByteArray(Charsets.UTF_8)
+
+    fun decodeMergeManifestRequestBytes(bytes: ByteArray): MergeManifestRequest {
+        val obj = JSONObject(String(bytes, Charsets.UTF_8))
+        return MergeManifestRequest(
+            requestId = obj.getString("requestId"),
+            requestedByDeviceId = obj.optString("requestedByDeviceId", ""),
+            requestedByDeviceName = obj.optString("requestedByDeviceName", ""),
+            requestedAt = obj.optLong("requestedAt", 0L)
+        )
+    }
 
     private val VOLATILE_HASH_FIELDS: Set<String> = setOf(
         "updatedAt",
@@ -274,6 +358,7 @@ object MissingRecordMergeHelper {
             put("deviceId", manifest.deviceId)
             put("deviceName", manifest.deviceName)
             put("generatedAt", manifest.generatedAt)
+            if (!manifest.requestId.isNullOrBlank()) put("requestId", manifest.requestId)
             val tablesObj = JSONObject()
             for (tableName in manifest.recordsByTable.keys.sorted()) {
                 val entries = manifest.recordsByTable[tableName].orEmpty()
@@ -286,6 +371,8 @@ object MissingRecordMergeHelper {
                             put("h", e.hash)
                             put("u", e.updatedAt)
                             put("s", e.summaryAr)
+                            if (!e.status.isNullOrBlank()) put("st", e.status)
+                            if (e.hasSaleId) put("hs", true)
                         }
                     )
                 }
@@ -318,7 +405,9 @@ object MissingRecordMergeHelper {
                     map[id] = ManifestRecordEntry(
                         hash = entryObj.optString("h", ""),
                         updatedAt = entryObj.optLong("u", 0L),
-                        summaryAr = entryObj.optString("s", "")
+                        summaryAr = entryObj.optString("s", ""),
+                        status = entryObj.optString("st", "").takeIf { it.isNotBlank() },
+                        hasSaleId = entryObj.optBoolean("hs", false)
                     )
                 }
                 recordsByTable[tableName] = map
@@ -337,8 +426,62 @@ object MissingRecordMergeHelper {
             deviceName = root.optString("deviceName", ""),
             generatedAt = root.optLong("generatedAt", 0L),
             recordsByTable = recordsByTable,
-            tombstones = tombstones
+            tombstones = tombstones,
+            requestId = root.optString("requestId", "").takeIf { it.isNotBlank() }
         )
+    }
+
+    /**
+     * يقيّم حداثة قوائم الأجهزة النشطة الأخرى مقارنةً بطلب الدمج الحالي والحد الزمني المسموح به.
+     */
+    fun evaluatePeerManifestStatuses(
+        activePeers: List<Pair<String, String>>,
+        peerManifests: List<RecordManifest>,
+        activeMergeRequest: MergeManifestRequest?,
+        nowMs: Long,
+        maxManifestAgeMs: Long = DEFAULT_MAX_MANIFEST_AGE_MS
+    ): List<PeerManifestStatus> {
+        val manifestById = peerManifests.associateBy { it.deviceId }
+        val allPeers = LinkedHashMap<String, String>()
+        for ((devId, devName) in activePeers) {
+            if (devId.isNotBlank()) allPeers[devId] = devName.ifBlank { devId }
+        }
+        for (m in peerManifests) {
+            if (m.deviceId.isNotBlank() && !allPeers.containsKey(m.deviceId)) {
+                allPeers[m.deviceId] = m.deviceName.ifBlank { m.deviceId }
+            }
+        }
+        return allPeers.entries.map { (devId, devName) ->
+            val m = manifestById[devId]
+            if (m == null) {
+                PeerManifestStatus(
+                    deviceId = devId,
+                    deviceName = devName,
+                    generatedAt = 0L,
+                    requestId = null,
+                    hasManifest = false,
+                    isFresh = false,
+                    staleReasonAr = "لم يرفع الجهاز قائمته بعد — نفّذ مزامنة عليه أولاً"
+                )
+            } else {
+                val requestMismatch = activeMergeRequest != null && m.requestId != activeMergeRequest.requestId
+                val ageExpired = m.generatedAt <= 0L || (nowMs - m.generatedAt) > maxManifestAgeMs
+                val reason = when {
+                    requestMismatch -> "قائمة قديمة (قبل طلب الدمج الحالي)"
+                    ageExpired -> "قائمة قديمة (تجاوزت المدة المسموح بها)"
+                    else -> null
+                }
+                PeerManifestStatus(
+                    deviceId = devId,
+                    deviceName = m.deviceName.ifBlank { devName },
+                    generatedAt = m.generatedAt,
+                    requestId = m.requestId,
+                    hasManifest = true,
+                    isFresh = reason == null,
+                    staleReasonAr = reason
+                )
+            }
+        }
     }
 
     /**
@@ -351,7 +494,10 @@ object MissingRecordMergeHelper {
     fun computeMergePreview(
         localManifest: RecordManifest,
         peerManifests: List<RecordManifest>,
-        localTombstones: Set<String> = localManifest.tombstones
+        localTombstones: Set<String> = localManifest.tombstones,
+        activeMergeRequest: MergeManifestRequest? = null,
+        peerManifestStatuses: List<PeerManifestStatus> = emptyList(),
+        maxManifestAgeMs: Long = DEFAULT_MAX_MANIFEST_AGE_MS
     ): MissingRecordMergePreview {
         val allTombstones = LinkedHashSet<String>()
         allTombstones.addAll(localTombstones)
@@ -416,7 +562,8 @@ object MissingRecordMergeHelper {
                                 remoteDeviceId = peer.deviceId,
                                 remoteDeviceName = peer.deviceName.ifBlank { peer.deviceId },
                                 localUpdatedAt = localEntry.updatedAt,
-                                remoteUpdatedAt = remoteEntry.updatedAt
+                                remoteUpdatedAt = remoteEntry.updatedAt,
+                                supportsKeepLocal = supportsKeepLocalForConflict(tableName, localEntry, remoteEntry)
                             )
                             tableConflicts++
                         }
@@ -446,7 +593,10 @@ object MissingRecordMergeHelper {
             missingOnLocalByTable = missingOnLocalByTable,
             skippedTombstonedKeys = skippedTombstonedKeys,
             conflicts = conflictsByKey.values.toList(),
-            generatedAt = localManifest.generatedAt
+            generatedAt = localManifest.generatedAt,
+            activeMergeRequest = activeMergeRequest,
+            peerManifestStatuses = peerManifestStatuses,
+            maxManifestAgeMs = maxManifestAgeMs
         )
     }
 

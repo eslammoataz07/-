@@ -1238,11 +1238,11 @@ class CloudSyncManager(
         return engine.exportLocalOnlyRecordsReport(preview, exportDir)
     }
 
-    suspend fun previewMissingRecordMerge(): Result<MissingRecordMergePreview> {
+    suspend fun previewMissingRecordMerge(forceNewRequest: Boolean = false): Result<MissingRecordMergePreview> {
         val engine = syncEngine ?: return Result.failure(IllegalStateException("SYNC_ENGINE_NOT_READY"))
         val token = obtainAccessToken(allowInteractive = false)
             ?: return Result.failure(IllegalStateException("REAUTH_REQUIRED"))
-        return engine.previewMissingRecordMerge(token)
+        return engine.previewMissingRecordMerge(token, forceNewRequest = forceNewRequest)
     }
 
     suspend fun executeMissingRecordMerge(
