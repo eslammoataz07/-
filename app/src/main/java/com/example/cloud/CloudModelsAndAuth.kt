@@ -90,7 +90,13 @@ data class CloudStoreMeta(
     val latestSnapshotTime: Long = 0L,
     val latestSnapshotHlc: String? = null,
     val snapshotSeqByDevice: Map<String, Long> = emptyMap(),
-    val removedDevices: Map<String, Long> = emptyMap()
+    val removedDevices: Map<String, Long> = emptyMap(),
+    val referenceEpoch: Long = 0L,
+    val referenceDeviceId: String? = null,
+    val referenceDeviceName: String? = null,
+    val referenceAt: Long = 0L,
+    val referenceSnapshotFileId: String? = null,
+    val referenceSnapshotSeqByDevice: Map<String, Long> = emptyMap()
 ) {
     val isLegacyProtocol: Boolean
         get() = protocolVersion < MIN_SUPPORTED_PROTOCOL_VERSION
@@ -128,8 +134,73 @@ data class NamedAmountEntry(
     val amount: Double
 )
 
+data class OrderItemParityEntry(
+    val productId: String,
+    val quantity: Double,
+    val unitPrice: Double,
+    val discount: Double,
+    val subtotal: Double
+)
+
+data class OrderParityEntry(
+    val id: String,
+    val orderNumber: Long,
+    val customerId: String? = null,
+    val customerName: String = "",
+    val status: String = "",
+    val paymentStatus: String = "",
+    val paymentMethod: String = "",
+    val finalAmount: Double = 0.0,
+    val depositAmount: Double = 0.0,
+    val items: List<OrderItemParityEntry> = emptyList()
+)
+
+data class CustomerLedgerParityEntry(
+    val id: String,
+    val customerId: String,
+    val type: String = "",
+    val refId: String? = null,
+    val refNumber: String = "",
+    val debit: Double = 0.0,
+    val credit: Double = 0.0,
+    val date: Long = 0L
+)
+
+data class LocalOnlyRecordEntry(
+    val table: String,
+    val id: String,
+    val labelAr: String,
+    val summaryAr: String,
+    val isPendingOutbox: Boolean,
+    val rawJson: String
+)
+
+data class ReferenceAdoptionPreview(
+    val referenceEpoch: Long,
+    val referenceDeviceId: String,
+    val referenceDeviceName: String,
+    val referenceAt: Long,
+    val referenceSnapshotFileId: String,
+    val referenceSnapshotSeqByDevice: Map<String, Long>,
+    val referenceSnapshotTime: Long,
+    val orderDiffs: List<OrderParityDiff> = emptyList(),
+    val ledgerDiffs: List<CustomerLedgerParityDiff> = emptyList(),
+    val productDiffs: List<EntityBalanceDiff> = emptyList(),
+    val customerDiffs: List<EntityBalanceDiff> = emptyList(),
+    val accountDiffs: List<EntityBalanceDiff> = emptyList(),
+    val localOnlyRecords: List<LocalOnlyRecordEntry> = emptyList(),
+    val pendingOutboxCount: Int = 0
+) {
+    val uploadedLocalOnlyCount: Int
+        get() = localOnlyRecords.count { !it.isPendingOutbox }
+    val pendingLocalOnlyCount: Int
+        get() = localOnlyRecords.count { it.isPendingOutbox }
+    val totalDiffCount: Int
+        get() = orderDiffs.size + ledgerDiffs.size + productDiffs.size + customerDiffs.size + accountDiffs.size
+}
+
 /**
- * ملخص تطابق الجهاز المنشور داخل `device_<deviceId>.json` المشفّر على Google Drive.
+ * ملخص تطابق الجهاز المنشور داخل `parity_<deviceId>.msync` المشفّر على Google Drive.
  */
 data class DeviceParitySummary(
     val salesCount: Int = 0,
@@ -141,6 +212,8 @@ data class DeviceParitySummary(
     val productStocks: List<NamedQtyEntry> = emptyList(),
     val customerBalances: List<NamedAmountEntry> = emptyList(),
     val accountBalances: List<NamedAmountEntry> = emptyList(),
+    val orders: List<OrderParityEntry> = emptyList(),
+    val customerLedgerEntries: List<CustomerLedgerParityEntry> = emptyList(),
     val generatedAt: Long = 0L
 )
 

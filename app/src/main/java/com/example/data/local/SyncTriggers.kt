@@ -17,7 +17,7 @@ import com.example.data.model.SyncStateEntity
  */
 object SyncTriggers {
 
-    const val TRIGGERS_VERSION = "10"
+    const val TRIGGERS_VERSION = "11"
 
     private const val NOW_MS_EXPR =
         "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)"
@@ -334,6 +334,60 @@ object SyncTriggers {
                     """.trimIndent()
                 )
             }
+
+            // تحديثات بيانات رأس الطلب غير المرتبطة بالحالة (مثل إعادة ربط العميل عند الدمج أو التحديث المباشر)
+            // ملاحظة: updateOrderWithOutcome يعطّل المشغّلات ويرسل حدث ORDER_EDIT الذري.
+            if (tableExists(db, "orders")) {
+                db.execSQL(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS `trg_sync_op_orders_au`
+                    AFTER UPDATE OF `customerId`, `customerName`, `customerPhone`, `address`, `source`,
+                        `itemsTotal`, `shippingCost`, `discount`, `finalAmount`, `paymentMethod`, `notes` ON `orders`
+                    WHEN $NOT_APPLYING_REMOTE AND (
+                        NEW.`customerId` IS NOT OLD.`customerId` OR
+                        NEW.`customerName` IS NOT OLD.`customerName` OR
+                        NEW.`customerPhone` IS NOT OLD.`customerPhone` OR
+                        NEW.`address` IS NOT OLD.`address` OR
+                        NEW.`source` IS NOT OLD.`source` OR
+                        NEW.`itemsTotal` IS NOT OLD.`itemsTotal` OR
+                        NEW.`shippingCost` IS NOT OLD.`shippingCost` OR
+                        NEW.`discount` IS NOT OLD.`discount` OR
+                        NEW.`finalAmount` IS NOT OLD.`finalAmount` OR
+                        NEW.`paymentMethod` IS NOT OLD.`paymentMethod` OR
+                        NEW.`notes` IS NOT OLD.`notes`
+                    )
+                    BEGIN
+                        INSERT INTO `sync_outbox` (`tableName`, `entityId`, `opType`, `createdAt`, `uploaded`, `actorUserId`)
+                        VALUES ('orders', CAST(NEW.`id` AS TEXT), 'UPSERT', $NOW_MS_EXPR, 0, $ACTOR_USER_ID_EXPR);
+                    END;
+                    """.trimIndent()
+                )
+            }
+
+            // تحديثات قيود كشف حساب العميل (باستثناء runningBalance المشتق محلياً)
+            if (tableExists(db, "customer_ledger")) {
+                db.execSQL(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS `trg_sync_op_customer_ledger_au`
+                    AFTER UPDATE OF `customerId`, `date`, `type`, `refId`, `refNumber`, `debit`, `credit`, `userId`, `notes` ON `customer_ledger`
+                    WHEN $NOT_APPLYING_REMOTE AND (
+                        NEW.`customerId` IS NOT OLD.`customerId` OR
+                        NEW.`date` IS NOT OLD.`date` OR
+                        NEW.`type` IS NOT OLD.`type` OR
+                        NEW.`refId` IS NOT OLD.`refId` OR
+                        NEW.`refNumber` IS NOT OLD.`refNumber` OR
+                        NEW.`debit` IS NOT OLD.`debit` OR
+                        NEW.`credit` IS NOT OLD.`credit` OR
+                        NEW.`userId` IS NOT OLD.`userId` OR
+                        NEW.`notes` IS NOT OLD.`notes`
+                    )
+                    BEGIN
+                        INSERT INTO `sync_outbox` (`tableName`, `entityId`, `opType`, `createdAt`, `uploaded`, `actorUserId`)
+                        VALUES ('customer_ledger', CAST(NEW.`id` AS TEXT), 'UPSERT', $NOW_MS_EXPR, 0, $ACTOR_USER_ID_EXPR);
+                    END;
+                    """.trimIndent()
+                )
+            }
         }
 
         // 3. مشغّلات أحداث تغيير الحالة غير القابلة للتعديل (sync_events)
@@ -402,7 +456,7 @@ object SyncTriggers {
                 db.execSQL(
                     """
                     CREATE TRIGGER IF NOT EXISTS `trg_sync_ev_order_status`
-                    AFTER UPDATE OF `status`, `paymentStatus`, `deliveredAt`, `saleId`,
+                    AFTER UPDATE OF `status`, `paymentStatus`, `deliveredAt`, `saleId`, `customerId`,
                         `depositAmount`, `depositAccountId`, `depositTxId`, `depositResolution`,
                         `actualShippingCost`, `shippingExpenseId`, `deliveryAccountId` ON `orders`
                     WHEN $NOT_APPLYING_REMOTE AND (
@@ -410,6 +464,7 @@ object SyncTriggers {
                         NEW.`paymentStatus` IS NOT OLD.`paymentStatus` OR
                         NEW.`deliveredAt` IS NOT OLD.`deliveredAt` OR
                         NEW.`saleId` IS NOT OLD.`saleId` OR
+                        NEW.`customerId` IS NOT OLD.`customerId` OR
                         NEW.`depositAmount` IS NOT OLD.`depositAmount` OR
                         NEW.`depositAccountId` IS NOT OLD.`depositAccountId` OR
                         NEW.`depositTxId` IS NOT OLD.`depositTxId` OR
@@ -428,6 +483,7 @@ object SyncTriggers {
                                 '","paymentStatus":"' || replace(COALESCE(NEW.`paymentStatus`, ''), '"', '') ||
                                 '","deliveredAt":' || COALESCE(CAST(NEW.`deliveredAt` AS TEXT), 'null') ||
                                 ',"saleId":' || CASE WHEN NEW.`saleId` IS NULL THEN 'null' ELSE '"' || replace(NEW.`saleId`, '"', '') || '"' END ||
+                                ',"customerId":' || CASE WHEN NEW.`customerId` IS NULL THEN 'null' ELSE '"' || replace(NEW.`customerId`, '"', '') || '"' END ||
                                 ',"depositAmount":' || COALESCE(CAST(NEW.`depositAmount` AS TEXT), '0.0') ||
                                 ',"depositAccountId":' || CASE WHEN NEW.`depositAccountId` IS NULL THEN 'null' ELSE '"' || replace(NEW.`depositAccountId`, '"', '') || '"' END ||
                                 ',"depositTxId":' || CASE WHEN NEW.`depositTxId` IS NULL THEN 'null' ELSE '"' || replace(NEW.`depositTxId`, '"', '') || '"' END ||

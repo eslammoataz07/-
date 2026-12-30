@@ -79,7 +79,8 @@ data class CloudSyncUiState(
     val errorMessageAr: String? = null,
     val infoMessageAr: String? = null,
     val repairStatus: SyncRepairStatus = SyncRepairStatus(),
-    val deviceHealthAlerts: List<DeviceHealthAlert> = emptyList()
+    val deviceHealthAlerts: List<DeviceHealthAlert> = emptyList(),
+    val pendingReferencePreview: ReferenceAdoptionPreview? = null
 ) {
     val isSignedIn: Boolean
         get() = currentIdentity != null
@@ -1166,6 +1167,79 @@ class CloudSyncManager(
             ?: return Result.failure(IllegalStateException("REAUTH_REQUIRED"))
         return engine.fetchDeviceParityComparisons(token)
     }
+
+    suspend fun checkPendingReferenceSnapshot(): Result<ReferenceAdoptionPreview?> {
+        val engine = syncEngine ?: return Result.failure(IllegalStateException("SYNC_ENGINE_NOT_READY"))
+        val token = obtainAccessToken(allowInteractive = false)
+            ?: return Result.failure(IllegalStateException("REAUTH_REQUIRED"))
+        val res = engine.checkPendingReferenceSnapshot(token)
+        if (res.isSuccess) {
+            _state.update { it.copy(pendingReferencePreview = res.getOrNull()) }
+        }
+        return res
+    }
+
+    suspend fun publishReferenceSnapshot(actor: UserEntity?): Result<CloudStoreMeta> {
+        val engine = syncEngine ?: return Result.failure(IllegalStateException("SYNC_ENGINE_NOT_READY"))
+        val token = obtainAccessToken(allowInteractive = true)
+            ?: return Result.failure(IllegalStateException("REAUTH_REQUIRED"))
+        val res = engine.publishReferenceSnapshot(
+            accessToken = token,
+            actor = actor,
+            createSafetyBackup = { createVerifiedSafetyBackup("pre_publish_reference") }
+        )
+        if (res.isSuccess) {
+            val meta = res.getOrThrow()
+            _state.update {
+                it.copy(
+                    pendingReferencePreview = null,
+                    infoMessageAr = "تم اعتماد هذا الجهاز كمرجع للمتجر (رقم المرجع #${meta.referenceEpoch}). سيُطلب التأكيد من الأجهزة الأخرى عند مزامنتها."
+                )
+            }
+            refreshLocalSyncStats()
+        } else {
+            recordFailure(res.exceptionOrNull())
+        }
+        return res
+    }
+
+    suspend fun adoptReferenceSnapshot(expectedEpoch: Long): Result<SyncEngine.ReferenceAdoptionResult> {
+        val engine = syncEngine ?: return Result.failure(IllegalStateException("SYNC_ENGINE_NOT_READY"))
+        val token = obtainAccessToken(allowInteractive = true)
+            ?: return Result.failure(IllegalStateException("REAUTH_REQUIRED"))
+        val exportDir = java.io.File(appContext.filesDir, "sync_exports")
+        val res = engine.adoptReferenceSnapshot(
+            accessToken = token,
+            expectedEpoch = expectedEpoch,
+            exportDir = exportDir,
+            createSafetyBackup = { createVerifiedSafetyBackup("pre_adopt_reference_epoch_$expectedEpoch") }
+        )
+        if (res.isSuccess) {
+            val outcome = res.getOrThrow()
+            val reportNote = outcome.exportedReportPath?.let { "\nتم تصدير السجلات المحلية في:\n$it" }.orEmpty()
+            val backupNote = outcome.safetyBackupPath?.let { "\nتم حفظ نسخة الأمان في:\n$it" }.orEmpty()
+            _state.update {
+                it.copy(
+                    pendingReferencePreview = null,
+                    lastSafetyBackupPath = outcome.safetyBackupPath ?: it.lastSafetyBackupPath,
+                    infoMessageAr = "تم اعتماد المرجع #${outcome.referenceEpoch} بنجاح.$reportNote$backupNote"
+                )
+            }
+            refreshLocalSyncStats()
+        } else {
+            recordFailure(res.exceptionOrNull())
+        }
+        return res
+    }
+
+    fun exportLocalOnlyRecordsToAppDir(preview: ReferenceAdoptionPreview): Result<java.io.File> {
+        val engine = syncEngine ?: return Result.failure(IllegalStateException("SYNC_ENGINE_NOT_READY"))
+        val exportDir = java.io.File(appContext.filesDir, "sync_exports")
+        return engine.exportLocalOnlyRecordsReport(preview, exportDir)
+    }
+
+    fun exportParityReportText(comparisons: List<DeviceParityComparison>): String =
+        formatParityReportText(comparisons, clock())
 
     suspend fun skipCorruptSegment(fileName: String, actor: UserEntity?): Result<Long> {
         if (actor?.role != com.example.data.model.UserRole.ADMIN.name) {

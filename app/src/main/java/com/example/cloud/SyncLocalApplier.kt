@@ -1265,32 +1265,64 @@ class SyncLocalApplier(
                 val isOrderDeliveryLedger = isOrderDeliveryLedgerId(line.id)
                 val raw = FullSyncCodec.decodeCustomerLedger(payload)
                 val incomingMeta = if (isOrderDeliveryLedger) resolveIncomingOriginMeta(line, raw.date) else null
+                val linkedSale = if (isOrderDeliveryLedger) raw.refId?.let { db.saleDao().getSaleById(it) } else null
+                val decoded = raw.copy(
+                    refNumber = linkedSale?.let { "INV-${it.invoiceNumber}" } ?: rewriteRenumberedRef(raw.refId, raw.refNumber)
+                )
                 if (existing != null) {
-                    if (!isOrderDeliveryLedger || incomingMeta == null) return SingleLineOutcome(false)
-                    val existingMeta = resolveLocalOriginMeta(
-                        SyncTableRegistry.TABLE_CUSTOMER_LEDGER,
-                        existing.id,
-                        existing.date
-                    )
-                    val cmp = compareOrigin(incomingMeta, raw.id, existingMeta, existing.id)
-                    if (incomingMeta.deviceId == existingMeta.deviceId || cmp >= 0) {
-                        return SingleLineOutcome(false)
+                    if (isOrderDeliveryLedger && incomingMeta != null) {
+                        val existingMeta = resolveLocalOriginMeta(
+                            SyncTableRegistry.TABLE_CUSTOMER_LEDGER,
+                            existing.id,
+                            existing.date
+                        )
+                        val cmp = compareOrigin(incomingMeta, raw.id, existingMeta, existing.id)
+                        if (incomingMeta.deviceId != existingMeta.deviceId && cmp < 0) {
+                            db.customerLedgerDao().insertEntry(decoded)
+                            recordOriginMeta(SyncTableRegistry.TABLE_CUSTOMER_LEDGER, decoded.id, incomingMeta)
+                            affected.customerIds.add(existing.customerId)
+                            affected.customerIds.add(decoded.customerId)
+                            decoded.refId?.let { affected.saleIds.add(it) }
+                            return SingleLineOutcome(true)
+                        }
+                        if (incomingMeta.deviceId != existingMeta.deviceId && cmp >= 0 && !isSnapshot) {
+                            val amountsMatch = kotlin.math.abs(decoded.debit - existing.debit) < 0.005 &&
+                                kotlin.math.abs(decoded.credit - existing.credit) < 0.005 &&
+                                decoded.refId == existing.refId
+                            if (!amountsMatch || decoded.customerId == existing.customerId) {
+                                return SingleLineOutcome(false)
+                            }
+                            db.customerLedgerDao().insertEntry(existing.copy(customerId = decoded.customerId))
+                            affected.customerIds.add(existing.customerId)
+                            affected.customerIds.add(decoded.customerId)
+                            decoded.refId?.let { affected.saleIds.add(it) }
+                            return SingleLineOutcome(true)
+                        }
                     }
-                    val linkedSale = raw.refId?.let { db.saleDao().getSaleById(it) }
-                    val decoded = raw.copy(
-                        refNumber = linkedSale?.let { "INV-${it.invoiceNumber}" } ?: rewriteRenumberedRef(raw.refId, raw.refNumber)
-                    )
+                    val fieldsDiffer =
+                        decoded.customerId != existing.customerId ||
+                            decoded.type != existing.type ||
+                            decoded.refId != existing.refId ||
+                            decoded.refNumber != existing.refNumber ||
+                            kotlin.math.abs(decoded.debit - existing.debit) > 0.005 ||
+                            kotlin.math.abs(decoded.credit - existing.credit) > 0.005 ||
+                            decoded.notes != existing.notes
+                    if (!fieldsDiffer) return SingleLineOutcome(false)
+                    val allowUpdate = isSnapshot ||
+                        decoded.date >= existing.date ||
+                        decoded.customerId != existing.customerId ||
+                        decoded.refNumber != existing.refNumber ||
+                        decoded.notes != existing.notes
+                    if (!allowUpdate) return SingleLineOutcome(false)
                     db.customerLedgerDao().insertEntry(decoded)
-                    recordOriginMeta(SyncTableRegistry.TABLE_CUSTOMER_LEDGER, decoded.id, incomingMeta)
+                    if (incomingMeta != null && (isSnapshot || existing.customerId == decoded.customerId)) {
+                        recordOriginMeta(SyncTableRegistry.TABLE_CUSTOMER_LEDGER, decoded.id, incomingMeta)
+                    }
                     affected.customerIds.add(existing.customerId)
                     affected.customerIds.add(decoded.customerId)
                     decoded.refId?.let { affected.saleIds.add(it) }
                     return SingleLineOutcome(true)
                 }
-                val linkedSale = if (isOrderDeliveryLedger) raw.refId?.let { db.saleDao().getSaleById(it) } else null
-                val decoded = raw.copy(
-                    refNumber = linkedSale?.let { "INV-${it.invoiceNumber}" } ?: rewriteRenumberedRef(raw.refId, raw.refNumber)
-                )
                 db.customerLedgerDao().insertEntry(decoded)
                 if (incomingMeta != null) {
                     recordOriginMeta(SyncTableRegistry.TABLE_CUSTOMER_LEDGER, decoded.id, incomingMeta)
@@ -1375,8 +1407,44 @@ class SyncLocalApplier(
             }
 
             SyncTableRegistry.TABLE_ORDERS -> {
-                if (db.orderDao().getOrderById(line.id) != null) return SingleLineOutcome(false)
                 val decoded = FullSyncCodec.decodeOrder(payload)
+                val existing = db.orderDao().getOrderById(line.id)
+                if (existing != null) {
+                    if (decoded == existing) return SingleLineOutcome(false)
+                    if (!isSnapshot) {
+                        val wouldDowngradeStatus =
+                            existing.status != com.example.data.model.OrderStatus.NEW.name &&
+                                decoded.status == com.example.data.model.OrderStatus.NEW.name
+                        val wouldClearSale =
+                            !existing.saleId.isNullOrBlank() && decoded.saleId.isNullOrBlank()
+                        val merged = decoded.copy(
+                            status = if (wouldDowngradeStatus) existing.status else decoded.status,
+                            paymentStatus = if (wouldDowngradeStatus) existing.paymentStatus else decoded.paymentStatus,
+                            saleId = if (wouldClearSale) existing.saleId else decoded.saleId,
+                            deliveredAt = if (wouldDowngradeStatus) existing.deliveredAt else (decoded.deliveredAt ?: existing.deliveredAt),
+                            deliveryAccountId = if (wouldDowngradeStatus) existing.deliveryAccountId else (decoded.deliveryAccountId ?: existing.deliveryAccountId),
+                            actualShippingCost = if (wouldDowngradeStatus) existing.actualShippingCost else (decoded.actualShippingCost ?: existing.actualShippingCost),
+                            shippingExpenseId = if (wouldDowngradeStatus) existing.shippingExpenseId else (decoded.shippingExpenseId ?: existing.shippingExpenseId),
+                            depositResolution = if (existing.depositResolution.isNotBlank() && decoded.depositResolution.isBlank()) existing.depositResolution else decoded.depositResolution
+                        )
+                        val canApply = decoded.updatedAt > existing.updatedAt ||
+                            (decoded.updatedAt == existing.updatedAt && (
+                                merged.customerId != existing.customerId ||
+                                    merged.customerName != existing.customerName ||
+                                    merged.customerPhone != existing.customerPhone ||
+                                    merged.address != existing.address ||
+                                    merged.notes != existing.notes ||
+                                    merged.saleId != existing.saleId ||
+                                    merged.status != existing.status
+                                ))
+                        if (!canApply || merged == existing) {
+                            return SingleLineOutcome(false)
+                        }
+                        db.orderDao().insertOrder(merged)
+                        affected.orderIds.add(merged.id)
+                        return SingleLineOutcome(true)
+                    }
+                }
                 db.orderDao().insertOrder(decoded)
                 affected.orderIds.add(decoded.id)
                 SingleLineOutcome(true)

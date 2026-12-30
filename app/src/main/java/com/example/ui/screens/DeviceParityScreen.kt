@@ -1,34 +1,41 @@
 package com.example.ui.screens
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.cloud.CustomerLedgerParityDiff
 import com.example.cloud.DeviceParityComparison
 import com.example.cloud.EntityBalanceDiff
+import com.example.cloud.OrderParityDiff
 import com.example.cloud.ParityStatus
+import com.example.cloud.ReferenceAdoptionPreview
 import com.example.cloud.SummaryMetricDiff
+import com.example.data.model.UserRole
 import com.example.ui.MainViewModel
 import com.example.util.UnitPolicy
 import kotlinx.coroutines.launch
 
 /**
- * شاشة «تطابق الأجهزة» — للمقارنة والمراجعة فقط دون أي تصحيح تلقائي.
- * لا تحكم بالمطابقة أو الاختلاف إلا بعد استلام كل جهاز لجميع ملفات الآخر
- * وخلو كلا الجهازين من عمليات محلية غير مرفوعة؛ وإلا تعرض «لسه بيتزامن».
+ * شاشة «تطابق الأجهزة» — مقارنة الطلبات الأونلاين وقيود `customer_ledger` والأرصدة،
+ * مع تصدير التقرير وزر المدير «اعتماد هذا الجهاز كمرجع».
  */
 @Composable
 fun DeviceParityScreen(
@@ -37,12 +44,38 @@ fun DeviceParityScreen(
 ) {
     val cloudManager = viewModel.cloudSyncManager
     val uiState by cloudManager.state.collectAsStateWithLifecycle()
+    val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
+    val isManager = currentUser?.role == UserRole.ADMIN.name
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     var isLoading by remember { mutableStateOf(false) }
+    var isWorkingReference by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var infoBanner by remember { mutableStateOf<String?>(null) }
     var comparisons by remember { mutableStateOf<List<DeviceParityComparison>>(emptyList()) }
     var hasLoadedOnce by remember { mutableStateOf(false) }
+    var showPublishRefDialog by remember { mutableStateOf(false) }
+    var showAdoptRefDialog by remember { mutableStateOf(false) }
+    var pendingExportText by remember { mutableStateOf<String?>(null) }
+
+    val exportReportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri ->
+        val text = pendingExportText
+        pendingExportText = null
+        if (uri == null || text == null) return@rememberLauncherForActivityResult
+        runCatching {
+            context.contentResolver.openOutputStream(uri)?.use { out ->
+                out.write(text.toByteArray(Charsets.UTF_8))
+            } ?: error("تعذر فتح ملف التصدير")
+        }.onSuccess {
+            infoBanner = "تم تصدير تقرير تطابق الأجهزة بنجاح."
+            errorMessage = null
+        }.onFailure { err ->
+            errorMessage = "تعذر تصدير التقرير: ${err.message ?: "خطأ غير معروف"}"
+        }
+    }
 
     fun loadParity() {
         if (isLoading) return
@@ -50,6 +83,7 @@ fun DeviceParityScreen(
             isLoading = true
             errorMessage = null
             cloudManager.refreshRepairStatus()
+            cloudManager.checkPendingReferenceSnapshot()
             val res = cloudManager.fetchDeviceParityComparisons()
             if (res.isSuccess) {
                 comparisons = res.getOrThrow()
@@ -69,6 +103,8 @@ fun DeviceParityScreen(
     LaunchedEffect(Unit) {
         loadParity()
     }
+
+    val pendingRef = uiState.pendingReferencePreview
 
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
@@ -105,13 +141,13 @@ fun DeviceParityScreen(
                         )
                     }
                     Text(
-                        text = "هذه الشاشة للمقارنة والمراجعة فقط ولا تقوم بأي تصحيح تلقائي. تظهر الفروقات فقط بعد اكتمال استلام الملفات وخلو كلا الجهازين من عمليات معلّقة.",
+                        text = "تقارن هذه الشاشة المبيعات والمرتجعات والتحصيلات والطلبات الأونلاين وقيود customer_ledger بالمعرّف والمخزون والأرصدة. لا يتم أي تعديل تلقائي دون تأكيد صريح.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Button(
                         onClick = { loadParity() },
-                        enabled = !isLoading,
+                        enabled = !isLoading && !isWorkingReference,
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 48.dp)
@@ -130,6 +166,129 @@ fun DeviceParityScreen(
                             Spacer(Modifier.width(8.dp))
                             Text("تحديث المقارنة")
                         }
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            val report = cloudManager.exportParityReportText(comparisons)
+                            pendingExportText = report
+                            exportReportLauncher.launch("matgari_parity_report_${System.currentTimeMillis()}.txt")
+                        },
+                        enabled = comparisons.isNotEmpty() && !isLoading,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("device_parity_export_btn")
+                    ) {
+                        Icon(Icons.Default.Download, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("تصدير تقرير الفروقات")
+                    }
+                    if (isManager) {
+                        FilledTonalButton(
+                            onClick = { showPublishRefDialog = true },
+                            enabled = !isLoading && !isWorkingReference,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("publish_reference_snapshot_btn")
+                        ) {
+                            if (isWorkingReference) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text("جاري نشر المرجع...")
+                            } else {
+                                Icon(Icons.Default.Verified, contentDescription = null)
+                                Spacer(Modifier.width(8.dp))
+                                Text("اعتماد هذا الجهاز كمرجع")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (pendingRef != null) {
+            item {
+                Card(
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.65f)
+                    ),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.5f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("pending_reference_banner")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.VerifiedUser,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onTertiaryContainer
+                            )
+                            Text(
+                                text = "توجد نسخة مرجع جديدة (#${pendingRef.referenceEpoch}) من «${pendingRef.referenceDeviceName}»",
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.colorScheme.onTertiaryContainer
+                            )
+                        }
+                        Text(
+                            text = "الفروق المكتشفة: ${pendingRef.orderDiffs.size} طلب • ${pendingRef.ledgerDiffs.size} قيد عميل • ${pendingRef.customerDiffs.size} عميل • ${pendingRef.productDiffs.size} صنف • ${pendingRef.accountDiffs.size} حساب. " +
+                                "عمليات على هذا الجهاز فقط: ${pendingRef.localOnlyRecords.size} (منها ${pendingRef.pendingOutboxCount} عملية محلية غير مرفوعة).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer
+                        )
+                        Button(
+                            onClick = { showAdoptRefDialog = true },
+                            enabled = !isWorkingReference,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("review_adopt_reference_btn")
+                        ) {
+                            Icon(Icons.Default.FactCheck, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text("مراجعة الفروق واعتماد المرجع")
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!infoBanner.isNullOrBlank()) {
+            item {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("device_parity_info_banner")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.CheckCircle,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                        Text(
+                            text = infoBanner.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.weight(1f)
+                        )
                     }
                 }
             }
@@ -256,6 +415,192 @@ fun DeviceParityScreen(
             DeviceParityCard(comparison = comp)
         }
     }
+
+    if (showPublishRefDialog) {
+        AlertDialog(
+            onDismissRequest = { showPublishRefDialog = false },
+            title = { Text("اعتماد هذا الجهاز كمرجع") },
+            text = {
+                Text(
+                    "سيتم تنفيذ مزامنة كاملة أولاً ثم رفع لقطة كاملة جديدة من هذا الجهاز برقم مرجع جديد على Google Drive. " +
+                        "كل جهاز آخر سيستعرض الفروق والعمليات الخاصة به ويطلب تأكيداً صريحاً مع نسخة احتياطية وتصدير قبل الاستبدال."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showPublishRefDialog = false
+                        scope.launch {
+                            isWorkingReference = true
+                            errorMessage = null
+                            infoBanner = null
+                            val res = cloudManager.publishReferenceSnapshot(currentUser)
+                            isWorkingReference = false
+                            if (res.isSuccess) {
+                                val meta = res.getOrThrow()
+                                infoBanner = "تم نشر المرجع #${meta.referenceEpoch} بنجاح."
+                                loadParity()
+                            } else {
+                                errorMessage = res.exceptionOrNull()?.message ?: "تعذر نشر المرجع."
+                            }
+                        }
+                    },
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("confirm_publish_reference_btn")
+                ) {
+                    Text("مزامنة ونشر المرجع")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showPublishRefDialog = false },
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
+                    Text("إلغاء")
+                }
+            }
+        )
+    }
+
+    if (showAdoptRefDialog && pendingRef != null) {
+        AdoptReferenceDialog(
+            preview = pendingRef,
+            isWorking = isWorkingReference,
+            onDismiss = { showAdoptRefDialog = false },
+            onConfirm = {
+                scope.launch {
+                    isWorkingReference = true
+                    errorMessage = null
+                    infoBanner = null
+                    val res = cloudManager.adoptReferenceSnapshot(pendingRef.referenceEpoch)
+                    isWorkingReference = false
+                    showAdoptRefDialog = false
+                    if (res.isSuccess) {
+                        val outcome = res.getOrThrow()
+                        val exportNote = outcome.exportedReportPath?.let { "\nتقرير السجلات المحلية: $it" }.orEmpty()
+                        infoBanner = "تم اعتماد المرجع #${outcome.referenceEpoch} وحفظ نسخة أمان محلية.$exportNote"
+                        loadParity()
+                    } else {
+                        errorMessage = res.exceptionOrNull()?.message ?: "تعذر اعتماد المرجع. لم تتغير أي بيانات محلية."
+                    }
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun AdoptReferenceDialog(
+    preview: ReferenceAdoptionPreview,
+    isWorking: Boolean,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = { if (!isWorking) onDismiss() },
+        title = {
+            Text("تأكيد اعتماد المرجع #${preview.referenceEpoch}")
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 380.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "المصدر: ${preview.referenceDeviceName}",
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold)
+                )
+                Text(
+                    text = "الفروق: ${preview.orderDiffs.size} طلب • ${preview.ledgerDiffs.size} قيد customer_ledger • " +
+                        "${preview.customerDiffs.size} عميل • ${preview.productDiffs.size} صنف • ${preview.accountDiffs.size} حساب.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "• سيتم أخذ نسخة احتياطية محلية مؤكدة قبل أي تغيير.\n" +
+                            "• سيتم الاحتفاظ بالعمليات المحلية غير المرفوعة (${preview.pendingOutboxCount}) وإعادة تطبيقها بعد المرجع.\n" +
+                            "• لو فشل التحميل أو النسخة الاحتياطية فلن تتغير أي بيانات.",
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
+                if (preview.localOnlyRecords.isNotEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = "سجلات موجودة على هذا الجهاز فقط (${preview.localOnlyRecords.size}) — ستُصدَّر لملف قبل الاستبدال:",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                            Text(
+                                text = "مرفوعة سابقاً لكنها ليست بالمرجع: ${preview.uploadedLocalOnlyCount} • غير مرفوعة (ستُعاد): ${preview.pendingLocalOnlyCount}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                            preview.localOnlyRecords.take(15).forEach { rec ->
+                                val badge = if (rec.isPendingOutbox) "[محلية ستُعاد]" else "[ستُصدَّر]"
+                                Text(
+                                    text = "• $badge ${rec.labelAr} (${rec.id}): ${rec.summaryAr}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                            }
+                            if (preview.localOnlyRecords.size > 15) {
+                                Text(
+                                    text = "...و ${preview.localOnlyRecords.size - 15} سجل إضافي داخل ملف التصدير.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onConfirm,
+                enabled = !isWorking,
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("confirm_adopt_reference_btn")
+            ) {
+                if (isWorking) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary
+                    )
+                    Spacer(Modifier.width(8.dp))
+                }
+                Text("نسخة احتياطية واعتماد")
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                enabled = !isWorking,
+                modifier = Modifier.heightIn(min = 48.dp)
+            ) {
+                Text("لاحقاً")
+            }
+        }
+    )
 }
 
 @Composable
@@ -345,6 +690,12 @@ private fun DeviceParityCard(comparison: DeviceParityComparison) {
                 }
             }
 
+            if (comparison.orderDiffs.isNotEmpty()) {
+                OrderParityDiffSection(diffs = comparison.orderDiffs)
+            }
+            if (comparison.ledgerDiffs.isNotEmpty()) {
+                CustomerLedgerDiffSection(diffs = comparison.ledgerDiffs)
+            }
             if (comparison.productDiffs.isNotEmpty()) {
                 EntityDiffSection(titleAr = "فروقات مخزون الأصناف", diffs = comparison.productDiffs, isQty = true)
             }
@@ -353,6 +704,71 @@ private fun DeviceParityCard(comparison: DeviceParityComparison) {
             }
             if (comparison.accountDiffs.isNotEmpty()) {
                 EntityDiffSection(titleAr = "فروقات أرصدة الحسابات والخزينة", diffs = comparison.accountDiffs, isQty = false)
+            }
+        }
+    }
+}
+
+@Composable
+private fun OrderParityDiffSection(diffs: List<OrderParityDiff>) {
+    HorizontalDivider()
+    Text(
+        text = "فروقات الطلبات الأونلاين (${diffs.size})",
+        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+        color = MaterialTheme.colorScheme.error
+    )
+    diffs.forEach { diff ->
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.22f),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = "طلب #${diff.orderNumber} • ${diff.customerName.ifBlank { diff.id }} (${diff.changedFieldsAr.joinToString("، ")})",
+                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.error
+                )
+                Text(
+                    text = diff.id,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text("محلي: ${diff.localSummaryAr}", style = MaterialTheme.typography.labelSmall)
+                Text("آخر: ${diff.remoteSummaryAr}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+            }
+        }
+    }
+}
+
+@Composable
+private fun CustomerLedgerDiffSection(diffs: List<CustomerLedgerParityDiff>) {
+    HorizontalDivider()
+    Text(
+        text = "فروقات قيود كشف حساب العملاء customer_ledger (${diffs.size})",
+        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+        color = MaterialTheme.colorScheme.error
+    )
+    diffs.forEach { diff ->
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.22f),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = "قيد ${diff.id} (${diff.changedFieldsAr.joinToString("، ")})",
+                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.error
+                )
+                Text("محلي: ${diff.localSummaryAr}", style = MaterialTheme.typography.labelSmall)
+                Text("آخر: ${diff.remoteSummaryAr}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
             }
         }
     }

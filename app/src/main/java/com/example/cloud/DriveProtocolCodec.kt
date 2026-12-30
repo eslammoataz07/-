@@ -161,6 +161,20 @@ object DriveProtocolCodec {
                 removedObj.put(devId, removedAt)
             }
             put("removedDevices", removedObj)
+            if (meta.referenceEpoch > 0L) {
+                put("referenceEpoch", meta.referenceEpoch)
+                put("referenceDeviceId", meta.referenceDeviceId ?: JSONObject.NULL)
+                put("referenceDeviceName", meta.referenceDeviceName ?: JSONObject.NULL)
+                put("referenceAt", meta.referenceAt)
+                put("referenceSnapshotFileId", meta.referenceSnapshotFileId ?: JSONObject.NULL)
+                if (meta.referenceSnapshotSeqByDevice.isNotEmpty()) {
+                    val refSeqObj = JSONObject()
+                    meta.referenceSnapshotSeqByDevice.forEach { (devId, seq) ->
+                        refSeqObj.put(devId, seq)
+                    }
+                    put("referenceSnapshotSeqByDevice", refSeqObj)
+                }
+            }
         }
         return root.toString().toByteArray(Charsets.UTF_8)
     }
@@ -217,6 +231,20 @@ object DriveProtocolCodec {
                 map
             } ?: emptyMap(),
             removedDevices = root.optJSONObject("removedDevices")?.let { obj ->
+                val map = LinkedHashMap<String, Long>()
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    if (k.isNotBlank()) map[k] = obj.optLong(k, 0L)
+                }
+                map
+            } ?: emptyMap(),
+            referenceEpoch = root.optLong("referenceEpoch", 0L),
+            referenceDeviceId = root.optString("referenceDeviceId", "").takeIf { it.isNotBlank() && it != "null" },
+            referenceDeviceName = root.optString("referenceDeviceName", "").takeIf { it.isNotBlank() && it != "null" },
+            referenceAt = root.optLong("referenceAt", 0L),
+            referenceSnapshotFileId = root.optString("referenceSnapshotFileId", "").takeIf { it.isNotBlank() && it != "null" },
+            referenceSnapshotSeqByDevice = root.optJSONObject("referenceSnapshotSeqByDevice")?.let { obj ->
                 val map = LinkedHashMap<String, Long>()
                 val keys = obj.keys()
                 while (keys.hasNext()) {
@@ -360,6 +388,50 @@ object DriveProtocolCodec {
                 })
             }
         })
+        if (summary.orders.isNotEmpty()) {
+            put("orders", JSONArray().apply {
+                summary.orders.forEach { o ->
+                    put(JSONObject().apply {
+                        put("id", o.id)
+                        put("orderNumber", o.orderNumber)
+                        put("customerId", o.customerId ?: JSONObject.NULL)
+                        put("customerName", o.customerName)
+                        put("status", o.status)
+                        put("paymentStatus", o.paymentStatus)
+                        put("paymentMethod", o.paymentMethod)
+                        put("finalAmount", o.finalAmount)
+                        put("depositAmount", o.depositAmount)
+                        put("items", JSONArray().apply {
+                            o.items.forEach { it ->
+                                put(JSONObject().apply {
+                                    put("productId", it.productId)
+                                    put("quantity", it.quantity)
+                                    put("unitPrice", it.unitPrice)
+                                    put("discount", it.discount)
+                                    put("subtotal", it.subtotal)
+                                })
+                            }
+                        })
+                    })
+                }
+            })
+        }
+        if (summary.customerLedgerEntries.isNotEmpty()) {
+            put("customerLedgerEntries", JSONArray().apply {
+                summary.customerLedgerEntries.forEach { l ->
+                    put(JSONObject().apply {
+                        put("id", l.id)
+                        put("customerId", l.customerId)
+                        put("type", l.type)
+                        put("refId", l.refId ?: JSONObject.NULL)
+                        put("refNumber", l.refNumber)
+                        put("debit", l.debit)
+                        put("credit", l.credit)
+                        put("date", l.date)
+                    })
+                }
+            })
+        }
     }
 
     private fun decodeParitySummary(obj: JSONObject): DeviceParitySummary {
@@ -392,6 +464,59 @@ object DriveProtocolCodec {
             }
             return out
         }
+        val orders = ArrayList<OrderParityEntry>()
+        obj.optJSONArray("orders")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val items = ArrayList<OrderItemParityEntry>()
+                o.optJSONArray("items")?.let { itemsArr ->
+                    for (j in 0 until itemsArr.length()) {
+                        val itObj = itemsArr.optJSONObject(j) ?: continue
+                        items.add(
+                            OrderItemParityEntry(
+                                productId = itObj.optString("productId", ""),
+                                quantity = itObj.optDouble("quantity", 0.0),
+                                unitPrice = itObj.optDouble("unitPrice", 0.0),
+                                discount = itObj.optDouble("discount", 0.0),
+                                subtotal = itObj.optDouble("subtotal", 0.0)
+                            )
+                        )
+                    }
+                }
+                orders.add(
+                    OrderParityEntry(
+                        id = o.optString("id", ""),
+                        orderNumber = o.optLong("orderNumber", 0L),
+                        customerId = o.optString("customerId", "").takeIf { it.isNotBlank() && it != "null" },
+                        customerName = o.optString("customerName", ""),
+                        status = o.optString("status", ""),
+                        paymentStatus = o.optString("paymentStatus", ""),
+                        paymentMethod = o.optString("paymentMethod", ""),
+                        finalAmount = o.optDouble("finalAmount", 0.0),
+                        depositAmount = o.optDouble("depositAmount", 0.0),
+                        items = items
+                    )
+                )
+            }
+        }
+        val ledgerEntries = ArrayList<CustomerLedgerParityEntry>()
+        obj.optJSONArray("customerLedgerEntries")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val l = arr.optJSONObject(i) ?: continue
+                ledgerEntries.add(
+                    CustomerLedgerParityEntry(
+                        id = l.optString("id", ""),
+                        customerId = l.optString("customerId", ""),
+                        type = l.optString("type", ""),
+                        refId = l.optString("refId", "").takeIf { it.isNotBlank() && it != "null" },
+                        refNumber = l.optString("refNumber", ""),
+                        debit = l.optDouble("debit", 0.0),
+                        credit = l.optDouble("credit", 0.0),
+                        date = l.optLong("date", 0L)
+                    )
+                )
+            }
+        }
         return DeviceParitySummary(
             salesCount = obj.optInt("salesCount", 0),
             salesTotal = obj.optDouble("salesTotal", 0.0),
@@ -402,6 +527,8 @@ object DriveProtocolCodec {
             productStocks = products,
             customerBalances = parseAmounts("customerBalances"),
             accountBalances = parseAmounts("accountBalances"),
+            orders = orders,
+            customerLedgerEntries = ledgerEntries,
             generatedAt = obj.optLong("generatedAt", 0L)
         )
     }

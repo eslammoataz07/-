@@ -281,9 +281,9 @@ abstract class AppDatabase : RoomDatabase() {
                     val bal = custCursor.getDouble(1)
                     val debit = if (bal > 0) bal else 0.0
                     val credit = if (bal < 0) -bal else 0.0
-                    val ledgerId = java.util.UUID.randomUUID().toString()
+                    val ledgerId = "opening_cust_$custId"
                     db.execSQL(
-                        "INSERT INTO customer_ledger (id, customerId, date, type, refNumber, debit, credit, runningBalance, notes) VALUES (?, ?, ?, 'OPENING', 'OPENING-BAL', ?, ?, ?, 'رصيد افتتاحي سابق')",
+                        "INSERT OR IGNORE INTO customer_ledger (id, customerId, date, type, refNumber, debit, credit, runningBalance, notes) VALUES (?, ?, ?, 'OPENING', 'OPENING-BAL', ?, ?, ?, 'رصيد افتتاحي سابق')",
                         arrayOf(ledgerId, custId, now, debit, credit, bal)
                     )
                 }
@@ -296,9 +296,9 @@ abstract class AppDatabase : RoomDatabase() {
                     val bal = suppCursor.getDouble(1)
                     val debit = if (bal > 0) bal else 0.0
                     val credit = if (bal < 0) -bal else 0.0
-                    val ledgerId = java.util.UUID.randomUUID().toString()
+                    val ledgerId = "opening_supp_$suppId"
                     db.execSQL(
-                        "INSERT INTO supplier_ledger (id, supplierId, date, type, refNumber, debit, credit, runningBalance, notes) VALUES (?, ?, ?, 'OPENING', 'OPENING-BAL', ?, ?, ?, 'رصيد افتتاحي سابق')",
+                        "INSERT OR IGNORE INTO supplier_ledger (id, supplierId, date, type, refNumber, debit, credit, runningBalance, notes) VALUES (?, ?, ?, 'OPENING', 'OPENING-BAL', ?, ?, ?, 'رصيد افتتاحي سابق')",
                         arrayOf(ledgerId, suppId, now, debit, credit, bal)
                     )
                 }

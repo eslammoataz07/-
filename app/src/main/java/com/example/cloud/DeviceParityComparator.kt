@@ -33,6 +33,27 @@ data class EntityBalanceDiff(
     val missingOnRemote: Boolean = false
 )
 
+data class OrderParityDiff(
+    val id: String,
+    val orderNumber: Long,
+    val customerName: String,
+    val missingOnLocal: Boolean = false,
+    val missingOnRemote: Boolean = false,
+    val changedFieldsAr: List<String> = emptyList(),
+    val localSummaryAr: String = "",
+    val remoteSummaryAr: String = ""
+)
+
+data class CustomerLedgerParityDiff(
+    val id: String,
+    val customerId: String,
+    val missingOnLocal: Boolean = false,
+    val missingOnRemote: Boolean = false,
+    val changedFieldsAr: List<String> = emptyList(),
+    val localSummaryAr: String = "",
+    val remoteSummaryAr: String = ""
+)
+
 data class DeviceParityComparison(
     val localState: RemoteDeviceState,
     val remoteState: RemoteDeviceState,
@@ -42,10 +63,12 @@ data class DeviceParityComparison(
     val summaryDiffs: List<SummaryMetricDiff> = emptyList(),
     val productDiffs: List<EntityBalanceDiff> = emptyList(),
     val customerDiffs: List<EntityBalanceDiff> = emptyList(),
-    val accountDiffs: List<EntityBalanceDiff> = emptyList()
+    val accountDiffs: List<EntityBalanceDiff> = emptyList(),
+    val orderDiffs: List<OrderParityDiff> = emptyList(),
+    val ledgerDiffs: List<CustomerLedgerParityDiff> = emptyList()
 ) {
     val totalEntityDiffCount: Int
-        get() = productDiffs.size + customerDiffs.size + accountDiffs.size
+        get() = productDiffs.size + customerDiffs.size + accountDiffs.size + orderDiffs.size + ledgerDiffs.size
 }
 
 /**
@@ -139,10 +162,21 @@ fun compareDeviceParity(
         remoteList = remoteSum.accountBalances
     )
 
+    val orderDiffs = diffOrders(
+        localList = localSum.orders,
+        remoteList = remoteSum.orders
+    )
+    val ledgerDiffs = diffCustomerLedgerEntries(
+        localList = localSum.customerLedgerEntries,
+        remoteList = remoteSum.customerLedgerEntries
+    )
+
     val hasAnyDiff = summaryMetrics.any { it.hasDiff } ||
         productDiffs.isNotEmpty() ||
         customerDiffs.isNotEmpty() ||
-        accountDiffs.isNotEmpty()
+        accountDiffs.isNotEmpty() ||
+        orderDiffs.isNotEmpty() ||
+        ledgerDiffs.isNotEmpty()
 
     return if (!hasAnyDiff) {
         DeviceParityComparison(
@@ -150,13 +184,15 @@ fun compareDeviceParity(
             remoteState = remoteState,
             status = ParityStatus.MATCHED,
             statusLabelAr = "متطابق",
-            reasonAr = "كل الأرقام والأرصدة والمخزون متطابقة تماماً بين الجهازين.",
+            reasonAr = "كل الأرقام والطلبات وقيود العملاء والمخزون متطابقة تماماً بين الجهازين.",
             summaryDiffs = summaryMetrics
         )
     } else {
         val parts = ArrayList<String>()
         val sumDiffCount = summaryMetrics.count { it.hasDiff }
         if (sumDiffCount > 0) parts.add("$sumDiffCount فرق في الملخص")
+        if (orderDiffs.isNotEmpty()) parts.add("${orderDiffs.size} طلب")
+        if (ledgerDiffs.isNotEmpty()) parts.add("${ledgerDiffs.size} قيد عميل")
         if (productDiffs.isNotEmpty()) parts.add("${productDiffs.size} صنف")
         if (customerDiffs.isNotEmpty()) parts.add("${customerDiffs.size} عميل")
         if (accountDiffs.isNotEmpty()) parts.add("${accountDiffs.size} حساب")
@@ -169,12 +205,14 @@ fun compareDeviceParity(
             summaryDiffs = summaryMetrics,
             productDiffs = productDiffs,
             customerDiffs = customerDiffs,
-            accountDiffs = accountDiffs
+            accountDiffs = accountDiffs,
+            orderDiffs = orderDiffs,
+            ledgerDiffs = ledgerDiffs
         )
     }
 }
 
-private fun diffQtyEntries(
+internal fun diffQtyEntries(
     categoryAr: String,
     localList: List<NamedQtyEntry>,
     remoteList: List<NamedQtyEntry>
@@ -207,7 +245,7 @@ private fun diffQtyEntries(
     return diffs
 }
 
-private fun diffAmountEntries(
+internal fun diffAmountEntries(
     categoryAr: String,
     localList: List<NamedAmountEntry>,
     remoteList: List<NamedAmountEntry>
@@ -238,4 +276,213 @@ private fun diffAmountEntries(
         }
     }
     return diffs
+}
+
+internal fun canonicalOrderItems(items: List<OrderItemParityEntry>): List<String> =
+    items.map {
+        "${it.productId}|${UnitPolicy.roundQty(it.quantity)}|${round2(it.unitPrice)}|${round2(it.discount)}|${round2(it.subtotal)}"
+    }.sorted()
+
+private fun orderSummaryLine(o: OrderParityEntry): String =
+    "حالة=${o.status} | دفع=${o.paymentStatus}/${o.paymentMethod} | إجمالي=${round2(o.finalAmount)} | عربون=${round2(o.depositAmount)} | عميل=${o.customerId ?: "-"} | أصناف=${o.items.size}"
+
+private fun ledgerSummaryLine(l: CustomerLedgerParityEntry): String =
+    "عميل=${l.customerId} | نوع=${l.type} | مرجع=${l.refNumber.ifBlank { l.refId ?: "-" }} | مدين=${round2(l.debit)} | دائن=${round2(l.credit)}"
+
+fun diffOrders(
+    localList: List<OrderParityEntry>,
+    remoteList: List<OrderParityEntry>
+): List<OrderParityDiff> {
+    val localMap = localList.associateBy { it.id }
+    val remoteMap = remoteList.associateBy { it.id }
+    val allIds = (localMap.keys + remoteMap.keys).sorted()
+    val diffs = ArrayList<OrderParityDiff>()
+    for (id in allIds) {
+        val l = localMap[id]
+        val r = remoteMap[id]
+        if (l == null && r != null) {
+            diffs.add(
+                OrderParityDiff(
+                    id = id,
+                    orderNumber = r.orderNumber,
+                    customerName = r.customerName,
+                    missingOnLocal = true,
+                    changedFieldsAr = listOf("غير موجود على هذا الجهاز"),
+                    localSummaryAr = "غير موجود",
+                    remoteSummaryAr = orderSummaryLine(r)
+                )
+            )
+            continue
+        }
+        if (r == null && l != null) {
+            diffs.add(
+                OrderParityDiff(
+                    id = id,
+                    orderNumber = l.orderNumber,
+                    customerName = l.customerName,
+                    missingOnRemote = true,
+                    changedFieldsAr = listOf("غير موجود على الجهاز الآخر"),
+                    localSummaryAr = orderSummaryLine(l),
+                    remoteSummaryAr = "غير موجود"
+                )
+            )
+            continue
+        }
+        if (l == null || r == null) continue
+        val changed = ArrayList<String>()
+        if (l.status != r.status) changed.add("الحالة")
+        if (l.paymentStatus != r.paymentStatus || l.paymentMethod != r.paymentMethod) changed.add("الدفع")
+        if (abs(round2(l.finalAmount) - round2(r.finalAmount)) > 0.005) changed.add("الإجمالي")
+        if (abs(round2(l.depositAmount) - round2(r.depositAmount)) > 0.005) changed.add("العربون")
+        if (l.customerId != r.customerId) changed.add("العميل")
+        if (canonicalOrderItems(l.items) != canonicalOrderItems(r.items)) changed.add("الأصناف")
+        if (changed.isNotEmpty()) {
+            diffs.add(
+                OrderParityDiff(
+                    id = id,
+                    orderNumber = if (l.orderNumber > 0L) l.orderNumber else r.orderNumber,
+                    customerName = l.customerName.ifBlank { r.customerName },
+                    changedFieldsAr = changed,
+                    localSummaryAr = orderSummaryLine(l),
+                    remoteSummaryAr = orderSummaryLine(r)
+                )
+            )
+        }
+    }
+    return diffs
+}
+
+fun diffCustomerLedgerEntries(
+    localList: List<CustomerLedgerParityEntry>,
+    remoteList: List<CustomerLedgerParityEntry>
+): List<CustomerLedgerParityDiff> {
+    val localMap = localList.associateBy { it.id }
+    val remoteMap = remoteList.associateBy { it.id }
+    val allIds = (localMap.keys + remoteMap.keys).sorted()
+    val diffs = ArrayList<CustomerLedgerParityDiff>()
+    for (id in allIds) {
+        val l = localMap[id]
+        val r = remoteMap[id]
+        if (l == null && r != null) {
+            diffs.add(
+                CustomerLedgerParityDiff(
+                    id = id,
+                    customerId = r.customerId,
+                    missingOnLocal = true,
+                    changedFieldsAr = listOf("غير موجود على هذا الجهاز"),
+                    localSummaryAr = "غير موجود",
+                    remoteSummaryAr = ledgerSummaryLine(r)
+                )
+            )
+            continue
+        }
+        if (r == null && l != null) {
+            diffs.add(
+                CustomerLedgerParityDiff(
+                    id = id,
+                    customerId = l.customerId,
+                    missingOnRemote = true,
+                    changedFieldsAr = listOf("غير موجود على الجهاز الآخر"),
+                    localSummaryAr = ledgerSummaryLine(l),
+                    remoteSummaryAr = "غير موجود"
+                )
+            )
+            continue
+        }
+        if (l == null || r == null) continue
+        val changed = ArrayList<String>()
+        if (l.customerId != r.customerId) changed.add("العميل")
+        if (l.type != r.type) changed.add("النوع")
+        if (l.refId != r.refId || l.refNumber != r.refNumber) changed.add("المرجع")
+        if (abs(round2(l.debit) - round2(r.debit)) > 0.005) changed.add("المدين")
+        if (abs(round2(l.credit) - round2(r.credit)) > 0.005) changed.add("الدائن")
+        if (changed.isNotEmpty()) {
+            diffs.add(
+                CustomerLedgerParityDiff(
+                    id = id,
+                    customerId = l.customerId.ifBlank { r.customerId },
+                    changedFieldsAr = changed,
+                    localSummaryAr = ledgerSummaryLine(l),
+                    remoteSummaryAr = ledgerSummaryLine(r)
+                )
+            )
+        }
+    }
+    return diffs
+}
+
+/**
+ * توليد تقرير نصي واضح (UTF-8) بكل الطلبات وقيود `customer_ledger` والأرصدة المختلفة أو المفقودة بين الأجهزة.
+ */
+fun formatParityReportText(
+    comparisons: List<DeviceParityComparison>,
+    generatedAt: Long = System.currentTimeMillis()
+): String {
+    val sb = StringBuilder()
+    sb.appendLine("تقرير تطابق الأجهزة — متجري")
+    sb.appendLine("وقت التقرير (ms): $generatedAt")
+    sb.appendLine("=".repeat(56))
+    if (comparisons.isEmpty()) {
+        sb.appendLine("لا توجد مقارنات متاحة.")
+        return sb.toString()
+    }
+    for (c in comparisons) {
+        val localName = c.localState.deviceName.ifBlank { c.localState.deviceId }
+        val remoteName = c.remoteState.deviceName.ifBlank { c.remoteState.deviceId }
+        sb.appendLine()
+        sb.appendLine("المقارنة: $localName (محلي)  <->  $remoteName (آخر)")
+        sb.appendLine("الحالة: ${c.statusLabelAr}")
+        sb.appendLine("السبب: ${c.reasonAr}")
+        if (c.orderDiffs.isNotEmpty()) {
+            sb.appendLine()
+            sb.appendLine("--- فروقات الطلبات الأونلاين (${c.orderDiffs.size}) ---")
+            for (d in c.orderDiffs) {
+                val tag = when {
+                    d.missingOnLocal -> "[موجود على الآخر فقط]"
+                    d.missingOnRemote -> "[موجود على المحلي فقط]"
+                    else -> "[مختلف: ${d.changedFieldsAr.joinToString("، ")}]"
+                }
+                sb.appendLine("• طلب #${d.orderNumber} (${d.id}) ${d.customerName} $tag")
+                sb.appendLine("  محلي: ${d.localSummaryAr}")
+                sb.appendLine("  آخر : ${d.remoteSummaryAr}")
+            }
+        }
+        if (c.ledgerDiffs.isNotEmpty()) {
+            sb.appendLine()
+            sb.appendLine("--- فروقات قيود كشف حساب العملاء customer_ledger (${c.ledgerDiffs.size}) ---")
+            for (d in c.ledgerDiffs) {
+                val tag = when {
+                    d.missingOnLocal -> "[موجود على الآخر فقط]"
+                    d.missingOnRemote -> "[موجود على المحلي فقط]"
+                    else -> "[مختلف: ${d.changedFieldsAr.joinToString("، ")}]"
+                }
+                sb.appendLine("• قيد ${d.id} (عميل: ${d.customerId}) $tag")
+                sb.appendLine("  محلي: ${d.localSummaryAr}")
+                sb.appendLine("  آخر : ${d.remoteSummaryAr}")
+            }
+        }
+        if (c.customerDiffs.isNotEmpty()) {
+            sb.appendLine()
+            sb.appendLine("--- فروقات أرصدة العملاء (${c.customerDiffs.size}) ---")
+            for (d in c.customerDiffs) {
+                sb.appendLine("• ${d.name} (${d.id}) | محلي=${d.localValue} | آخر=${d.remoteValue}")
+            }
+        }
+        if (c.accountDiffs.isNotEmpty()) {
+            sb.appendLine()
+            sb.appendLine("--- فروقات الحسابات والخزينة (${c.accountDiffs.size}) ---")
+            for (d in c.accountDiffs) {
+                sb.appendLine("• ${d.name} (${d.id}) | محلي=${d.localValue} | آخر=${d.remoteValue}")
+            }
+        }
+        if (c.productDiffs.isNotEmpty()) {
+            sb.appendLine()
+            sb.appendLine("--- فروقات مخزون الأصناف (${c.productDiffs.size}) ---")
+            for (d in c.productDiffs) {
+                sb.appendLine("• ${d.name} (${d.id}) | محلي=${d.localValue} | آخر=${d.remoteValue}")
+            }
+        }
+        sb.appendLine("-".repeat(56))
+    }
+    return sb.toString()
 }

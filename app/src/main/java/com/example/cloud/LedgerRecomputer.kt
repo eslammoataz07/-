@@ -1011,6 +1011,7 @@ class LedgerRecomputer(private val db: AppDatabase) {
             var effectivePaymentStatus = order.paymentStatus
             var effectiveDeliveredAt = order.deliveredAt
             var effectiveSaleId = order.saleId
+            var effectiveCustomerId = order.customerId
             var effectiveDepositAmount = order.depositAmount
             var effectiveDepositAccountId = order.depositAccountId
             var effectiveDepositTxId = order.depositTxId
@@ -1061,6 +1062,11 @@ class LedgerRecomputer(private val db: AppDatabase) {
                     effectiveSaleId = if (payload.has("saleId") && !payload.isNull("saleId")) {
                         payload.optString("saleId").takeIf { it.isNotBlank() }
                     } else effectiveSaleId
+                    if (payload.has("customerId") && !payload.isNull("customerId")) {
+                        payload.optString("customerId").takeIf { it.isNotBlank() }?.let {
+                            effectiveCustomerId = it
+                        }
+                    }
                     if (payload.has("depositAmount") && !payload.isNull("depositAmount")) {
                         effectiveDepositAmount = payload.optDouble("depositAmount", effectiveDepositAmount)
                             .takeIf { !it.isNaN() && !it.isInfinite() } ?: effectiveDepositAmount
@@ -1312,7 +1318,7 @@ class LedgerRecomputer(private val db: AppDatabase) {
                 sqliteDb.execSQL(
                     """
                     UPDATE orders
-                    SET status = ?, paymentStatus = ?, deliveredAt = ?, saleId = ?,
+                    SET status = ?, paymentStatus = ?, deliveredAt = ?, saleId = ?, customerId = ?,
                         depositAmount = ?, depositAccountId = ?, depositTxId = ?, depositResolution = ?,
                         actualShippingCost = ?, shippingExpenseId = ?, deliveryAccountId = ?
                     WHERE id = ?
@@ -1322,6 +1328,7 @@ class LedgerRecomputer(private val db: AppDatabase) {
                         effectivePaymentStatus,
                         effectiveDeliveredAt,
                         effectiveSaleId,
+                        effectiveCustomerId,
                         effectiveDepositAmount,
                         effectiveDepositAccountId,
                         effectiveDepositTxId,

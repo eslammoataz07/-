@@ -1627,11 +1627,15 @@ class SyncEngine(
         val myDeviceId = deviceIdProvider()
         val allLogFiles = listAllFilesWithPrefix(accessToken, DriveProtocolCodec.LOG_SEGMENT_PREFIX)
 
+        val adoptedRefEpoch = db.syncDao().getStateLong(KEY_ADOPTED_REFERENCE_EPOCH, 0L)
+        val enforceRefFloor = meta.referenceEpoch > 0L && adoptedRefEpoch >= meta.referenceEpoch
+
         val grouped = allLogFiles
             .mapNotNull { file ->
                 val parsed = DriveProtocolCodec.parseLogSegmentName(file.name) ?: return@mapNotNull null
                 if (parsed.deviceId == myDeviceId) return@mapNotNull null
-                val appliedSeq = getAppliedSeqForDevice(parsed.deviceId)
+                val refFloor = if (enforceRefFloor) meta.referenceSnapshotSeqByDevice[parsed.deviceId] ?: 0L else 0L
+                val appliedSeq = maxOf(getAppliedSeqForDevice(parsed.deviceId), refFloor)
                 if (parsed.seq <= appliedSeq) return@mapNotNull null
                 Triple(file, parsed.deviceId, parsed.seq)
             }
@@ -2896,6 +2900,67 @@ class SyncEngine(
                 )
             }
         }
+        val orderItemsByOrderId = HashMap<String, MutableList<OrderItemParityEntry>>()
+        sqlDb.query(
+            "SELECT orderId, productId, quantity, unitPrice, discount, subtotal FROM order_items ORDER BY orderId ASC, productId ASC, id ASC"
+        ).use { c ->
+            while (c.moveToNext()) {
+                val oid = c.getString(0) ?: continue
+                orderItemsByOrderId.getOrPut(oid) { ArrayList() }.add(
+                    OrderItemParityEntry(
+                        productId = c.getString(1) ?: "",
+                        quantity = UnitPolicy.roundQty(c.getDouble(2)),
+                        unitPrice = round2(c.getDouble(3)),
+                        discount = round2(c.getDouble(4)),
+                        subtotal = round2(c.getDouble(5))
+                    )
+                )
+            }
+        }
+        val orders = ArrayList<OrderParityEntry>()
+        sqlDb.query(
+            "SELECT id, orderNumber, customerId, customerName, status, paymentStatus, paymentMethod, finalAmount, depositAmount FROM orders ORDER BY id ASC"
+        ).use { c ->
+            while (c.moveToNext()) {
+                val id = c.getString(0) ?: continue
+                val items = orderItemsByOrderId[id].orEmpty().sortedWith(
+                    compareBy({ it.productId }, { it.quantity }, { it.unitPrice }, { it.subtotal })
+                )
+                orders.add(
+                    OrderParityEntry(
+                        id = id,
+                        orderNumber = c.getLong(1),
+                        customerId = if (c.isNull(2)) null else c.getString(2)?.takeIf { it.isNotBlank() },
+                        customerName = c.getString(3) ?: "",
+                        status = c.getString(4) ?: "",
+                        paymentStatus = c.getString(5) ?: "",
+                        paymentMethod = c.getString(6) ?: "",
+                        finalAmount = round2(c.getDouble(7)),
+                        depositAmount = round2(c.getDouble(8)),
+                        items = items
+                    )
+                )
+            }
+        }
+        val ledgerEntries = ArrayList<CustomerLedgerParityEntry>()
+        sqlDb.query(
+            "SELECT id, customerId, type, refId, refNumber, debit, credit, date FROM customer_ledger ORDER BY id ASC"
+        ).use { c ->
+            while (c.moveToNext()) {
+                ledgerEntries.add(
+                    CustomerLedgerParityEntry(
+                        id = c.getString(0) ?: "",
+                        customerId = c.getString(1) ?: "",
+                        type = c.getString(2) ?: "",
+                        refId = if (c.isNull(3)) null else c.getString(3)?.takeIf { it.isNotBlank() },
+                        refNumber = c.getString(4) ?: "",
+                        debit = round2(c.getDouble(5)),
+                        credit = round2(c.getDouble(6)),
+                        date = c.getLong(7)
+                    )
+                )
+            }
+        }
         DeviceParitySummary(
             salesCount = salesCount,
             salesTotal = salesTotal,
@@ -2906,6 +2971,8 @@ class SyncEngine(
             productStocks = products,
             customerBalances = customers,
             accountBalances = accounts,
+            orders = orders,
+            customerLedgerEntries = ledgerEntries,
             generatedAt = clock()
         )
     }
@@ -3003,7 +3070,24 @@ class SyncEngine(
             generatedAt = 0L,
             productStocks = summary.productStocks.sortedBy { it.id }.map { it.copy(qty = UnitPolicy.roundQty(it.qty)) },
             customerBalances = summary.customerBalances.sortedBy { it.id }.map { it.copy(amount = round2(it.amount)) },
-            accountBalances = summary.accountBalances.sortedBy { it.id }.map { it.copy(amount = round2(it.amount)) }
+            accountBalances = summary.accountBalances.sortedBy { it.id }.map { it.copy(amount = round2(it.amount)) },
+            orders = summary.orders.sortedBy { it.id }.map { o ->
+                o.copy(
+                    finalAmount = round2(o.finalAmount),
+                    depositAmount = round2(o.depositAmount),
+                    items = o.items.map {
+                        it.copy(
+                            quantity = UnitPolicy.roundQty(it.quantity),
+                            unitPrice = round2(it.unitPrice),
+                            discount = round2(it.discount),
+                            subtotal = round2(it.subtotal)
+                        )
+                    }.sortedWith(compareBy({ it.productId }, { it.quantity }, { it.unitPrice }, { it.discount }, { it.subtotal }))
+                )
+            },
+            customerLedgerEntries = summary.customerLedgerEntries.sortedBy { it.id }.map { l ->
+                l.copy(debit = round2(l.debit), credit = round2(l.credit))
+            }
         )
         return SyncCrypto.sha256Hex(DriveProtocolCodec.encodeParitySummaryBytes(canonical))
     }
@@ -3249,6 +3333,285 @@ class SyncEngine(
             }
         }
 
+    data class ReferenceAdoptionResult(
+        val referenceEpoch: Long,
+        val appliedCount: Int,
+        val exportedReportPath: String? = null,
+        val safetyBackupPath: String? = null,
+        val currentUserInvalidated: Boolean = false
+    )
+
+    /**
+     * اعتماد هذا الجهاز كمرجع للمتجر (للمدير فقط):
+     * 1) يزامن أولاً ويرفض المتابعة إذا فشلت المزامنة أو بقيت عمليات غير مرفوعة.
+     * 2) ينشر snapshot كاملة جديدة برقم مرجع جديد `referenceEpoch`.
+     * 3) يسجّل المرجع محلياً على هذا الجهاز فلا يظهر له إشعار الاعتماد.
+     */
+    suspend fun publishReferenceSnapshot(
+        accessToken: String,
+        actor: UserEntity?,
+        createSafetyBackup: (suspend () -> String?)? = null
+    ): Result<CloudStoreMeta> {
+        if (actor?.role != UserRole.ADMIN.name) {
+            return Result.failure(SecurityException("اعتماد جهاز كمرجع متاح للمدير فقط"))
+        }
+        val syncRes = syncNow(
+            accessToken = accessToken,
+            forceSnapshotAndGc = false,
+            createSafetyBackup = createSafetyBackup
+        )
+        if (syncRes.isFailure) {
+            return Result.failure(
+                syncRes.exceptionOrNull() ?: IllegalStateException("تعذر إتمام المزامنة قبل نشر المرجع")
+            )
+        }
+        return withContext(Dispatchers.IO) {
+            syncMutex.withLock {
+                runCatching {
+                    requireNotPausedForRestore()
+                    val pendingCount = db.syncDao().countPendingOutbox()
+                    if (pendingCount > 0) {
+                        throw IllegalStateException("توجد $pendingCount عملية محلية لم تُرفع بعد. أعد المزامنة قبل اعتماد هذا الجهاز كمرجع.")
+                    }
+                    val metaFile = findFileByExactName(accessToken, DriveProtocolCodec.STORE_META_FILE_NAME)
+                        ?: throw IllegalStateException("CLOUD_DATA_DELETED")
+                    val meta = DriveProtocolCodec.decodeStoreMeta(
+                        retryWithBackoff { transport.downloadFile(accessToken, metaFile.id) }
+                    )
+                    val keyBytes = keyStore.loadKey() ?: throw SecurityException("SYNC_PASSWORD_INVALID")
+                    if (keyStore.getKeyVersion() != meta.keyVersion) {
+                        throw SecurityException("SYNC_KEY_ROTATED")
+                    }
+                    val myDeviceId = deviceIdProvider()
+                    val now = clock()
+                    val snapHlc = hlc.tick().encode()
+                    val snapshotLines = applier.exportFullSnapshotLines(myDeviceId, snapHlc)
+                    val snapshotPlain = snapshotLines.joinToString("\n") { it.toJsonLine() }.toByteArray(Charsets.UTF_8)
+                    val snapshotEnc = SyncCrypto.encryptEnvelope(
+                        keyBytes = keyBytes,
+                        plaintext = snapshotPlain,
+                        keyVersion = meta.keyVersion,
+                        deviceId = myDeviceId,
+                        seq = 0L,
+                        payloadType = "SNAPSHOT"
+                    )
+                    val snapFile = retryWithBackoff {
+                        transport.uploadFile(
+                            accessToken = accessToken,
+                            name = DriveProtocolCodec.snapshotFileName(now),
+                            mimeType = DriveProtocolCodec.MIME_MSYNC,
+                            bytes = snapshotEnc
+                        )
+                    }
+                    val snapCov = computeSnapshotSeqCoverage(meta, myDeviceId)
+                    val nextEpoch = meta.referenceEpoch + 1L
+                    val updatedMeta = meta.copy(
+                        latestSnapshotFileId = snapFile.id,
+                        latestSnapshotTime = now,
+                        latestSnapshotHlc = snapHlc,
+                        snapshotSeqByDevice = snapCov,
+                        referenceEpoch = nextEpoch,
+                        referenceDeviceId = myDeviceId,
+                        referenceDeviceName = deviceNameProvider(),
+                        referenceAt = now,
+                        referenceSnapshotFileId = snapFile.id,
+                        referenceSnapshotSeqByDevice = snapCov
+                    )
+                    retryWithBackoff {
+                        transport.uploadFile(
+                            accessToken = accessToken,
+                            name = DriveProtocolCodec.STORE_META_FILE_NAME,
+                            mimeType = DriveProtocolCodec.MIME_JSON,
+                            bytes = DriveProtocolCodec.encodeStoreMeta(updatedMeta),
+                            existingFileId = metaFile.id
+                        )
+                    }
+                    db.syncDao().putStateLong(KEY_ADOPTED_REFERENCE_EPOCH, nextEpoch)
+                    uploadParitySummaryIfChanged(
+                        accessToken = accessToken,
+                        keyBytes = keyBytes,
+                        keyVersion = updatedMeta.keyVersion,
+                        myDeviceId = myDeviceId,
+                        summary = computeLocalParitySummary()
+                    )
+                    logStore?.append(
+                        "all",
+                        "reference_snapshot_published",
+                        "تم اعتماد هذا الجهاز كمرجع للمتجر (رقم المرجع #$nextEpoch)"
+                    )
+                    updatedMeta
+                }
+            }
+        }
+    }
+
+    /**
+     * فحص وجود لقطة مرجع أحدث من جهاز آخر ومقارنتها محلياً (قراءة فقط، بلا أي تعديل).
+     */
+    suspend fun checkPendingReferenceSnapshot(accessToken: String): Result<ReferenceAdoptionPreview?> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val meta = fetchStoreMeta(accessToken).getOrThrow() ?: return@runCatching null
+                val myDeviceId = deviceIdProvider()
+                val localEpoch = db.syncDao().getStateLong(KEY_ADOPTED_REFERENCE_EPOCH, 0L)
+                val refSnapId = meta.referenceSnapshotFileId
+                if (meta.referenceEpoch <= localEpoch || refSnapId.isNullOrBlank() || meta.referenceDeviceId == myDeviceId) {
+                    return@runCatching null
+                }
+                val keyBytes = keyStore.loadKey() ?: throw SecurityException("SYNC_PASSWORD_INVALID")
+                if (keyStore.getKeyVersion() != meta.keyVersion) {
+                    throw SecurityException("SYNC_KEY_ROTATED")
+                }
+                val snapBytes = retryWithBackoff { transport.downloadFile(accessToken, refSnapId) }
+                val snapDec = SyncCrypto.decryptEnvelope(keyBytes, snapBytes, expectedKeyVersion = meta.keyVersion)
+                val parsedSnap = parseLinesLogged(snapDec.plaintext, "reference_snapshot_${meta.referenceEpoch}.msync")
+                if (parsedSnap.failedLineCount > 0) {
+                    throw IllegalStateException("لقطة المرجع غير مكتملة أو تالفة (${parsedSnap.failedLineCount} سطر تالف).")
+                }
+                val localSum = computeLocalParitySummary()
+                ReferenceSnapshotHelpers.buildPreview(
+                    db = db,
+                    meta = meta,
+                    snapshotLines = parsedSnap.lines,
+                    localOrders = localSum.orders,
+                    localLedger = localSum.customerLedgerEntries,
+                    localProducts = localSum.productStocks,
+                    localCustomers = localSum.customerBalances,
+                    localAccounts = localSum.accountBalances
+                )
+            }
+        }
+
+    fun exportLocalOnlyRecordsReport(preview: ReferenceAdoptionPreview, targetDir: java.io.File): Result<java.io.File> =
+        runCatching { ReferenceSnapshotHelpers.writeLocalOnlyRecordsReportFile(preview, targetDir, clock()) }
+
+    /**
+     * اعتماد لقطة المرجع على جهاز آخر بعد تأكيد المستخدم:
+     * - يحمّل ويتحقق من لقطة المرجع وكل الملفات اللاحقة في الذاكرة أولاً.
+     * - يصدّر السجلات الموجودة على هذا الجهاز فقط في ملف قبل أي حذف.
+     * - يأخذ نسخة احتياطية مؤكدة؛ لو فشلت النسخة أو التحميل أو التصدير -> لا يحدث أي تغيير محلي.
+     * - يحتفظ بالعمليات المحلية غير المرفوعة (`uploaded = 0`) ويعيد تطبيقها فوق المرجع.
+     * - يرفع حد `appliedSeq` إلى تغطية المرجع حتى لا تُعاد تطبيق ملفات أقدم من المرجع.
+     */
+    suspend fun adoptReferenceSnapshot(
+        accessToken: String,
+        expectedEpoch: Long,
+        exportDir: java.io.File? = null,
+        createSafetyBackup: (suspend () -> String?)? = null,
+        exportLocalOnlyReport: (suspend (ReferenceAdoptionPreview) -> java.io.File?)? = null
+    ): Result<ReferenceAdoptionResult> = withContext(Dispatchers.IO) {
+        syncMutex.withLock {
+            runCatching {
+                requireNotPausedForRestore()
+                val meta = fetchStoreMeta(accessToken).getOrThrow()
+                    ?: throw IllegalStateException("CLOUD_DATA_DELETED")
+                if (meta.referenceEpoch != expectedEpoch || meta.referenceSnapshotFileId.isNullOrBlank()) {
+                    throw IllegalStateException("تغيّر رقم المرجع على Google Drive. حدّث الشاشة وراجع الفروق من جديد.")
+                }
+                val refSnapId = meta.referenceSnapshotFileId
+                val keyBytes = keyStore.loadKey() ?: throw SecurityException("SYNC_PASSWORD_INVALID")
+                if (keyStore.getKeyVersion() != meta.keyVersion) {
+                    throw SecurityException("SYNC_KEY_ROTATED")
+                }
+
+                // 1) Download, decrypt & verify reference snapshot strictly in memory
+                val snapBytes = retryWithBackoff { transport.downloadFile(accessToken, refSnapId) }
+                val snapDec = SyncCrypto.decryptEnvelope(keyBytes, snapBytes, expectedKeyVersion = meta.keyVersion)
+                val parsedSnap = parseLinesLogged(snapDec.plaintext, "reference_snapshot_$expectedEpoch.msync")
+                if (parsedSnap.failedLineCount > 0) {
+                    throw IllegalStateException("لقطة المرجع تالفة (${parsedSnap.failedLineCount} سطر تالف). لم يتم تغيير أي بيانات محلية.")
+                }
+
+                // 2) Download & verify ALL post-reference segments (seq > referenceSnapshotSeqByDevice[dev])
+                val metaForRef = meta.copy(
+                    latestSnapshotFileId = refSnapId,
+                    snapshotSeqByDevice = meta.referenceSnapshotSeqByDevice
+                )
+                val deltaBatch = downloadPostSnapshotSegmentsInMemory(accessToken, metaForRef, keyBytes)
+                if (deltaBatch.failedReasonByDevice.isNotEmpty()) {
+                    val reason = deltaBatch.firstFailureReasonAr
+                        ?: deltaBatch.failedReasonByDevice.values.firstOrNull()
+                        ?: "ملفات مزامنة لاحقة للمرجع تالفة أو مفقودة"
+                    throw IllegalStateException("$reason — لم يتم تغيير أي بيانات محلية.")
+                }
+
+                // 3) Compute local-only records & export to file BEFORE any local wipe
+                val localSum = computeLocalParitySummary()
+                val preview = ReferenceSnapshotHelpers.buildPreview(
+                    db = db,
+                    meta = meta,
+                    snapshotLines = parsedSnap.lines,
+                    localOrders = localSum.orders,
+                    localLedger = localSum.customerLedgerEntries,
+                    localProducts = localSum.productStocks,
+                    localCustomers = localSum.customerBalances,
+                    localAccounts = localSum.accountBalances
+                )
+                var exportedPath: String? = null
+                if (preview.localOnlyRecords.isNotEmpty()) {
+                    val reportFile = when {
+                        exportLocalOnlyReport != null -> exportLocalOnlyReport(preview)
+                        exportDir != null -> ReferenceSnapshotHelpers.writeLocalOnlyRecordsReportFile(preview, exportDir, clock())
+                        else -> null
+                    }
+                    if (reportFile == null || !reportFile.exists() || reportFile.length() == 0L) {
+                        throw IllegalStateException("تعذر تصدير تقرير العمليات الموجودة على هذا الجهاز فقط. تم إلغاء العملية دون تغيير البيانات.")
+                    }
+                    exportedPath = reportFile.absolutePath
+                }
+
+                // 4) Verified safety backup BEFORE any local wipe
+                val backupPath = requireVerifiedSafetyBackup("pre_adopt_reference_epoch_$expectedEpoch", createSafetyBackup)
+
+                // 5) Replace synced tables with reference + post-reference deltas, preserving un-uploaded outbox
+                val myDeviceId = deviceIdProvider()
+                val deviceIndexMap = meta.devices.associate { it.deviceId to it.deviceIndex }
+                val applyRes = applier.resyncFromSnapshotPreservingLocalOutbox(
+                    localDeviceId = myDeviceId,
+                    snapshotLines = parsedSnap.lines,
+                    deltaSegments = deltaBatch.segments,
+                    deviceIndexByDeviceId = deviceIndexMap
+                ) {
+                    recomputer.recomputeAllInCurrentTransaction()
+                }
+
+                // 6) Strictly replace appliedSeq with reference coverage + actually applied post-reference deltas (NO maxOf with old!)
+                val restoredSeqByDevice = buildRestoredSeqMap(metaForRef, deltaBatch)
+                db.syncDao().deleteStateByPrefix(KEY_APPLIED_SEQ_PREFIX)
+                for ((dev, restoredSeq) in restoredSeqByDevice) {
+                    if (dev != myDeviceId && restoredSeq > 0L) {
+                        setAppliedSeqForDevice(dev, restoredSeq)
+                    }
+                }
+                db.syncDao().putStateLong(KEY_ADOPTED_REFERENCE_EPOCH, expectedEpoch)
+                db.syncDao().deleteStateByPrefix(KEY_GAP_RETRY_PREFIX)
+                db.syncDao().deleteStateByPrefix(KEY_SNAPSHOT_REQ_PREFIX)
+                db.syncDao().deleteStateKey(SyncStateEntity.KEY_LAST_PARITY_HASH)
+
+                // Resolve stale missing-segment conflicts
+                val openConflicts = db.syncDao().getAllConflicts()
+                for (c in openConflicts) {
+                    if (!c.resolved && c.type == SyncConflictEntity.TYPE_MISSING_SYNC_SEGMENT) {
+                        db.syncDao().resolveConflict(c.id)
+                    }
+                }
+                logStore?.append(
+                    "all",
+                    "reference_snapshot_adopted",
+                    "تم اعتماد المرجع #$expectedEpoch (${meta.referenceDeviceName.orEmpty()})" +
+                        if (exportedPath != null) " • تقرير السجلات المحلية: $exportedPath" else ""
+                )
+                ReferenceAdoptionResult(
+                    referenceEpoch = expectedEpoch,
+                    appliedCount = applyRes.appliedCount,
+                    exportedReportPath = exportedPath,
+                    safetyBackupPath = backupPath,
+                    currentUserInvalidated = applyRes.currentUserInvalidated
+                )
+            }
+        }
+    }
+
     private fun gzipBytes(input: ByteArray): ByteArray {
         val baos = ByteArrayOutputStream()
         GZIPOutputStream(baos).use { it.write(input) }
@@ -3264,6 +3627,7 @@ class SyncEngine(
         const val KEY_GAP_RETRY_PREFIX = "gap_retry_"
         const val KEY_SNAPSHOT_REQ_PREFIX = "snap_req_"
         const val KEY_SEGMENTS_SINCE_SNAPSHOT = "segments_since_snapshot"
+        const val KEY_ADOPTED_REFERENCE_EPOCH = "adopted_reference_epoch"
         const val MAX_OUTBOX_BATCH_SIZE = 1000
         const val MAX_COLLISION_RETRIES = 3
         const val DEFAULT_SNAPSHOT_INTERVAL_SEGMENTS = 20
