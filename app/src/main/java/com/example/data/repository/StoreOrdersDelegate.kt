@@ -839,6 +839,10 @@ internal class StoreOrdersDelegate(
             throw IllegalStateException("لا يمكن تغيير حالة طلب مسلَّم أو إلغاؤه بعد إصدار فاتورة البيع. الإرجاع يتم عبر شاشة المرتجعات فقط.")
         }
 
+        if (newStatus == OrderStatus.RETURNED && order.status != OrderStatus.SHIPPED.name) {
+            throw IllegalStateException("خيار «مرتجع من الشحن» متاح فقط للطلبات بحالة «تم الشحن» قبل إصدار الفاتورة.")
+        }
+
         val actor = repo.requireAuthorizedActor(currentUser, Permissions.ORDERS_MANAGE, "تحديث حالة الطلب")
 
         var linkedSaleId = order.saleId
@@ -852,13 +856,14 @@ internal class StoreOrdersDelegate(
 
         // Handle unresolved deposit when cancelling or returning a pre-delivery order
         if ((newStatus == OrderStatus.CANCELLED || newStatus == OrderStatus.RETURNED) && linkedSaleId == null) {
+            val statusWord = if (newStatus == OrderStatus.RETURNED) "مرتجع من الشحن" else "ملغي"
             val roundedDeposit = round2(order.depositAmount.coerceAtLeast(0.0))
             val hasActiveDeposit = roundedDeposit > 0.0 &&
                 !order.depositTxId.isNullOrBlank() &&
                 order.depositResolution.isBlank()
             if (hasActiveDeposit) {
                 val action = cancelDepositAction
-                    ?: throw IllegalStateException("هذا الطلب عليه عربون (${roundedDeposit} ج.م). يرجى اختيار رد العربون نقداً أو تحويله كرصيد للعميل قبل الإلغاء.")
+                    ?: throw IllegalStateException("هذا الطلب عليه عربون (${roundedDeposit} ج.م). يرجى اختيار رد العربون نقداً أو تحويله كرصيد للعميل قبل التسوية.")
                 when (action) {
                     OrderDepositCancelAction.REFUND_CASH -> {
                         val targetRefundAccId = cancelRefundAccountId?.trim()?.takeIf { it.isNotEmpty() }
@@ -877,9 +882,9 @@ internal class StoreOrdersDelegate(
                                     amount = roundedDeposit,
                                     referenceId = order.id,
                                     referenceNumber = "ORD-${order.orderNumber}",
-                                    category = "رد عربون طلب ملغي",
+                                    category = "رد عربون طلب $statusWord",
                                     paymentMethod = "رد عربون",
-                                    notes = "رد عربون طلب ملغي #${order.orderNumber} (${order.customerName})",
+                                    notes = "رد عربون طلب $statusWord #${order.orderNumber} (${order.customerName})",
                                     userId = actor.id
                                 )
                             )
@@ -905,13 +910,70 @@ internal class StoreOrdersDelegate(
                                 refId = order.id,
                                 refNumber = "ORD-${order.orderNumber}",
                                 userId = actor.id,
-                                notes = "تحويل عربون طلب ملغي #${order.orderNumber} إلى رصيد للعميل",
+                                notes = "تحويل عربون طلب $statusWord #${order.orderNumber} إلى رصيد للعميل",
                                 id = creditEntryId
                             )
                         }
                         updatedDepositResolution = "CREDITED"
                         orderPaymentStatus = "CREDITED"
                     }
+                }
+            }
+
+            // Record optional shipping cost paid for a shipping return as a one-time Expense
+            // with deterministic ID derived from order.id (kept separate from delivery exp_ord_ship_).
+            if (newStatus == OrderStatus.RETURNED) {
+                if (actualShippingCost != null && round2(actualShippingCost) < 0.0) {
+                    throw IllegalArgumentException("تكلفة الشحن المدفوعة لا يمكن أن تكون سالبة")
+                }
+                val roundedReturnShipping = actualShippingCost?.let { round2(it) }?.takeIf { it > 0.0 }
+                if (roundedReturnShipping != null) {
+                    val allAccounts = db.accountDao().getAllAccounts().first()
+                    val selectedShippingAcc = if (!shippingExpenseAccountId.isNullOrBlank()) {
+                        allAccounts.firstOrNull { it.id == shippingExpenseAccountId.trim() }
+                            ?: throw IllegalStateException("الحساب المحدد لدفع تكلفة الشحن غير موجود")
+                    } else {
+                        allAccounts.firstOrNull { it.isDefault }
+                            ?: allAccounts.firstOrNull()
+                            ?: throw IllegalStateException("لا يوجد حساب خزينة لتسجيل مصروف تكلفة الشحن.")
+                    }
+                    val retExpId = "exp_ord_ret_ship_${order.id}"
+                    val retShipTxId = "tx_ord_ret_ship_${order.id}"
+                    val retTime = System.currentTimeMillis()
+                    if (db.expenseDao().getExpenseById(retExpId) == null) {
+                        db.expenseDao().insertExpense(
+                            ExpenseEntity(
+                                id = retExpId,
+                                category = "شحن طلبات مرتجعة",
+                                amount = roundedReturnShipping,
+                                accountId = selectedShippingAcc.id,
+                                accountName = selectedShippingAcc.name,
+                                notes = "تكلفة شحن طلب مرتجع #${order.orderNumber} (${order.customerName})",
+                                userId = actor.id,
+                                date = retTime,
+                                orderId = order.id
+                            )
+                        )
+                    }
+                    if (db.accountDao().getTransactionById(retShipTxId) == null) {
+                        db.accountDao().adjustAccountBalance(selectedShippingAcc.id, -roundedReturnShipping)
+                        db.accountDao().insertTransaction(
+                            FinancialTransactionEntity(
+                                id = retShipTxId,
+                                accountId = selectedShippingAcc.id,
+                                type = TransactionType.EXPENSE.name,
+                                amount = roundedReturnShipping,
+                                referenceId = order.id,
+                                referenceNumber = "ORD-${order.orderNumber}",
+                                category = "شحن طلبات مرتجعة",
+                                notes = "تكلفة شحن طلب مرتجع #${order.orderNumber}",
+                                userId = actor.id,
+                                date = retTime
+                            )
+                        )
+                    }
+                    updatedActualShippingCost = roundedReturnShipping
+                    updatedShippingExpenseId = retExpId
                 }
             }
         }
@@ -1456,14 +1518,22 @@ internal class StoreOrdersDelegate(
             paymentStatus = orderPaymentStatus,
             saleId = linkedSaleId,
             deliveredAt = effectiveDeliveredAt,
+            updatedAt = if (newStatus == OrderStatus.RETURNED) {
+                maxOf(order.updatedAt + 1L, System.currentTimeMillis())
+            } else {
+                order.updatedAt
+            },
             depositResolution = updatedDepositResolution,
             actualShippingCost = updatedActualShippingCost,
             shippingExpenseId = updatedShippingExpenseId,
             deliveryAccountId = updatedDeliveryAccountId
         )
         db.orderDao().updateOrder(updatedOrder)
-        val shipAuditNote = if (newStatus == OrderStatus.DELIVERED && updatedActualShippingCost != null && updatedActualShippingCost > 0.0) {
-            " • مصروف شحن فعلي: $updatedActualShippingCost ج.م"
+        val shipAuditNote = if ((newStatus == OrderStatus.DELIVERED || newStatus == OrderStatus.RETURNED) &&
+            updatedActualShippingCost != null && updatedActualShippingCost > 0.0
+        ) {
+            if (newStatus == OrderStatus.RETURNED) " • مصروف شحن مرتجع: $updatedActualShippingCost ج.م"
+            else " • مصروف شحن فعلي: $updatedActualShippingCost ج.م"
         } else ""
         val depAuditNote = when (updatedDepositResolution) {
             "APPLIED" -> if (order.depositResolution.isBlank()) " • تم خصم العربون (${round2(order.depositAmount)} ج.م)" else ""

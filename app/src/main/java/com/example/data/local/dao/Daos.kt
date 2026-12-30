@@ -2186,37 +2186,85 @@ interface OrderDao {
     suspend fun hasAnyOrder(): Boolean
 
     @Query("""
-        SELECT * FROM orders
-        WHERE (:statusFilter = 'ALL' OR status = :statusFilter)
+        SELECT o.* FROM orders o
+        LEFT JOIN order_shipments s ON s.orderId = o.id
+        WHERE (:statusFilter = 'ALL' OR o.status = :statusFilter)
+          AND (:startTimeMs IS NULL OR o.createdAt >= :startTimeMs)
+          AND (:endTimeMs IS NULL OR o.createdAt <= :endTimeMs)
+          AND (:governorate = '' OR TRIM(COALESCE(s.governorate, '')) = :governorate)
+          AND (:shippingCompany = '' OR TRIM(COALESCE(s.shippingCompany, '')) = :shippingCompany)
           AND (:query = ''
-            OR customerName LIKE '%' || :query || '%'
-            OR customerPhone LIKE '%' || :query || '%'
-            OR CAST(orderNumber AS TEXT) LIKE '%' || :query || '%'
-            OR (:parsedNumber IS NOT NULL AND orderNumber = :parsedNumber))
-        ORDER BY createdAt DESC
+            OR o.customerName LIKE '%' || :query || '%'
+            OR o.customerPhone LIKE '%' || :query || '%'
+            OR CAST(o.orderNumber AS TEXT) LIKE '%' || :query || '%'
+            OR (:parsedNumber IS NOT NULL AND o.orderNumber = :parsedNumber))
+        ORDER BY o.createdAt DESC
         LIMIT :limit
     """)
     fun getOrdersPaged(
         statusFilter: String,
         query: String,
         limit: Int,
-        parsedNumber: Long? = null
+        parsedNumber: Long? = null,
+        startTimeMs: Long? = null,
+        endTimeMs: Long? = null,
+        governorate: String = "",
+        shippingCompany: String = ""
     ): Flow<List<OrderEntity>>
 
     @Query("""
-        SELECT COUNT(*) FROM orders
-        WHERE (:statusFilter = 'ALL' OR status = :statusFilter)
+        SELECT COUNT(*) FROM orders o
+        LEFT JOIN order_shipments s ON s.orderId = o.id
+        WHERE (:statusFilter = 'ALL' OR o.status = :statusFilter)
+          AND (:startTimeMs IS NULL OR o.createdAt >= :startTimeMs)
+          AND (:endTimeMs IS NULL OR o.createdAt <= :endTimeMs)
+          AND (:governorate = '' OR TRIM(COALESCE(s.governorate, '')) = :governorate)
+          AND (:shippingCompany = '' OR TRIM(COALESCE(s.shippingCompany, '')) = :shippingCompany)
           AND (:query = ''
-            OR customerName LIKE '%' || :query || '%'
-            OR customerPhone LIKE '%' || :query || '%'
-            OR CAST(orderNumber AS TEXT) LIKE '%' || :query || '%'
-            OR (:parsedNumber IS NOT NULL AND orderNumber = :parsedNumber))
+            OR o.customerName LIKE '%' || :query || '%'
+            OR o.customerPhone LIKE '%' || :query || '%'
+            OR CAST(o.orderNumber AS TEXT) LIKE '%' || :query || '%'
+            OR (:parsedNumber IS NOT NULL AND o.orderNumber = :parsedNumber))
     """)
     fun getOrdersMatchingCount(
         statusFilter: String,
         query: String,
-        parsedNumber: Long? = null
+        parsedNumber: Long? = null,
+        startTimeMs: Long? = null,
+        endTimeMs: Long? = null,
+        governorate: String = "",
+        shippingCompany: String = ""
     ): Flow<Int>
+
+    @Query("""
+        SELECT
+          COUNT(*) AS totalCount,
+          COALESCE(SUM(CASE WHEN o.status = 'NEW' THEN 1 ELSE 0 END), 0) AS newCount,
+          COALESCE(SUM(CASE WHEN o.status = 'PREPARING' THEN 1 ELSE 0 END), 0) AS preparingCount,
+          COALESCE(SUM(CASE WHEN o.status = 'SHIPPED' THEN 1 ELSE 0 END), 0) AS shippedCount,
+          COALESCE(SUM(CASE WHEN o.status = 'DELIVERED' THEN 1 ELSE 0 END), 0) AS deliveredCount,
+          COALESCE(SUM(CASE WHEN o.status = 'CANCELLED' THEN 1 ELSE 0 END), 0) AS cancelledCount,
+          COALESCE(SUM(CASE WHEN o.status = 'RETURNED' THEN 1 ELSE 0 END), 0) AS returnedCount
+        FROM orders o
+        LEFT JOIN order_shipments s ON s.orderId = o.id
+        WHERE (:startTimeMs IS NULL OR o.createdAt >= :startTimeMs)
+          AND (:endTimeMs IS NULL OR o.createdAt <= :endTimeMs)
+          AND (:governorate = '' OR TRIM(COALESCE(s.governorate, '')) = :governorate)
+          AND (:shippingCompany = '' OR TRIM(COALESCE(s.shippingCompany, '')) = :shippingCompany)
+          AND (:query = ''
+            OR o.customerName LIKE '%' || :query || '%'
+            OR o.customerPhone LIKE '%' || :query || '%'
+            OR CAST(o.orderNumber AS TEXT) LIKE '%' || :query || '%'
+            OR (:parsedNumber IS NOT NULL AND o.orderNumber = :parsedNumber))
+    """)
+    fun getOrderStatusCounts(
+        query: String = "",
+        parsedNumber: Long? = null,
+        startTimeMs: Long? = null,
+        endTimeMs: Long? = null,
+        governorate: String = "",
+        shippingCompany: String = ""
+    ): Flow<OrderStatusCounts>
 
     @Query("SELECT * FROM orders WHERE status = :status ORDER BY createdAt DESC")
     fun getOrdersByStatus(status: String): Flow<List<OrderEntity>>
@@ -2433,6 +2481,23 @@ data class ProductReservedQty(
     val productId: String,
     val reservedQty: Double
 )
+
+data class OrderStatusCounts(
+    val totalCount: Int = 0,
+    val newCount: Int = 0,
+    val preparingCount: Int = 0,
+    val shippedCount: Int = 0,
+    val deliveredCount: Int = 0,
+    val cancelledCount: Int = 0,
+    val returnedCount: Int = 0
+) {
+    /** Return rate among final shipped outcomes: RETURNED / (DELIVERED + RETURNED) * 100. */
+    val returnRatePercent: Double
+        get() {
+            val denominator = deliveredCount + returnedCount
+            return if (denominator <= 0) 0.0 else (returnedCount.toDouble() / denominator.toDouble()) * 100.0
+        }
+}
 
 @Dao
 interface ServiceRecipeItemDao {
@@ -2695,6 +2760,12 @@ interface ShipmentDao {
 
     @Query("SELECT * FROM order_shipments WHERE orderId IN (:orderIds)")
     fun getShipmentsForOrderIds(orderIds: List<String>): Flow<List<ShipmentEntity>>
+
+    @Query("SELECT DISTINCT TRIM(governorate) FROM order_shipments WHERE TRIM(governorate) != '' ORDER BY TRIM(governorate) ASC")
+    fun getDistinctGovernorates(): Flow<List<String>>
+
+    @Query("SELECT DISTINCT TRIM(shippingCompany) FROM order_shipments WHERE TRIM(shippingCompany) != '' ORDER BY TRIM(shippingCompany) ASC")
+    fun getDistinctShippingCompanies(): Flow<List<String>>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertShipment(shipment: ShipmentEntity)

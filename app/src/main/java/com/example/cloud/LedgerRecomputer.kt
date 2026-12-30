@@ -1027,7 +1027,8 @@ class LedgerRecomputer(private val db: AppDatabase) {
                 runCatching { JSONObject(ev.payloadJson).optString("status") }.getOrNull() == OrderStatus.DELIVERED.name
             }
             val cancelledStatusEvents = statusEvents.filter { ev ->
-                runCatching { JSONObject(ev.payloadJson).optString("status") }.getOrNull() == OrderStatus.CANCELLED.name
+                val st = runCatching { JSONObject(ev.payloadJson).optString("status") }.getOrNull()
+                st == OrderStatus.CANCELLED.name || st == OrderStatus.RETURNED.name
             }
             val hasCompetingDeliveries = deliveredStatusEvents.size > 1
             val deliveredComparator = Comparator<SyncEventEntity> { a, b ->

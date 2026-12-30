@@ -312,10 +312,71 @@ class StoreRepository(
     fun getAuditLogsPaged(limit: Int): Flow<List<AuditLogEntity>> =
         db.auditLogDao().getLogsPaged(limit)
 
-    fun getOrdersPaged(statusFilter: String, query: String, limit: Int): Flow<List<OrderEntity>> =
-        db.orderDao().getOrdersPaged(statusFilter, query, limit, InvoiceNumbering.parse(query))
-    fun getOrdersMatchingCount(statusFilter: String, query: String): Flow<Int> =
-        db.orderDao().getOrdersMatchingCount(statusFilter, query, InvoiceNumbering.parse(query))
+    fun getOrdersPaged(
+        statusFilter: String,
+        query: String,
+        limit: Int,
+        startTimeMs: Long? = null,
+        endTimeMs: Long? = null,
+        governorate: String = "",
+        shippingCompany: String = ""
+    ): Flow<List<OrderEntity>> {
+        val normalizedQuery = com.example.util.PhoneNumberFormatter.normalizeArabicDigits(query).trim()
+        return db.orderDao().getOrdersPaged(
+            statusFilter = statusFilter,
+            query = normalizedQuery,
+            limit = limit,
+            parsedNumber = InvoiceNumbering.parse(normalizedQuery),
+            startTimeMs = startTimeMs,
+            endTimeMs = endTimeMs,
+            governorate = governorate.trim(),
+            shippingCompany = shippingCompany.trim()
+        )
+    }
+
+    fun getOrdersMatchingCount(
+        statusFilter: String,
+        query: String,
+        startTimeMs: Long? = null,
+        endTimeMs: Long? = null,
+        governorate: String = "",
+        shippingCompany: String = ""
+    ): Flow<Int> {
+        val normalizedQuery = com.example.util.PhoneNumberFormatter.normalizeArabicDigits(query).trim()
+        return db.orderDao().getOrdersMatchingCount(
+            statusFilter = statusFilter,
+            query = normalizedQuery,
+            parsedNumber = InvoiceNumbering.parse(normalizedQuery),
+            startTimeMs = startTimeMs,
+            endTimeMs = endTimeMs,
+            governorate = governorate.trim(),
+            shippingCompany = shippingCompany.trim()
+        )
+    }
+
+    fun getOrderStatusCounts(
+        query: String = "",
+        startTimeMs: Long? = null,
+        endTimeMs: Long? = null,
+        governorate: String = "",
+        shippingCompany: String = ""
+    ): Flow<com.example.data.local.dao.OrderStatusCounts> {
+        val normalizedQuery = com.example.util.PhoneNumberFormatter.normalizeArabicDigits(query).trim()
+        return db.orderDao().getOrderStatusCounts(
+            query = normalizedQuery,
+            parsedNumber = InvoiceNumbering.parse(normalizedQuery),
+            startTimeMs = startTimeMs,
+            endTimeMs = endTimeMs,
+            governorate = governorate.trim(),
+            shippingCompany = shippingCompany.trim()
+        )
+    }
+
+    fun getDistinctShipmentGovernorates(): Flow<List<String>> =
+        db.shipmentDao().getDistinctGovernorates()
+
+    fun getDistinctShippingCompanies(): Flow<List<String>> =
+        db.shipmentDao().getDistinctShippingCompanies()
 
     fun getShipmentsForOrderIds(orderIds: List<String>): Flow<List<ShipmentEntity>> =
         if (orderIds.isEmpty()) kotlinx.coroutines.flow.flowOf(emptyList())

@@ -119,6 +119,15 @@ fun OrdersScreen(
 
     var selectedStatusFilter by remember { mutableStateOf<String?>("ALL") }
     var searchQuery by remember { mutableStateOf("") }
+    var selectedDatePreset by remember { mutableStateOf("ALL") }
+    var customStartTimeMs by remember { mutableStateOf<Long?>(null) }
+    var customEndTimeMs by remember { mutableStateOf<Long?>(null) }
+    var showDateRangeDialog by remember { mutableStateOf(false) }
+    var showDateMenu by remember { mutableStateOf(false) }
+    var selectedGovernorate by remember { mutableStateOf("") }
+    var showGovernorateMenu by remember { mutableStateOf(false) }
+    var selectedShippingCompany by remember { mutableStateOf("") }
+    var showCompanyMenu by remember { mutableStateOf(false) }
     var ordersLimit by remember { mutableIntStateOf(50) }
     var showCreateOrderDialog by remember { mutableStateOf(false) }
     var editingOrderPayload by remember {
@@ -133,20 +142,67 @@ fun OrdersScreen(
     var deliverDialogOrder by remember { mutableStateOf<OrderEntity?>(null) }
     var cancelDialogOrder by remember { mutableStateOf<OrderEntity?>(null) }
 
+    val distinctGovernorates by viewModel.getDistinctShipmentGovernorates().collectAsStateWithLifecycle(initialValue = emptyList())
+    val distinctCompanies by viewModel.getDistinctShippingCompanies().collectAsStateWithLifecycle(initialValue = emptyList())
+    val configuredCompanies = remember(settings?.shippingCompaniesJson) {
+        parseShippingCompaniesJson(settings?.shippingCompaniesJson.orEmpty()).map { it.name.trim() }.filter { it.isNotBlank() }
+    }
+    val governorateOptions = remember(distinctGovernorates) {
+        (distinctGovernorates + EGYPT_GOVERNORATES).map { it.trim() }.filter { it.isNotBlank() }.distinct()
+    }
+    val shippingCompanyOptions = remember(distinctCompanies, configuredCompanies) {
+        (distinctCompanies + configuredCompanies).map { it.trim() }.filter { it.isNotBlank() }.distinct()
+    }
+
+    val (filterStartTimeMs, filterEndTimeMs) = remember(selectedDatePreset, customStartTimeMs, customEndTimeMs) {
+        resolveOrderDateFilterRange(selectedDatePreset, customStartTimeMs, customEndTimeMs)
+    }
+
     val effectiveStatus = selectedStatusFilter ?: "ALL"
     val trimmedQuery = searchQuery.trim()
-    LaunchedEffect(effectiveStatus, trimmedQuery) {
+    LaunchedEffect(effectiveStatus, trimmedQuery, filterStartTimeMs, filterEndTimeMs, selectedGovernorate, selectedShippingCompany) {
         ordersLimit = 50
     }
 
-    val pagedOrdersFlow = remember(effectiveStatus, trimmedQuery, ordersLimit) {
-        viewModel.getOrdersPaged(effectiveStatus, trimmedQuery, ordersLimit)
+    val pagedOrdersFlow = remember(
+        effectiveStatus, trimmedQuery, ordersLimit, filterStartTimeMs, filterEndTimeMs, selectedGovernorate, selectedShippingCompany
+    ) {
+        viewModel.getOrdersPaged(
+            statusFilter = effectiveStatus,
+            query = trimmedQuery,
+            limit = ordersLimit,
+            startTimeMs = filterStartTimeMs,
+            endTimeMs = filterEndTimeMs,
+            governorate = selectedGovernorate,
+            shippingCompany = selectedShippingCompany
+        )
     }
-    val matchingOrdersCountFlow = remember(effectiveStatus, trimmedQuery) {
-        viewModel.getOrdersMatchingCount(effectiveStatus, trimmedQuery)
+    val matchingOrdersCountFlow = remember(
+        effectiveStatus, trimmedQuery, filterStartTimeMs, filterEndTimeMs, selectedGovernorate, selectedShippingCompany
+    ) {
+        viewModel.getOrdersMatchingCount(
+            statusFilter = effectiveStatus,
+            query = trimmedQuery,
+            startTimeMs = filterStartTimeMs,
+            endTimeMs = filterEndTimeMs,
+            governorate = selectedGovernorate,
+            shippingCompany = selectedShippingCompany
+        )
+    }
+    val statusCountsFlow = remember(
+        trimmedQuery, filterStartTimeMs, filterEndTimeMs, selectedGovernorate, selectedShippingCompany
+    ) {
+        viewModel.getOrderStatusCounts(
+            query = trimmedQuery,
+            startTimeMs = filterStartTimeMs,
+            endTimeMs = filterEndTimeMs,
+            governorate = selectedGovernorate,
+            shippingCompany = selectedShippingCompany
+        )
     }
     val filteredOrders by pagedOrdersFlow.collectAsStateWithLifecycle(initialValue = emptyList())
     val matchingOrdersCount by matchingOrdersCountFlow.collectAsStateWithLifecycle(initialValue = 0)
+    val statusCounts by statusCountsFlow.collectAsStateWithLifecycle(initialValue = com.example.data.local.dao.OrderStatusCounts())
 
     val visibleOrderIds = remember(filteredOrders) { filteredOrders.map { it.id } }
     val visibleShipmentsFlow = remember(visibleOrderIds) {
@@ -158,6 +214,7 @@ fun OrdersScreen(
     }
     val listState = rememberLazyListState()
     val fabVisible = rememberFabVisibility(listState)
+    val hasActiveExtraFilters = selectedDatePreset != "ALL" || selectedGovernorate.isNotBlank() || selectedShippingCompany.isNotBlank()
 
     Scaffold(
         topBar = {
@@ -205,12 +262,13 @@ fun OrdersScreen(
 
             // Status Filter Tabs
             val statusFilters = listOf(
-                "ALL" to "الكل ($totalOrdersCount)",
-                OrderStatus.NEW.name to "🆕 جديد",
-                OrderStatus.PREPARING.name to "⚙️ قيد التجهيز",
-                OrderStatus.SHIPPED.name to "🚚 تم الشحن",
-                OrderStatus.DELIVERED.name to "✅ تم التسليم",
-                OrderStatus.CANCELLED.name to "❌ ملغي"
+                "ALL" to "الكل (${if (hasActiveExtraFilters || trimmedQuery.isNotBlank()) statusCounts.totalCount else totalOrdersCount})",
+                OrderStatus.NEW.name to "🆕 جديد (${statusCounts.newCount})",
+                OrderStatus.PREPARING.name to "⚙️ قيد التجهيز (${statusCounts.preparingCount})",
+                OrderStatus.SHIPPED.name to "🚚 تم الشحن (${statusCounts.shippedCount})",
+                OrderStatus.DELIVERED.name to "✅ تم التسليم (${statusCounts.deliveredCount})",
+                OrderStatus.CANCELLED.name to "❌ ملغي (${statusCounts.cancelledCount})",
+                OrderStatus.RETURNED.name to "↩️ مرتجع (${statusCounts.returnedCount})"
             )
 
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -218,12 +276,194 @@ fun OrdersScreen(
                     FilterChip(
                         selected = selectedStatusFilter == statusKey,
                         onClick = { selectedStatusFilter = statusKey },
-                        label = { Text(label) }
+                        label = { Text(label) },
+                        modifier = Modifier.testTag("order_status_filter_$statusKey")
                     )
                 }
             }
 
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(6.dp))
+
+            // Secondary Room Filters: Date, Governorate, Shipping Company
+            val dateChipLabel = when (selectedDatePreset) {
+                "TODAY" -> "اليوم"
+                "LAST_7_DAYS" -> "آخر 7 أيام"
+                "THIS_MONTH" -> "هذا الشهر"
+                "LAST_30_DAYS" -> "آخر 30 يوم"
+                "CUSTOM" -> {
+                    val sdf = SimpleDateFormat("MM/dd", Locale.US)
+                    val s = customStartTimeMs?.let { sdf.format(Date(it)) } ?: "…"
+                    val e = customEndTimeMs?.let { sdf.format(Date(it)) } ?: "…"
+                    "$s - $e"
+                }
+                else -> "التاريخ"
+            }
+
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                item(key = "filter_date") {
+                    Box {
+                        FilterChip(
+                            selected = selectedDatePreset != "ALL",
+                            onClick = { showDateMenu = true },
+                            leadingIcon = { Icon(Icons.Default.DateRange, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                            label = { Text(dateChipLabel, fontSize = 12.sp) },
+                            modifier = Modifier.testTag("order_filter_date_chip")
+                        )
+                        DropdownMenu(expanded = showDateMenu, onDismissRequest = { showDateMenu = false }) {
+                            listOf(
+                                "ALL" to "كل التواريخ",
+                                "TODAY" to "اليوم",
+                                "LAST_7_DAYS" to "آخر 7 أيام",
+                                "THIS_MONTH" to "هذا الشهر",
+                                "LAST_30_DAYS" to "آخر 30 يوم"
+                            ).forEach { (key, label) ->
+                                DropdownMenuItem(
+                                    text = { Text(label) },
+                                    onClick = {
+                                        selectedDatePreset = key
+                                        customStartTimeMs = null
+                                        customEndTimeMs = null
+                                        showDateMenu = false
+                                    }
+                                )
+                            }
+                            HorizontalDivider()
+                            DropdownMenuItem(
+                                text = { Text("نطاق مخصص...") },
+                                onClick = {
+                                    showDateMenu = false
+                                    showDateRangeDialog = true
+                                }
+                            )
+                        }
+                    }
+                }
+
+                item(key = "filter_gov") {
+                    Box {
+                        FilterChip(
+                            selected = selectedGovernorate.isNotBlank(),
+                            onClick = { showGovernorateMenu = true },
+                            leadingIcon = { Icon(Icons.Default.LocationOn, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                            label = { Text(selectedGovernorate.ifBlank { "المحافظة" }, fontSize = 12.sp) },
+                            modifier = Modifier.testTag("order_filter_governorate_chip")
+                        )
+                        DropdownMenu(
+                            expanded = showGovernorateMenu,
+                            onDismissRequest = { showGovernorateMenu = false },
+                            modifier = Modifier.heightIn(max = 320.dp)
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("كل المحافظات") },
+                                onClick = {
+                                    selectedGovernorate = ""
+                                    showGovernorateMenu = false
+                                }
+                            )
+                            HorizontalDivider()
+                            governorateOptions.forEach { gov ->
+                                DropdownMenuItem(
+                                    text = { Text(gov) },
+                                    onClick = {
+                                        selectedGovernorate = gov
+                                        showGovernorateMenu = false
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+
+                item(key = "filter_company") {
+                    Box {
+                        FilterChip(
+                            selected = selectedShippingCompany.isNotBlank(),
+                            onClick = { showCompanyMenu = true },
+                            leadingIcon = { Icon(Icons.Default.LocalShipping, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                            label = { Text(selectedShippingCompany.ifBlank { "شركة الشحن" }, fontSize = 12.sp) },
+                            modifier = Modifier.testTag("order_filter_company_chip")
+                        )
+                        DropdownMenu(
+                            expanded = showCompanyMenu,
+                            onDismissRequest = { showCompanyMenu = false },
+                            modifier = Modifier.heightIn(max = 320.dp)
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("كل الشركات") },
+                                onClick = {
+                                    selectedShippingCompany = ""
+                                    showCompanyMenu = false
+                                }
+                            )
+                            if (shippingCompanyOptions.isEmpty()) {
+                                DropdownMenuItem(
+                                    text = { Text("لا توجد شركات مسجلة", color = MaterialTheme.colorScheme.onSurfaceVariant) },
+                                    onClick = { showCompanyMenu = false },
+                                    enabled = false
+                                )
+                            } else {
+                                HorizontalDivider()
+                                shippingCompanyOptions.forEach { company ->
+                                    DropdownMenuItem(
+                                        text = { Text(company) },
+                                        onClick = {
+                                            selectedShippingCompany = company
+                                            showCompanyMenu = false
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (hasActiveExtraFilters) {
+                    item(key = "filter_clear") {
+                        AssistChip(
+                            onClick = {
+                                selectedDatePreset = "ALL"
+                                customStartTimeMs = null
+                                customEndTimeMs = null
+                                selectedGovernorate = ""
+                                selectedShippingCompany = ""
+                            },
+                            label = { Text("مسح الفلاتر", fontSize = 12.sp) },
+                            leadingIcon = { Icon(Icons.Default.Clear, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                            modifier = Modifier.testTag("order_filter_clear_chip")
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            // Compact Return Rate Banner
+            val returnRateFormatted = String.format(Locale.US, "%.1f", statusCounts.returnRatePercent)
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = if (statusCounts.returnedCount > 0) Color(0xFFFBE9E7) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                modifier = Modifier.fillMaxWidth().testTag("orders_return_rate_banner")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "نسبة المرتجعات: $returnRateFormatted%",
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                        color = if (statusCounts.returnedCount > 0) Color(0xFFBF360C) else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.testTag("orders_return_rate_text")
+                    )
+                    Text(
+                        text = "مرتجع: ${statusCounts.returnedCount} • مسلّم: ${statusCounts.deliveredCount}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
 
             if (filteredOrders.isEmpty()) {
                 EmptyState(
@@ -584,22 +824,131 @@ fun OrdersScreen(
 
     cancelDialogOrder?.let { targetOrder ->
         val latestOrder = filteredOrders.firstOrNull { it.id == targetOrder.id } ?: targetOrder
-        CancelOrderWithDepositDialog(
-            order = latestOrder,
-            accounts = accounts,
-            currency = currency,
-            onDismiss = { cancelDialogOrder = null },
-            onConfirm = { action, refundAccountId ->
-                viewModel.updateOrderStatus(
-                    orderId = latestOrder.id,
-                    newStatus = OrderStatus.CANCELLED,
-                    cancelDepositAction = action,
-                    cancelRefundAccountId = refundAccountId,
-                    onComplete = { cancelDialogOrder = null }
-                )
-            }
-        )
+        if (latestOrder.status == OrderStatus.SHIPPED.name && latestOrder.saleId == null) {
+            ShippedOrderCancelOrReturnDialog(
+                order = latestOrder,
+                accounts = accounts,
+                currency = currency,
+                onDismiss = { cancelDialogOrder = null },
+                onConfirm = { targetStatus, depositAction, refundAccountId, returnShippingCost, returnShippingAccountId ->
+                    viewModel.updateOrderStatus(
+                        orderId = latestOrder.id,
+                        newStatus = targetStatus,
+                        actualShippingCost = returnShippingCost,
+                        shippingExpenseAccountId = returnShippingAccountId,
+                        cancelDepositAction = depositAction,
+                        cancelRefundAccountId = refundAccountId,
+                        onComplete = { cancelDialogOrder = null }
+                    )
+                }
+            )
+        } else {
+            CancelOrderWithDepositDialog(
+                order = latestOrder,
+                accounts = accounts,
+                currency = currency,
+                onDismiss = { cancelDialogOrder = null },
+                onConfirm = { action, refundAccountId ->
+                    viewModel.updateOrderStatus(
+                        orderId = latestOrder.id,
+                        newStatus = OrderStatus.CANCELLED,
+                        cancelDepositAction = action,
+                        cancelRefundAccountId = refundAccountId,
+                        onComplete = { cancelDialogOrder = null }
+                    )
+                }
+            )
+        }
     }
+
+    if (showDateRangeDialog) {
+        val dateRangePickerState = rememberDateRangePickerState(
+            initialSelectedStartDateMillis = customStartTimeMs,
+            initialSelectedEndDateMillis = customEndTimeMs
+        )
+        DatePickerDialog(
+            onDismissRequest = { showDateRangeDialog = false },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val sUtc = dateRangePickerState.selectedStartDateMillis
+                        val eUtc = dateRangePickerState.selectedEndDateMillis
+                        if (sUtc != null) {
+                            customStartTimeMs = utcDateMillisToLocalStartOfDay(sUtc)
+                            customEndTimeMs = utcDateMillisToLocalEndOfDay(eUtc ?: sUtc)
+                            selectedDatePreset = "CUSTOM"
+                        }
+                        showDateRangeDialog = false
+                    }
+                ) {
+                    Text("تطبيق")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDateRangeDialog = false }) {
+                    Text("إلغاء")
+                }
+            }
+        ) {
+            DateRangePicker(state = dateRangePickerState, modifier = Modifier.weight(1f))
+        }
+    }
+}
+
+private fun resolveOrderDateFilterRange(
+    preset: String,
+    customStartMs: Long?,
+    customEndMs: Long?
+): Pair<Long?, Long?> {
+    if (preset == "ALL") return null to null
+    if (preset == "CUSTOM") return customStartMs to customEndMs
+    val cal = java.util.Calendar.getInstance()
+    cal.set(java.util.Calendar.HOUR_OF_DAY, 23)
+    cal.set(java.util.Calendar.MINUTE, 59)
+    cal.set(java.util.Calendar.SECOND, 59)
+    cal.set(java.util.Calendar.MILLISECOND, 999)
+    val endMs = cal.timeInMillis
+
+    val startCal = java.util.Calendar.getInstance()
+    startCal.set(java.util.Calendar.HOUR_OF_DAY, 0)
+    startCal.set(java.util.Calendar.MINUTE, 0)
+    startCal.set(java.util.Calendar.SECOND, 0)
+    startCal.set(java.util.Calendar.MILLISECOND, 0)
+    when (preset) {
+        "TODAY" -> Unit
+        "LAST_7_DAYS" -> startCal.add(java.util.Calendar.DAY_OF_YEAR, -6)
+        "LAST_30_DAYS" -> startCal.add(java.util.Calendar.DAY_OF_YEAR, -29)
+        "THIS_MONTH" -> startCal.set(java.util.Calendar.DAY_OF_MONTH, 1)
+    }
+    return startCal.timeInMillis to endMs
+}
+
+private fun utcDateMillisToLocalStartOfDay(utcMillis: Long): Long {
+    val utcCal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC"))
+    utcCal.timeInMillis = utcMillis
+    val localCal = java.util.Calendar.getInstance()
+    localCal.set(
+        utcCal.get(java.util.Calendar.YEAR),
+        utcCal.get(java.util.Calendar.MONTH),
+        utcCal.get(java.util.Calendar.DAY_OF_MONTH),
+        0, 0, 0
+    )
+    localCal.set(java.util.Calendar.MILLISECOND, 0)
+    return localCal.timeInMillis
+}
+
+private fun utcDateMillisToLocalEndOfDay(utcMillis: Long): Long {
+    val utcCal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC"))
+    utcCal.timeInMillis = utcMillis
+    val localCal = java.util.Calendar.getInstance()
+    localCal.set(
+        utcCal.get(java.util.Calendar.YEAR),
+        utcCal.get(java.util.Calendar.MONTH),
+        utcCal.get(java.util.Calendar.DAY_OF_MONTH),
+        23, 59, 59
+    )
+    localCal.set(java.util.Calendar.MILLISECOND, 999)
+    return localCal.timeInMillis
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -660,20 +1009,14 @@ fun OrderRowCard(
                 }
 
                 StatusBadge(
-                    text = when (order.status) {
-                        OrderStatus.NEW.name -> "جديد"
-                        OrderStatus.PREPARING.name -> "قيد التجهيز"
-                        OrderStatus.SHIPPED.name -> "تم الشحن"
-                        OrderStatus.DELIVERED.name -> "تم التسليم"
-                        OrderStatus.CANCELLED.name -> "ملغي"
-                        else -> order.status
-                    },
+                    text = orderStatusArabicLabel(order.status),
                     color = when (order.status) {
                         OrderStatus.NEW.name -> Color(0xFF0288D1)
                         OrderStatus.PREPARING.name -> Color(0xFFFFA000)
                         OrderStatus.SHIPPED.name -> Color(0xFF7B1FA2)
                         OrderStatus.DELIVERED.name -> Color(0xFF2E7D32)
                         OrderStatus.CANCELLED.name -> Color.Red
+                        OrderStatus.RETURNED.name -> Color(0xFFD84315)
                         else -> MaterialTheme.colorScheme.primary
                     }
                 )
@@ -756,7 +1099,7 @@ fun OrderRowCard(
                 }
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (order.status != OrderStatus.CANCELLED.name) {
+                    if (order.status != OrderStatus.CANCELLED.name && order.status != OrderStatus.RETURNED.name) {
                         Box(contentAlignment = Alignment.TopEnd) {
                             IconButton(
                                 onClick = onWaybill,
@@ -2579,7 +2922,7 @@ fun OrderDetailsDialog(
                     }
                 }
                 Text("العنوان: ${order.address.ifBlank { "غير محدد" }}", style = MaterialTheme.typography.bodySmall)
-                Text("المصدر: ${order.source} • الحالة: ${order.status} • الدفع: ${order.paymentMethod} (${orderPaymentStatusLabel(order.paymentStatus)})", style = MaterialTheme.typography.bodySmall)
+                Text("المصدر: ${order.source} • الحالة: ${orderStatusArabicLabel(order.status)} • الدفع: ${order.paymentMethod} (${orderPaymentStatusLabel(order.paymentStatus)})", style = MaterialTheme.typography.bodySmall)
 
                 Spacer(modifier = Modifier.height(10.dp))
                 Divider()
@@ -2767,7 +3110,12 @@ fun OrderDetailsDialog(
                     }
                     if (order.actualShippingCost != null && order.actualShippingCost > 0.005) {
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text("تكلفة الشحن الفعلية (مصروف):", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(
+                                text = if (order.status == OrderStatus.RETURNED.name) "تكلفة الشحن المدفوعة (مرتجع):"
+                                else "تكلفة الشحن الفعلية (مصروف):",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                             Text(
                                 "%.2f %s".format(order.actualShippingCost, currency),
                                 style = MaterialTheme.typography.bodySmall,
@@ -2780,7 +3128,7 @@ fun OrderDetailsDialog(
 
                 Spacer(modifier = Modifier.height(10.dp))
 
-                if (order.status != OrderStatus.CANCELLED.name) {
+                if (order.status != OrderStatus.CANCELLED.name && order.status != OrderStatus.RETURNED.name) {
                     OutlinedButton(
                         onClick = {
                             if (onOpenWaybill != null) {
@@ -2800,7 +3148,11 @@ fun OrderDetailsDialog(
                     Spacer(modifier = Modifier.height(8.dp))
                 }
 
-                if (order.status != OrderStatus.CANCELLED.name && order.status != OrderStatus.DELIVERED.name && order.saleId == null) {
+                if (order.status != OrderStatus.CANCELLED.name &&
+                    order.status != OrderStatus.RETURNED.name &&
+                    order.status != OrderStatus.DELIVERED.name &&
+                    order.saleId == null
+                ) {
                     Text("تغيير حالة الطلب:", style = MaterialTheme.typography.labelSmall)
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         OutlinedButton(onClick = { onUpdateStatus(OrderStatus.PREPARING) }, modifier = Modifier.weight(1f)) {
@@ -2832,7 +3184,8 @@ fun OrderDetailsDialog(
                     Spacer(modifier = Modifier.height(6.dp))
                     OutlinedButton(
                         onClick = {
-                            if (orderHasUnresolvedDeposit(order) && onRequestCancel != null) {
+                            val isShippedReturnEligible = order.status == OrderStatus.SHIPPED.name && order.saleId == null
+                            if ((isShippedReturnEligible || orderHasUnresolvedDeposit(order)) && onRequestCancel != null) {
                                 onRequestCancel()
                             } else {
                                 showCancelOrderDialog = true
@@ -2843,7 +3196,11 @@ fun OrderDetailsDialog(
                     ) {
                         Icon(Icons.Default.Cancel, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("إلغاء الطلب (حفظ كطلب ملغي)", fontSize = 12.sp)
+                        Text(
+                            if (order.status == OrderStatus.SHIPPED.name) "إلغاء / مرتجع من الشحن"
+                            else "إلغاء الطلب (حفظ كطلب ملغي)",
+                            fontSize = 12.sp
+                        )
                     }
                 } else if (order.status == OrderStatus.DELIVERED.name || order.saleId != null) {
                     Surface(
@@ -2861,6 +3218,25 @@ fun OrderDetailsDialog(
                                 text = "تم تسليم الطلب وإصدار فاتورة بيع للمبيعات والخزينة. الإرجاع يتم حصراً عبر شاشة المرتجعات.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = Color(0xFF1B5E20)
+                            )
+                        }
+                    }
+                } else if (order.status == OrderStatus.RETURNED.name) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = Color(0xFFFBE9E7),
+                        modifier = Modifier.fillMaxWidth().testTag("order_details_returned_banner")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Default.AssignmentReturn, contentDescription = null, tint = Color(0xFFD84315), modifier = Modifier.size(20.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "تم تسجيل الطلب كمرتجع من الشحن وتحرير المخزون المحجوز تلقائياً دون إصدار فاتورة بيع.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFFBF360C)
                             )
                         }
                     }

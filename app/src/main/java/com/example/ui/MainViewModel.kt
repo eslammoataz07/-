@@ -3310,11 +3310,62 @@ class MainViewModel @JvmOverloads constructor(
     fun getAuditLogsPaged(limit: Int): Flow<List<AuditLogEntity>> =
         repository.getAuditLogsPaged(limit)
 
-    fun getOrdersPaged(statusFilter: String, query: String, limit: Int): Flow<List<OrderEntity>> =
-        repository.getOrdersPaged(statusFilter, query, limit)
+    fun getOrdersPaged(
+        statusFilter: String,
+        query: String,
+        limit: Int,
+        startTimeMs: Long? = null,
+        endTimeMs: Long? = null,
+        governorate: String = "",
+        shippingCompany: String = ""
+    ): Flow<List<OrderEntity>> =
+        repository.getOrdersPaged(
+            statusFilter = statusFilter,
+            query = query,
+            limit = limit,
+            startTimeMs = startTimeMs,
+            endTimeMs = endTimeMs,
+            governorate = governorate,
+            shippingCompany = shippingCompany
+        )
 
-    fun getOrdersMatchingCount(statusFilter: String, query: String): Flow<Int> =
-        repository.getOrdersMatchingCount(statusFilter, query)
+    fun getOrdersMatchingCount(
+        statusFilter: String,
+        query: String,
+        startTimeMs: Long? = null,
+        endTimeMs: Long? = null,
+        governorate: String = "",
+        shippingCompany: String = ""
+    ): Flow<Int> =
+        repository.getOrdersMatchingCount(
+            statusFilter = statusFilter,
+            query = query,
+            startTimeMs = startTimeMs,
+            endTimeMs = endTimeMs,
+            governorate = governorate,
+            shippingCompany = shippingCompany
+        )
+
+    fun getOrderStatusCounts(
+        query: String = "",
+        startTimeMs: Long? = null,
+        endTimeMs: Long? = null,
+        governorate: String = "",
+        shippingCompany: String = ""
+    ): Flow<com.example.data.local.dao.OrderStatusCounts> =
+        repository.getOrderStatusCounts(
+            query = query,
+            startTimeMs = startTimeMs,
+            endTimeMs = endTimeMs,
+            governorate = governorate,
+            shippingCompany = shippingCompany
+        )
+
+    fun getDistinctShipmentGovernorates(): Flow<List<String>> =
+        repository.getDistinctShipmentGovernorates()
+
+    fun getDistinctShippingCompanies(): Flow<List<String>> =
+        repository.getDistinctShippingCompanies()
 
     fun getShipmentsForOrderIds(orderIds: List<String>): Flow<List<ShipmentEntity>> =
         repository.getShipmentsForOrderIds(orderIds)

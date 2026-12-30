@@ -24,6 +24,7 @@ import com.example.data.model.AccountEntity
 import com.example.data.model.AccountType
 import com.example.data.model.OrderDepositCancelAction
 import com.example.data.model.OrderEntity
+import com.example.data.model.OrderStatus
 import com.example.ui.components.dialogMaxWidth
 import com.example.util.InvoiceNumbering
 import com.example.util.UnitPolicy
@@ -44,6 +45,16 @@ internal fun orderPaymentStatusLabel(status: String): String = when (status) {
     "REFUNDED" -> "مُرتد"
     "CREDITED" -> "رصيد للعميل"
     else -> "غير مدفوع"
+}
+
+internal fun orderStatusArabicLabel(status: String): String = when (status) {
+    OrderStatus.NEW.name -> "جديد"
+    OrderStatus.PREPARING.name -> "قيد التجهيز"
+    OrderStatus.SHIPPED.name -> "تم الشحن"
+    OrderStatus.DELIVERED.name -> "تم التسليم"
+    OrderStatus.CANCELLED.name -> "ملغي"
+    OrderStatus.RETURNED.name -> "مرتجع"
+    else -> status
 }
 
 internal fun orderDepositStatusLabel(order: OrderEntity): String? {
@@ -443,6 +454,278 @@ fun CancelOrderWithDepositDialog(
                             .testTag("confirm_cancel_order_deposit_button")
                     ) {
                         Text("تأكيد الإلغاء والتسوية", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun ShippedOrderCancelOrReturnDialog(
+    order: OrderEntity,
+    accounts: List<AccountEntity>,
+    currency: String,
+    onDismiss: () -> Unit,
+    onConfirm: (
+        targetStatus: OrderStatus,
+        depositAction: OrderDepositCancelAction?,
+        refundAccountId: String?,
+        returnShippingCost: Double?,
+        returnShippingAccountId: String?
+    ) -> Unit
+) {
+    val hasDeposit = orderHasUnresolvedDeposit(order)
+    val canKeepAsCredit = !order.customerId.isNullOrBlank()
+    val defaultAccountId = remember(accounts) {
+        accounts.firstOrNull { it.isDefault }?.id ?: accounts.firstOrNull()?.id
+    }
+
+    var targetStatus by remember(order.id) { mutableStateOf(OrderStatus.RETURNED) }
+    var selectedDepositAction by remember(order.id) { mutableStateOf(OrderDepositCancelAction.REFUND_CASH) }
+    var selectedRefundAccountId by remember(order.id, accounts) {
+        mutableStateOf(
+            order.depositAccountId?.takeIf { id -> accounts.any { it.id == id } } ?: defaultAccountId
+        )
+    }
+    var returnShippingInput by remember(order.id) { mutableStateOf("") }
+    var selectedShippingAccountId by remember(order.id, accounts) { mutableStateOf(defaultAccountId) }
+
+    val parsedReturnShipping: Double? = if (returnShippingInput.isBlank()) {
+        null
+    } else {
+        UnitPolicy.parseStrictPaymentAmountOrNull(returnShippingInput)
+    }
+    val shippingError: String? = when {
+        targetStatus != OrderStatus.RETURNED -> null
+        returnShippingInput.isNotBlank() && parsedReturnShipping == null ->
+            "صيغة تكلفة الشحن غير صالحة (بدون فواصل آلاف مثل 1,000)"
+        parsedReturnShipping != null && parsedReturnShipping < 0.0 ->
+            "تكلفة الشحن لا يمكن أن تكون سالبة"
+        else -> null
+    }
+    val needsShippingAccount = targetStatus == OrderStatus.RETURNED &&
+        parsedReturnShipping != null && parsedReturnShipping > 0.0
+
+    val roundedDeposit = round2(order.depositAmount)
+    val depositValid = !hasDeposit || when (selectedDepositAction) {
+        OrderDepositCancelAction.REFUND_CASH -> !selectedRefundAccountId.isNullOrBlank()
+        OrderDepositCancelAction.CUSTOMER_CREDIT -> canKeepAsCredit
+    }
+    val shippingAccountValid = !needsShippingAccount || accounts.isEmpty() || !selectedShippingAccountId.isNullOrBlank()
+    val canConfirm = shippingError == null && depositValid && shippingAccountValid
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .dialogMaxWidth()
+                .testTag("shipped_cancel_or_return_dialog")
+        ) {
+            Column(
+                modifier = Modifier
+                    .padding(18.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(
+                            imageVector = if (targetStatus == OrderStatus.RETURNED) Icons.Default.AssignmentReturn else Icons.Default.Warning,
+                            contentDescription = null,
+                            tint = if (targetStatus == OrderStatus.RETURNED) Color(0xFFD84315) else MaterialTheme.colorScheme.error
+                        )
+                        Text(
+                            text = "إلغاء / مرتجع الطلب #${InvoiceNumbering.format(order.orderNumber)}",
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                        )
+                    }
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Default.Close, contentDescription = "إغلاق")
+                    }
+                }
+
+                // Mode selector: Cancelled vs Returned from Shipping
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = targetStatus == OrderStatus.RETURNED,
+                        onClick = { targetStatus = OrderStatus.RETURNED },
+                        label = { Text("مرتجع من الشحن", fontSize = 11.sp, fontWeight = FontWeight.SemiBold) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("cancel_mode_returned_chip")
+                    )
+                    FilterChip(
+                        selected = targetStatus == OrderStatus.CANCELLED,
+                        onClick = { targetStatus = OrderStatus.CANCELLED },
+                        label = { Text("إلغاء الطلب (ملغي)", fontSize = 11.sp, fontWeight = FontWeight.SemiBold) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("cancel_mode_cancelled_chip")
+                    )
+                }
+
+                if (targetStatus == OrderStatus.RETURNED) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = Color(0xFFFBE9E7),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "سيتم تسجيل الطلب بحالة «مرتجع» وتحرير المخزون المحجوز تلقائياً دون تسجيل حركة مخزون وهمية. متاح قبل إصدار الفاتورة فقط.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFFBF360C),
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+
+                    OutlinedTextField(
+                        value = returnShippingInput,
+                        onValueChange = { returnShippingInput = it },
+                        label = { Text("تكلفة الشحن المدفوعة ($currency) — اختياري") },
+                        supportingText = {
+                            Text(
+                                text = shippingError ?: "تُسجَّل كمصروف «شحن طلبات مرتجعة» مرة واحدة مربوطة بهذا الطلب.",
+                                color = if (shippingError != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        },
+                        isError = shippingError != null,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("order_return_shipping_cost_input")
+                    )
+
+                    if (needsShippingAccount) {
+                        Text(
+                            text = "الحساب الذي دُفعت منه تكلفة الشحن (اختياري):",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                        if (accounts.isEmpty()) {
+                            Text(
+                                text = "لا توجد حسابات خزينة متاحة لتسجيل مصروف الشحن.",
+                                color = MaterialTheme.colorScheme.error,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        } else {
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                items(accounts, key = { "ret_ship_${it.id}" }) { acc ->
+                                    FilterChip(
+                                        selected = selectedShippingAccountId == acc.id,
+                                        onClick = { selectedShippingAccountId = acc.id },
+                                        label = { Text("${acc.name} (${orderAccountTypeShortLabel(acc.type)})", fontSize = 11.sp) },
+                                        modifier = Modifier.testTag("order_return_shipping_account_${acc.id}")
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Text(
+                        text = "سيتم حفظ الطلب بحالة «ملغي» في السجل مع الاحتفاظ بكافة بياناته وتاريخه.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                if (hasDeposit) {
+                    HorizontalDivider()
+                    Text(
+                        text = "هذا الطلب يحتوي على عربون مستلم بقيمة ${String.format(Locale.US, "%.2f %s", roundedDeposit, currency)}. كيف تريد تسوية العربون؟",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = selectedDepositAction == OrderDepositCancelAction.REFUND_CASH,
+                            onClick = { selectedDepositAction = OrderDepositCancelAction.REFUND_CASH },
+                            label = { Text("رد نقدي للعميل", fontSize = 11.sp) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("shipped_cancel_deposit_refund_cash_chip")
+                        )
+                        FilterChip(
+                            selected = selectedDepositAction == OrderDepositCancelAction.CUSTOMER_CREDIT,
+                            onClick = { if (canKeepAsCredit) selectedDepositAction = OrderDepositCancelAction.CUSTOMER_CREDIT },
+                            enabled = canKeepAsCredit,
+                            label = { Text("رصيد للعميل", fontSize = 11.sp) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("shipped_cancel_deposit_customer_credit_chip")
+                        )
+                    }
+
+                    if (!canKeepAsCredit) {
+                        Text(
+                            text = "تحويل العربون لرصيد عميل يتطلب ارتباط الطلب بعميل مسجل.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    if (selectedDepositAction == OrderDepositCancelAction.REFUND_CASH && accounts.isNotEmpty()) {
+                        Text("الحساب الذي سيُرد منه العربون:", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(accounts, key = { "ship_ref_${it.id}" }) { acc ->
+                                FilterChip(
+                                    selected = selectedRefundAccountId == acc.id,
+                                    onClick = { selectedRefundAccountId = acc.id },
+                                    label = { Text("${acc.name} (${orderAccountTypeShortLabel(acc.type)})", fontSize = 11.sp) },
+                                    modifier = Modifier.testTag("shipped_cancel_deposit_refund_account_${acc.id}")
+                                )
+                            }
+                        }
+                    } else if (selectedDepositAction == OrderDepositCancelAction.CUSTOMER_CREDIT) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = Color(0xFFE8F5E9),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "سيبقى المبلغ في الخزينة ويُسجَّل كرصيد دائن لصالح العميل «${order.customerName}».",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFF1B5E20),
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
+                    }
+                }
+
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = onDismiss, modifier = Modifier.weight(1f)) {
+                        Text("تراجع")
+                    }
+                    Button(
+                        onClick = {
+                            if (!canConfirm) return@Button
+                            onConfirm(
+                                targetStatus,
+                                if (hasDeposit) selectedDepositAction else null,
+                                if (hasDeposit && selectedDepositAction == OrderDepositCancelAction.REFUND_CASH) selectedRefundAccountId else null,
+                                if (targetStatus == OrderStatus.RETURNED) parsedReturnShipping?.takeIf { it > 0.0 } else null,
+                                if (needsShippingAccount) selectedShippingAccountId else null
+                            )
+                        },
+                        enabled = canConfirm && (!needsShippingAccount || accounts.isNotEmpty()),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (targetStatus == OrderStatus.RETURNED) Color(0xFFD84315) else MaterialTheme.colorScheme.error
+                        ),
+                        modifier = Modifier
+                            .weight(1.4f)
+                            .testTag("confirm_cancel_or_return_order_button")
+                    ) {
+                        Text(
+                            text = if (targetStatus == OrderStatus.RETURNED) "تأكيد المرتجع" else "تأكيد الإلغاء",
+                            fontWeight = FontWeight.Bold
+                        )
                     }
                 }
             }
