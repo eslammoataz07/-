@@ -59,6 +59,7 @@ class MainViewModel @JvmOverloads constructor(
     val pendingPinChangeUser: StateFlow<UserEntity?> = authManager.pendingPinChangeUser
     val mustChangePinUser: StateFlow<UserEntity?> = authManager.mustChangePinUser
     val selectedLoginUserId: StateFlow<String?> = authManager.selectedLoginUserId
+    val lastLoginUserId: StateFlow<String?> = authManager.lastLoginUserId
     val reauthSessionActive: StateFlow<Boolean> = authManager.reauthSessionActive
     val lastReauthTimestamp: StateFlow<Long> = authManager.lastReauthTimestamp
     val skipScreenReauthAfterUnlock: StateFlow<Boolean> = authManager.skipScreenReauthAfterUnlock

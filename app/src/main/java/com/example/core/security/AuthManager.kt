@@ -64,11 +64,37 @@ class AuthManager private constructor(
     )
     val skipScreenReauthAfterUnlock: StateFlow<Boolean> = _skipScreenReauthAfterUnlock.asStateFlow()
 
+    private val lastLoginPrefs: SharedPreferences by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        appContext.getSharedPreferences(
+            if (prefsSuffix.isBlank()) LAST_LOGIN_PREFS_NAME else "${LAST_LOGIN_PREFS_NAME}_$prefsSuffix",
+            Context.MODE_PRIVATE
+        )
+    }
+
+    private val _lastLoginUserId = MutableStateFlow<String?>(
+        if (deferInitialPrefsLoad) null else lastLoginPrefs.getString(KEY_LAST_LOGIN_USER_ID, null)?.takeIf { it.isNotBlank() }
+    )
+    val lastLoginUserId: StateFlow<String?> = _lastLoginUserId.asStateFlow()
+
+    fun getLastSuccessfulLoginUserId(): String? =
+        lastLoginPrefs.getString(KEY_LAST_LOGIN_USER_ID, null)?.takeIf { it.isNotBlank() }
+
+    private fun saveLastSuccessfulLoginUserId(userId: String) {
+        if (userId.isBlank()) return
+        lastLoginPrefs.edit().putString(KEY_LAST_LOGIN_USER_ID, userId).apply()
+        _lastLoginUserId.value = userId
+    }
+
     fun reloadFromPrefs() {
         biometricSettings.reloadFromPrefs()
         _appLockEnabled.value = securityPrefs.getBoolean(KEY_APP_LOCK_ENABLED, false)
         _passwordResetNotice.value = securityPrefs.getString(KEY_PASSWORD_RESET_NOTICE, null)
         _skipScreenReauthAfterUnlock.value = securityPrefs.getBoolean(KEY_SKIP_SCREEN_REAUTH, false)
+        val persistedLastLoginId = getLastSuccessfulLoginUserId()
+        _lastLoginUserId.value = persistedLastLoginId
+        if (_currentUser.value == null && _pendingPinChangeUser.value == null && _selectedLoginUserId.value == null) {
+            _selectedLoginUserId.value = persistedLastLoginId
+        }
     }
 
     private val _currentUser = MutableStateFlow<UserEntity?>(null)
@@ -86,7 +112,7 @@ class AuthManager private constructor(
     val mustChangePinUser: StateFlow<UserEntity?>
         get() = pendingPinChangeUser
 
-    private val _selectedLoginUserId = MutableStateFlow<String?>(null)
+    private val _selectedLoginUserId = MutableStateFlow<String?>(_lastLoginUserId.value)
     val selectedLoginUserId: StateFlow<String?> = _selectedLoginUserId.asStateFlow()
 
     var reauthWindowMinutes: Long = REAUTH_WINDOW_MINUTES
@@ -877,6 +903,7 @@ class AuthManager private constructor(
         _currentUser.value = user
         _isLocked.value = false
         _selectedLoginUserId.value = user.id
+        saveLastSuccessfulLoginUserId(user.id)
         persistActiveUserId(user.id)
         updateActivity()
 
@@ -1100,6 +1127,7 @@ class AuthManager private constructor(
         _currentUser.value = user
         _isLocked.value = false
         _selectedLoginUserId.value = user.id
+        saveLastSuccessfulLoginUserId(user.id)
         persistActiveUserId(user.id)
         updateActivity()
 
@@ -1446,7 +1474,7 @@ class AuthManager private constructor(
         _currentUser.value = null
         _isLocked.value = true
         _pendingPinChangeUser.value = null
-        _selectedLoginUserId.value = targetUserId
+        _selectedLoginUserId.value = targetUserId ?: _lastLoginUserId.value
         invalidateScreenReauth()
     }
 
@@ -1454,7 +1482,7 @@ class AuthManager private constructor(
         _currentUser.value = null
         _isLocked.value = true
         _pendingPinChangeUser.value = null
-        _selectedLoginUserId.value = null
+        _selectedLoginUserId.value = _lastLoginUserId.value
         invalidateScreenReauth()
     }
 
@@ -1937,6 +1965,8 @@ class AuthManager private constructor(
     companion object {
         const val REAUTH_WINDOW_MINUTES = 2L
         const val SECURITY_PREFS_NAME = "matgari_security_prefs"
+        const val LAST_LOGIN_PREFS_NAME = "matgari_last_login_user_prefs"
+        const val KEY_LAST_LOGIN_USER_ID = "last_successful_login_user_id"
         const val KEY_APP_LOCK_ENABLED = "app_lock_enabled"
         const val KEY_APP_LOCK_INITIALIZED = "app_lock_initialized"
         const val KEY_EXPLICITLY_DISABLED_BY_ADMIN = "app_lock_explicitly_disabled"

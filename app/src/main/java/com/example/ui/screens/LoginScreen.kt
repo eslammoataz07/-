@@ -37,6 +37,35 @@ import com.example.ui.components.dialogMaxWidth
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+internal fun sortUsersForLogin(
+    users: List<UserEntity>,
+    lastLoginUserId: String?
+): List<UserEntity> {
+    val active = users.filter { it.isActive }
+    val pinnedId = lastLoginUserId?.takeIf { id -> active.any { it.id == id } }
+    return active.sortedWith(
+        compareBy<UserEntity>(
+            { if (pinnedId != null && it.id == pinnedId) 0 else 1 },
+            { it.fullName.trim().lowercase(java.util.Locale.ROOT) },
+            { it.id }
+        )
+    )
+}
+
+internal fun resolveDefaultLoginUser(
+    sortedActiveUsers: List<UserEntity>,
+    preferredUserId: String?,
+    lastLoginUserId: String?,
+    currentUser: UserEntity?
+): UserEntity? {
+    if (sortedActiveUsers.isEmpty()) return null
+    return sortedActiveUsers.firstOrNull { !preferredUserId.isNullOrBlank() && it.id == preferredUserId }
+        ?: sortedActiveUsers.firstOrNull { !lastLoginUserId.isNullOrBlank() && it.id == lastLoginUserId }
+        ?: currentUser?.takeIf { cur -> sortedActiveUsers.any { it.id == cur.id } }
+        ?: sortedActiveUsers.firstOrNull { it.role == UserRole.ADMIN.name }
+        ?: sortedActiveUsers.firstOrNull()
+}
+
 @Composable
 fun LoginScreen(
     viewModel: MainViewModel,
@@ -46,11 +75,14 @@ fun LoginScreen(
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val users by viewModel.users.collectAsStateWithLifecycle()
-    val activeUsers = remember(users) { users.filter { it.isActive } }
     val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
     val appLockEnabled by viewModel.appLockEnabled.collectAsStateWithLifecycle()
     val mustChangePinUser by viewModel.mustChangePinUser.collectAsStateWithLifecycle()
     val selectedLoginUserId by viewModel.selectedLoginUserId.collectAsStateWithLifecycle()
+    val lastLoginUserId by viewModel.lastLoginUserId.collectAsStateWithLifecycle()
+    val activeUsers = remember(users, lastLoginUserId) {
+        sortUsersForLogin(users, lastLoginUserId)
+    }
     val globalBiometricEnabled by viewModel.biometricSettings.globalBiometricEnabled.collectAsStateWithLifecycle()
     val autoPromptBiometric by viewModel.biometricSettings.autoPromptOnLaunch.collectAsStateWithLifecycle()
     val enabledBiometricUserIds by viewModel.biometricSettings.enabledUserIds.collectAsStateWithLifecycle()
@@ -59,12 +91,14 @@ fun LoginScreen(
     val showPatternPath by viewModel.biometricSettings.showPatternPath.collectAsStateWithLifecycle()
     val invalidationNotice by viewModel.biometricSettings.invalidationNotice.collectAsStateWithLifecycle()
 
-    var selectedUser by remember(activeUsers, selectedLoginUserId, currentUser?.id) {
+    var selectedUser by remember(activeUsers, selectedLoginUserId, lastLoginUserId, currentUser?.id) {
         mutableStateOf(
-            activeUsers.firstOrNull { it.id == selectedLoginUserId }
-                ?: currentUser
-                ?: activeUsers.firstOrNull { it.role == UserRole.ADMIN.name }
-                ?: activeUsers.firstOrNull()
+            resolveDefaultLoginUser(
+                sortedActiveUsers = activeUsers,
+                preferredUserId = selectedLoginUserId,
+                lastLoginUserId = lastLoginUserId,
+                currentUser = currentUser
+            )
         )
     }
 

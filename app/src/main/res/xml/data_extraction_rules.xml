@@ -6,8 +6,10 @@
 <data-extraction-rules>
     <cloud-backup>
         <exclude domain="database" path="matgari_store_database.db" />
+        <exclude domain="sharedpref" path="matgari_last_login_user_prefs.xml" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="database" path="matgari_store_database.db" />
+        <exclude domain="sharedpref" path="matgari_last_login_user_prefs.xml" />
     </device-transfer>
 </data-extraction-rules>

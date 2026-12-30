@@ -265,7 +265,8 @@ data class RemoteDeviceState(
     val reconnectBaseSeq: Long = 0L,
     val paritySummary: DeviceParitySummary? = null,
     val oldestPendingOutboxAt: Long = 0L,
-    val snapshotRequests: Map<String, SnapshotRequestInfo> = emptyMap()
+    val snapshotRequests: Map<String, SnapshotRequestInfo> = emptyMap(),
+    val adoptedReferenceEpoch: Long = 0L
 )
 
 class SafetyBackupFailedException(

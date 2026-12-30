@@ -276,6 +276,7 @@ object DriveProtocolCodec {
             put("pendingOutboxCount", state.pendingOutboxCount)
             if (state.oldestPendingOutboxAt > 0L) put("oldestPendingOutboxAt", state.oldestPendingOutboxAt)
             if (state.reconnectBaseSeq > 0L) put("reconnectBaseSeq", state.reconnectBaseSeq)
+            if (state.adoptedReferenceEpoch > 0L) put("adoptedReferenceEpoch", state.adoptedReferenceEpoch)
             if (state.snapshotRequests.isNotEmpty()) {
                 val reqObj = JSONObject()
                 state.snapshotRequests.forEach { (devId, req) ->
@@ -343,7 +344,8 @@ object DriveProtocolCodec {
             reconnectBaseSeq = obj.optLong("reconnectBaseSeq", 0L),
             paritySummary = obj.optJSONObject("paritySummary")?.let { decodeParitySummary(it) },
             oldestPendingOutboxAt = obj.optLong("oldestPendingOutboxAt", 0L),
-            snapshotRequests = reqMap
+            snapshotRequests = reqMap,
+            adoptedReferenceEpoch = obj.optLong("adoptedReferenceEpoch", 0L)
         )
     }
 

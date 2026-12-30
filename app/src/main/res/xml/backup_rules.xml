@@ -7,4 +7,5 @@
 -->
 <full-backup-content>
     <exclude domain="database" path="matgari_store_database.db" />
+    <exclude domain="sharedpref" path="matgari_last_login_user_prefs.xml" />
 </full-backup-content>

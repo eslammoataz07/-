@@ -543,7 +543,8 @@ class SyncEngine(
                         pendingOutboxCount = db.syncDao().countPendingOutbox(),
                         reconnectBaseSeq = newReconnectBaseSeq,
                         paritySummary = null,
-                        oldestPendingOutboxAt = db.syncDao().getOldestPendingOutboxTimestamp() ?: 0L
+                        oldestPendingOutboxAt = db.syncDao().getOldestPendingOutboxTimestamp() ?: 0L,
+                        adoptedReferenceEpoch = db.syncDao().getStateLong(KEY_ADOPTED_REFERENCE_EPOCH, 0L)
                     )
                     val existingStateFile = findFileByExactName(accessToken, DriveProtocolCodec.deviceStateFileName(myDeviceId))
                     uploadDeviceState(accessToken, derivedKey, meta.keyVersion, myState, existingStateFile?.id)
@@ -672,7 +673,8 @@ class SyncEngine(
                         keyVersion = meta.keyVersion,
                         pendingOutboxCount = 0,
                         reconnectBaseSeq = newReconnectBaseSeq,
-                        paritySummary = null
+                        paritySummary = null,
+                        adoptedReferenceEpoch = db.syncDao().getStateLong(KEY_ADOPTED_REFERENCE_EPOCH, 0L)
                     )
                     val existingStateFile = findFileByExactName(accessToken, DriveProtocolCodec.deviceStateFileName(myDeviceId))
                     uploadDeviceState(accessToken, derivedKey, meta.keyVersion, myState, existingStateFile?.id)
@@ -832,10 +834,18 @@ class SyncEngine(
                     )
                 }
 
+                val refProtectedIds = updatedMeta.referenceSnapshotFileId
+                    ?.takeIf {
+                        updatedMeta.referenceEpoch > 0L &&
+                            (updatedMeta.referenceAt <= 0L || (now - updatedMeta.referenceAt) < REFERENCE_RETENTION_MAX_AGE_MS)
+                    }
+                    ?.let { setOf(it) }
+                    ?: emptySet()
                 pruneOldSnapshotsKeepingLatest(
                     accessToken = accessToken,
                     keepCount = MAX_RETAINED_SNAPSHOTS,
-                    protectedFileId = snapFile.id
+                    protectedFileId = snapFile.id,
+                    extraProtectedFileIds = refProtectedIds
                 )
 
                 keyStore.saveKey(newKey, newKeyVersion)
@@ -857,7 +867,8 @@ class SyncEngine(
                     reconnectBaseSeq = db.syncDao().getStateLong(SyncStateEntity.KEY_LAST_RECONNECT_BASE_SEQ, 0L),
                     paritySummary = null,
                     oldestPendingOutboxAt = db.syncDao().getOldestPendingOutboxTimestamp() ?: 0L,
-                    snapshotRequests = loadLocalSnapshotRequests()
+                    snapshotRequests = loadLocalSnapshotRequests(),
+                    adoptedReferenceEpoch = db.syncDao().getStateLong(KEY_ADOPTED_REFERENCE_EPOCH, 0L)
                 )
                 db.syncDao().deleteStateKey(SyncStateEntity.KEY_LAST_PARITY_HASH)
                 val existingStateFile = findFileByExactName(accessToken, DriveProtocolCodec.deviceStateFileName(myDeviceId))
@@ -1035,7 +1046,8 @@ class SyncEngine(
                     reconnectBaseSeq = db.syncDao().getStateLong(SyncStateEntity.KEY_LAST_RECONNECT_BASE_SEQ, 0L),
                     paritySummary = null,
                     oldestPendingOutboxAt = myOldestPendingAt,
-                    snapshotRequests = mySnapshotRequests
+                    snapshotRequests = mySnapshotRequests,
+                    adoptedReferenceEpoch = db.syncDao().getStateLong(KEY_ADOPTED_REFERENCE_EPOCH, 0L)
                 )
                 val existingStateFile = findFileByExactName(accessToken, DriveProtocolCodec.deviceStateFileName(myDeviceId))
                 uploadDeviceState(accessToken, keyBytes, meta.keyVersion, myState, existingStateFile?.id)
@@ -2577,15 +2589,8 @@ class SyncEngine(
             return SnapshotGcOutcome(updatedMeta = updatedMeta, deletedSegments = 0)
         }
 
-        // After store_meta.json commits the new snapshot, prune old snapshots keeping the newest 2.
-        pruneOldSnapshotsKeepingLatest(
-            accessToken = accessToken,
-            keepCount = MAX_RETAINED_SNAPSHOTS,
-            protectedFileId = snapFile.id
-        )
-
-        // Safe Garbage Collection: delete old log_<dev>_<seq>.msync ONLY if ALL active (non-removed) peer devices
-        // (other than <dev>) have confirmed lastAppliedSeqByDevice[<dev>] >= <seq>.
+        // Load active (non-removed) device states first so we know whether any active device
+        // has not yet adopted the current reference snapshot.
         val allPeers = updatedMeta.devices.filterNot { it.deviceId in updatedMeta.removedDevices }
         val deviceStates = mutableMapOf<String, RemoteDeviceState>()
         for (dev in allPeers) {
@@ -2596,12 +2601,34 @@ class SyncEngine(
                 deviceStates[dev.deviceId] = DriveProtocolCodec.decodeRemoteDeviceState(dec.plaintext)
             }
         }
+        val retainReference = shouldRetainReferenceFiles(updatedMeta, deviceStates, now)
+        val refProtectedIds = if (retainReference && !updatedMeta.referenceSnapshotFileId.isNullOrBlank()) {
+            setOf(updatedMeta.referenceSnapshotFileId)
+        } else {
+            emptySet()
+        }
 
+        // After store_meta.json commits the new snapshot, prune old snapshots keeping the newest 2
+        // plus any reference snapshot still within its retention window.
+        pruneOldSnapshotsKeepingLatest(
+            accessToken = accessToken,
+            keepCount = MAX_RETAINED_SNAPSHOTS,
+            protectedFileId = snapFile.id,
+            extraProtectedFileIds = refProtectedIds
+        )
+
+        // Safe Garbage Collection: delete old log_<dev>_<seq>.msync ONLY if ALL active (non-removed) peer devices
+        // (other than <dev>) have confirmed lastAppliedSeqByDevice[<dev>] >= <seq>, AND the segment is not
+        // required by a lagging device that has not yet adopted the current reference snapshot.
         var deleted = 0
         if (deviceStates.size == allPeers.size) {
             val allLogs = listAllFilesWithPrefix(accessToken, DriveProtocolCodec.LOG_SEGMENT_PREFIX)
             for (file in allLogs) {
                 val parsed = DriveProtocolCodec.parseLogSegmentName(file.name) ?: continue
+                if (retainReference) {
+                    val refSeq = updatedMeta.referenceSnapshotSeqByDevice[parsed.deviceId] ?: 0L
+                    if (parsed.seq > refSeq) continue
+                }
                 val otherPeers = allPeers.filter { it.deviceId != parsed.deviceId }
                 val allConfirmed = otherPeers.all { other ->
                     val applied = deviceStates[other.deviceId]?.lastAppliedSeqByDevice?.get(parsed.deviceId) ?: 0L
@@ -2787,7 +2814,8 @@ class SyncEngine(
     private suspend fun pruneOldSnapshotsKeepingLatest(
         accessToken: String,
         keepCount: Int = MAX_RETAINED_SNAPSHOTS,
-        protectedFileId: String? = null
+        protectedFileId: String? = null,
+        extraProtectedFileIds: Set<String> = emptySet()
     ): Int {
         val safeKeep = keepCount.coerceAtLeast(1)
         val snapshots = runCatching {
@@ -2797,6 +2825,10 @@ class SyncEngine(
 
         if (snapshots.size <= safeKeep) return 0
 
+        val protectedSet = buildSet {
+            if (!protectedFileId.isNullOrBlank()) add(protectedFileId)
+            extraProtectedFileIds.filterTo(this) { it.isNotBlank() }
+        }
         val sortedNewestFirst = snapshots.sortedWith(
             compareByDescending<DriveSyncFile> { file ->
                 if (!protectedFileId.isNullOrBlank() && file.id == protectedFileId) 1 else 0
@@ -2811,7 +2843,7 @@ class SyncEngine(
 
         var deleted = 0
         for (oldSnapshot in sortedNewestFirst.drop(safeKeep)) {
-            if (!protectedFileId.isNullOrBlank() && oldSnapshot.id == protectedFileId) continue
+            if (oldSnapshot.id in protectedSet) continue
             runCatching {
                 transport.deleteFile(accessToken, oldSnapshot.id)
                 deleted++
@@ -3309,7 +3341,8 @@ class SyncEngine(
                     pendingOutboxCount = myPending,
                     reconnectBaseSeq = db.syncDao().getStateLong(SyncStateEntity.KEY_LAST_RECONNECT_BASE_SEQ, 0L),
                     paritySummary = computeLocalParitySummary(),
-                    oldestPendingOutboxAt = if (myPending > 0) db.syncDao().getOldestPendingOutboxTimestamp() ?: 0L else 0L
+                    oldestPendingOutboxAt = if (myPending > 0) db.syncDao().getOldestPendingOutboxTimestamp() ?: 0L else 0L,
+                    adoptedReferenceEpoch = db.syncDao().getStateLong(KEY_ADOPTED_REFERENCE_EPOCH, 0L)
                 )
                 val peerStates = loadActivePeerStates(accessToken, meta, keyBytes, excludeDeviceId = myDeviceId)
                 val comparisons = ArrayList<DeviceParityComparison>()
@@ -3427,6 +3460,31 @@ class SyncEngine(
                         )
                     }
                     db.syncDao().putStateLong(KEY_ADOPTED_REFERENCE_EPOCH, nextEpoch)
+                    runCatching {
+                        val myPending = db.syncDao().countPendingOutbox()
+                        val myState = RemoteDeviceState(
+                            deviceId = myDeviceId,
+                            deviceName = deviceNameProvider(),
+                            deviceIndex = deviceIndexProvider(),
+                            appVersion = appVersionProvider(),
+                            appVersionCode = appVersionCodeProvider(),
+                            dbVersion = dbVersionProvider(),
+                            protocolVersion = maxSupportedProtocolVersion,
+                            registeredAt = registeredAtProvider(),
+                            lastAppliedSeqByDevice = loadAppliedSeqMap(),
+                            lastUploadedSeq = db.syncDao().getStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ, 0L),
+                            lastSeenAt = now,
+                            keyVersion = updatedMeta.keyVersion,
+                            pendingOutboxCount = myPending,
+                            reconnectBaseSeq = db.syncDao().getStateLong(SyncStateEntity.KEY_LAST_RECONNECT_BASE_SEQ, 0L),
+                            paritySummary = null,
+                            oldestPendingOutboxAt = if (myPending > 0) db.syncDao().getOldestPendingOutboxTimestamp() ?: 0L else 0L,
+                            snapshotRequests = loadLocalSnapshotRequests(),
+                            adoptedReferenceEpoch = nextEpoch
+                        )
+                        val existingStateFile = findFileByExactName(accessToken, DriveProtocolCodec.deviceStateFileName(myDeviceId))
+                        uploadDeviceState(accessToken, keyBytes, updatedMeta.keyVersion, myState, existingStateFile?.id)
+                    }
                     uploadParitySummaryIfChanged(
                         accessToken = accessToken,
                         keyBytes = keyBytes,
@@ -3587,6 +3645,31 @@ class SyncEngine(
                 db.syncDao().deleteStateByPrefix(KEY_GAP_RETRY_PREFIX)
                 db.syncDao().deleteStateByPrefix(KEY_SNAPSHOT_REQ_PREFIX)
                 db.syncDao().deleteStateKey(SyncStateEntity.KEY_LAST_PARITY_HASH)
+                runCatching {
+                    val myPending = db.syncDao().countPendingOutbox()
+                    val myState = RemoteDeviceState(
+                        deviceId = myDeviceId,
+                        deviceName = deviceNameProvider(),
+                        deviceIndex = deviceIndexProvider(),
+                        appVersion = appVersionProvider(),
+                        appVersionCode = appVersionCodeProvider(),
+                        dbVersion = dbVersionProvider(),
+                        protocolVersion = maxSupportedProtocolVersion,
+                        registeredAt = registeredAtProvider(),
+                        lastAppliedSeqByDevice = loadAppliedSeqMap(),
+                        lastUploadedSeq = db.syncDao().getStateLong(SyncStateEntity.KEY_LOCAL_SEGMENT_SEQ, 0L),
+                        lastSeenAt = clock(),
+                        keyVersion = meta.keyVersion,
+                        pendingOutboxCount = myPending,
+                        reconnectBaseSeq = db.syncDao().getStateLong(SyncStateEntity.KEY_LAST_RECONNECT_BASE_SEQ, 0L),
+                        paritySummary = null,
+                        oldestPendingOutboxAt = if (myPending > 0) db.syncDao().getOldestPendingOutboxTimestamp() ?: 0L else 0L,
+                        snapshotRequests = loadLocalSnapshotRequests(),
+                        adoptedReferenceEpoch = expectedEpoch
+                    )
+                    val existingStateFile = findFileByExactName(accessToken, DriveProtocolCodec.deviceStateFileName(myDeviceId))
+                    uploadDeviceState(accessToken, keyBytes, meta.keyVersion, myState, existingStateFile?.id)
+                }
 
                 // Resolve stale missing-segment conflicts
                 val openConflicts = db.syncDao().getAllConflicts()
@@ -3636,8 +3719,26 @@ class SyncEngine(
         const val DEFAULT_GAP_RETRY_THRESHOLD = 3
         const val DEFAULT_STALE_DEVICE_SYNC_THRESHOLD_MS = 24L * 60L * 60L * 1000L
         const val DEFAULT_LONG_PENDING_OUTBOX_THRESHOLD_MS = 6L * 60L * 60L * 1000L
+        const val REFERENCE_RETENTION_MAX_AGE_MS = 14L * 24L * 60L * 60L * 1000L
         const val MAX_BACKOFF_ATTEMPTS = 4
         const val LARGE_DELETE_BATCH_THRESHOLD = 10
+
+        internal fun shouldRetainReferenceFiles(
+            meta: CloudStoreMeta,
+            activePeerStates: Map<String, RemoteDeviceState>,
+            nowMs: Long
+        ): Boolean {
+            if (meta.referenceEpoch <= 0L || meta.referenceSnapshotFileId.isNullOrBlank()) return false
+            if (meta.referenceAt > 0L && (nowMs - meta.referenceAt) >= REFERENCE_RETENTION_MAX_AGE_MS) {
+                return false
+            }
+            val activeDevices = meta.devices.filterNot { it.deviceId in meta.removedDevices }
+            if (activeDevices.isEmpty()) return false
+            if (activePeerStates.size < activeDevices.size) return true
+            return activeDevices.any { dev ->
+                (activePeerStates[dev.deviceId]?.adoptedReferenceEpoch ?: 0L) < meta.referenceEpoch
+            }
+        }
 
         /**
          * دالة نقية حتمية لحل أي تصادم في `deviceIndex` (0..35) بين الأجهزة المتساوية:
