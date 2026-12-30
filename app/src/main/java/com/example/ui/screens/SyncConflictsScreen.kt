@@ -294,7 +294,40 @@ fun presentSyncConflict(conflict: SyncConflictEntity): ConflictPresentation {
             whatHappenedAr = details.ifBlank {
                 "تم رصد فجوة في تسلسل ملفات المزامنة من جهاز آخر. أوقِف تطبيق الملفات اللاحقة وحُفظت عملياتك المحلية بأمان."
             },
-            suggestionAr = "جرّب المزامنة مجدداً بعد استقرار الإنترنت. إن استمرت الفجوة وكانت هناك لقطة تغطيها، سيعيد التطبيق المزامنة بعد أخذ نسخة أمان محلية دون حذف أي عملية لم تُرفع.",
+            suggestionAr = "إذا لم توجد لقطة تغطي الفجوة، يُرسل طلب تلقائي للجهاز صاحب الملف ليُنشئ لقطة عند اتصاله. اضغط زر «إصلاح المزامنة» في إعدادات المزامنة لمتابعة الحالة وتطبيق الإصلاح فور توفر اللقطة دون مسح عملياتك غير المرفوعة.",
+            actionLabelAr = null,
+            actionTarget = ConflictActionTarget.NONE,
+            isCritical = true
+        )
+
+        SyncConflictEntity.TYPE_SEGMENT_SEQ_COLLISION -> ConflictPresentation(
+            titleAr = fallbackTitle.ifBlank { "تم حل تصادم رقم ملف مزامنة" },
+            whatHappenedAr = details.ifBlank {
+                "كان رقم ملف المزامنة مستخدماً على Google Drive بمحتوى مختلف، فلم يُكتب فوق الملف القديم."
+            },
+            suggestionAr = "تم حجز رقم ملف جديد أكبر ورفع نفس العمليات المحجوزة تلقائياً مع الحفاظ على السلسلة. لا يلزمك أي إجراء مالي — اضغط «تمت المراجعة» بعد الاطمئنان.",
+            actionLabelAr = null,
+            actionTarget = ConflictActionTarget.NONE,
+            isCritical = false
+        )
+
+        SyncConflictEntity.TYPE_DEVICE_SYNC_STALE -> ConflictPresentation(
+            titleAr = fallbackTitle.ifBlank { "جهاز لم يزامن منذ فترة" },
+            whatHappenedAr = details.ifBlank {
+                "لم يقم أحد أجهزة المتجر بالمزامنة مع Google Drive منذ أكثر من 24 ساعة."
+            },
+            suggestionAr = "افتح التطبيق على الجهاز المذكور وتأكد من اتصاله بالإنترنت حتى تصل بياناته ومبيعاته إلى باقي الأجهزة.",
+            actionLabelAr = null,
+            actionTarget = ConflictActionTarget.NONE,
+            isCritical = true
+        )
+
+        SyncConflictEntity.TYPE_DEVICE_PENDING_OUTBOX_STALE -> ConflictPresentation(
+            titleAr = fallbackTitle.ifBlank { "عمليات معلقة منذ فترة طويلة" },
+            whatHappenedAr = details.ifBlank {
+                "يوجد جهاز لديه عمليات محلية معلقة لم تُرفع إلى Google Drive منذ فترة طويلة."
+            },
+            suggestionAr = "تحقق من اتصال الجهاز بالإنترنت واضغط «مزامنة الآن» عليه حتى لا تتأخر الأرصدة والتقارير بين الأجهزة.",
             actionLabelAr = null,
             actionTarget = ConflictActionTarget.NONE,
             isCritical = true

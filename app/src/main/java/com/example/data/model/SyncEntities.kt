@@ -45,6 +45,7 @@ data class SyncStateEntity(
         const val KEY_ACTIVE_USER_ID = "activeUserId"
         const val KEY_PENDING_UPLOAD_SEGMENT = "pending_upload_segment"
         const val KEY_LAST_RECONNECT_BASE_SEQ = "last_reconnect_base_seq"
+        const val KEY_LAST_PARITY_HASH = "last_parity_summary_hash"
     }
 }
 
@@ -148,5 +149,8 @@ data class SyncConflictEntity(
         const val TYPE_ORDER_DOUBLE_DEPOSIT_REFUND = "ORDER_DOUBLE_DEPOSIT_REFUND"
         const val TYPE_FALSE_DUP_DELIVERY_REVERSAL = "FALSE_DUP_DELIVERY_REVERSAL"
         const val TYPE_MISSING_SYNC_SEGMENT = "MISSING_SYNC_SEGMENT"
+        const val TYPE_SEGMENT_SEQ_COLLISION = "SEGMENT_SEQ_COLLISION"
+        const val TYPE_DEVICE_SYNC_STALE = "DEVICE_SYNC_STALE"
+        const val TYPE_DEVICE_PENDING_OUTBOX_STALE = "DEVICE_PENDING_OUTBOX_STALE"
     }
 }

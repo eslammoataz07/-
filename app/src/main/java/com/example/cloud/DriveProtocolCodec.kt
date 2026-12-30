@@ -60,12 +60,15 @@ object DriveProtocolCodec {
     const val STORE_META_FILE_NAME = "store_meta.json"
     const val LEGACY_JOIN_REQUEST_PREFIX = "join_request_"
     const val DEVICE_STATE_PREFIX = "device_"
+    const val PARITY_FILE_PREFIX = "parity_"
     const val LOG_SEGMENT_PREFIX = "log_"
     const val SNAPSHOT_PREFIX = "snapshot_"
     const val MEDIA_FILE_PREFIX = "media_"
     const val THUMB_FILE_PREFIX = "thumb_"
 
     fun deviceStateFileName(deviceId: String): String = "$DEVICE_STATE_PREFIX$deviceId.json"
+
+    fun parityFileName(deviceId: String): String = "$PARITY_FILE_PREFIX$deviceId.msync"
 
     fun logSegmentFileName(deviceId: String, seq: Long): String =
         "${LOG_SEGMENT_PREFIX}${deviceId}_${seq.toString().padStart(8, '0')}.msync"
@@ -243,9 +246,22 @@ object DriveProtocolCodec {
             put("lastSeenAt", state.lastSeenAt)
             put("keyVersion", state.keyVersion)
             put("pendingOutboxCount", state.pendingOutboxCount)
+            if (state.oldestPendingOutboxAt > 0L) put("oldestPendingOutboxAt", state.oldestPendingOutboxAt)
             if (state.reconnectBaseSeq > 0L) put("reconnectBaseSeq", state.reconnectBaseSeq)
-            state.paritySummary?.let { summary ->
-                put("paritySummary", encodeParitySummary(summary))
+            if (state.snapshotRequests.isNotEmpty()) {
+                val reqObj = JSONObject()
+                state.snapshotRequests.forEach { (devId, req) ->
+                    reqObj.put(
+                        devId,
+                        JSONObject().apply {
+                            put("targetDeviceId", req.targetDeviceId)
+                            put("missingAfterSeq", req.missingAfterSeq)
+                            put("observedSeq", req.observedSeq)
+                            put("requestedAt", req.requestedAt)
+                        }
+                    )
+                }
+                put("snapshotRequests", reqObj)
             }
         }.toString().toByteArray(Charsets.UTF_8)
     }
@@ -259,6 +275,21 @@ object DriveProtocolCodec {
             while (keys.hasNext()) {
                 val k = keys.next()
                 map[k] = appliedObj.optLong(k, 0L)
+            }
+        }
+        val reqMap = LinkedHashMap<String, SnapshotRequestInfo>()
+        obj.optJSONObject("snapshotRequests")?.let { reqObj ->
+            val keys = reqObj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val item = reqObj.optJSONObject(k) ?: continue
+                val targetId = item.optString("targetDeviceId", k).ifBlank { k }
+                reqMap[targetId] = SnapshotRequestInfo(
+                    targetDeviceId = targetId,
+                    missingAfterSeq = item.optLong("missingAfterSeq", 0L),
+                    observedSeq = item.optLong("observedSeq", 0L),
+                    requestedAt = item.optLong("requestedAt", 0L)
+                )
             }
         }
         return RemoteDeviceState(
@@ -276,9 +307,17 @@ object DriveProtocolCodec {
             keyVersion = obj.optInt("keyVersion", 1),
             pendingOutboxCount = obj.optInt("pendingOutboxCount", 0),
             reconnectBaseSeq = obj.optLong("reconnectBaseSeq", 0L),
-            paritySummary = obj.optJSONObject("paritySummary")?.let { decodeParitySummary(it) }
+            paritySummary = obj.optJSONObject("paritySummary")?.let { decodeParitySummary(it) },
+            oldestPendingOutboxAt = obj.optLong("oldestPendingOutboxAt", 0L),
+            snapshotRequests = reqMap
         )
     }
+
+    fun encodeParitySummaryBytes(summary: DeviceParitySummary): ByteArray =
+        encodeParitySummary(summary).toString().toByteArray(Charsets.UTF_8)
+
+    fun decodeParitySummaryBytes(bytes: ByteArray): DeviceParitySummary =
+        decodeParitySummary(JSONObject(String(bytes, Charsets.UTF_8)))
 
     private fun encodeParitySummary(summary: DeviceParitySummary): JSONObject = JSONObject().apply {
         put("salesCount", summary.salesCount)

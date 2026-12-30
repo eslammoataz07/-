@@ -144,6 +144,31 @@ data class DeviceParitySummary(
     val generatedAt: Long = 0L
 )
 
+data class SnapshotRequestInfo(
+    val targetDeviceId: String,
+    val missingAfterSeq: Long,
+    val observedSeq: Long,
+    val requestedAt: Long
+)
+
+data class SyncRepairStatus(
+    val hasMissingSegments: Boolean = false,
+    val affectedDeviceIds: List<String> = emptyList(),
+    val waitingForOwnerSnapshot: Boolean = false,
+    val snapshotReadyToApply: Boolean = false,
+    val statusTitleAr: String = "حالة تسلسل المزامنة سليمة",
+    val statusDetailAr: String = "لا توجد ملفات مزامنة مفقودة حالياً."
+)
+
+data class DeviceHealthAlert(
+    val deviceId: String,
+    val deviceName: String,
+    val type: String,
+    val titleAr: String,
+    val messageAr: String,
+    val ageHours: Long
+)
+
 /**
  * حالة ملف الجهاز `device_<deviceId>.json` (مشفّر داخل Drive appDataFolder).
  * كل جهاز يكتب ملفه وحده فقط، ويتضمن `deviceIndex` و `registeredAt` لحسم أي تصادم فهرس حتمياً.
@@ -163,7 +188,9 @@ data class RemoteDeviceState(
     val keyVersion: Int = 1,
     val pendingOutboxCount: Int = 0,
     val reconnectBaseSeq: Long = 0L,
-    val paritySummary: DeviceParitySummary? = null
+    val paritySummary: DeviceParitySummary? = null,
+    val oldestPendingOutboxAt: Long = 0L,
+    val snapshotRequests: Map<String, SnapshotRequestInfo> = emptyMap()
 )
 
 class SafetyBackupFailedException(

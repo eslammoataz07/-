@@ -16,6 +16,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.cloud.DeviceParityComparison
 import com.example.cloud.EntityBalanceDiff
 import com.example.cloud.ParityStatus
@@ -35,6 +36,7 @@ fun DeviceParityScreen(
     onBack: () -> Unit = {}
 ) {
     val cloudManager = viewModel.cloudSyncManager
+    val uiState by cloudManager.state.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
 
     var isLoading by remember { mutableStateOf(false) }
@@ -47,6 +49,7 @@ fun DeviceParityScreen(
         scope.launch {
             isLoading = true
             errorMessage = null
+            cloudManager.refreshRepairStatus()
             val res = cloudManager.fetchDeviceParityComparisons()
             if (res.isSuccess) {
                 comparisons = res.getOrThrow()
@@ -157,6 +160,58 @@ fun DeviceParityScreen(
                             color = MaterialTheme.colorScheme.onErrorContainer,
                             modifier = Modifier.weight(1f)
                         )
+                    }
+                }
+            }
+        }
+
+        val repairStatus = uiState.repairStatus
+        if (repairStatus.hasMissingSegments) {
+            item {
+                Card(
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.4f)
+                    ),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.4f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("parity_repair_banner")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = repairStatus.statusTitleAr,
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                        Text(
+                            text = repairStatus.statusDetailAr,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                        Button(
+                            onClick = {
+                                scope.launch {
+                                    isLoading = true
+                                    cloudManager.repairSync(allowInteractiveAuth = true)
+                                    isLoading = false
+                                    loadParity()
+                                }
+                            },
+                            enabled = !isLoading,
+                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("parity_repair_sync_btn")
+                        ) {
+                            Icon(Icons.Default.Build, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text("إصلاح المزامنة")
+                        }
                     }
                 }
             }

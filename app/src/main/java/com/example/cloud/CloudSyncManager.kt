@@ -77,7 +77,9 @@ data class CloudSyncUiState(
     val staleBackupBannerDismissedAtMillis: Long = 0L,
     val errorCode: String? = null,
     val errorMessageAr: String? = null,
-    val infoMessageAr: String? = null
+    val infoMessageAr: String? = null,
+    val repairStatus: SyncRepairStatus = SyncRepairStatus(),
+    val deviceHealthAlerts: List<DeviceHealthAlert> = emptyList()
 ) {
     val isSignedIn: Boolean
         get() = currentIdentity != null
@@ -814,7 +816,14 @@ class CloudSyncManager(
     // 5. Sync Execution, Cloud-Deletion Handling, Consistency & Conflicts
     // =========================================================================
 
-    suspend fun syncNow(manual: Boolean = true, allowInteractiveAuth: Boolean = manual): Result<SyncCycleReport> {
+    suspend fun repairSync(allowInteractiveAuth: Boolean = true): Result<SyncCycleReport> =
+        syncNow(manual = true, allowInteractiveAuth = allowInteractiveAuth, forceRepairNow = true)
+
+    suspend fun syncNow(
+        manual: Boolean = true,
+        allowInteractiveAuth: Boolean = manual,
+        forceRepairNow: Boolean = false
+    ): Result<SyncCycleReport> {
         val engine = syncEngine ?: return Result.failure(IllegalStateException("SYNC_ENGINE_NOT_READY"))
         if (prefs.requiresExplicitSyncConfirmation) {
             val err = IllegalStateException("SYNC_CONFIRMATION_REQUIRED")
@@ -854,7 +863,8 @@ class CloudSyncManager(
         var res = engine.syncNow(
             accessToken = initialToken,
             createSafetyBackup = { createVerifiedSafetyBackup("pre_large_delete_sync") },
-            onProgress = { p -> _state.update { it.copy(syncProgress = p) } }
+            onProgress = { p -> _state.update { it.copy(syncProgress = p) } },
+            forceRepairNow = forceRepairNow
         )
 
         // عند تلقي HTTP 401: امسح الرمز المنتهي وحاول تجديداً صامتاً مرة واحدة قبل إعلان الحاجة لإعادة الربط
@@ -866,7 +876,8 @@ class CloudSyncManager(
                     res = engine.syncNow(
                         accessToken = refreshed.token,
                         createSafetyBackup = { createVerifiedSafetyBackup("pre_large_delete_sync") },
-                        onProgress = { p -> _state.update { it.copy(syncProgress = p) } }
+                        onProgress = { p -> _state.update { it.copy(syncProgress = p) } },
+                        forceRepairNow = forceRepairNow
                     )
                     if (res.isFailure && isHttp401OrReauthError(res.exceptionOrNull())) {
                         driveAuthProvider.invalidateAccessToken(refreshed.token)
@@ -955,14 +966,20 @@ class CloudSyncManager(
                     errorMessageAr = activeWarn ?: it.errorMessageAr,
                     infoMessageAr = when {
                         activeWarn != null -> null
+                        report.snapshotRequestFulfilled ->
+                            "تم إنشاء لقطة سحابية جديدة تلقائياً لمساعدة جهاز آخر في إصلاح المزامنة."
+                        report.segmentCollisionRecovered ->
+                            "تم حل تصادم رقم ملف المزامنة تلقائياً ورفع نفس العمليات برقم جديد بأمان."
                         report.safetyBackupPath != null ->
                             "اكتملت المزامنة (رفع ${report.pushedRecords} / سحب ${report.pulledRecords}).$safetyNote"
                         manual ->
                             "اكتملت المزامنة: تم رفع ${report.pushedRecords} وسحب ${report.pulledRecords} سجل."
                         else -> it.infoMessageAr
-                    }
+                    },
+                    deviceHealthAlerts = report.deviceHealthAlerts
                 )
             }
+            refreshRepairStatus(initialToken)
             refreshLocalSyncStats()
             Result.success(report)
         } else {
@@ -1118,14 +1135,24 @@ class CloudSyncManager(
             .groupBy { it.tableName }
             .mapValues { (_, list) -> list.map { it.entityId }.toSet() }
         val conflicts = engine.db.syncDao().getUnresolvedConflicts()
+        val repair = engine.getSyncRepairStatus(null)
         _state.update {
             it.copy(
                 tableStats = stats,
                 pendingChangesCount = pendingTotal,
                 pendingRowIdsByTable = pendingRows,
-                unresolvedConflictsCount = conflicts.size
+                unresolvedConflictsCount = conflicts.size,
+                repairStatus = repair
             )
         }
+    }
+
+    suspend fun refreshRepairStatus(accessTokenOverride: String? = null): SyncRepairStatus {
+        val engine = syncEngine ?: return SyncRepairStatus()
+        val token = accessTokenOverride ?: obtainAccessToken(allowInteractive = false)
+        val status = engine.getSyncRepairStatus(token)
+        _state.update { it.copy(repairStatus = status) }
+        return status
     }
 
     suspend fun resolveConflict(conflictId: String) {

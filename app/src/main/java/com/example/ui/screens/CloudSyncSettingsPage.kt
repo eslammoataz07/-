@@ -1126,6 +1126,127 @@ fun CloudSyncSettingsPage(
                                 Spacer(Modifier.width(8.dp))
                                 Text("تطابق الأجهزة (مقارنة ومراجعة)")
                             }
+                            HorizontalDivider()
+                            val repair = uiState.repairStatus
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (repair.hasMissingSegments) {
+                                    MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f)
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = if (repair.hasMissingSegments) Icons.Default.Build else Icons.Default.VerifiedUser,
+                                            contentDescription = null,
+                                            tint = if (repair.hasMissingSegments) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                                        )
+                                        Text(
+                                            text = repair.statusTitleAr,
+                                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                            color = if (repair.hasMissingSegments) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurface
+                                        )
+                                    }
+                                    Text(
+                                        text = repair.statusDetailAr,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (repair.hasMissingSegments) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.testTag("cloud_repair_status_text")
+                                    )
+                                    Button(
+                                        onClick = {
+                                            scope.launch {
+                                                cloudManager.repairSync(allowInteractiveAuth = true)
+                                            }
+                                        },
+                                        enabled = uiState.canSyncNow && !uiState.isSyncing,
+                                        colors = if (repair.hasMissingSegments) {
+                                            ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                                        } else {
+                                            ButtonDefaults.buttonColors()
+                                        },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 48.dp)
+                                            .testTag("cloud_repair_sync_btn")
+                                    ) {
+                                        Icon(Icons.Default.Build, contentDescription = null)
+                                        Spacer(Modifier.width(8.dp))
+                                        Text(if (uiState.isSyncing) "جاري الإصلاح..." else "إصلاح المزامنة")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Manager-only alerts for devices stale >24h or with long-pending operations
+                val isManagerUser = currentUser?.role == com.example.data.model.UserRole.ADMIN.name
+                val managerDeviceAlerts = uiState.deviceHealthAlerts
+                if (isManagerUser && managerDeviceAlerts.isNotEmpty()) {
+                    item {
+                        Card(
+                            shape = RoundedCornerShape(16.dp),
+                            colors = CardDefaults.cardColors(
+                                containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f)
+                            ),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.4f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("cloud_manager_health_alerts_card")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.NotificationsActive,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.error
+                                    )
+                                    Text(
+                                        text = "تنبيهات المدير لصحة الأجهزة (${managerDeviceAlerts.size})",
+                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                        color = MaterialTheme.colorScheme.onErrorContainer
+                                    )
+                                }
+                                managerDeviceAlerts.forEach { alert ->
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = MaterialTheme.colorScheme.surface,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                                        ) {
+                                            Text(
+                                                text = alert.titleAr,
+                                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                                color = MaterialTheme.colorScheme.error
+                                            )
+                                            Text(
+                                                text = alert.messageAr,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }

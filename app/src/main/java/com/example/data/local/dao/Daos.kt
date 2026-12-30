@@ -2885,6 +2885,9 @@ interface SyncDao {
     @Query("DELETE FROM sync_state WHERE `key` LIKE :prefix || '%'")
     suspend fun deleteStateByPrefix(prefix: String)
 
+    @Query("SELECT * FROM sync_state WHERE `key` LIKE :prefix || '%'")
+    suspend fun getStatesByPrefix(prefix: String): List<SyncStateEntity>
+
     suspend fun getStateLong(key: String, defaultValue: Long = 0L): Long =
         getStateValue(key)?.toLongOrNull() ?: defaultValue
 
@@ -2943,6 +2946,9 @@ interface SyncDao {
 
     @Query("SELECT COUNT(*) FROM sync_outbox WHERE uploaded = 0")
     fun observePendingOutboxCount(): Flow<Int>
+
+    @Query("SELECT MIN(createdAt) FROM sync_outbox WHERE uploaded = 0")
+    suspend fun getOldestPendingOutboxTimestamp(): Long?
 
     @Query("SELECT COUNT(*) FROM sync_outbox WHERE uploaded = 0 AND tableName = :tableName")
     suspend fun countPendingOutboxForTable(tableName: String): Int
