@@ -686,55 +686,52 @@ class InventoryCountAndUnitPolicyTest {
         val dbFile: File = context.getDatabasePath(dbName)
         if (dbFile.exists()) dbFile.delete()
 
-        val initDb = Room.databaseBuilder(context, AppDatabase::class.java, dbName)
-            .allowMainThreadQueries()
-            .build()
-        initDb.productDao().insertProduct(ProductEntity(id = "p_kg", name = "بن", sku = "S1", unit = "كجم", allowDecimalQty = false, currentStock = 5.25))
-        initDb.productDao().insertProduct(ProductEntity(id = "p_kilo", name = "سكر", sku = "S2", unit = "كيلو", allowDecimalQty = false, currentStock = 10.0))
-        initDb.productDao().insertProduct(ProductEntity(id = "p_gm", name = "زعفران", sku = "S3", unit = "جم", allowDecimalQty = false, currentStock = 50.5, itemType = ItemType.MATERIAL.name))
-        initDb.productDao().insertProduct(ProductEntity(id = "p_kg_en", name = "Tea", sku = "S4", unit = "kg", allowDecimalQty = false, currentStock = 2.0))
-        initDb.productDao().insertProduct(ProductEntity(id = "p_piece", name = "كوب", sku = "S5", unit = "قطعة", allowDecimalQty = false, currentStock = 12.345))
-        initDb.openHelper.writableDatabase.use { sq ->
-            // Downgrade cleanly to v23 schema (compatible with SQLite < 3.35 on API 34)
-            sq.execSQL("DROP TABLE IF EXISTS `inventory_count_draft_items`")
-            sq.execSQL("DROP TABLE IF EXISTS `inventory_count_drafts`")
-            sq.execSQL(
-                """
-                CREATE TABLE `products_v23` (
-                    `id` TEXT NOT NULL, `name` TEXT NOT NULL, `sku` TEXT NOT NULL, `barcode` TEXT NOT NULL,
-                    `description` TEXT NOT NULL, `categoryId` TEXT, `brand` TEXT NOT NULL,
-                    `buyPrice` REAL NOT NULL, `sellPrice` REAL NOT NULL, `wholesalePrice` REAL NOT NULL,
-                    `specialPrice` REAL NOT NULL, `minAllowedPrice` REAL NOT NULL, `minStock` REAL NOT NULL,
-                    `maxStock` REAL NOT NULL, `currentStock` REAL NOT NULL, `unit` TEXT NOT NULL,
-                    `supplierId` TEXT, `isActive` INTEGER NOT NULL, `hasExpiry` INTEGER NOT NULL,
-                    `expiryDate` INTEGER, `batchNumber` TEXT NOT NULL, `imageUri` TEXT,
-                    `itemType` TEXT NOT NULL, `recipeNotes` TEXT NOT NULL,
-                    `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, `deviceId` TEXT,
-                    PRIMARY KEY(`id`)
-                )
-                """.trimIndent()
-            )
-            sq.execSQL(
-                "INSERT INTO `products_v23` SELECT id, name, sku, barcode, description, categoryId, brand, buyPrice, sellPrice, wholesalePrice, specialPrice, minAllowedPrice, minStock, maxStock, currentStock, unit, supplierId, isActive, hasExpiry, expiryDate, batchNumber, imageUri, itemType, recipeNotes, createdAt, updatedAt, deviceId FROM `products`"
-            )
-            sq.execSQL("DROP TABLE `products`")
-            sq.execSQL("ALTER TABLE `products_v23` RENAME TO `products`")
-            sq.execSQL("CREATE INDEX IF NOT EXISTS `index_products_barcode` ON `products` (`barcode`)")
-            sq.execSQL("CREATE INDEX IF NOT EXISTS `index_products_categoryId` ON `products` (`categoryId`)")
-            sq.execSQL("CREATE INDEX IF NOT EXISTS `index_products_sku` ON `products` (`sku`)")
-            sq.execSQL("CREATE INDEX IF NOT EXISTS `index_products_itemType_isActive` ON `products` (`itemType`, `isActive`)")
-            sq.execSQL("DROP TABLE IF EXISTS `media_local_state`")
-            sq.execSQL("DROP TABLE IF EXISTS `media_assets`")
-            sq.execSQL("CREATE TABLE IF NOT EXISTS `store_settings_v23` (`id` INTEGER NOT NULL, `storeName` TEXT NOT NULL, `phone` TEXT NOT NULL, `whatsapp` TEXT NOT NULL, `email` TEXT NOT NULL, `address` TEXT NOT NULL, `taxNumber` TEXT NOT NULL, `commercialRegistration` TEXT NOT NULL, `currencySymbol` TEXT NOT NULL, `currencyCode` TEXT NOT NULL, `invoicePrefix` TEXT NOT NULL, `invoiceFooterNotes` TEXT NOT NULL, `showLogo` INTEGER NOT NULL, `showTax` INTEGER NOT NULL, `defaultTaxPercent` REAL NOT NULL, `allowNegativeStock` INTEGER NOT NULL, `allowSellingReservedStock` INTEGER NOT NULL, `requirePinOnLaunch` INTEGER NOT NULL, `defaultCountryCode` TEXT NOT NULL, `activeUserId` TEXT, `sampleDataLoaded` INTEGER NOT NULL, `inactivityLockMinutes` INTEGER NOT NULL, `fontSizeScale` TEXT NOT NULL, `appThemeMode` TEXT NOT NULL, `invoicePaperSize` TEXT NOT NULL, `invoiceTitle` TEXT NOT NULL, `invoiceHeaderNotes` TEXT NOT NULL, `invoiceTerms` TEXT NOT NULL, `showInvoiceTerms` INTEGER NOT NULL, `invoiceLogoBase64` TEXT NOT NULL, `logoThreshold` INTEGER NOT NULL, `invoiceQrMode` TEXT NOT NULL, `invoiceQrValue` TEXT NOT NULL, `invoiceQrCaption` TEXT NOT NULL, `invoiceAccentColor` TEXT NOT NULL, `showCashierName` INTEGER NOT NULL, `showPartyDetails` INTEGER NOT NULL, `showItemCodes` INTEGER NOT NULL, `showInvoiceBarcode` INTEGER NOT NULL, `showReprintLabel` INTEGER NOT NULL, `printFontScale` TEXT NOT NULL, `showStoreAddress` INTEGER NOT NULL, `showStorePhone` INTEGER NOT NULL, `showTaxNumber` INTEGER NOT NULL, `showCommercialReg` INTEGER NOT NULL, `shippingCompaniesJson` TEXT NOT NULL, `waybillPaperSize` TEXT NOT NULL, `waybillShowLogo` INTEGER NOT NULL, `waybillFooterNote` TEXT NOT NULL, `whatsappShippingTemplate` TEXT NOT NULL, `whatsappPaymentReminderTemplate` TEXT NOT NULL, `updatedAt` INTEGER NOT NULL, `deviceId` TEXT, PRIMARY KEY(`id`))")
-            sq.execSQL("INSERT INTO `store_settings_v23` SELECT `id`, `storeName`, `phone`, `whatsapp`, `email`, `address`, `taxNumber`, `commercialRegistration`, `currencySymbol`, `currencyCode`, `invoicePrefix`, `invoiceFooterNotes`, `showLogo`, `showTax`, `defaultTaxPercent`, `allowNegativeStock`, `allowSellingReservedStock`, `requirePinOnLaunch`, `defaultCountryCode`, `activeUserId`, `sampleDataLoaded`, `inactivityLockMinutes`, `fontSizeScale`, `appThemeMode`, `invoicePaperSize`, `invoiceTitle`, `invoiceHeaderNotes`, `invoiceTerms`, `showInvoiceTerms`, `invoiceLogoBase64`, `logoThreshold`, `invoiceQrMode`, `invoiceQrValue`, `invoiceQrCaption`, `invoiceAccentColor`, `showCashierName`, `showPartyDetails`, `showItemCodes`, `showInvoiceBarcode`, `showReprintLabel`, `printFontScale`, `showStoreAddress`, `showStorePhone`, `showTaxNumber`, `showCommercialReg`, `shippingCompaniesJson`, `waybillPaperSize`, `waybillShowLogo`, `waybillFooterNote`, `whatsappShippingTemplate`, `whatsappPaymentReminderTemplate`, `updatedAt`, `deviceId` FROM `store_settings`")
-            sq.execSQL("DROP TABLE `store_settings`")
-            sq.execSQL("ALTER TABLE `store_settings_v23` RENAME TO `store_settings`")
-            sq.execSQL("PRAGMA user_version = 23")
-        }
-        initDb.close()
+        val schemaFile = listOf(
+            File("schemas/com.example.data.local.AppDatabase/23.json"),
+            File("app/schemas/com.example.data.local.AppDatabase/23.json")
+        ).firstOrNull { it.exists() }
+            ?: error("Could not locate Room schema 23.json from ${File(".").absolutePath}")
+        val schemaDb = org.json.JSONObject(schemaFile.readText(Charsets.UTF_8)).getJSONObject("database")
+        val entities = schemaDb.getJSONArray("entities")
+        val setupQueries = schemaDb.optJSONArray("setupQueries")
+
+        val helper = androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory().create(
+            androidx.sqlite.db.SupportSQLiteOpenHelper.Configuration.builder(context)
+                .name(dbName)
+                .callback(object : androidx.sqlite.db.SupportSQLiteOpenHelper.Callback(23) {
+                    override fun onCreate(sq: androidx.sqlite.db.SupportSQLiteDatabase) {
+                        for (i in 0 until entities.length()) {
+                            val ent = entities.getJSONObject(i)
+                            val tableName = ent.getString("tableName")
+                            sq.execSQL(ent.getString("createSql").replace("\${TABLE_NAME}", tableName))
+                            val indices = ent.optJSONArray("indices")
+                            if (indices != null) {
+                                for (j in 0 until indices.length()) {
+                                    sq.execSQL(indices.getJSONObject(j).getString("createSql").replace("\${TABLE_NAME}", tableName))
+                                }
+                            }
+                        }
+                        if (setupQueries != null) {
+                            for (i in 0 until setupQueries.length()) {
+                                sq.execSQL(setupQueries.getString(i))
+                            }
+                        }
+                        val prodSql = "INSERT INTO products (id, name, sku, barcode, description, categoryId, brand, buyPrice, sellPrice, wholesalePrice, specialPrice, minAllowedPrice, minStock, maxStock, currentStock, unit, supplierId, isActive, hasExpiry, expiryDate, batchNumber, imageUri, itemType, recipeNotes, createdAt, updatedAt, deviceId) VALUES (?, ?, ?, '', '', NULL, '', 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, ?, ?, NULL, 1, 0, NULL, '', NULL, ?, '', 1000, 1000, NULL)"
+                        sq.execSQL(prodSql, arrayOf<Any>("p_kg", "بن", "S1", 5.25, "كجم", ItemType.PRODUCT.name))
+                        sq.execSQL(prodSql, arrayOf<Any>("p_kilo", "سكر", "S2", 10.0, "كيلو", ItemType.PRODUCT.name))
+                        sq.execSQL(prodSql, arrayOf<Any>("p_gm", "زعفران", "S3", 50.5, "جم", ItemType.MATERIAL.name))
+                        sq.execSQL(prodSql, arrayOf<Any>("p_kg_en", "Tea", "S4", 2.0, "kg", ItemType.PRODUCT.name))
+                        sq.execSQL(prodSql, arrayOf<Any>("p_piece", "كوب", "S5", 12.345, "قطعة", ItemType.PRODUCT.name))
+                    }
+                    override fun onUpgrade(db: androidx.sqlite.db.SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+                })
+                .build()
+        )
+        helper.writableDatabase.close()
+        helper.close()
 
         val upgradedDb = Room.databaseBuilder(context, AppDatabase::class.java, dbName)
-            .addMigrations(AppDatabase.MIGRATION_23_24, AppDatabase.MIGRATION_24_25)
+            .addMigrations(*AppDatabase.ALL_MIGRATIONS)
             .addCallback(AppDatabase.SYNC_TRIGGERS_CALLBACK)
             .allowMainThreadQueries()
             .build()

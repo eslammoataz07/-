@@ -1080,13 +1080,35 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        private fun hasColumn(db: SupportSQLiteDatabase, tableName: String, columnName: String): Boolean {
+            db.query("PRAGMA table_info(`$tableName`)").use { cursor ->
+                val nameIdx = cursor.getColumnIndex("name")
+                if (nameIdx < 0) return false
+                while (cursor.moveToNext()) {
+                    if (cursor.getString(nameIdx) == columnName) return true
+                }
+                return false
+            }
+        }
+
+        private fun addColumnIfMissing(
+            db: SupportSQLiteDatabase,
+            tableName: String,
+            columnName: String,
+            definitionSql: String
+        ) {
+            if (!hasColumn(db, tableName, columnName)) {
+                db.execSQL("ALTER TABLE `$tableName` ADD COLUMN `$columnName` $definitionSql")
+            }
+        }
+
         val MIGRATION_29_30 = object : Migration(29, 30) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE `sync_outbox` ADD COLUMN `actorUserId` TEXT")
-                db.execSQL("ALTER TABLE `lan_rejected_operations` ADD COLUMN `groupKey` TEXT NOT NULL DEFAULT ''")
-                db.execSQL("ALTER TABLE `lan_rejected_operations` ADD COLUMN `itemsJson` TEXT NOT NULL DEFAULT '[]'")
-                db.execSQL("ALTER TABLE `lan_rejected_operations` ADD COLUMN `itemCount` INTEGER NOT NULL DEFAULT 1")
-                db.execSQL("ALTER TABLE `lan_rejected_operations` ADD COLUMN `status` TEXT NOT NULL DEFAULT 'PENDING'")
+                addColumnIfMissing(db, "sync_outbox", "actorUserId", "TEXT")
+                addColumnIfMissing(db, "lan_rejected_operations", "groupKey", "TEXT NOT NULL DEFAULT ''")
+                addColumnIfMissing(db, "lan_rejected_operations", "itemsJson", "TEXT NOT NULL DEFAULT '[]'")
+                addColumnIfMissing(db, "lan_rejected_operations", "itemCount", "INTEGER NOT NULL DEFAULT 1")
+                addColumnIfMissing(db, "lan_rejected_operations", "status", "TEXT NOT NULL DEFAULT 'PENDING'")
                 SyncTriggers.installAll(db, forceReinstall = true)
             }
         }
@@ -1113,6 +1135,39 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val ALL_MIGRATIONS: Array<Migration> = arrayOf(
+            MIGRATION_1_2,
+            MIGRATION_2_3,
+            MIGRATION_3_4,
+            MIGRATION_4_5,
+            MIGRATION_5_6,
+            MIGRATION_6_7,
+            MIGRATION_7_8,
+            MIGRATION_8_9,
+            MIGRATION_9_10,
+            MIGRATION_10_11,
+            MIGRATION_11_12,
+            MIGRATION_12_13,
+            MIGRATION_13_14,
+            MIGRATION_14_15,
+            MIGRATION_15_16,
+            MIGRATION_16_17,
+            MIGRATION_17_18,
+            MIGRATION_18_19,
+            MIGRATION_19_20,
+            MIGRATION_20_21,
+            MIGRATION_21_22,
+            MIGRATION_22_23,
+            MIGRATION_23_24,
+            MIGRATION_24_25,
+            MIGRATION_25_26,
+            MIGRATION_26_27,
+            MIGRATION_27_28,
+            MIGRATION_28_29,
+            MIGRATION_29_30,
+            MIGRATION_30_31
+        )
+
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -1120,38 +1175,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "matgari_store_database.db"
                 )
-                .addMigrations(
-                    MIGRATION_1_2,
-                    MIGRATION_2_3,
-                    MIGRATION_3_4,
-                    MIGRATION_4_5,
-                    MIGRATION_5_6,
-                    MIGRATION_6_7,
-                    MIGRATION_7_8,
-                    MIGRATION_8_9,
-                    MIGRATION_9_10,
-                    MIGRATION_10_11,
-                    MIGRATION_11_12,
-                    MIGRATION_12_13,
-                    MIGRATION_13_14,
-                    MIGRATION_14_15,
-                    MIGRATION_15_16,
-                    MIGRATION_16_17,
-                    MIGRATION_17_18,
-                    MIGRATION_18_19,
-                    MIGRATION_19_20,
-                    MIGRATION_20_21,
-                    MIGRATION_21_22,
-                    MIGRATION_22_23,
-                    MIGRATION_23_24,
-                    MIGRATION_24_25,
-                    MIGRATION_25_26,
-                    MIGRATION_26_27,
-                    MIGRATION_27_28,
-                    MIGRATION_28_29,
-                    MIGRATION_29_30,
-                    MIGRATION_30_31
-                )
+                .addMigrations(*ALL_MIGRATIONS)
                 .addCallback(SYNC_TRIGGERS_CALLBACK)
                 .build()
                 INSTANCE = instance

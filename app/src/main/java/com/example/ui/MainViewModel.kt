@@ -2804,7 +2804,9 @@ class MainViewModel @JvmOverloads constructor(
                 repository.clearOperationalData(currentUser.value)
             }
             val backupRes = preClearBackupRunnerForTesting?.invoke()
-                ?: com.example.util.DatabaseBackupUtils.backupDatabaseFileResult(getApplication(), "pre_clear", db)
+                ?: withContext(Dispatchers.IO) {
+                    com.example.util.DatabaseBackupUtils.backupDatabaseFileResult(getApplication(), "pre_clear", db)
+                }
             if (backupRes.isFailure) {
                 val reason = backupRes.exceptionOrNull()?.message?.takeIf { it.isNotBlank() }
                     ?: "تعذر إنشاء النسخة الاحتياطية الوقائية"

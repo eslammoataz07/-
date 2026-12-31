@@ -1463,6 +1463,8 @@ class ExampleRobolectricTest {
     db.inventoryCountDao().insertCountItems(listOf(com.example.data.model.InventoryCountItemEntity(id = "ici1", countId = "ic1", productId = "p1", productName = "p", systemQty = 1.0, actualQty = 1.0, varianceQty = 0.0, unitCost = 1.0)))
     db.storeSettingsDao().updateSettings(com.example.data.model.StoreSettingsEntity())
     db.userDao().insertUser(com.example.data.model.UserEntity(id = "u1", username = "u", fullName = "u"))
+    db.mediaDao().upsertAsset(com.example.data.model.MediaAssetEntity(id = "ma1", ownerType = "PRODUCT", ownerId = "p1", contentHash = "hash1", thumbHash = "th1", displayName = "img.jpg"))
+    db.damagedStockDao().insertEntryIgnore(com.example.data.model.DamagedStockEntryEntity(id = "ds1", productId = "p1", productName = "p", quantity = 1.0, unitCost = 5.0))
 
     val jsonStr = com.example.util.BackupHelper.createFullBackupJson(db)
     val root = org.json.JSONObject(jsonStr)
@@ -1490,7 +1492,7 @@ class ExampleRobolectricTest {
     }
     tablesCursor.close()
 
-    org.junit.Assert.assertEquals("AppDatabase must have 36 entity tables", 36, roomTables.size)
+    org.junit.Assert.assertEquals("AppDatabase must have 42 entity tables", 42, roomTables.size)
     val syncInternalTables = setOf("sync_tombstones", "sync_state", "sync_outbox", "sync_events", "sync_conflicts") +
         com.example.cloud.SyncTableRegistry.DOCUMENTED_LOCAL_ONLY_TABLES
     for (syncTable in syncInternalTables) {
@@ -3542,9 +3544,39 @@ class ExampleRobolectricTest {
     val wrongRestoreRes = vm.executeRestoreBackup("{}", "1111")
     org.junit.Assert.assertTrue("Wrong PIN on restore must fail", wrongRestoreRes.isFailure)
 
+    // Ensure a real on-disk SQLite file exists in this test's sandbox directory
+    // (Robolectric creates a fresh data dir per test while AppDatabase.INSTANCE is cached).
+    val targetDbFile = context.getDatabasePath(com.example.util.DatabaseBackupUtils.DB_NAME)
+    if (!targetDbFile.exists() || targetDbFile.length() == 0L) {
+      targetDbFile.parentFile?.mkdirs()
+      val activePath = app.database.openHelper.readableDatabase.path
+      val activeFile = activePath?.let { java.io.File(it) }
+      if (activeFile != null && activeFile.exists() && activeFile.length() > 0L) {
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+          com.example.util.DatabaseBackupUtils.checkpointDatabase(context, app.database)
+        }
+        activeFile.copyTo(targetDbFile, overwrite = true)
+      } else {
+        val tempDbName = "temp_seed_wipe_${System.nanoTime()}.db"
+        val seedDb = androidx.room.Room.databaseBuilder(
+          context,
+          com.example.data.local.AppDatabase::class.java,
+          tempDbName
+        ).allowMainThreadQueries().build()
+        val seedPath = seedDb.openHelper.writableDatabase.path
+        seedDb.close()
+        java.io.File(seedPath!!).copyTo(targetDbFile, overwrite = true)
+        context.getDatabasePath(tempDbName).delete()
+      }
+    }
+
     // 2. Calling with correct admin PIN succeeds and wipes operational data
+    val backupDir = java.io.File(context.filesDir, "db_backups")
+    val preClearBefore = backupDir.listFiles { _, name -> name.startsWith("db_pre_clear_") && name.endsWith(".db") }?.size ?: 0
     val clearSuccess = vm.executeClearAllStoreData("9514")
-    org.junit.Assert.assertTrue("Correct Admin PIN must clear store data", clearSuccess.isSuccess)
+    org.junit.Assert.assertTrue("Correct Admin PIN must clear store data: ${clearSuccess.exceptionOrNull()?.message}", clearSuccess.isSuccess)
+    val preClearAfter = backupDir.listFiles { _, name -> name.startsWith("db_pre_clear_") && name.endsWith(".db") }?.filter { it.length() > 0L }?.size ?: 0
+    org.junit.Assert.assertTrue("Verified pre-clear safety backup must be created on disk", preClearAfter > 0 && preClearAfter >= preClearBefore)
     org.junit.Assert.assertTrue("Products must be cleared", app.database.productDao().getAllProducts().first().isEmpty())
 
     // Verify audit log has 'موافقة تفويض مدير' and 'مسح كافة بيانات المتجر'
@@ -4414,12 +4446,12 @@ class ExampleRobolectricTest {
         useUnmergedTree = true
     ).assertExists()
 
-    // Verify group counter shows "(3 من 4)" for "المنتجات والمخزون"
+    // Verify group counter shows "(3 من 5)" for "المنتجات والمخزون"
     onNode(androidx.compose.ui.test.hasTestTag("user_form_scroll_list"))
         .performScrollToNode(androidx.compose.ui.test.hasTestTag("group_counter_المنتجات والمخزون"))
     onNode(
         androidx.compose.ui.test.hasTestTag("group_counter_المنتجات والمخزون") and
-        androidx.compose.ui.test.hasText("(3 من 4)"),
+        androidx.compose.ui.test.hasText("(3 من 5)"),
         useUnmergedTree = true
     ).assertExists()
 
@@ -5124,6 +5156,25 @@ class ExampleRobolectricTest {
             isShared = true
         )
     )
+    sourceDb.mediaDao().upsertAsset(
+        com.example.data.model.MediaAssetEntity(
+            id = "ma_cov_1",
+            ownerType = "PRODUCT",
+            ownerId = "prod_1",
+            contentHash = "cov_hash_1",
+            thumbHash = "cov_thumb_1",
+            displayName = "cov.jpg"
+        )
+    )
+    sourceDb.damagedStockDao().insertEntryIgnore(
+        com.example.data.model.DamagedStockEntryEntity(
+            id = "ds_cov_1",
+            productId = "prod_1",
+            productName = "شاحن سريع",
+            quantity = 1.0,
+            unitCost = 100.0
+        )
+    )
 
     val customSettings = com.example.data.model.StoreSettingsEntity(
         id = 1,
@@ -5162,7 +5213,7 @@ class ExampleRobolectricTest {
             entityTableNames.add(cursor.getString(0))
         }
     }
-    org.junit.Assert.assertEquals("AppDatabase must have 36 entity tables", 36, entityTableNames.size)
+    org.junit.Assert.assertEquals("AppDatabase must have 42 entity tables", 42, entityTableNames.size)
     val syncInternalTables = setOf("sync_tombstones", "sync_state", "sync_outbox", "sync_events", "sync_conflicts") +
         com.example.cloud.SyncTableRegistry.DOCUMENTED_LOCAL_ONLY_TABLES
 
@@ -5565,11 +5616,12 @@ class ExampleRobolectricTest {
     org.junit.Assert.assertNotNull("Exported file must not be null", exportedFile)
     org.junit.Assert.assertTrue("Exported file must exist", exportedFile!!.exists())
     org.junit.Assert.assertTrue("Exported file name must start with matgari_backup_", exportedFile!!.name.startsWith("matgari_backup_"))
-    org.junit.Assert.assertTrue("Exported file name must end with .json", exportedFile!!.name.endsWith(".json"))
+    org.junit.Assert.assertTrue("Exported file name must end with .json.gz", exportedFile!!.name.endsWith(".json.gz"))
 
-    // 2. Clear product and restore via restoreBackupBytes using raw gzip binary bytes
-    val rawJson = exportedFile!!.readText(Charsets.UTF_8)
-    val binaryGzipBytes = com.example.util.BackupHelper.gzipCompress(rawJson.toByteArray(Charsets.UTF_8))
+    // 2. Clear product and restore via restoreBackupBytes using the exported gzip binary bytes
+    val binaryGzipBytes = exportedFile!!.readBytes()
+    val rawJson = com.example.util.BackupHelper.gzipDecompress(binaryGzipBytes).toString(Charsets.UTF_8)
+    org.junit.Assert.assertTrue("Decompressed export must contain seeded product id", rawJson.contains("p_bin_1"))
 
     // Clear product from db
     val prodToDelete = app.repository.getProductById("p_bin_1")!!

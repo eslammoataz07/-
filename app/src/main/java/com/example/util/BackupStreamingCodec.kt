@@ -976,6 +976,9 @@ internal object BackupStreamingCodec {
 
             for (obj in pendingUsersJson) {
                 val userId = obj.getString("id")
+                if (userId.isBlank()) {
+                    throw IllegalArgumentException("سجل غير صالح في جدول users: حقل id مفقود أو فارغ.")
+                }
                 val existing = existingUsers[userId]
                 if (existing == null) {
                     val salt = SecurityUtils.generateSalt()
@@ -1114,6 +1117,14 @@ internal object BackupStreamingCodec {
                     }
                 }
                 reader.endObject()
+
+                val idColIdx = idxByName["id"]
+                if (idColIdx != null) {
+                    val rawId = if (present[idColIdx]) values[idColIdx] as? String else null
+                    if (rawId.isNullOrBlank()) {
+                        throw IllegalArgumentException("سجل غير صالح في جدول ${def.tableName}: حقل id مفقود أو فارغ.")
+                    }
+                }
 
                 applyLegacyRowDefaults(def, idxByName, values, present, now, pendingTxMethodFixups)
 

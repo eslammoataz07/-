@@ -723,6 +723,9 @@ class SyncEngine(
             DriveProtocolCodec.SNAPSHOT_PREFIX,
             DriveProtocolCodec.LOG_SEGMENT_PREFIX,
             DriveProtocolCodec.DEVICE_STATE_PREFIX,
+            DriveProtocolCodec.PARITY_FILE_PREFIX,
+            DriveProtocolCodec.MANIFEST_FILE_PREFIX,
+            DriveProtocolCodec.MERGE_REQUEST_FILE_NAME,
             DriveProtocolCodec.LEGACY_JOIN_REQUEST_PREFIX
         )
         val seenIds = mutableSetOf<String>()

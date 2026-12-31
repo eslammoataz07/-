@@ -184,6 +184,13 @@ object SyncTriggers {
 
         val hasOutbox = tableExists(db, "sync_outbox")
         val hasEvents = tableExists(db, "sync_events")
+        val hasOutboxActorUserId = hasOutbox && columnExists(db, "sync_outbox", "actorUserId")
+        if (hasOutbox && !hasOutboxActorUserId) {
+            // لا نركّب مشغّلات تكتب في sync_outbox.actorUserId قبل MIGRATION_29_30 التي تضيف العمود،
+            // ونُسقط أي مشغّلات قديمة إن وُجدت حتى لا تفشل عمليات الإدخال/التحديث أثناء الترقية.
+            dropAllSyncTriggers(db)
+            return
+        }
         val targetVersion = if (hasOutbox && hasEvents) TRIGGERS_VERSION else "1"
 
         val currentVersion = getSyncStateValue(db, SyncStateEntity.KEY_TRIGGERS_VERSION)
@@ -531,6 +538,17 @@ object SyncTriggers {
             arrayOf(tableName)
         ).use { cursor ->
             return cursor.moveToFirst()
+        }
+    }
+
+    private fun columnExists(db: SupportSQLiteDatabase, tableName: String, columnName: String): Boolean {
+        db.query("PRAGMA table_info(`$tableName`)").use { cursor ->
+            val nameIdx = cursor.getColumnIndex("name")
+            if (nameIdx < 0) return false
+            while (cursor.moveToNext()) {
+                if (cursor.getString(nameIdx) == columnName) return true
+            }
+            return false
         }
     }
 }

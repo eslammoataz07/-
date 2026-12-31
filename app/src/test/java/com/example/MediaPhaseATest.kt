@@ -476,6 +476,13 @@ class MediaPhaseATest {
             while (c.moveToNext()) tables.add(c.getString(0))
             assertEquals(setOf("media_assets", "media_local_state"), tables)
         }
+        // Triggers write sync_outbox.actorUserId (added in MIGRATION_29_30), so MIGRATION_24_25 must defer installation
+        rawDb.query("SELECT value FROM `sync_state` WHERE `key` = 'sync_triggers_version'").use { c ->
+            assertFalse("Triggers must not be installed before sync_outbox.actorUserId exists", c.moveToFirst())
+        }
+        // Once MIGRATION_29_30 adds actorUserId, installing triggers succeeds and records TRIGGERS_VERSION
+        rawDb.execSQL("ALTER TABLE `sync_outbox` ADD COLUMN `actorUserId` TEXT")
+        SyncTriggers.installAll(rawDb, forceReinstall = true)
         rawDb.query("SELECT value FROM `sync_state` WHERE `key` = 'sync_triggers_version'").use { c ->
             assertTrue(c.moveToFirst())
             assertEquals(SyncTriggers.TRIGGERS_VERSION, c.getString(0))

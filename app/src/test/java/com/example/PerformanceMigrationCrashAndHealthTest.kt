@@ -691,15 +691,7 @@ class PerformanceMigrationCrashAndHealthTest {
         // Open with current Room schema using MIGRATION_18_19..MIGRATION_21_22 — validates full upgrade & all 29 v19 indices!
         val upgradedDb = Room.databaseBuilder(app, AppDatabase::class.java, dbName)
             .allowMainThreadQueries()
-            .addMigrations(
-                AppDatabase.MIGRATION_18_19,
-                AppDatabase.MIGRATION_19_20,
-                AppDatabase.MIGRATION_20_21,
-                AppDatabase.MIGRATION_21_22,
-                AppDatabase.MIGRATION_22_23,
-                AppDatabase.MIGRATION_23_24,
-                AppDatabase.MIGRATION_24_25
-            )
+            .addMigrations(*AppDatabase.ALL_MIGRATIONS)
             .addCallback(AppDatabase.SYNC_TRIGGERS_CALLBACK)
             .build()
 
