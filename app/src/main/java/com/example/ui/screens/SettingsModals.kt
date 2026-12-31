@@ -571,7 +571,7 @@ private fun SkipScreenReauthConfirmDialog(
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
-    val currentUser = viewModel.currentUser.value
+    val currentUser = viewModel.currentUser.collectAsState().value
     var pinInput by remember { mutableStateOf("") }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var isSubmitting by remember { mutableStateOf(false) }

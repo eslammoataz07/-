@@ -10,10 +10,10 @@ import com.example.R
 
 // Custom Cairo Arabic Font Family
 val CairoFontFamily = FontFamily(
-    Font(R.font.cairo, FontWeight.Normal),
-    Font(R.font.cairo, FontWeight.Medium),
-    Font(R.font.cairo, FontWeight.SemiBold),
-    Font(R.font.cairo, FontWeight.Bold)
+    Font(R.font.cairo_regular, FontWeight.Normal),
+    Font(R.font.cairo_regular, FontWeight.Medium),
+    Font(R.font.cairo_regular, FontWeight.SemiBold),
+    Font(R.font.cairo_regular, FontWeight.Bold)
 )
 
 // Global M3 Typography styling using Cairo
