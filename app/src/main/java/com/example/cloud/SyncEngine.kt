@@ -3958,7 +3958,7 @@ class SyncEngine(
             SyncTableRegistry.TABLE_ORDERS -> {
                 sqlDb.execSQL(
                     "UPDATE `$tableName` SET updatedAt = ? WHERE id = ?",
-                    arrayOf(targetUpdatedAt, entityId)
+                    arrayOf<Any>(targetUpdatedAt, entityId)
                 )
             }
         }
