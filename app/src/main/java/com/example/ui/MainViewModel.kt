@@ -1719,7 +1719,16 @@ class MainViewModel @JvmOverloads constructor(
 
                 val saved = repository.createPurchase(purchase, purchaseItems, currentUser.value)
                 clearPurchaseCart()
-                showMessage("تم حفظ فاتورة الشراء رقم #${com.example.util.InvoiceNumbering.format(saved.invoiceNumber)}")
+                val advanceApplied = com.example.util.round2(
+                    (saved.paidAmount - saved.paidAtPurchase).coerceAtLeast(0.0)
+                )
+                val formattedNumber = com.example.util.InvoiceNumbering.format(saved.invoiceNumber)
+                val msg = if (advanceApplied > 0.005) {
+                    "تم حفظ فاتورة الشراء رقم #$formattedNumber (تم توزيع ${String.format(java.util.Locale.US, "%.2f", advanceApplied)} ج.م من الرصيد المقدم للمورد)"
+                } else {
+                    "تم حفظ فاتورة الشراء رقم #$formattedNumber"
+                }
+                showMessage(msg)
                 onSuccess()
             } catch (e: Exception) {
                 showMessage("حدث خطأ أثناء حفظ فاتورة الشراء: ${e.message}")

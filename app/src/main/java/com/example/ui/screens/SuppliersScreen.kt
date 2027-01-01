@@ -818,9 +818,10 @@ fun SupplierPaymentDialog(
                             }
                             if (wouldTurnTreasuryNegative && selectedAccount != null) {
                                 Text(
-                                    text = "تنبيه: رصيد «${selectedAccount.name}» سيصبح سالباً (${String.format(Locale.US, "%.2f", projectedTreasuryAfter)} $currency).",
+                                    text = "تنبيه: رصيد «${selectedAccount.name}» الحالي (${String.format(Locale.US, "%.2f", selectedAccount.balance)} $currency) أقل من مبلغ السداد وسيصبح سالباً (${String.format(Locale.US, "%.2f", projectedTreasuryAfter)} $currency).",
                                     color = MaterialTheme.colorScheme.onErrorContainer,
-                                    style = MaterialTheme.typography.bodySmall
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.testTag("supplier_payment_negative_balance_warning")
                                 )
                             }
                         }
@@ -874,15 +875,21 @@ fun SupplierPaymentDialog(
     if (showExtraConfirmDialog) {
         AlertDialog(
             onDismissRequest = { showExtraConfirmDialog = false },
+            modifier = Modifier.testTag("supplier_payment_confirm_dialog"),
             icon = { Icon(Icons.Default.Warning, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
-            title = { Text("تأكيد السداد", fontWeight = FontWeight.Bold) },
+            title = {
+                Text(
+                    if (wouldTurnTreasuryNegative) "تحذير: السداد سيجعل رصيد الحساب سالباً" else "تأكيد السداد",
+                    fontWeight = FontWeight.Bold
+                )
+            },
             text = {
                 val lines = buildList {
                     if (isOverpayment) {
                         add("• المبلغ المسدد (${String.format(Locale.US, "%.2f", parsedAmount)} $currency) أكبر من المستحق للمورد (${String.format(Locale.US, "%.2f", openDue)} $currency). سيتم تسجيل الفائض (${String.format(Locale.US, "%.2f", excessCreditPreview)} $currency) كدفعة مقدمة.")
                     }
                     if (wouldTurnTreasuryNegative && selectedAccount != null) {
-                        add("• السحب من «${selectedAccount.name}» سيجعل رصيد الحساب سالباً (${String.format(Locale.US, "%.2f", projectedTreasuryAfter)} $currency).")
+                        add("• رصيد «${selectedAccount.name}» الحالي (${String.format(Locale.US, "%.2f", selectedAccount.balance)} $currency) أقل من مبلغ السداد، وسيصبح رصيد الحساب سالباً (${String.format(Locale.US, "%.2f", projectedTreasuryAfter)} $currency).")
                     }
                 }.joinToString("\n\n")
                 Text(lines)
@@ -893,13 +900,22 @@ fun SupplierPaymentDialog(
                         showExtraConfirmDialog = false
                         dispatchConfirm()
                     },
-                    enabled = !isSubmitting
+                    enabled = !isSubmitting,
+                    colors = if (wouldTurnTreasuryNegative) {
+                        ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                    } else {
+                        ButtonDefaults.buttonColors()
+                    },
+                    modifier = Modifier.testTag("confirm_supplier_payment_override_button")
                 ) {
-                    Text("تأكيد ومتابعة")
+                    Text(if (wouldTurnTreasuryNegative) "متابعة وتسجيل السداد" else "تأكيد ومتابعة")
                 }
             },
             dismissButton = {
-                OutlinedButton(onClick = { showExtraConfirmDialog = false }) { Text("تراجع") }
+                OutlinedButton(
+                    onClick = { showExtraConfirmDialog = false },
+                    modifier = Modifier.testTag("cancel_supplier_payment_override_button")
+                ) { Text("تراجع") }
             }
         )
     }

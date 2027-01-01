@@ -1034,86 +1034,15 @@ internal class StoreFinanceLedgerDelegate(
         }
 
         // 2. Deterministically recompute paidAmount & remainingAmount across the supplier's purchases
-        val allSupplierLedger = db.supplierLedgerDao().getLedgerForSupplierSync(supplierId)
-        val directPaidByPurchaseId = mutableMapOf<String, Double>()
-        var unallocatedPool = 0.0
-        for (lEntry in allSupplierLedger) {
-            val isPayment = lEntry.type == SupplierLedgerType.PAYMENT.name
-            val isVoucherVoid = lEntry.type == SupplierLedgerType.VOID.name &&
-                (lEntry.refNumber.startsWith("VOID-PAY-SUPP-") || lEntry.refNumber == "VOID-PAY-SUPP")
-            if (!isPayment && !isVoucherVoid) continue
-            val delta = if (isPayment) round2(lEntry.credit) else -round2(lEntry.debit)
-            val refPurchaseId = lEntry.refId?.takeIf { it.isNotBlank() }
-            if (refPurchaseId != null) {
-                directPaidByPurchaseId[refPurchaseId] = round2((directPaidByPurchaseId[refPurchaseId] ?: 0.0) + delta)
-            } else {
-                unallocatedPool = round2(unallocatedPool + delta)
-            }
-        }
-        if (unallocatedPool < 0.0) unallocatedPool = 0.0
-
         val voidedDirectByPurchaseId = mutableMapOf<String, Double>()
         for (entry in originalEntries) {
             val poId = entry.refId?.takeIf { it.isNotBlank() } ?: continue
             voidedDirectByPurchaseId[poId] = round2((voidedDirectByPurchaseId[poId] ?: 0.0) + round2(entry.credit))
         }
-
-        val supplierPurchases = db.purchaseDao().getPurchasesBySupplierAscSync(supplierId)
-        val activeReturnDebtByPurchaseId = mutableMapOf<String, Double>()
-        for (p in supplierPurchases) {
-            if (p.status == "VOIDED") continue
-            val retDebt = sumMoney(
-                db.returnDao().getActivePurchaseReturnsForInvoice(p.id).map { it.debtOffset }
-            )
-            if (retDebt > 0.0) {
-                activeReturnDebtByPurchaseId[p.id] = retDebt
-            }
-        }
-        var remainingPool = unallocatedPool
-        for (purchase in supplierPurchases) {
-            if (purchase.status == "VOIDED") continue
-
-            val newPaid: Double
-            val newRemaining: Double
-            if (purchase.paidAtPurchase > 0.0 || purchase.creditAtPurchase > 0.0) {
-                val basePaid = round2(purchase.paidAtPurchase)
-                val baseCredit = round2(purchase.creditAtPurchase)
-                val returnDebtOffset = round2(activeReturnDebtByPurchaseId[purchase.id] ?: 0.0)
-                val allocatable = round2(maxOf(0.0, baseCredit - returnDebtOffset))
-                val directForThis = round2((directPaidByPurchaseId[purchase.id] ?: 0.0).coerceIn(0.0, allocatable))
-                val remainingAllocatable = round2(maxOf(0.0, allocatable - directForThis))
-                val fifoForThis = if (remainingPool > 0.0001 && remainingAllocatable > 0.0001) {
-                    round2(minOf(remainingAllocatable, remainingPool)).also {
-                        remainingPool = round2(remainingPool - it)
-                    }
-                } else {
-                    0.0
-                }
-                val totalAppliedAfterPurchase = round2(directForThis + fifoForThis)
-                newPaid = round2(basePaid + totalAppliedAfterPurchase)
-                newRemaining = round2(maxOf(0.0, baseCredit - returnDebtOffset - totalAppliedAfterPurchase))
-            } else {
-                val amountToRestore = voidedDirectByPurchaseId[purchase.id] ?: 0.0
-                if (amountToRestore > 0.0) {
-                    newPaid = round2(maxOf(0.0, purchase.paidAmount - amountToRestore))
-                    newRemaining = round2(minOf(purchase.finalAmount, purchase.remainingAmount + amountToRestore))
-                } else {
-                    newPaid = purchase.paidAmount
-                    newRemaining = purchase.remainingAmount
-                }
-            }
-
-            if (Math.abs(purchase.paidAmount - newPaid) > 0.001 ||
-                Math.abs(purchase.remainingAmount - newRemaining) > 0.001
-            ) {
-                db.purchaseDao().updatePurchase(
-                    purchase.copy(
-                        paidAmount = newPaid,
-                        remainingAmount = newRemaining
-                    )
-                )
-            }
-        }
+        recomputeSupplierPurchasesFromLedger(
+            supplierId = supplierId,
+            legacyVoidedDirectByPurchaseId = voidedDirectByPurchaseId
+        )
 
         // 3. Reverse treasury with positive ADJUSTMENT (+totalAmount restores withdrawn cash)
         if (originalTx != null && originalTx.accountId.isNotBlank()) {
@@ -1143,6 +1072,95 @@ internal class StoreFinanceLedgerDelegate(
                 details = "إلغاء سند $cleanVoucher بمبلغ $totalAmount ج.م للمورد ${supplier.name} - السبب: $cleanReason"
             )
         )
+    }
+
+    /**
+     * Deterministically recomputes paidAmount & remainingAmount across all purchases
+     * of a supplier from supplier_ledger PAYMENT / VOID-PAY-SUPP entries, matching
+     * LedgerRecomputer identically on all devices.
+     *
+     * Never modifies paidAtPurchase, creditAtPurchase, suppliers.balance,
+     * supplier_ledger, or financial_transactions.
+     */
+    internal suspend fun recomputeSupplierPurchasesFromLedger(
+        supplierId: String,
+        legacyVoidedDirectByPurchaseId: Map<String, Double> = emptyMap()
+    ) {
+        if (supplierId.isBlank()) return
+        val allSupplierLedger = db.supplierLedgerDao().getLedgerForSupplierSync(supplierId)
+        val directPaidByPurchaseId = mutableMapOf<String, Double>()
+        var unallocatedPool = 0.0
+        for (lEntry in allSupplierLedger) {
+            val isPayment = lEntry.type == SupplierLedgerType.PAYMENT.name
+            val isVoucherVoid = lEntry.type == SupplierLedgerType.VOID.name &&
+                (lEntry.refNumber.startsWith("VOID-PAY-SUPP-") || lEntry.refNumber == "VOID-PAY-SUPP")
+            if (!isPayment && !isVoucherVoid) continue
+            val delta = if (isPayment) round2(lEntry.credit) else -round2(lEntry.debit)
+            val refPurchaseId = lEntry.refId?.takeIf { it.isNotBlank() }
+            if (refPurchaseId != null) {
+                directPaidByPurchaseId[refPurchaseId] = round2((directPaidByPurchaseId[refPurchaseId] ?: 0.0) + delta)
+            } else {
+                unallocatedPool = round2(unallocatedPool + delta)
+            }
+        }
+        if (unallocatedPool < 0.0) unallocatedPool = 0.0
+
+        val supplierPurchases = db.purchaseDao().getPurchasesBySupplierAscSync(supplierId)
+        var remainingPool = unallocatedPool
+        for (purchase in supplierPurchases) {
+            val isVoided = purchase.status == "VOIDED"
+            val hasSnapshot = purchase.paidAtPurchase > 0.0 || purchase.creditAtPurchase > 0.0
+            val activeRetDebt = round2(
+                sumMoney(db.returnDao().getActivePurchaseReturnsForInvoice(purchase.id).map { it.debtOffset })
+            )
+
+            val newPaid: Double
+            val newRemaining: Double
+            if (hasSnapshot) {
+                val basePaid = round2(purchase.paidAtPurchase)
+                val baseCredit = round2(purchase.creditAtPurchase)
+                val allocatable = if (!isVoided) round2(maxOf(0.0, baseCredit - activeRetDebt)) else 0.0
+                val directForThis = if (!isVoided) {
+                    round2((directPaidByPurchaseId[purchase.id] ?: 0.0).coerceIn(0.0, allocatable))
+                } else {
+                    0.0
+                }
+                val remainingAllocatable = round2(maxOf(0.0, allocatable - directForThis))
+                val fifoForThis = if (remainingPool > 0.0001 && remainingAllocatable > 0.0001) {
+                    round2(minOf(remainingAllocatable, remainingPool)).also {
+                        remainingPool = round2(remainingPool - it)
+                    }
+                } else {
+                    0.0
+                }
+                val totalAppliedAfterPurchase = round2(directForThis + fifoForThis)
+                newPaid = round2(basePaid + totalAppliedAfterPurchase)
+                newRemaining = round2(maxOf(0.0, baseCredit - activeRetDebt - totalAppliedAfterPurchase))
+            } else if (!isVoided) {
+                val amountToRestore = legacyVoidedDirectByPurchaseId[purchase.id] ?: 0.0
+                if (amountToRestore > 0.0) {
+                    newPaid = round2(maxOf(0.0, purchase.paidAmount - amountToRestore))
+                    newRemaining = round2(minOf(purchase.finalAmount, purchase.remainingAmount + amountToRestore))
+                } else {
+                    newPaid = purchase.paidAmount
+                    newRemaining = purchase.remainingAmount
+                }
+            } else {
+                newPaid = purchase.paidAmount
+                newRemaining = purchase.remainingAmount
+            }
+
+            if (Math.abs(purchase.paidAmount - newPaid) > 0.001 ||
+                Math.abs(purchase.remainingAmount - newRemaining) > 0.001
+            ) {
+                db.purchaseDao().updatePurchase(
+                    purchase.copy(
+                        paidAmount = newPaid,
+                        remainingAmount = newRemaining
+                    )
+                )
+            }
+        }
     }
 
     // Personal Transactions (السحب والإيداع الشخصي لصاحب المشروع)
@@ -1248,6 +1266,8 @@ internal class StoreFinanceLedgerDelegate(
         val toAccount = db.accountDao().getAccountById(toAccountId)
             ?: throw IllegalArgumentException("حساب الوجهة غير موجود")
 
+        val fromBalanceBefore = round2(fromAccount.balance)
+        val fromBalanceAfter = round2(fromBalanceBefore - roundedAmount)
         db.accountDao().adjustAccountBalance(fromAccountId, -roundedAmount)
         db.accountDao().adjustAccountBalance(toAccountId, roundedAmount)
 
@@ -1275,6 +1295,16 @@ internal class StoreFinanceLedgerDelegate(
                 userId = currentUser?.id ?: ""
             )
         )
+        if (fromBalanceAfter < -0.005) {
+            db.auditLogDao().insertLog(
+                AuditLogEntity(
+                    userId = currentUser?.id ?: "",
+                    userName = currentUser?.fullName ?: "النظام",
+                    action = "تحذير: سحب مالي برصيد سالب",
+                    details = "تحويل داخلي: سحب $roundedAmount ج.م من «${fromAccount.name}» إلى «${toAccount.name}» (الرصيد السابق: $fromBalanceBefore ج.م -> الرصيد بعد السحب: $fromBalanceAfter ج.م)"
+                )
+            )
+        }
         db.auditLogDao().insertLog(
             AuditLogEntity(
                 userId = currentUser?.id ?: "",

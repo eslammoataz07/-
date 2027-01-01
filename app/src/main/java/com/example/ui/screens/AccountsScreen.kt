@@ -7,8 +7,10 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
@@ -336,10 +338,35 @@ fun TransferMoneyDialog(
     var toAccountId by remember { mutableStateOf(accounts.getOrNull(1)?.id ?: "") }
     var amountInput by remember { mutableStateOf("") }
     var notes by remember { mutableStateOf("تحويل سيولة داخلية") }
+    var showNegativeBalanceConfirm by remember { mutableStateOf(false) }
+
+    val fromAccount = accounts.firstOrNull { it.id == fromAccountId }
+    val parsedTransferAmount = com.example.util.UnitPolicy.parseNonNegativeAmountOrNull(amountInput)
+    val transferAmountError = when {
+        amountInput.isBlank() -> null
+        parsedTransferAmount == null -> "صيغة المبلغ غير صالحة"
+        parsedTransferAmount <= 0.0 -> "المبلغ المحول يجب أن يكون أكبر من الصفر"
+        else -> null
+    }
+    val projectedFromBalance = if (fromAccount != null && parsedTransferAmount != null) {
+        com.example.util.round2(fromAccount.balance - parsedTransferAmount)
+    } else {
+        null
+    }
+    val wouldTurnSourceNegative = transferAmountError == null &&
+        parsedTransferAmount != null &&
+        parsedTransferAmount > 0.0 &&
+        fromAccount != null &&
+        projectedFromBalance != null &&
+        projectedFromBalance < -0.005
 
     Dialog(onDismissRequest = onDismiss) {
         Surface(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth().dialogMaxWidth()) {
-            Column(modifier = Modifier.padding(18.dp)) {
+            Column(
+                modifier = Modifier
+                    .padding(18.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
                 Text("تحويل مالي بين الحسابات", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold))
                 Spacer(modifier = Modifier.height(12.dp))
 
@@ -384,14 +411,6 @@ fun TransferMoneyDialog(
 
                 Spacer(modifier = Modifier.height(10.dp))
 
-                val parsedTransferAmount = com.example.util.UnitPolicy.parseNonNegativeAmountOrNull(amountInput)
-                val transferAmountError = when {
-                    amountInput.isBlank() -> null
-                    parsedTransferAmount == null -> "صيغة المبلغ غير صالحة"
-                    parsedTransferAmount <= 0.0 -> "المبلغ المحول يجب أن يكون أكبر من الصفر"
-                    else -> null
-                }
-
                 OutlinedTextField(
                     value = amountInput,
                     onValueChange = { amountInput = com.example.util.UnitPolicy.normalizeDecimalInput(it) },
@@ -402,6 +421,22 @@ fun TransferMoneyDialog(
                     modifier = Modifier.fillMaxWidth().testTag("transfer_amount_input"),
                     singleLine = true
                 )
+
+                if (wouldTurnSourceNegative && fromAccount != null && projectedFromBalance != null) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth().testTag("transfer_negative_balance_warning")
+                    ) {
+                        Text(
+                            text = "تنبيه: رصيد «${fromAccount.name}» الحالي (${String.format(Locale.US, "%.2f", fromAccount.balance)} $currency) أقل من مبلغ التحويل وسيصبح سالباً (${String.format(Locale.US, "%.2f", projectedFromBalance)} $currency).",
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
+                }
 
                 Spacer(modifier = Modifier.height(8.dp))
 
@@ -426,7 +461,11 @@ fun TransferMoneyDialog(
                     Button(
                         onClick = {
                             if (isTransferValid && parsedTransferAmount != null) {
-                                onConfirm(fromAccountId, toAccountId, parsedTransferAmount, notes)
+                                if (wouldTurnSourceNegative) {
+                                    showNegativeBalanceConfirm = true
+                                } else {
+                                    onConfirm(fromAccountId, toAccountId, parsedTransferAmount, notes)
+                                }
                             }
                         },
                         enabled = isTransferValid,
@@ -437,5 +476,40 @@ fun TransferMoneyDialog(
                 }
             }
         }
+    }
+
+    if (showNegativeBalanceConfirm && fromAccount != null && parsedTransferAmount != null && projectedFromBalance != null) {
+        AlertDialog(
+            onDismissRequest = { showNegativeBalanceConfirm = false },
+            modifier = Modifier.testTag("transfer_negative_balance_dialog"),
+            icon = { Icon(Icons.Default.Warning, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
+            title = { Text("تحذير: رصيد الحساب سيصبح سالباً", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "رصيد «${fromAccount.name}» الحالي (${String.format(Locale.US, "%.2f", fromAccount.balance)} $currency) أقل من مبلغ التحويل (${String.format(Locale.US, "%.2f", parsedTransferAmount)} $currency)، وسيصبح سالباً (${String.format(Locale.US, "%.2f", projectedFromBalance)} $currency). هل تريد المتابعة؟",
+                    modifier = Modifier.verticalScroll(rememberScrollState())
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showNegativeBalanceConfirm = false
+                        onConfirm(fromAccountId, toAccountId, parsedTransferAmount, notes)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    modifier = Modifier.testTag("confirm_transfer_override_button")
+                ) {
+                    Text("متابعة التحويل")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(
+                    onClick = { showNegativeBalanceConfirm = false },
+                    modifier = Modifier.testTag("cancel_transfer_override_button")
+                ) {
+                    Text("تراجع")
+                }
+            }
+        )
     }
 }

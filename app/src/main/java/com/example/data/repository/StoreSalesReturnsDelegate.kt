@@ -400,7 +400,9 @@ internal class StoreSalesReturnsDelegate(
             val purchaseLedgerEntry = supplierLedger.firstOrNull {
                 it.type == SupplierLedgerType.PURCHASE.name && it.refId == purchase.id
             }
-            val debtToReverse = round2(purchaseLedgerEntry?.debit ?: purchase.remainingAmount)
+            val debtToReverse = round2(
+                purchaseLedgerEntry?.debit ?: if (hasSnapshot) purchase.creditAtPurchase else purchase.remainingAmount
+            )
             if (debtToReverse > 0.0) {
                 repo.postSupplierEntry(
                     supplierId = purchase.supplierId,
@@ -418,6 +420,12 @@ internal class StoreSalesReturnsDelegate(
 
         // 4. Mark purchase as VOIDED
         db.purchaseDao().updatePurchase(purchase.copy(status = "VOIDED", notes = "${purchase.notes} [ملغاة: $reason]"))
+
+        // 4b. Redistribute any unallocated supplier advance credit freed by voiding this purchase
+        // and reset the voided purchase's derived fields to match LedgerRecomputer identically.
+        if (!purchase.supplierId.isNullOrBlank()) {
+            repo.recomputeSupplierPurchasesFromLedger(purchase.supplierId)
+        }
 
         // 5. Audit log
         db.auditLogDao().insertLog(
@@ -1138,30 +1146,39 @@ internal class StoreSalesReturnsDelegate(
         }
 
         // If remaining balance, post into Supplier Ledger (we owe them)
-        if (finalPurchase.remainingAmount > 0 && !finalPurchase.supplierId.isNullOrBlank()) {
+        var persistedPurchase = finalPurchase
+        if (finalPurchase.creditAtPurchase > 0 && !finalPurchase.supplierId.isNullOrBlank()) {
             repo.postSupplierEntry(
                 supplierId = finalPurchase.supplierId,
                 type = SupplierLedgerType.PURCHASE.name,
-                debit = finalPurchase.remainingAmount,
+                debit = finalPurchase.creditAtPurchase,
                 credit = 0.0,
                 refId = finalPurchase.id,
                 refNumber = "PO-$nextNumber",
                 userId = currentUser?.id ?: "",
                 notes = "فاتورة شراء آجل #$nextNumber"
             )
+            // Distribute any existing unallocated supplier advance credit onto open purchases
+            // (including this one) without creating treasury movements or extra ledger entries.
+            repo.recomputeSupplierPurchasesFromLedger(finalPurchase.supplierId)
+            persistedPurchase = db.purchaseDao().getPurchaseById(finalPurchase.id) ?: finalPurchase
         }
 
         // Audit Log
+        val advanceApplied = round2(maxOf(0.0, persistedPurchase.paidAmount - persistedPurchase.paidAtPurchase))
+        val advanceSuffix = if (advanceApplied > 0.005) {
+            " (توزيع $advanceApplied ج.م من الرصيد المقدم للمورد)"
+        } else ""
         db.auditLogDao().insertLog(
             AuditLogEntity(
                 userId = currentUser?.id ?: "",
                 userName = currentUser?.fullName ?: "النظام",
                 action = "إنشاء فاتورة شراء",
-                details = "فاتورة شراء رقم #$nextNumber بقيمة ${finalPurchase.finalAmount} ج.م من ${finalPurchase.supplierName}"
+                details = "فاتورة شراء رقم #$nextNumber بقيمة ${persistedPurchase.finalAmount} ج.م من ${persistedPurchase.supplierName}$advanceSuffix"
             )
         )
 
-        return@withTransaction finalPurchase
+        return@withTransaction persistedPurchase
     }
 
     // Sale Return

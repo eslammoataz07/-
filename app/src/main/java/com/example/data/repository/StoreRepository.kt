@@ -1284,6 +1284,10 @@ class StoreRepository(
         return entry
     }
 
+    internal suspend fun recomputeSupplierPurchasesFromLedger(supplierId: String) {
+        financeLedgerDelegate.recomputeSupplierPurchasesFromLedger(supplierId)
+    }
+
     // Customer & Supplier Operations
     suspend fun insertCustomer(customer: CustomerEntity, currentUser: UserEntity?) = db.withTransaction {
         val existingById = db.customerDao().getCustomerById(customer.id)
